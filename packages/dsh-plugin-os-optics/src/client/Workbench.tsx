@@ -18,8 +18,10 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
-import { ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
-import { computeInsets, type Box } from './viewer-protocol.ts'
+import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
+import { BRIDGE_VERSION } from './viewer-auth.ts'
+import { computeInsets, selectionLabel, type Box } from './viewer-protocol.ts'
+import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
 import type { WorkbenchDict } from './locales.ts'
@@ -44,7 +46,12 @@ export interface WorkbenchControls {
   readonly layout: Observable<WorkbenchLayoutState>
   readonly scheme: Observable<'light' | 'dark'>
   readonly focus: Observable<FocusReport>
+  /** `ui.layout` follower state: pin, the followed event and its reason. */
+  readonly layoutFollow: Observable<LayoutFollowState>
+  /** Manual mode change (pins the presentation). */
   setMode(mode: ChatMode): void
+  /** Unpin and follow the agent's newest fresh layout event. */
+  followAgent(): void
   setDockWidth(width: number): void
   setFloat(rect: FloatRect): void
   /** Called by the session child whenever the focused Session, its context or its status changes. */
@@ -102,6 +109,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const layout = useObservable(controls.layout)
   const scheme = useObservable(controls.scheme)
   const focus = useObservable(controls.focus)
+  const follow = useObservable(controls.layoutFollow)
   const sessionId = focus.target?.sessionId
   const status = focus.status
 
@@ -205,10 +213,10 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
     event.preventDefault()
   }, [controls, float, layout.mode])
 
-  // ---- Viewer bridge: theme and insets for the visible Viewer ----
-  const connected = visible?.state === 'connected'
+  // ---- Viewer bridge: theme and insets for the visible, authenticated Viewer ----
+  const connected = visible?.state === 'connected' && visible.authed
   useEffect(() => {
-    if (connected) pool.post({ type: 'os-optics.theme', scheme })
+    if (connected) pool.post({ type: 'os-optics.theme', v: BRIDGE_VERSION, theme: scheme })
   }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
   // Keyed by the Viewer document too, so a reloaded or re-announced Viewer gets its insets again.
   const lastInsets = useRef('')
@@ -221,11 +229,14 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
     const key = JSON.stringify([visible?.url, visible?.frameKey, visible?.readySeq, insets])
     if (key === lastInsets.current) return
     lastInsets.current = key
-    pool.post({ type: 'os-optics.insets', ...insets })
+    pool.post({ type: 'os-optics.insets', v: BRIDGE_VERSION, ...insets })
   })
 
   const viewerState = viewer.state
   const restoreMode = layout.expandedMode
+  const selection = selectionLabel(viewer.selection ?? null, viewer.selectionDetail)
+  // Shown as plain text only (React escapes it); the follower already stripped controls and capped it.
+  const agentReason = follow.active?.reason
   return (
     <div
       className="osw-root"
@@ -233,6 +244,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
       data-presentation={layout.mode}
       data-layout-source={layout.source}
       data-layout-revision={layout.revision}
+      data-layout-pinned={follow.pinned ? 'true' : 'false'}
       data-session-id={sessionId ?? ''}
       style={style}
     >
@@ -250,8 +262,25 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
           )
           : null}
         <span className="osw-spacer" />
-        {viewer.selection != null
-          ? <span className="osw-selection" data-os-optics-selection={viewer.selection}>{`${t('viewer.selection')}: ${viewer.selection}`}</span>
+        {selection !== null
+          ? <span className="osw-selection" data-os-optics-selection={selection}>{`${t('viewer.selection')}: ${selection}`}</span>
+          : null}
+        {agentReason !== undefined && !follow.pinned
+          ? <span className="osw-layout-reason" data-os-optics-layout-reason="" title={t('layout.reason')}>{agentReason}</span>
+          : null}
+        {follow.pinned
+          ? (
+            <button
+              type="button"
+              className="osw-follow"
+              data-os-optics-follow-agent=""
+              data-held={follow.held ? 'true' : 'false'}
+              title={t('layout.followHint')}
+              onClick={() => { controls.followAgent() }}
+            >
+              {t('layout.follow')}
+            </button>
+          )
           : null}
         <span className="osw-badge" role="status" data-os-optics-viewer-badge={viewerState}>
           <span className="osw-dot" />
@@ -409,6 +438,7 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
       className="osw-viewer"
       ref={viewerRef}
       data-os-optics-viewer-state={state}
+      data-os-optics-viewer-authenticated={visible?.authed === true ? 'true' : 'false'}
       data-os-optics-viewer-origin={visible?.origin ?? ''}
       data-os-optics-frame-key={visible?.frameKey ?? 0}
       data-os-optics-pool-size={snapshot.entries.length}
@@ -436,9 +466,10 @@ function relayNonce(): string {
  */
 function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
   const { url, origin, frameKey } = entry
-  // A (re)loading frame is not displayed until it announces the instance its
-  // descriptor names; a disconnected one stays visible, dimmed by the overlay.
-  const visible = selected && entry.state !== 'connecting'
+  // A frame is displayed only once its current document proved the instance and
+  // secret its descriptor names. A lost Viewer whose document had proved itself
+  // stays visible, dimmed by the overlay; one that never did is not shown at all.
+  const visible = selected && frameDisplayable(entry)
   // A fresh relay nonce for every boundary document (every frame generation).
   const srcDoc = useMemo(() => boundaryDocument(origin, relayNonce()), [origin, frameKey])
   const title = t('viewer.title')
@@ -449,6 +480,8 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
     const mounted = mountViewer(boundary, url, title, {
       onBlocked: (blocked) => { pool.frameBlocked(url, frameKey, 'navigation-blocked', blocked) },
       onMessage: (message, receiver) => { pool.handleMessage(message, receiver) },
+      // Every document the Viewer iframe loads is challenged again.
+      onLoad: () => { pool.frameLoaded(url, frameKey) },
     })
     if (mounted.ok) pool.attachFrame(url, frameKey, mounted.handle)
     else pool.frameBlocked(url, frameKey, 'boundary-unavailable', mounted.reason)

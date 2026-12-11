@@ -1,6 +1,9 @@
-// OS Optics Viewer fixture page: the embedded half of the os-optics-kit#143 postMessage bridge.
+// OS Optics Viewer fixture page: the embedded half of the os-optics-kit#143 postMessage bridge (protocol v1).
 // Parent origin = location.ancestorOrigins[0] (Chromium). Messages are accepted only when
 // event.source === window.parent AND event.origin === that parent origin.
+// Like the Kit's embed-bridge.js: a challenge naming this instance is answered with a proof the
+// server computes (/api/embed/proof; the secret never reaches the page), then `ready`; a challenge
+// naming another instance is ignored; application messages are taken only once authenticated.
 (() => {
   'use strict'
   const instanceId = document.querySelector('meta[name="os-optics-instance-id"]').content
@@ -11,8 +14,11 @@
   const params = new URLSearchParams(location.search)
   // Prototype capability (kit#143 still to agree): `context` = every selection echoes context_id.
   const capabilities = params.get('capabilities') === 'none' ? [] : ['context']
+  const NONCE = /^[A-Za-z0-9_-]{43,342}$/
   let seq = 0
   let context = null
+  let authed = false
+  let challengeSeq = 0
   const held = []
 
   // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
@@ -27,15 +33,21 @@
   $('parent-origin').textContent = parentOrigin ?? '(none)'
 
   const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v)
+  const optionalString = v => v === undefined || (typeof v === 'string' && v !== '' && v.length <= 300)
   function validate(data) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-an-object' }
+    if (data.v !== 1) return { ok: false, reason: 'bad-version' }
     switch (data.type) {
+      case 'os-optics.auth.challenge':
+        return typeof data.nonce === 'string' && NONCE.test(data.nonce) && typeof data.instance_id === 'string' ? { ok: true } : { ok: false, reason: 'invalid-challenge' }
       case 'os-optics.select':
-        return typeof data.node_id === 'string' && data.node_id !== '' ? { ok: true } : { ok: false, reason: 'invalid-node_id' }
+        return ['node_id', 'branch', 'context'].every(k => optionalString(data[k])) && (data.node_id ?? data.branch ?? data.context) !== undefined
+          ? { ok: true }
+          : { ok: false, reason: 'invalid-select' }
       case 'os-optics.insets':
         return ['left', 'top', 'right', 'bottom'].every(k => isFiniteNumber(data[k])) ? { ok: true } : { ok: false, reason: 'invalid-insets' }
       case 'os-optics.theme':
-        return data.scheme === 'light' || data.scheme === 'dark' ? { ok: true } : { ok: false, reason: 'invalid-scheme' }
+        return data.theme === 'light' || data.theme === 'dark' ? { ok: true } : { ok: false, reason: 'invalid-theme' }
       case 'os-optics.context': {
         // Prototype focus payload (shape still to be agreed under kit#143).
         const optional = ['workspace_id', 'workspace_path', 'workspace_name', 'working_directory', 'branch']
@@ -64,23 +76,51 @@
       report({ kind: 'rejected', origin: event.origin, reason: verdict.reason, message: safeClone(event.data) }); return
     }
     const data = event.data
+    if (data.type === 'os-optics.auth.challenge') { onChallenge(data); return }
+    if (!authed) {
+      report({ kind: 'rejected', origin: event.origin, reason: 'unauthenticated', message: safeClone(data) }); return
+    }
     if (data.type === 'os-optics.select') {
-      $('selected').textContent = data.node_id
-      window.parent.postMessage(selectionReply(data.node_id, context), parentOrigin)
+      if (data.node_id !== undefined) {
+        $('selected').textContent = data.node_id
+        window.parent.postMessage(selectionReply(data.node_id, context), parentOrigin)
+      }
+      if (data.branch !== undefined || data.context !== undefined) document.body.dataset.selectContext = [data.context, data.branch].filter(Boolean).join(' · ')
     } else if (data.type === 'os-optics.context') {
       context = data
       $('context').textContent = [data.session_id, data.workspace_name, data.branch].filter(Boolean).join(' · ')
     } else if (data.type === 'os-optics.insets') {
       $('insets').textContent = `${data.left},${data.top},${data.right},${data.bottom}`
     } else if (data.type === 'os-optics.theme') {
-      $('theme').textContent = data.scheme
-      document.body.dataset.theme = data.scheme
+      $('theme').textContent = data.theme
+      document.body.dataset.theme = data.theme
     }
     report({ kind: 'received', origin: event.origin, message: safeClone(data) })
   })
 
+  // Answer a challenge for this instance: the server signs it, the page only relays the proof.
+  function onChallenge(data) {
+    if (data.instance_id !== instanceId) {
+      report({ kind: 'challenge-ignored', reason: 'other-instance', named: data.instance_id }); return
+    }
+    authed = false
+    const mine = ++challengeSeq
+    const query = new URLSearchParams({ nonce: data.nonce, instance_id: instanceId })
+    fetch(`/api/embed/proof?${query}`, { cache: 'no-store', redirect: 'error' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(p => {
+        if (p === null || mine !== challengeSeq || p.nonce !== data.nonce) return
+        if (window.__osViewerStubHoldProof === true) { report({ kind: 'proof-held' }); return }
+        window.parent.postMessage({ type: 'os-optics.auth.proof', v: 1, nonce: p.nonce, instance_id: p.instance_id, proof: p.proof }, parentOrigin)
+        authed = true
+        window.parent.postMessage({ type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }, parentOrigin)
+        report({ kind: 'ready-posted', targetOrigin: parentOrigin })
+      })
+      .catch(() => report({ kind: 'proof-failed' }))
+  }
+
   function selectionReply(nodeId, ctx, bare = false) {
-    const reply = { type: 'os-optics.selection', node_id: nodeId }
+    const reply = { type: 'os-optics.selection', v: 1, instance_id: instanceId, node_id: nodeId }
     if (!bare && capabilities.includes('context') && ctx !== null) reply.context_id = ctx.context_id
     return reply
   }
@@ -89,6 +129,7 @@
   // the Viewer has now; `release` posts it later, after the focus has moved on.
   window.__osViewerStub = Object.freeze({
     context: () => (context === null ? null : { ...context }),
+    authenticated: () => authed,
     hold: (nodeId, bare = false) => { held.push(selectionReply(nodeId, context, bare)); return held.length - 1 },
     release: (index) => {
       const message = held[index]
@@ -108,12 +149,7 @@
 
   report({ kind: 'loaded', href: location.href, ancestorOrigins, framed })
 
-  if (parentOrigin !== null) {
-    window.parent.postMessage({ type: 'os-optics.ready', protocol: 1, instance_id: instanceId, kit_version: 'fixture', capabilities }, parentOrigin)
-    report({ kind: 'ready-posted', targetOrigin: parentOrigin })
-  } else {
-    report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })
-  }
+  if (parentOrigin === null) report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })
 
   // `?probe=navigate&to=<url>&via=location|meta|anchor`: once announced, the
   // Viewer itself tries to navigate its own frame to another destination.

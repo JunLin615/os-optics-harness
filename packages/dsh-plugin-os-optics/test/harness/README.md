@@ -195,7 +195,7 @@ A zero-interaction assertion therefore needs all of the following:
   - `loaded {href, ancestorOrigins, framed}`
   - `ready-posted {targetOrigin}` or `ready-skipped {reason}`
   - `received {origin, message}`
-  - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets`, `invalid-scheme` or `invalid-context`. The page also accepts the prototype `os-optics.context` message and echoes its `context_id` in `os-optics.selection` replies
+  - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets`, `invalid-theme` or `invalid-context`. The page also accepts the prototype `os-optics.context` message and echoes its `context_id` in `os-optics.selection` replies
   - `hostile-posted {outcomes}`
   - `navigate-attempt {via, to}` and `posted-to-top {nodeId}`. The page's `window.__osViewerStub.postToTop(nodeId)` posts a well-formed selection to `top` instead of `parent`, which breaks the protocol on purpose
   - `redirect-served` / `redirect-skipped {to, when, secFetchDest, secFetchMode}`, recorded by the server
@@ -208,7 +208,7 @@ A zero-interaction assertion therefore needs all of the following:
 - `ready` was posted to it.
 - `select`, `insets` and `theme` were accepted and rendered.
 - `select` was answered with `os-optics.selection`.
-- A bad theme was rejected with `invalid-scheme`, and an unknown type with `unknown-type`.
+- A bad theme was rejected with `invalid-theme`, and an unknown type with `unknown-type`.
 - A message from a sibling frame was rejected with `source`.
 - The hostile frame's forged `selection` and `ready` messages reached the parent window. The plugin must reject them by `event.source`, because their origin equals the viewer origin.
 

@@ -1,10 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { checkViewerUrl, parseViewerEndpoint, sameViewer } from '../../src/client/viewer-endpoint.ts'
+import { checkViewerUrl, parseViewerEndpoint, publicEndpoint, sameViewer } from '../../src/client/viewer-endpoint.ts'
 
+const SECRET = Buffer.alloc(32, 7).toString('base64url')
 const doc = (overrides: Record<string, unknown>) => JSON.stringify({
-  url: 'http://127.0.0.1:43123/', pid: 4242, instance_id: 'inst-a', kit_version: '0.0.0-fixture',
+  url: 'http://127.0.0.1:43123/', pid: 4242, instance_id: 'inst-a', secret: SECRET, kit_version: '0.0.0-fixture',
   tree_root: '/w/.os-optics', channel: 'fixture', embed: true, started_at: '2026-12-11T00:00:00Z', ...overrides,
+})
+/** The descriptor the Kit writes (os_optics_kit.viewer.endpoint.build_descriptor, schema_version 1). */
+const kit = (overrides: Record<string, unknown> = {}) => JSON.stringify({
+  schema: 'os-optics-kit.viewer-endpoint', schema_version: 1,
+  url: 'http://127.0.0.1:43123/', origin: 'http://127.0.0.1:43123', host: '127.0.0.1', port: 43123,
+  pid: 4242, instance_id: '0123456789abcdef0123456789abcdef', kit_version: '1.2.3', workspace: '/w', tree_root: null, channel: null,
+  input: { kind: 'workspace' }, embed: { enabled: true, parent_origins: ['dsh-app:'] }, started_at: '2026-12-11T00:00:00Z',
+  secret: SECRET, ...overrides,
 })
 
 test('accepts only the literal 127.0.0.1 host with an explicit port (the v1 endpoint form)', () => {
@@ -77,6 +86,46 @@ test('parses the viewer.json fixture shape and ignores unknown fields', () => {
   assert.equal(r.endpoint.instanceId, 'inst-a')
   assert.equal(r.endpoint.pid, 4242)
   assert.equal(r.endpoint.kitVersion, '0.0.0-fixture')
+  assert.equal(r.endpoint.form, 'fixture')
+})
+
+test('accepts the Kit v1 descriptor and only its canonical form', () => {
+  const r = parseViewerEndpoint(kit())
+  assert.equal(r.ok, true)
+  if (!r.ok) return
+  assert.equal(r.endpoint.form, 'kit-v1')
+  assert.equal(r.endpoint.url, 'http://127.0.0.1:43123/')
+  assert.equal(r.endpoint.instanceId, '0123456789abcdef0123456789abcdef')
+  assert.equal(r.endpoint.workspace, '/w')
+  const reason = (text: string) => { const x = parseViewerEndpoint(text); return x.ok ? 'ok' : x.reason }
+  assert.equal(reason(kit({ url: 'http://127.0.0.1:43123/live' })), 'not-canonical')
+  assert.equal(reason(kit({ url: 'http://127.0.0.1:43123/?x=1' })), 'not-canonical')
+  assert.equal(reason(kit({ url: 'HTTP://127.0.0.1:43123/' })), 'not-canonical')
+  assert.equal(reason(kit({ origin: 'http://127.0.0.1:43124' })), 'not-canonical')
+  assert.equal(reason(kit({ port: 43124 })), 'not-canonical')
+  assert.equal(reason(kit({ host: 'localhost' })), 'not-canonical')
+  assert.equal(reason(kit({ url: 'http://localhost:43123/', origin: 'http://localhost:43123', host: 'localhost' })), 'unsupported-host')
+  assert.equal(reason(kit({ schema_version: 2 })), 'unsupported-schema')
+  assert.equal(reason(kit({ schema: 'something-else' })), 'unsupported-schema')
+  assert.equal(reason(kit({ embed: { enabled: false } })), 'not-embeddable')
+  assert.equal(reason(kit({ instance_id: undefined })), 'missing-instance')
+  assert.equal(reason(kit({ instance_id: 'has space' })), 'missing-instance')
+  assert.equal(reason(kit({ secret: undefined })), 'no-secret')
+  assert.equal(reason(kit({ secret: Buffer.alloc(16).toString('base64url') })), 'bad-secret', 'shorter than 32 bytes')
+  assert.equal(reason(kit({ secret: `${SECRET}=` })), 'bad-secret', 'padded')
+  assert.equal(reason(kit({ secret: `${SECRET.slice(0, -1)}+` })), 'bad-secret', 'standard base64 alphabet')
+  assert.equal(reason(kit({ secret: 42 })), 'bad-secret')
+})
+
+test('the secret never leaves the endpoint: not in JSON, strings or the public copy', () => {
+  const r = parseViewerEndpoint(kit())
+  assert.ok(r.ok)
+  if (!r.ok) return
+  assert.ok(!JSON.stringify(r.endpoint).includes(SECRET))
+  assert.ok(!String(r.endpoint.credential).includes(SECRET))
+  const pub = publicEndpoint(r.endpoint)
+  assert.equal('credential' in pub, false)
+  assert.equal(pub.instanceId, r.endpoint.instanceId)
 })
 
 test('refuses malformed, non-embeddable and oversized endpoint files', () => {
@@ -104,4 +153,7 @@ test('a new instance or URL is a different viewer', () => {
   assert.equal(sameViewer(a.endpoint, b.endpoint), false)
   assert.equal(sameViewer(a.endpoint, c.endpoint), false)
   assert.equal(sameViewer(undefined, a.endpoint), false)
+  const d = parseViewerEndpoint(doc({ secret: Buffer.alloc(32, 8).toString('base64url') }))
+  assert.ok(d.ok)
+  if (d.ok) assert.equal(sameViewer(a.endpoint, d.endpoint), false, 'another secret is another Viewer')
 })

@@ -231,6 +231,8 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball } = {
         url: viewer.url,
         pid: process.pid,
         instance_id: viewer.instanceId,
+        // The fixture descriptor carries the instance's secret, as the Kit's does (never in a URL or a message).
+        secret: viewer.secret,
         kit_version: 'fixture',
         tree_root: join(workspace, '.os-optics'),
         channel: 'fixture',
@@ -361,7 +363,7 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball } = {
         writeViewerEndpoint(overrides = {}) {
           const v = handle.viewer
           const doc = {
-            url: v.url, pid: process.pid, instance_id: v.instanceId, kit_version: 'fixture',
+            url: v.url, pid: process.pid, instance_id: v.instanceId, secret: v.secret, kit_version: 'fixture',
             tree_root: join(dir, '.os-optics'), channel: 'fixture', embed: true,
             started_at: v.startedAt ?? new Date().toISOString(), ...overrides,
           }
@@ -399,7 +401,11 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball } = {
       async restartViewer({ port = 0, sameInstance = false } = {}) {
         const previous = viewer
         await previous.stop()
-        viewer = await startViewerStub({ port, reportFile, instanceId: sameInstance ? previous.instanceId : undefined })
+        viewer = await startViewerStub({
+          port, reportFile,
+          instanceId: sameInstance ? previous.instanceId : undefined,
+          secret: sameInstance ? previous.secret : undefined,
+        })
         return viewer
       },
       writeViewerEndpoint,

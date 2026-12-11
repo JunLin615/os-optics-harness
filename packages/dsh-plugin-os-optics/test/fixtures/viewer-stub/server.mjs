@@ -4,6 +4,8 @@
 //   GET  /          viewer page (page.html + page.js); `?probe=escape` also tries to escape the frame
 //   GET  /page.js   viewer script
 //   GET  /healthz   204, cache-control: no-store
+//   GET  /api/embed/proof?nonce=&instance_id=   {v, nonce, instance_id, proof}: HMAC-SHA-256 over the Kit's v1 proof
+//                   message with this instance's secret; refused for a cross-site Sec-Fetch-Site or another instance
 //   POST /report    same-origin JSON report from the page -> appended to reportFile (JSONL) and kept in memory
 //   GET  /hostile   page that posts forged os-optics.selection / os-optics.ready to `parent` with targetOrigin '*'
 //   GET  /popup, /escaped   trivial pages that report {kind:'escaped', path} when loaded
@@ -15,11 +17,12 @@
 // The stub binds only 127.0.0.1 (port 0 = OS-assigned) and advertises http://127.0.0.1:<port>/, the v1 embedded
 // Viewer endpoint (os-optics-kit#143).
 //
-// Library: const viewer = await startViewerStub({ port, reportFile, instanceId })
+// Library: const viewer = await startViewerStub({ port, reportFile, instanceId, secret })
+// `viewer.secret` is the base64url secret a descriptor for this instance carries (as the Kit's does).
 import { createServer } from 'node:http'
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -29,6 +32,16 @@ export const FRAME_ANCESTORS = Object.freeze(["'self'", 'http://127.0.0.1:*', 'h
 export const FRAME_ANCESTORS_CSP = `frame-ancestors ${FRAME_ANCESTORS.join(' ')}`
 
 const MAX_REPORT_BYTES = 64 * 1024
+const NONCE = /^[A-Za-z0-9_-]{43,342}$/
+const AUTH_DOMAIN = 'os-optics.viewer-auth.v1'
+
+/**
+ * The Kit's v1 proof: HMAC-SHA-256(secret, UTF-8 of the compact JSON array
+ * [domain, nonce, instance_id, viewer_origin]), unpadded base64url.
+ */
+export function embedProof(secret, nonce, instanceId, origin) {
+  return createHmac('sha256', Buffer.from(secret, 'base64url')).update(JSON.stringify([AUTH_DOMAIN, nonce, instanceId, origin]), 'utf8').digest('base64url')
+}
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -63,8 +76,9 @@ function hostilePage(instanceId) {
 <body><p>OS Optics hostile fixture ${escapeHtml(instanceId)}</p>
 <script>
 const forged = [
-  { type: 'os-optics.selection', node_id: 'forged' },
-  { type: 'os-optics.ready', protocol: 1, instance_id: 'forged', kit_version: 'forged' },
+  { type: 'os-optics.selection', v: 1, instance_id: ${JSON.stringify(instanceId)}, node_id: 'forged' },
+  { type: 'os-optics.ready', v: 1, instance_id: ${JSON.stringify(instanceId)}, page: 'forged' },
+  { type: 'os-optics.auth.proof', v: 1, instance_id: ${JSON.stringify(instanceId)}, nonce: 'A'.repeat(43), proof: 'A'.repeat(43) },
 ]
 const outcomes = forged.map(message => {
   try { window.parent.postMessage(message, '*'); return { message, outcome: 'posted' } }
@@ -78,13 +92,15 @@ fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, ke
 
 /**
  * Start one viewer stub instance.
- * @param {{ host?: '127.0.0.1', port?: number, reportFile?: string, instanceId?: string }} [options]
+ * @param {{ host?: '127.0.0.1', port?: number, reportFile?: string, instanceId?: string, secret?: string }} [options]
  *   `port` 0 (the default) takes an OS-assigned port; a fixed port is only for a deliberate same-port restart.
- * @returns {Promise<{ origin: string, url: string, port: number, host: string, instanceId: string, stop(): Promise<void>, reports(): object[], requests(): object[] }>}
+ *   `secret` (base64url, 32 bytes) defaults to a fresh random one; pass the previous one to restart the same instance.
+ * @returns {Promise<{ origin: string, url: string, port: number, host: string, instanceId: string, secret: string, stop(): Promise<void>, reports(): object[], requests(): object[] }>}
  */
-export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile, instanceId } = {}) {
+export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile, instanceId, secret } = {}) {
   if (host !== VIEWER_HOST) throw new Error(`viewer stub: the embedded Viewer binds only ${VIEWER_HOST} (got ${JSON.stringify(host)})`)
   const id = instanceId ?? `viewer-fixture-${randomUUID()}`
+  const key = secret ?? randomBytes(32).toString('base64url')
   if (reportFile) mkdirSync(dirname(reportFile), { recursive: true })
   const memory = []
   /** Every request this listener received (in memory): method, path, Host, Sec-Fetch-Dest and the local socket address. */
@@ -112,6 +128,18 @@ export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && path === '/healthz') {
       send(res, 204, { 'cache-control': 'no-store' }); return
+    }
+    if (req.method === 'GET' && path === '/api/embed/proof') {
+      // Like the Kit: same-origin page fetches (and local processes, which send no Sec-Fetch-Site) only.
+      const site = req.headers['sec-fetch-site']
+      const json = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+      if (site !== undefined && site !== '' && site !== 'same-origin') { send(res, 403, json, '{"error":"cross-site"}'); return }
+      const nonce = url.searchParams.get('nonce') ?? ''
+      const named = url.searchParams.get('instance_id') ?? ''
+      if (!NONCE.test(nonce)) { send(res, 400, json, '{"error":"bad-nonce"}'); return }
+      if (named !== id) { send(res, 409, json, '{"error":"other-instance"}'); return }
+      send(res, 200, json, JSON.stringify({ v: 1, nonce, instance_id: id, proof: embedProof(key, nonce, id, origin) }))
+      return
     }
     if (req.method === 'POST' && path === '/report') {
       const requestOrigin = req.headers.origin
@@ -188,6 +216,7 @@ export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile
     port: actualPort,
     host,
     instanceId: id,
+    secret: key,
     reports: () => (reportFile ? readReports(reportFile) : memory.slice()),
     requests: () => requestLog.slice(),
     stop() {
@@ -206,7 +235,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const argv = process.argv.slice(2)
   const arg = name => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined }
   const viewer = await startViewerStub({
-    port: Number(arg('--port') ?? 0), reportFile: arg('--report'), instanceId: arg('--instance-id'),
+    port: Number(arg('--port') ?? 0), reportFile: arg('--report'), instanceId: arg('--instance-id'), secret: arg('--secret'),
   })
   console.log(`os-optics viewer stub: ${viewer.url} ${viewer.instanceId}`)
   for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { viewer.stop().then(() => process.exit(0)) })

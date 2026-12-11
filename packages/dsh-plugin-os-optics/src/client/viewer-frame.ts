@@ -18,7 +18,9 @@
  * `navigation-blocked` refusal.
  *
  * The Viewer protocol (os-optics-kit#143) expects messages from
- * `window.parent` at `location.ancestorOrigins[0]`. Its parent is now the
+ * `window.parent` at `location.ancestorOrigins[0]`, and its frame policy
+ * (`frame-ancestors`) must admit every ancestor: the boundary document has
+ * the DSH page's origin, so the Viewer's `--parent-origin` is that origin. Its parent is now the
  * boundary document, so outbound messages are posted by a nonce-allowed relay
  * function that lives in the boundary document's realm (the browser reports
  * the realm of the calling script as `event.source`), and inbound messages
@@ -194,6 +196,12 @@ export interface BoundaryCallbacks {
   onBlocked(blocked: string): void
   /** A message delivered to the boundary window. */
   onMessage(event: MessageEvent, receiver: Window): void
+  /**
+   * The Viewer iframe finished loading a document (the first one, or a
+   * navigation within the approved origin). Each document must prove the
+   * Viewer's identity again before it is shown or messaged.
+   */
+  onLoad(): void
 }
 
 /**
@@ -225,6 +233,7 @@ export function mountViewer(boundary: HTMLIFrameElement, url: string, title: str
   frame.setAttribute('credentialless', '')
   frame.referrerPolicy = 'no-referrer'
   frame.setAttribute('allow', '')
+  frame.addEventListener('load', () => { callbacks.onLoad() })
   frame.src = url
   doc.body.append(frame)
   const viewerWindow = frame.contentWindow
