@@ -18,7 +18,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
-import { ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
+import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { computeInsets, selectionLabel, type Box } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
@@ -466,9 +466,10 @@ function relayNonce(): string {
  */
 function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
   const { url, origin, frameKey } = entry
-  // A (re)loading frame is not displayed until it proves the instance and
-  // secret its descriptor names; a disconnected one stays visible, dimmed by the overlay.
-  const visible = selected && entry.state !== 'connecting'
+  // A frame is displayed only once its current document proved the instance and
+  // secret its descriptor names. A lost Viewer whose document had proved itself
+  // stays visible, dimmed by the overlay; one that never did is not shown at all.
+  const visible = selected && frameDisplayable(entry)
   // A fresh relay nonce for every boundary document (every frame generation).
   const srcDoc = useMemo(() => boundaryDocument(origin, relayNonce()), [origin, frameKey])
   const title = t('viewer.title')

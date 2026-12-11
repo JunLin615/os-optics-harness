@@ -34,7 +34,11 @@
  * loop. Each focus change that shows a cached Viewer sends a new challenge:
  * selections the Viewer posted before answering it (for the previous Session)
  * arrive before its proof and are refused, and workspace context goes out
- * only after it.
+ * only after it. Every challenge starts a new per-entry epoch, and a verdict
+ * counts only while its challenge's epoch is current, so a proof still being
+ * verified when a newer challenge went out authenticates nothing. Outbound
+ * messages also need the last proof to be at most `proofTtlMs` old; the
+ * visible Viewer is challenged again before that (PROOF_TTL_MS).
  *
  * A dead or stale descriptor never creates an entry, evicts a cached Viewer
  * or reloads a live one, and an iframe is shown only for a descriptor whose
@@ -133,6 +137,13 @@ export interface PoolEntry {
   readonly authed: boolean
   /** Counts verified proofs; a new one means the Viewer needs theme, insets and context again. */
   readonly readySeq: number
+  /**
+   * The document (iframe generation and load) that last answered a challenge
+   * naming its descriptor. Kept when the Viewer is lost or a focus change asks
+   * it again, so that same document may stay displayed (dimmed); cleared when
+   * it fails a challenge or is blocked. See `frameDisplayable`.
+   */
+  readonly proven: { readonly frameKey: number; readonly loadSeq: number } | undefined
   /** Set while the descriptor `endpoint` could not be verified. */
   readonly authFailure: AuthFailure | undefined
   /** Page kind the Viewer announced in its last `ready` (`live`, `audit`, `classic`, ...). */
@@ -208,6 +219,11 @@ export interface ViewerPoolDeps {
   readonly nonce?: () => string
   /** Origin of the page hosting the pool; a descriptor naming it is refused (`host-origin`). */
   readonly hostOrigin?: string
+  /**
+   * Outbound messages need a proof whose challenge was issued at most this
+   * many ms ago; an older one is refreshed (and, while it is, nothing is sent).
+   */
+  readonly proofTtlMs?: number
 }
 
 /** Default and maximum pool size from the brief. */
@@ -219,6 +235,13 @@ const BLOCK_LIMIT = 32
 export const AUTH_TIMEOUT_MS = 5000
 /** Messages held while a proof of the same frame is being verified. */
 const VERIFY_QUEUE_LIMIT = 16
+/**
+ * Default freshness of a proof for outbound messages. A document that replaced
+ * the proven one by a same-origin navigation is caught at its `load` event; until
+ * then it could receive at most what is posted within this window of the last
+ * proof. The visible Viewer is challenged again once half of it has passed.
+ */
+export const PROOF_TTL_MS = 10_000
 
 /** What a document that has not (yet) answered a challenge holds: nothing proved, nothing sent. */
 const UNVERIFIED = {
@@ -233,11 +256,31 @@ interface Challenge {
   readonly nonce: string
   /** The descriptor whose instance and secret the proof must match. */
   readonly endpoint: ViewerEndpoint
-  /** `identify`: a new document; `epoch`: a focus change on a verified document; `witness`: the entry's earlier descriptor. */
-  readonly purpose: 'identify' | 'epoch' | 'witness'
+  /**
+   * `identify`: a new document; `epoch`: a focus change on a verified document;
+   * `refresh`: a verified document whose proof is getting old; `witness`: the entry's earlier descriptor.
+   */
+  readonly purpose: 'identify' | 'epoch' | 'refresh' | 'witness'
   readonly frameKey: number
   readonly loadSeq: number
+  /** The entry's challenge epoch when it was issued; a verdict counts only while it is current. */
+  readonly epoch: number
   readonly issuedAt: number
+}
+
+/**
+ * Whether a pooled frame may be displayed: only while its current document
+ * has answered the latest challenge, or, when the Viewer was lost or is being
+ * asked again for a new focus, when that same document (same iframe
+ * generation and load) was proven before. A document that never proved
+ * itself is never displayed, not even dimmed.
+ * @param entry - the pool entry.
+ * @returns whether its iframe may be visible.
+ */
+export function frameDisplayable(entry: PoolEntry): boolean {
+  if (entry.state === 'connecting') return false
+  if (entry.authed) return true
+  return entry.proven !== undefined && entry.proven.frameKey === entry.frameKey && entry.proven.loadSeq === entry.loadSeq
 }
 
 /** Owns one window's Viewer iframes. */
@@ -262,6 +305,13 @@ export class ViewerPool {
   private readonly pending = new Set<Promise<void>>()
   private readonly pendingUrls = new WeakMap<Promise<void>, string>()
   private readonly authTimeoutMs: number
+  private readonly proofTtlMs: number
+  /** Current challenge epoch per entry URL; every new challenge, load or loss starts a new one. */
+  private readonly epochs = new Map<string, number>()
+  /** When the challenge last answered by a verified proof was issued, per entry URL. */
+  private readonly provedAt = new Map<string, number>()
+  /** Entries an outbound message was withheld from while their proof was refreshed. */
+  private readonly withheld = new Set<string>()
   private readonly makeNonce: () => string
   private readonly abort = new AbortController()
   private focusAbort: AbortController | undefined
@@ -278,6 +328,7 @@ export class ViewerPool {
     this.pollMs = deps.pollMs ?? 1000
     this.readyTimeoutMs = deps.readyTimeoutMs ?? 10_000
     this.authTimeoutMs = deps.authTimeoutMs ?? AUTH_TIMEOUT_MS
+    this.proofTtlMs = deps.proofTtlMs ?? PROOF_TTL_MS
     this.makeNonce = deps.nonce ?? newNonce
     const capacity = Math.max(1, Math.min(VIEWER_POOL_CAPACITY, deps.capacity ?? VIEWER_POOL_CAPACITY))
     this.cell = cell<PoolSnapshot>({
@@ -318,6 +369,7 @@ export class ViewerPool {
     this.frames.clear()
     this.challenges.clear()
     this.verifying.clear()
+    this.provedAt.clear()
   }
 
   /** Resolves once no proof verification is in flight (tests, diagnostics). */
@@ -395,8 +447,7 @@ export class ViewerPool {
     if (this.abort.signal.aborted) return
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined || entry.frameKey !== frameKey) return
-    this.challenges.delete(url)
-    this.verifying.delete(url)
+    this.invalidate(url)
     const wasConnected = entry.state === 'connected'
     this.updateEntry(url, {
       loadSeq: entry.loadSeq + 1,
@@ -428,11 +479,10 @@ export class ViewerPool {
       ? `${url} navigated toward ${blocked === '' ? 'a non-network URL' : blocked.slice(0, 200)}`
       : `${url}: ${blocked.slice(0, 200)}`
     this.recordBlock(url, kind, blocked)
-    this.challenges.delete(url)
-    this.verifying.delete(url)
+    this.invalidate(url)
     // The iframe now holds the browser's error page (or nothing): it is no longer that Viewer.
     this.updateEntry(url, {
-      state: 'disconnected', ...UNVERIFIED,
+      state: 'disconnected', ...UNVERIFIED, proven: undefined,
       blocked: { endpoint: entry.endpoint, reason: kind, detail },
     })
     if (this.cell.getSnapshot().visibleUrl === url) this.refuse({ reason: kind, detail })
@@ -462,7 +512,7 @@ export class ViewerPool {
     const queue = this.verifying.get(entry.url)
     if (queue !== undefined) {
       // A proof of this frame is being verified; whatever it posted after it waits for the verdict.
-      if (queue.length >= VERIFY_QUEUE_LIMIT) return this.reject('unauthenticated')
+      if (queue.length >= VERIFY_QUEUE_LIMIT) return this.reject('verify-queue-full')
       queue.push({ event, receiver })
       return true
     }
@@ -492,7 +542,11 @@ export class ViewerPool {
 
   /**
    * Post one message to the visible Viewer at its exact origin, only while
-   * its current document has answered the latest challenge.
+   * its current document has answered the latest challenge, and that
+   * challenge is at most `proofTtlMs` old. With an older proof nothing is
+   * sent: the Viewer is challenged again, and once it answers, `readySeq`
+   * moves on so theme and insets are sent again (and any focus context not
+   * yet delivered goes out).
    * @param message - outbound message.
    * @returns whether it was sent.
    */
@@ -502,6 +556,11 @@ export class ViewerPool {
     if (entry === undefined || entry.state !== 'connected' || !entry.authed) return false
     const frame = this.frames.get(entry.url)
     if (frame === undefined) return false
+    if (!this.proofFresh(entry.url)) {
+      this.withheld.add(entry.url)
+      this.refresh(entry.url, true)
+      return false
+    }
     return frame.post(message, entry.origin)
   }
 
@@ -528,6 +587,58 @@ export class ViewerPool {
       const history = [...s.history, { state, at: this.now(), sessionId: s.focus?.sessionId }].slice(-HISTORY_LIMIT)
       return { ...s, state, history }
     })
+  }
+
+  /**
+   * Whatever the entry's frame was asked or proved is void (a load, a loss, a
+   * block, a reload): outstanding challenges and held messages are dropped,
+   * and a verdict still in flight lands in a past epoch and is ignored.
+   */
+  private invalidate(url: string): void {
+    this.challenges.delete(url)
+    this.verifying.delete(url)
+    this.provedAt.delete(url)
+    this.withheld.delete(url)
+    this.epochs.set(url, (this.epochs.get(url) ?? 0) + 1)
+  }
+
+  /** Drop the outstanding challenges of one epoch (a challenge and its witness), keeping newer ones. */
+  private settleEpoch(url: string, epoch: number): void {
+    const rest = (this.challenges.get(url) ?? []).filter(c => c.epoch !== epoch)
+    if (rest.length === 0) this.challenges.delete(url)
+    else this.challenges.set(url, rest)
+  }
+
+  /** A challenge of the entry's current epoch is waiting for its proof. */
+  private outstanding(url: string): boolean {
+    const epoch = this.epochs.get(url)
+    return (this.challenges.get(url) ?? []).some(c => c.epoch === epoch)
+  }
+
+  /**
+   * The entry's last verified proof answers a challenge issued within
+   * `proofTtlMs`, and no newer challenge is waiting for its answer (the Kit
+   * bridge drops what it receives between a challenge and its proof).
+   */
+  private proofFresh(url: string): boolean {
+    const at = this.provedAt.get(url)
+    if (at === undefined || this.now() - at > this.proofTtlMs) return false
+    return !this.outstanding(url)
+  }
+
+  /**
+   * Challenge the visible, authenticated entry again when its proof is old
+   * (`force`: past the TTL; otherwise past half of it), unless a challenge or
+   * a verification is already under way. The frame stays displayed meanwhile.
+   */
+  private refresh(url: string, force = false): void {
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (entry === undefined || entry.state !== 'connected' || !entry.authed) return
+    if (this.outstanding(url) || this.verifying.has(url)) return
+    const at = this.provedAt.get(url)
+    const age = at === undefined ? Number.POSITIVE_INFINITY : this.now() - at
+    if (age <= (force ? this.proofTtlMs : this.proofTtlMs / 2)) return
+    this.challenge(url, 'refresh')
   }
 
   private updateEntry(url: string, changes: Partial<PoolEntry>): void {
@@ -569,18 +680,22 @@ export class ViewerPool {
    * entry's descriptor; when the entry was last confirmed for another
    * descriptor, a `witness` challenge names that one too, so a frame that is
    * still the earlier Viewer is recognized rather than reloaded again.
+   * Each call starts a new epoch: a verdict on an earlier challenge that is
+   * still being verified no longer counts.
    * @param url - the entry URL.
-   * @param purpose - `identify` for a new document, `epoch` for a focus change.
+   * @param purpose - `identify` for a new document, `epoch` for a focus change, `refresh` for an old proof.
    */
-  private challenge(url: string, purpose: 'identify' | 'epoch'): void {
+  private challenge(url: string, purpose: 'identify' | 'epoch' | 'refresh'): void {
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     const frame = this.frames.get(url)
     if (entry === undefined || frame === undefined || entry.loadSeq === 0) return
     const issuedAt = this.now()
+    const epoch = (this.epochs.get(url) ?? 0) + 1
+    this.epochs.set(url, epoch)
     const issue = (endpoint: ViewerEndpoint, kind: Challenge['purpose']): void => {
       const nonce = this.makeNonce()
       const list = this.challenges.get(url) ?? []
-      list.push({ nonce, endpoint, purpose: kind, frameKey: entry.frameKey, loadSeq: entry.loadSeq, issuedAt })
+      list.push({ nonce, endpoint, purpose: kind, frameKey: entry.frameKey, loadSeq: entry.loadSeq, epoch, issuedAt })
       this.challenges.set(url, list.slice(-4))
       frame.post({ type: 'os-optics.auth.challenge', v: BRIDGE_VERSION, nonce, instance_id: endpoint.instanceId }, entry.origin)
     }
@@ -599,7 +714,8 @@ export class ViewerPool {
     // Each nonce is accepted once.
     list.splice(index, 1)
     if (list.length === 0) this.challenges.delete(entry.url)
-    if (challenge.frameKey !== entry.frameKey || challenge.loadSeq !== entry.loadSeq) return this.reject('unknown-challenge')
+    if (challenge.frameKey !== entry.frameKey || challenge.loadSeq !== entry.loadSeq
+      || challenge.epoch !== this.epochs.get(entry.url)) return this.reject('unknown-challenge')
     if (this.now() - challenge.issuedAt > this.authTimeoutMs) {
       this.authFailed(entry.url, challenge, 'auth-timeout')
       return this.reject('unknown-challenge')
@@ -640,11 +756,16 @@ export class ViewerPool {
     if (challenge.purpose === 'witness') return
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined || entry.frameKey !== challenge.frameKey || entry.loadSeq !== challenge.loadSeq) return
+    // A verdict on a challenge a newer one replaced says nothing about the document's answer to that one.
+    if (challenge.epoch !== this.epochs.get(url)) return
     if (!sameCredentialed(entry.endpoint, challenge.endpoint)) return
-    this.challenges.delete(url)
+    this.settleEpoch(url, challenge.epoch)
+    this.provedAt.delete(url)
+    this.withheld.delete(url)
     this.updateEntry(url, {
       state: entry.state === 'disconnected' ? 'disconnected' : 'connecting',
       ...UNVERIFIED,
+      proven: undefined,
       authFailure: { endpoint: entry.endpoint, reason, at: this.now() },
     })
     if (this.cell.getSnapshot().visibleUrl === url) {
@@ -657,15 +778,32 @@ export class ViewerPool {
     if (this.abort.signal.aborted) return
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined || entry.frameKey !== challenge.frameKey || entry.loadSeq !== challenge.loadSeq) return
+    if (challenge.epoch !== this.epochs.get(url)) {
+      // A newer challenge (a focus change, a load, a loss) replaced this one while its proof was verified:
+      // the frame has not answered the newer one, so this verdict authenticates nothing.
+      this.reject('unknown-challenge')
+      return
+    }
     const visible = this.cell.getSnapshot().visibleUrl === url
     if (!ok) {
       this.reject('bad-proof')
       this.authFailed(url, challenge, 'auth-failed')
       return
     }
-    this.challenges.delete(url)
+    this.settleEpoch(url, challenge.epoch)
     this.readyTimeouts.delete(url)
     const instance = challenge.endpoint.instanceId
+    const proven = { frameKey: entry.frameKey, loadSeq: entry.loadSeq }
+    if (challenge.purpose === 'refresh') {
+      // The same document, same descriptor, same focus: only the proof's age changes.
+      if (!sameCredentialed(entry.endpoint, challenge.endpoint) || !entry.authed || entry.state !== 'connected') return
+      this.provedAt.set(url, challenge.issuedAt)
+      if (this.withheld.delete(url)) this.updateEntry(url, { readySeq: entry.readySeq + 1 })
+      if (visible) this.sendContext()
+      return
+    }
+    this.provedAt.set(url, challenge.issuedAt)
+    this.withheld.delete(url)
     if (challenge.purpose === 'witness') {
       // Still the earlier Viewer: never shown or messaged for the newer descriptor.
       const refuted = [
@@ -673,7 +811,7 @@ export class ViewerPool {
         { endpoint: entry.endpoint, instance },
       ].slice(-8)
       this.updateEntry(url, {
-        state: 'connected', endpoint: challenge.endpoint, confirmed: challenge.endpoint, refuted,
+        state: 'connected', endpoint: challenge.endpoint, confirmed: challenge.endpoint, refuted, proven,
         verifiedInstanceId: instance, authed: true, authFailure: undefined, readySeq: entry.readySeq + 1,
         contextId: undefined, selectContextId: undefined,
       })
@@ -686,7 +824,7 @@ export class ViewerPool {
     }
     if (!sameCredentialed(entry.endpoint, challenge.endpoint)) return
     this.updateEntry(url, {
-      state: 'connected', verifiedInstanceId: instance, confirmed: entry.endpoint, authed: true, authFailure: undefined,
+      state: 'connected', verifiedInstanceId: instance, confirmed: entry.endpoint, authed: true, authFailure: undefined, proven,
       readySeq: entry.readySeq + 1, contextId: undefined, selectContextId: undefined,
       // Refutations hold only while the same instance answers.
       refuted: entry.refuted.filter(r => r.instance === instance),
@@ -736,12 +874,11 @@ export class ViewerPool {
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          ...UNVERIFIED, contextAware: false, page: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
+          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
-    this.challenges.delete(endpoint.url)
-    this.verifying.delete(endpoint.url)
+    this.invalidate(endpoint.url)
     this.connectingSince.set(endpoint.url, now)
     this.readyTimeouts.delete(endpoint.url)
     this.probeFailures.delete(endpoint.url)
@@ -762,13 +899,13 @@ export class ViewerPool {
       this.connectingSince.delete(victim.url)
       this.readyTimeouts.delete(victim.url)
       this.probeFailures.delete(victim.url)
-      this.challenges.delete(victim.url)
-      this.verifying.delete(victim.url)
+      this.invalidate(victim.url)
+      this.epochs.delete(victim.url)
       evictions.push({ url: victim.url, at: now })
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      ...UNVERIFIED, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, lastUsed: now, contextAware: false,
+      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, lastUsed: now, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)
@@ -799,9 +936,8 @@ export class ViewerPool {
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined) return
     this.frames.delete(url)
-    this.challenges.delete(url)
-    this.verifying.delete(url)
-    this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', ...UNVERIFIED, authFailure: undefined })
+    this.invalidate(url)
+    this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', ...UNVERIFIED, proven: undefined, authFailure: undefined })
     if (url === this.cell.getSnapshot().visibleUrl) this.setState('connecting')
   }
 
@@ -968,8 +1104,7 @@ export class ViewerPool {
       if (failures < 2 && entry.state === 'connected') return
       if (entry.state !== 'disconnected') {
         // Viewer lost: whatever its document proved no longer holds.
-        this.challenges.delete(entry.url)
-        this.verifying.delete(entry.url)
+        this.invalidate(entry.url)
         this.updateEntry(entry.url, { state: 'disconnected', ...UNVERIFIED })
       }
       this.setState('disconnected')
@@ -978,9 +1113,9 @@ export class ViewerPool {
     this.probeFailures.delete(entry.url)
     if (this.challengeExpired(entry)) {
       // The frame answered no challenge in time: not shown for this descriptor.
-      this.challenges.delete(entry.url)
+      this.invalidate(entry.url)
       this.updateEntry(entry.url, {
-        state: 'connecting', ...UNVERIFIED,
+        state: 'connecting', ...UNVERIFIED, proven: undefined,
         authFailure: { endpoint: entry.endpoint, reason: 'auth-timeout', at: this.now() },
       })
       this.refuse({ reason: 'auth-timeout', detail: `${entry.url} answered no challenge within ${this.authTimeoutMs} ms` })
@@ -994,14 +1129,21 @@ export class ViewerPool {
       this.reload(entry.url)
     } else {
       this.setState(entry.state)
+      // Keep the visible Viewer's proof fresh, so outbound messages are rarely held back for it.
+      this.refresh(entry.url)
     }
   }
 
-  /** The entry's document left a challenge naming its descriptor unanswered past the timeout. */
+  /**
+   * The entry's document left a challenge of the current epoch naming its
+   * descriptor unanswered past the timeout (a refresh included: a document
+   * that stops answering is no longer taken for the proven one).
+   */
   private challengeExpired(entry: PoolEntry): boolean {
-    if (entry.authed || entry.state === 'disconnected' || this.verifying.has(entry.url)) return false
+    if (entry.state === 'disconnected' || this.verifying.has(entry.url)) return false
     const now = this.now()
-    return (this.challenges.get(entry.url) ?? []).some(c => c.purpose !== 'witness' && c.frameKey === entry.frameKey
+    const epoch = this.epochs.get(entry.url)
+    return (this.challenges.get(entry.url) ?? []).some(c => c.purpose !== 'witness' && c.epoch === epoch && c.frameKey === entry.frameKey
       && c.loadSeq === entry.loadSeq && now - c.issuedAt > this.authTimeoutMs)
   }
 

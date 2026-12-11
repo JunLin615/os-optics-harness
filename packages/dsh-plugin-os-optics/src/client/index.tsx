@@ -243,7 +243,9 @@ export function apply(ctx: Context): void {
     tail = undefined
     follower.detach()
     if (target === undefined) return
-    const next = new LayoutTail(tailFiles(target.sessionId as SessionId), (lines, done) => { follower.receive(lines, done) })
+    // Duplicate `seq`s are recognised per events file: Sessions of one workspace share it, other workspaces do not.
+    const scope = target.workspacePath ?? `session:${target.sessionId}`
+    const next = new LayoutTail(tailFiles(target.sessionId as SessionId), (lines, done) => { follower.receive(lines, done, scope) })
     tail = { key, sessionId: target.sessionId, tail: next }
     next.start()
   }

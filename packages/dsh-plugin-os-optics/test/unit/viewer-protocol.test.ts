@@ -51,6 +51,17 @@ test('rejects other windows, other origins, opaque null origins, other versions 
   assert.equal(reason(acceptViewerMessage({ source: frame, origin, data }, { window: null, origin })), 'no-frame')
 })
 
+test('the 4 KiB cap counts UTF-8 bytes, not UTF-16 code units', () => {
+  const of = (d: unknown) => { const r = acceptViewerMessage({ source: frame, origin, data: d }, expected); return r.ok ? 'accepted' : r.reason }
+  const base = JSON.stringify({ type: 'os-optics.ready', v: 1, instance_id: 'i', pad: '' }).length
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', pad: 'x'.repeat(4096 - base) }), 'accepted', 'exactly 4096 bytes')
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', pad: 'x'.repeat(4097 - base) }), 'too-large')
+  // 2100 two-byte characters: about 2150 UTF-16 units, but over 4200 bytes.
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', pad: '\u00e9'.repeat(2100) }), 'too-large')
+  // Astral characters: 2 units, 4 bytes each.
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', pad: '\u{1F600}'.repeat(1100) }), 'too-large')
+})
+
 test('select messages carry only a valid node id and the focus context', () => {
   assert.deepEqual(selectMessage('n-1'), { type: 'os-optics.select', v: 1, node_id: 'n-1' })
   assert.deepEqual(selectMessage('n-1', { branch: 'feat', context: '/w/repo' }), { type: 'os-optics.select', v: 1, node_id: 'n-1', branch: 'feat', context: '/w/repo' })

@@ -172,4 +172,9 @@ export class ViewerCredential {
   toString(): string {
     return '[secret]'
   }
+
+  /** Never show the secret in Node's `util.inspect` (console.log, test failure diffs). */
+  [Symbol.for('nodejs.util.inspect.custom')](): string {
+    return '[secret]'
+  }
 }

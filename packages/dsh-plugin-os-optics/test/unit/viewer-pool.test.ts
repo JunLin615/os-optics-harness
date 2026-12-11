@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
-import { ViewerPool, type EndpointRead } from '../../src/client/viewer-pool.ts'
+import { inspect } from 'node:util'
+import { frameDisplayable, PROOF_TTL_MS, ViewerPool, type EndpointRead } from '../../src/client/viewer-pool.ts'
 
 /** The secret a fake Viewer instance holds (32 bytes, unpadded base64url, like the Kit's). */
 const secretFor = (instance: string): string => createHash('sha256').update(`secret:${instance}`).digest('base64url')
@@ -1118,4 +1119,153 @@ test('messages that arrive while a proof is verified wait for it, and are droppe
   assert.equal(h.snap().state, 'connected')
   assert.equal(h.entryOf(url)!.page, 'live')
   assert.equal(h.snap().selection, 'early')
+})
+
+test('a proof still being verified when a focus change sends a newer challenge authenticates nothing; the newer proof does', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60600/'
+  for (const sid of ['A', 'B', 'C']) h.files.set(sid, { kind: 'ok', text: endpointText(60600, 'v') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/a' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'v', []), true)
+  h.manual()
+  // Hold the verification of the next proof until released (crypto.subtle otherwise settles on its own schedule).
+  const credential = h.entryOf(url)!.endpoint.credential
+  const verify = credential.verify.bind(credential)
+  let release!: () => void
+  const gate = new Promise<void>(r => { release = r })
+  let held = 0
+  Object.defineProperty(credential, 'verify', {
+    configurable: true,
+    value: async (...args: Parameters<typeof verify>) => { if (held++ === 0) await gate; return verify(...args) },
+  })
+  // Focus B: challenge c2, which the Viewer answers; its proof is being verified...
+  h.pool.focus({ sessionId: 'B', workspacePath: '/w/b' })
+  await h.pool.pollNow()
+  const c2 = h.challenges(url).at(-1)!
+  h.answer(url, c2, h.documents.get(url)!.seq)
+  // ...when focus C sends c3.
+  h.pool.focus({ sessionId: 'C', workspacePath: '/w/c' })
+  await h.pool.pollNow()
+  const c3 = h.challenges(url).at(-1)!
+  assert.notEqual(c3.nonce, c2.nonce)
+  const selects = h.selects(url).length
+  release()
+  await h.settle()
+  assert.equal(h.entryOf(url)!.authed, false, "c2's verdict does not stand for c3")
+  assert.equal(h.selects(url).length, selects, 'no context before the Viewer answered c3')
+  assert.equal(h.pool.post({ type: 'os-optics.theme', v: 1, theme: 'dark' }), false)
+  // The Viewer's answer to c3 is still accepted, and C's context goes out then.
+  h.answer(url, c3, h.documents.get(url)!.seq)
+  await h.settle()
+  assert.equal(h.entryOf(url)!.authed, true)
+  assert.deepEqual(h.selects(url).slice(selects), [{ type: 'os-optics.select', v: 1, context: '/w/c' }])
+})
+
+test('a frame is displayed only while authenticated, or lost after its same document proved itself', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60700/'
+  h.files.set('A', { kind: 'ok', text: endpointText(60700, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  h.manual()
+  await h.load(url)
+  assert.equal(frameDisplayable(h.entryOf(url)!), false, 'connecting')
+  // Never verified, and the probe fails once: disconnected, but nothing proved, so nothing is displayed.
+  h.alive.set(url, false)
+  await h.poll()
+  assert.equal(h.snap().state, 'disconnected')
+  assert.equal(h.entryOf(url)!.state, 'disconnected')
+  assert.equal(frameDisplayable(h.entryOf(url)!), false)
+  // Recovered and verified: displayed; lost again: still displayed (dimmed) since that document proved itself.
+  h.alive.set(url, true)
+  await h.poll()
+  assert.equal(await h.mountAndReady(url), false)
+  h.answer(url, h.challenges(url).at(-1)!, h.documents.get(url)!.seq)
+  await h.settle()
+  assert.equal(frameDisplayable(h.entryOf(url)!), true)
+  h.alive.set(url, false)
+  await h.poll()
+  await h.poll()
+  assert.equal(h.entryOf(url)!.state, 'disconnected')
+  assert.equal(h.entryOf(url)!.authed, false)
+  assert.equal(frameDisplayable(h.entryOf(url)!), true)
+  // A new document in that frame (a navigation) has proved nothing yet.
+  h.pool.frameLoaded(url, h.frameKeyOf(url))
+  assert.equal(frameDisplayable(h.entryOf(url)!), false)
+})
+
+test('outbound messages need a proof at most PROOF_TTL_MS old; the visible Viewer is re-challenged and stays displayed', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60800/'
+  h.files.set('A', { kind: 'ok', text: endpointText(60800, 'a') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/a' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', []), true)
+  assert.equal(h.post('os-optics.theme'), true)
+  const issued = h.challenges(url).length
+  const ready = h.entryOf(url)!.readySeq
+  // Past half the TTL, a poll refreshes the proof; nothing is held back and nothing is re-sent.
+  h.advance(PROOF_TTL_MS / 2 + 1)
+  await h.poll()
+  assert.equal(h.challenges(url).length, issued + 1)
+  assert.equal(h.entryOf(url)!.authed, true)
+  assert.equal(h.entryOf(url)!.readySeq, ready)
+  assert.equal(h.post('os-optics.theme'), true)
+  // Past the TTL with no poll: nothing is sent until the Viewer answers a new challenge.
+  h.manual()
+  h.advance(PROOF_TTL_MS + 1)
+  const sent = h.posted.length
+  assert.equal(h.post('os-optics.theme'), false)
+  assert.equal(h.challenges(url).length, issued + 2, 'one refresh challenge')
+  assert.equal(h.posted.length, sent + 1, 'only the challenge was posted')
+  assert.equal(h.post('os-optics.theme'), false)
+  assert.equal(h.challenges(url).length, issued + 2, 'no second challenge while one is open')
+  assert.equal(frameDisplayable(h.entryOf(url)!), true, 'the proven document stays displayed')
+  h.answer(url, h.challenges(url).at(-1)!, h.documents.get(url)!.seq)
+  await h.settle()
+  assert.equal(h.entryOf(url)!.readySeq, ready + 1, 'withheld messages are due again')
+  assert.equal(h.post('os-optics.theme'), true)
+  // A refresh the document never answers: refused once the challenge times out.
+  h.advance(PROOF_TTL_MS / 2 + 1)
+  await h.poll()
+  h.advance(3001)
+  await h.poll()
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'auth-timeout')
+  assert.equal(frameDisplayable(h.entryOf(url)!), false)
+})
+
+test('more messages than the verification queue holds are refused as verify-queue-full', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60900/'
+  const origin = 'http://127.0.0.1:60900'
+  h.files.set('A', { kind: 'ok', text: endpointText(60900, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  h.manual()
+  await h.load(url, undefined, [])
+  const challenge = h.challenges(url).at(-1)!
+  const proof = { type: 'os-optics.auth.proof', v: 1, nonce: challenge.nonce, instance_id: 'a', proof: proofFor(secretFor('a'), challenge.nonce, 'a', origin) }
+  assert.equal(h.receive({ source: h.frame(url), origin, data: proof }), true)
+  for (let i = 0; i < 16; i++) assert.equal(h.select(url, `n${i}`), true)
+  assert.equal(h.select(url, 'overflow'), false)
+  assert.equal(h.snap().rejected['verify-queue-full'], 1)
+  assert.equal(h.snap().rejected.unauthenticated, undefined)
+  await h.settle()
+  assert.equal(h.snap().selection, 'n15')
+})
+
+test('neither the pool snapshot nor a credential shows the secret when inspected or serialized', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:61000/'
+  h.files.set('A', { kind: 'ok', text: endpointText(61000, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  await h.mountAndReady(url)
+  const secret = secretFor('a')
+  const credential = h.entryOf(url)!.endpoint.credential
+  assert.equal(inspect(credential), '[secret]')
+  assert.ok(!inspect(h.snap(), { depth: Infinity, showHidden: true }).includes(secret))
+  assert.ok(!JSON.stringify(h.snap()).includes(secret))
 })

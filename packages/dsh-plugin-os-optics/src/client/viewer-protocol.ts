@@ -103,6 +103,8 @@ export type ViewerRejection =
   | 'not-ready'
   /** A `ready` or `selection` before the current document answered a challenge. */
   | 'unauthenticated'
+  /** More messages than the pool holds (16) arrived while a proof of the same frame was being verified. */
+  | 'verify-queue-full'
   /** A proof for no outstanding challenge of this frame (replayed, expired, unsolicited). */
   | 'unknown-challenge'
   /** A proof that does not verify with the descriptor's secret. */
@@ -118,9 +120,10 @@ export interface ViewerMessageLike {
   readonly data: unknown
 }
 
-/** Inbound messages larger than this (as JSON) are dropped. */
+/** Inbound messages larger than this (UTF-8 bytes of their JSON) are dropped. */
 export const VIEWER_MESSAGE_MAX_BYTES = 4096
 
+const utf8 = new TextEncoder()
 const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/
 const CAPABILITY = /^[a-z][a-z0-9-]{0,31}$/
 const MAX_CAPABILITIES = 16
@@ -155,13 +158,16 @@ export function acceptViewerMessage(
   if (event.origin !== expected.origin) return { ok: false, reason: 'wrong-origin' }
   const data = event.data
   if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-object' }
-  let size: number
+  let json: string
   try {
-    size = JSON.stringify(data).length
+    json = JSON.stringify(data)
   } catch {
     return { ok: false, reason: 'not-object' }
   }
-  if (size > VIEWER_MESSAGE_MAX_BYTES) return { ok: false, reason: 'too-large' }
+  // UTF-16 length is a lower bound on the UTF-8 size and an upper bound on a third of it: skip the encoding when it cannot matter.
+  if (json.length > VIEWER_MESSAGE_MAX_BYTES || (json.length * 3 > VIEWER_MESSAGE_MAX_BYTES && utf8.encode(json).length > VIEWER_MESSAGE_MAX_BYTES)) {
+    return { ok: false, reason: 'too-large' }
+  }
   const record = data as Record<string, unknown>
   const known = record.type === 'os-optics.auth.proof' || record.type === 'os-optics.ready' || record.type === 'os-optics.selection'
   if (!known) return { ok: false, reason: 'unknown-type' }

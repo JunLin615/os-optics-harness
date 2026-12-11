@@ -10,10 +10,15 @@
  *   event; the Kit rotates by renaming the file, which a shrink detects.
  * - Precedence: a manual mode change pins the mode until "Follow agent" or a
  *   page reload. `agent` and `script` events apply only while not pinned;
- *   `user` events always apply and never pin.
+ *   `user` events always apply and never pin. A `user` event applied while
+ *   pinned is temporary too: at its expiry the pinned mode comes back.
  * - Staleness: on attach (and after a reset) only the newest event applies,
- *   and only while within its `ttl_s` (10 minutes when absent). When a
- *   followed event's ttl expires, the mode it replaced comes back.
+ *   and only while within its `ttl_s` (10 minutes when absent) of its `t`; a
+ *   live event's ttl runs from its arrival. Both are measured on the
+ *   workbench's wall clock (`Date.now`). The Kit stamps `t` with
+ *   SOURCE_DATE_EPOCH when that is set, so under it replayed events count as
+ *   stale (and a `t` in the future counts as now). When a followed event's
+ *   ttl expires, the mode it replaced comes back.
  * - Debounce: events are coalesced over 400 ms (the last wins) and transitions
  *   are at least 1.5 s apart; the visual change itself respects reduced motion
  *   (styles.ts).
@@ -67,9 +72,10 @@ export type ParsedEventLine =
   | { readonly kind: 'invalid'; readonly reason: 'too-large' | 'not-utf8' | 'not-json' | 'not-object' | 'bad-field' }
 
 const SOURCES: readonly LayoutSource[] = ['agent', 'script', 'user']
-// C0/C1 controls, and the bidi embedding, override and isolate characters.
+// C0/C1 controls; the Arabic letter mark; zero-width space, non-joiner and joiner and the
+// left-to-right and right-to-left marks; the bidi embeddings and overrides; and the bidi isolates.
 // eslint-disable-next-line no-control-regex
-const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]/gu
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/gu
 
 /**
  * Reduce an untrusted `reason` to short plain text.
@@ -423,6 +429,8 @@ export class LayoutFollower {
   private flushTimer: unknown
   private expiryTimer: unknown
   private readonly seen: string[] = []
+  /** The events file the current batch came from. */
+  private scope = ''
   private disposed = false
 
   constructor(deps: LayoutFollowerDeps) {
@@ -443,9 +451,13 @@ export class LayoutFollower {
   /**
    * Feed a batch from a tail. Replayed lines only nominate their newest
    * event, which is offered when the batch ends (`done`).
+   * @param lines - the batch.
+   * @param done - the end of a replay.
+   * @param scope - the events file it came from (its workspace); duplicate `seq`s are recognised within one scope only.
    */
-  receive(lines: readonly TailLine[], done: boolean): void {
+  receive(lines: readonly TailLine[], done: boolean, scope = ''): void {
     if (this.disposed) return
+    this.scope = scope
     for (const { line, replay } of lines) {
       if (line.kind === 'invalid') { this.count('invalid'); continue }
       if (line.kind !== 'layout') continue
@@ -454,7 +466,8 @@ export class LayoutFollower {
         // Without a time, a replayed event cannot be shown to be fresh.
         if (at === undefined) { this.count('stale'); continue }
         if (this.replayNewest !== undefined) this.count('coalesced')
-        this.replayNewest = { event: line.event, expiresAt: at + line.event.ttlMs }
+        // A `t` ahead of this clock (skew, a future SOURCE_DATE_EPOCH) counts as now, never as extra lifetime.
+        this.replayNewest = { event: line.event, expiresAt: Math.min(at, this.now()) + line.event.ttlMs }
         continue
       }
       this.offer({ event: line.event, expiresAt: this.now() + line.event.ttlMs })
@@ -489,11 +502,17 @@ export class LayoutFollower {
     }
   }
 
-  /** Forget the event chain (a new events file); the pin, being the user's, stays. */
+  /**
+   * Forget the event chain and any held event (a new events file, e.g. after a
+   * Session switch), so "Follow agent" never applies another workspace's
+   * event; the pin, being the user's, stays.
+   */
   detach(): void {
     this.pending = undefined
     this.replayNewest = undefined
+    this.hint = undefined
     this.cancel('flush')
+    if (this.cell.getSnapshot().held) this.publish({ held: false })
   }
 
   dispose(): void {
@@ -504,7 +523,7 @@ export class LayoutFollower {
 
   private offer(candidate: Candidate): void {
     const { event } = candidate
-    const key = `${event.seq ?? '-'}|${event.at ?? '-'}|${event.mode}|${event.source}`
+    const key = `${this.scope}\u0000${event.seq ?? '-'}|${event.at ?? '-'}|${event.mode}|${event.source}`
     if (event.seq !== undefined && this.seen.includes(key)) { this.count('duplicate'); return }
     if (event.seq !== undefined) {
       this.seen.push(key)
@@ -560,8 +579,9 @@ export class LayoutFollower {
     const restore = this.restoreMode
     this.active = undefined
     this.restoreMode = undefined
-    // Restore only what this chain changed: a pin or a newer change of the mode wins.
-    if (!this.cell.getSnapshot().pinned && restore !== undefined && this.deps.currentMode() === shown) this.transition(restore)
+    // Restore only what this chain changed: a newer change of the mode wins. A manual pin clears the chain,
+    // so a chain still active while pinned began after the pin (a `user` event) and gives the pinned mode back.
+    if (restore !== undefined && this.deps.currentMode() === shown) this.transition(restore)
     this.publish({})
   }
 

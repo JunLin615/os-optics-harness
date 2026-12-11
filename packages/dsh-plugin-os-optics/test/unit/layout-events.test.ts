@@ -283,3 +283,80 @@ test('invalid lines are counted and change nothing', () => {
   assert.equal(f.applied.length, 0)
   assert.equal(f.follower.state.getSnapshot().ignored.invalid, 1)
 })
+
+test('reason drops the Arabic letter mark, zero-width characters and directional marks', () => {
+  for (const ch of ['؜', '​', '‌', '‍', '‎', '‏', '‪', '‮', '⁦', '⁩']) {
+    assert.equal(plainReason(`a${ch}b`), 'a b', `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`)
+  }
+  assert.equal(plainReason('​‏'), undefined)
+})
+
+test('a user event applied while pinned gives the pinned mode back when it expires', () => {
+  const f = follow('docked')
+  f.follower.manual()
+  f.setMode('floating')
+  f.live(1, 'minimized', { source: 'user', ttl_s: 30 })
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.mode(), 'minimized')
+  f.advance(30_000)
+  assert.equal(f.mode(), 'floating', 'the pin wins once the user event expires')
+  assert.equal(f.follower.state.getSnapshot().pinned, true)
+  assert.equal(f.follower.state.getSnapshot().active, undefined)
+})
+
+test('detach forgets a held event, so "Follow agent" after a Session switch applies nothing from the earlier workspace', () => {
+  const f = follow('docked')
+  f.follower.manual()
+  f.live(1, 'minimized')
+  assert.equal(f.follower.state.getSnapshot().held, true)
+  f.follower.detach()
+  assert.equal(f.follower.state.getSnapshot().held, false)
+  f.follower.followAgent()
+  f.advance(5000)
+  assert.equal(f.applied.length, 0)
+  assert.equal(f.follower.state.getSnapshot().pinned, false)
+})
+
+test('duplicate seq values are recognised per workspace: the same seq from another events file still applies', () => {
+  const f = follow('docked')
+  const line = (seq: number, m: ChatMode) => [{ line: parseEventLine(kitLine(seq, m, T0).trimEnd()), replay: false }]
+  f.follower.receive(line(5, 'minimized'), false, '/w/a')
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.mode(), 'minimized')
+  f.advance(LAYOUT_MIN_INTERVAL_MS)
+  f.setMode('docked')
+  f.follower.receive(line(5, 'minimized'), false, '/w/a')
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.mode(), 'docked', 'the same event again from the same file is a duplicate')
+  assert.equal(f.follower.state.getSnapshot().ignored.duplicate, 1)
+  f.follower.detach()
+  f.follower.receive(line(5, 'minimized'), false, '/w/b')
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.mode(), 'minimized', 'another workspace numbers its own events')
+  assert.equal(f.follower.state.getSnapshot().ignored.duplicate, 1)
+})
+
+test('staleness uses the wall clock: a replayed event stamped in the past (SOURCE_DATE_EPOCH) is stale, one in the future lives one ttl from now', () => {
+  const f = follow('docked')
+  const replay = (seq: number, m: ChatMode, at: number, extra: Record<string, unknown> = {}): TailLine =>
+    ({ line: parseEventLine(kitLine(seq, m, at, extra).trimEnd()), replay: true })
+  // SOURCE_DATE_EPOCH=0: every replayed `t` is 1970.
+  f.follower.receive([replay(1, 'floating', 0)], true)
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.applied.length, 0)
+  assert.equal(f.follower.state.getSnapshot().ignored.stale, 1)
+  // Live events are timed from arrival, whatever their `t`.
+  f.follower.receive([{ line: parseEventLine(kitLine(2, 'minimized', 0, { ttl_s: 60 }).trimEnd()), replay: false }], false)
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.mode(), 'minimized')
+  f.advance(60_000)
+  assert.equal(f.mode(), 'docked')
+  // A `t` a day ahead does not extend the ttl.
+  f.advance(LAYOUT_MIN_INTERVAL_MS)
+  f.follower.receive([replay(3, 'floating', f.now() + 86_400_000, { ttl_s: 60 })], true)
+  f.advance(LAYOUT_COALESCE_MS)
+  assert.equal(f.mode(), 'floating')
+  assert.equal(f.follower.state.getSnapshot().active?.expiresAt, f.now() - LAYOUT_COALESCE_MS + 60_000)
+  f.advance(60_000)
+  assert.equal(f.mode(), 'docked')
+})
