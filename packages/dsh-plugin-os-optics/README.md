@@ -29,6 +29,7 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 - Hidden iframes stay laid out at full size but are invisible and inert.
 - A read that finishes after a focus change is discarded.
 - Each iframe has `sandbox="allow-scripts allow-same-origin"`, `referrerpolicy="no-referrer"` and an empty `allow` list, so there are no popups, no top navigation and no extra features.
+- Each iframe is also `credentialless`. Every `127.0.0.1` port is same-site with the DSH page and shares its host-only cookies, so without this the DSH session cookie would be sent to whatever listens on the port `viewer.json` names.
 - No server-side code is added. The descriptor is read through the runtime's existing `workspace-files` Remote, which resolves paths from the Session's workspace.
 
 **Per-window state.** Focus, the visible Viewer and the presentation are local to each open browser tab. Presentation persists per tab in `sessionStorage`; `localStorage` only seeds a new tab. The focused Session after a *reload* is the host's choice: DSH restores the last Session focused in any tab.
@@ -72,6 +73,9 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 - Every inbound message must come from a pooled iframe's `contentWindow` and that entry's exact origin. It must also be a known type with valid fields, and at most 4 KiB.
 - Inbound types: `os-optics.ready`, `os-optics.selection`.
   - `ready` from a hidden entry only updates that entry's liveness.
+  - A `ready` naming a different `instance_id` than the descriptor is rejected.
+  - A Viewer that never sends `ready` is reloaded with backoff (10 s, 20 s, 40 s, then 60 s).
+  - One missed liveness probe is tolerated before the state becomes **disconnected**.
   - A selection is accepted only from the visible Viewer. If it carries a `context_id`, that id must be the current one.
 - Outbound types: `os-optics.select`, `os-optics.insets`, `os-optics.theme` and `os-optics.context`. They go only to the visible, connected Viewer at its exact origin.
 
