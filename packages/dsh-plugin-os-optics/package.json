@@ -51,9 +51,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:unit": "node --test \"test/unit/*.test.ts\"",
     "test:smoke": "node scripts/smoke-pin.mjs",
+    "test:integration": "node --test \"test/integration/*.test.ts\"",
     "pack:plugin": "node scripts/pack.mjs",
     "test:e2e": "playwright test",
-    "test": "npm run build && npm run typecheck && npm run test:unit && npm run test:smoke && npm run test:e2e"
+    "test": "npm run build && npm run typecheck && npm run test:unit && npm run test:smoke && npm run test:integration && npm run test:e2e"
   },
   "devDependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.5",

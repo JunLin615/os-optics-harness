@@ -1,41 +1,80 @@
 /**
- * The parent side of the Viewer `postMessage` bridge (os-optics-kit#143):
- * `os-optics.select`, `os-optics.insets`, `os-optics.theme` and the
- * prototype `os-optics.context` go to the Viewer; `os-optics.ready` and
- * `os-optics.selection` come back. Inbound messages are accepted only from
- * the framed window at the endpoint origin.
+ * The parent side of the Viewer `postMessage` bridge, protocol v1
+ * (os-optics-kit#143, `assets/embed-bridge.js`). Every message carries
+ * `type` and `v: 1`.
  *
- * `os-optics.context`, the `context_id` echoed in a selection and the
- * `capabilities: ['context']` field of `os-optics.ready` are a fixture-level
- * proposal for the focus payload; the production bridge shape still needs
- * agreement under kit#143.
+ *   workbench -> Viewer  os-optics.auth.challenge {nonce, instance_id}
+ *   Viewer -> workbench  os-optics.auth.proof     {nonce, instance_id, proof}
+ *   Viewer -> workbench  os-optics.ready          {instance_id, page}        after the proof
+ *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?}
+ *   workbench -> Viewer  os-optics.insets         {top, right, bottom, left}
+ *   workbench -> Viewer  os-optics.theme          {theme: 'light' | 'dark'}
+ *   Viewer -> workbench  os-optics.selection      {instance_id, page, node_id?, case?, attempt?, stream?, auto?}
+ *
+ * Inbound messages are accepted only from the framed window at the exact
+ * endpoint origin; an opaque `"null"` origin never is. Which of them may act
+ * (only after a verified proof) is the pool's decision.
+ *
+ * Fixture extension (not part of the Kit bridge): a Viewer whose `ready` lists
+ * `capabilities: ["context"]` also gets `os-optics.context` and echoes its
+ * `context_id` in every selection. The Kit Viewer does not announce it and gets
+ * the focus context through `os-optics.select` instead.
  */
+import { BRIDGE_VERSION } from './viewer-auth.ts'
+import { validInstanceId } from './viewer-endpoint.ts'
+
+/** What a selection says besides its node id (Kit live and audit pages). */
+export interface SelectionDetail {
+  readonly page?: string
+  readonly case?: string
+  readonly attempt?: string
+  readonly stream?: string
+  readonly auto?: boolean
+}
 
 /** Messages the Viewer may send to the workbench. */
 export type ViewerInbound =
+  | { readonly type: 'os-optics.auth.proof'; readonly nonce: string; readonly instanceId: string; readonly proof: string }
   | {
     readonly type: 'os-optics.ready'
-    readonly instanceId: string | undefined
-    readonly protocol: number | undefined
-    /** Prototype: `context` means the Viewer echoes `context_id` in every selection. */
+    readonly instanceId: string
+    readonly page: string | undefined
+    /** Fixture extension: `context` means the Viewer echoes `context_id` in every selection. */
     readonly capabilities: readonly string[]
   }
-  | { readonly type: 'os-optics.selection'; readonly nodeId: string | null; readonly contextId: string | undefined }
+  | {
+    readonly type: 'os-optics.selection'
+    readonly instanceId: string
+    readonly nodeId: string | null
+    readonly contextId: string | undefined
+    readonly detail: SelectionDetail
+  }
 
 /** Messages the workbench sends to the Viewer. */
 export type ViewerOutbound =
-  | { readonly type: 'os-optics.select'; readonly node_id: string }
-  | { readonly type: 'os-optics.insets'; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
-  | { readonly type: 'os-optics.theme'; readonly scheme: 'light' | 'dark' }
+  | { readonly type: 'os-optics.auth.challenge'; readonly v: 1; readonly nonce: string; readonly instance_id: string }
+  | ViewerSelectMessage
+  | { readonly type: 'os-optics.insets'; readonly v: 1; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
+  | { readonly type: 'os-optics.theme'; readonly v: 1; readonly theme: 'light' | 'dark' }
   | ViewerContextMessage
 
+/** `os-optics.select`: a node, and/or the focused Session's branch and working context. */
+export interface ViewerSelectMessage {
+  readonly type: 'os-optics.select'
+  readonly v: 1
+  readonly node_id?: string
+  readonly branch?: string
+  readonly context?: string
+}
+
 /**
- * Focus context for a Viewer shared by several Sessions (prototype payload).
- * Every field except `type`, `context_id` and `session_id` is optional and
- * omitted when the runtime does not expose it.
+ * Fixture extension: focus context for a Viewer that announced the `context`
+ * capability. Every field except `type`, `v`, `context_id` and `session_id` is
+ * optional and omitted when the runtime does not expose it.
  */
 export interface ViewerContextMessage {
   readonly type: 'os-optics.context'
+  readonly v: 1
   /** Changes on every focus change; a Viewer echoes it in `os-optics.selection`. */
   readonly context_id: string
   readonly session_id: string
@@ -53,12 +92,21 @@ export type ViewerRejection =
   /** From the Viewer's window, but delivered to a window other than its frame boundary (the protocol posts to `parent`). */
   | 'wrong-receiver'
   | 'wrong-origin'
+  /** An opaque `"null"` origin (a sandboxed or custom-scheme document): never authenticated. */
+  | 'opaque-origin'
   | 'not-object'
   | 'too-large'
   | 'unknown-type'
+  | 'bad-version'
   | 'bad-field'
   | 'not-focused'
   | 'not-ready'
+  /** A `ready` or `selection` before the current document answered a challenge. */
+  | 'unauthenticated'
+  /** A proof for no outstanding challenge of this frame (replayed, expired, unsolicited). */
+  | 'unknown-challenge'
+  /** A proof that does not verify with the descriptor's secret. */
+  | 'bad-proof'
   | 'stale-context'
   | 'missing-context'
   | 'wrong-instance'
@@ -76,6 +124,18 @@ export const VIEWER_MESSAGE_MAX_BYTES = 4096
 const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/
 const CAPABILITY = /^[a-z][a-z0-9-]{0,31}$/
 const MAX_CAPABILITIES = 16
+/** Base64url of 32..256 bytes (the Kit's nonce bounds). */
+const NONCE = /^[A-Za-z0-9_-]{43,342}$/
+/** Base64url of a 32-byte HMAC tag. */
+const PROOF = /^[A-Za-z0-9_-]{43}$/
+/** Longest string member the Kit bridge sends or takes (embed-bridge.js `str`). */
+export const BRIDGE_STRING_MAX = 300
+
+function optionalText(value: unknown): string | undefined | false {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string' || value.length > BRIDGE_STRING_MAX) return false
+  return value
+}
 
 /**
  * Decide whether one window message comes from the framed Viewer and decode it.
@@ -91,6 +151,7 @@ export function acceptViewerMessage(
     return { ok: false, reason: 'no-frame' }
   }
   if (event.source !== expected.window) return { ok: false, reason: 'wrong-source' }
+  if (event.origin === 'null') return { ok: false, reason: 'opaque-origin' }
   if (event.origin !== expected.origin) return { ok: false, reason: 'wrong-origin' }
   const data = event.data
   if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-object' }
@@ -102,43 +163,77 @@ export function acceptViewerMessage(
   }
   if (size > VIEWER_MESSAGE_MAX_BYTES) return { ok: false, reason: 'too-large' }
   const record = data as Record<string, unknown>
+  const known = record.type === 'os-optics.auth.proof' || record.type === 'os-optics.ready' || record.type === 'os-optics.selection'
+  if (!known) return { ok: false, reason: 'unknown-type' }
+  if (record.v !== BRIDGE_VERSION) return { ok: false, reason: 'bad-version' }
+  const instance = record.instance_id
+  if (!validInstanceId(instance)) return { ok: false, reason: 'bad-field' }
   switch (record.type) {
+    case 'os-optics.auth.proof': {
+      const { nonce, proof } = record
+      if (typeof nonce !== 'string' || !NONCE.test(nonce) || typeof proof !== 'string' || !PROOF.test(proof)) return { ok: false, reason: 'bad-field' }
+      return { ok: true, message: { type: 'os-optics.auth.proof', nonce, instanceId: instance, proof } }
+    }
     case 'os-optics.ready': {
-      const instance = record.instance_id
-      const protocol = record.protocol
-      if (instance !== undefined && (typeof instance !== 'string' || instance.length > 256)) {
-        return { ok: false, reason: 'bad-field' }
-      }
-      if (protocol !== undefined && (typeof protocol !== 'number' || !Number.isInteger(protocol))) {
-        return { ok: false, reason: 'bad-field' }
-      }
+      const page = optionalText(record.page)
+      if (page === false) return { ok: false, reason: 'bad-field' }
       const capabilities = record.capabilities
       if (capabilities !== undefined && (!Array.isArray(capabilities) || capabilities.length > MAX_CAPABILITIES
         || !capabilities.every(c => typeof c === 'string' && CAPABILITY.test(c)))) {
         return { ok: false, reason: 'bad-field' }
       }
-      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, protocol, capabilities: (capabilities ?? []) as string[] } }
+      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, page, capabilities: (capabilities ?? []) as string[] } }
     }
-    case 'os-optics.selection': {
+    default: {
       const nodeId = record.node_id
       const contextId = record.context_id
       if (contextId !== undefined && (typeof contextId !== 'string' || contextId.length > 128)) return { ok: false, reason: 'bad-field' }
-      if (nodeId === null) return { ok: true, message: { type: 'os-optics.selection', nodeId: null, contextId } }
-      if (typeof nodeId !== 'string' || !NODE_ID.test(nodeId)) return { ok: false, reason: 'bad-field' }
-      return { ok: true, message: { type: 'os-optics.selection', nodeId, contextId } }
+      if (nodeId !== undefined && nodeId !== null && (typeof nodeId !== 'string' || !NODE_ID.test(nodeId))) return { ok: false, reason: 'bad-field' }
+      const detail: { -readonly [K in keyof SelectionDetail]: SelectionDetail[K] } = {}
+      for (const key of ['page', 'case', 'attempt', 'stream'] as const) {
+        const value = optionalText(record[key])
+        if (value === false) return { ok: false, reason: 'bad-field' }
+        if (value !== undefined) detail[key] = value
+      }
+      if (record.auto !== undefined && typeof record.auto !== 'boolean') return { ok: false, reason: 'bad-field' }
+      if (record.auto === true) detail.auto = true
+      return {
+        ok: true,
+        message: { type: 'os-optics.selection', instanceId: instance, nodeId: (nodeId ?? null) as string | null, contextId, detail },
+      }
     }
-    default:
-      return { ok: false, reason: 'unknown-type' }
   }
 }
 
 /**
  * Build a validated `os-optics.select` message.
- * @param nodeId - design-tree node id.
- * @returns the message, or undefined for an invalid id.
+ * @param nodeId - design-tree node id, or undefined for a context-only select.
+ * @param context - the focused Session's branch and working context, when known.
+ * @returns the message, or undefined for an invalid node id or an empty message.
  */
-export function selectMessage(nodeId: string): ViewerOutbound | undefined {
-  return NODE_ID.test(nodeId) ? { type: 'os-optics.select', node_id: nodeId } : undefined
+export function selectMessage(nodeId: string | undefined, context: { readonly branch?: string | undefined; readonly context?: string | undefined } = {}): ViewerSelectMessage | undefined {
+  if (nodeId !== undefined && !NODE_ID.test(nodeId)) return undefined
+  const branch = context.branch !== undefined && context.branch !== '' && context.branch.length <= BRIDGE_STRING_MAX ? context.branch : undefined
+  const where = context.context !== undefined && context.context !== '' && context.context.length <= BRIDGE_STRING_MAX ? context.context : undefined
+  if (nodeId === undefined && branch === undefined && where === undefined) return undefined
+  return {
+    type: 'os-optics.select',
+    v: BRIDGE_VERSION,
+    ...(nodeId === undefined ? {} : { node_id: nodeId }),
+    ...(branch === undefined ? {} : { branch }),
+    ...(where === undefined ? {} : { context: where }),
+  }
+}
+
+/**
+ * A short label for a selection: its node id, else the live page's attempt or case.
+ * @param nodeId - the selected node, if any.
+ * @param detail - the rest of the selection.
+ * @returns the label, or null when nothing is selected.
+ */
+export function selectionLabel(nodeId: string | null, detail: SelectionDetail | undefined): string | null {
+  if (nodeId !== null) return nodeId
+  return detail?.attempt ?? detail?.case ?? null
 }
 
 /** Rectangle in CSS pixels. */
@@ -160,7 +255,7 @@ export type ChatMode = 'docked' | 'floating' | 'minimized'
  * @param chat - the chat surface box (card or compact status), or undefined when not shown.
  * @returns non-negative integer insets.
  */
-export function computeInsets(mode: ChatMode, frame: Box, chat: Box | undefined): Omit<Extract<ViewerOutbound, { type: 'os-optics.insets' }>, 'type'> {
+export function computeInsets(mode: ChatMode, frame: Box, chat: Box | undefined): Omit<Extract<ViewerOutbound, { type: 'os-optics.insets' }>, 'type' | 'v'> {
   const zero = { left: 0, top: 0, right: 0, bottom: 0 }
   if (mode === 'docked' || chat === undefined) return zero
   const overlapX = Math.min(frame.right, chat.right) - Math.max(frame.left, chat.left)

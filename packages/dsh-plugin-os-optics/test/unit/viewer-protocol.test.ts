@@ -1,38 +1,62 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { acceptViewerMessage, computeInsets, selectMessage } from '../../src/client/viewer-protocol.ts'
+import { acceptViewerMessage, computeInsets, selectionLabel, selectMessage } from '../../src/client/viewer-protocol.ts'
 
 const frame = { name: 'viewer-window' }
 const origin = 'http://127.0.0.1:43123'
 const expected = { window: frame, origin }
 
-test('accepts ready and selection only from the framed window at the endpoint origin', () => {
-  const ready = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', protocol: 1, instance_id: 'i' } }, expected)
-  assert.deepEqual(ready, { ok: true, message: { type: 'os-optics.ready', instanceId: 'i', protocol: 1, capabilities: [] } })
-  const aware = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', protocol: 1, capabilities: ['context'] } }, expected)
-  assert.deepEqual(aware, { ok: true, message: { type: 'os-optics.ready', instanceId: undefined, protocol: 1, capabilities: ['context'] } })
-  const sel = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', node_id: 'n-0007' } }, expected)
-  assert.deepEqual(sel, { ok: true, message: { type: 'os-optics.selection', nodeId: 'n-0007', contextId: undefined } })
+test('accepts a proof, ready and selection (protocol v1) only from the framed window at the endpoint origin', () => {
+  const nonce = 'N'.repeat(43)
+  const proof = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.auth.proof', v: 1, nonce, instance_id: 'i', proof: 'P'.repeat(43) } }, expected)
+  assert.deepEqual(proof, { ok: true, message: { type: 'os-optics.auth.proof', nonce, instanceId: 'i', proof: 'P'.repeat(43) } })
+  const ready = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', v: 1, instance_id: 'i', page: 'live' } }, expected)
+  assert.deepEqual(ready, { ok: true, message: { type: 'os-optics.ready', instanceId: 'i', page: 'live', capabilities: [] } })
+  const aware = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', v: 1, instance_id: 'i', capabilities: ['context'] } }, expected)
+  assert.deepEqual(aware, { ok: true, message: { type: 'os-optics.ready', instanceId: 'i', page: undefined, capabilities: ['context'] } })
+  const sel = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', v: 1, instance_id: 'i', page: 'classic', stream: 'main', node_id: 'n-0007' } }, expected)
+  assert.deepEqual(sel, { ok: true, message: { type: 'os-optics.selection', instanceId: 'i', nodeId: 'n-0007', contextId: undefined, detail: { page: 'classic', stream: 'main' } } })
+  // The Kit's live page: no node, an attempt and a case (null members are absent).
+  const live = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', v: 1, instance_id: 'i', page: 'live', auto: true, case: 'c1', attempt: null } }, expected)
+  assert.deepEqual(live, { ok: true, message: { type: 'os-optics.selection', instanceId: 'i', nodeId: null, contextId: undefined, detail: { page: 'live', case: 'c1', auto: true } } })
+  assert.equal(selectionLabel(null, { case: 'c1', attempt: 'c1/a2' }), 'c1/a2')
+  assert.equal(selectionLabel('n-1', { attempt: 'x' }), 'n-1')
+  assert.equal(selectionLabel(null, {}), null)
 })
 
-test('rejects other windows, other origins, sandboxed null origins and bad payloads', () => {
-  const data = { type: 'os-optics.selection', node_id: 'x' }
+test('rejects other windows, other origins, opaque null origins, other versions and bad payloads', () => {
+  const data = { type: 'os-optics.selection', v: 1, instance_id: 'i', node_id: 'x' }
   const reason = (r: ReturnType<typeof acceptViewerMessage>) => (r.ok ? 'accepted' : r.reason)
+  const of = (d: unknown, o = origin) => reason(acceptViewerMessage({ source: frame, origin: o, data: d }, expected))
   assert.equal(reason(acceptViewerMessage({ source: {}, origin, data }, expected)), 'wrong-source')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin: 'http://127.0.0.1:1', data }, expected)), 'wrong-origin')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin: 'http://localhost:43123', data }, expected)), 'wrong-origin')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin: 'null', data }, expected)), 'wrong-origin')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: 'os-optics.ready' }, expected)), 'not-object')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.navigate', url: 'http://x' } }, expected)), 'unknown-type')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', node_id: '<script>' } }, expected)), 'bad-field')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', pad: 'x'.repeat(5000) } }, expected)), 'too-large')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', capabilities: 'context' } }, expected)), 'bad-field')
-  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', capabilities: [{ context: true }] } }, expected)), 'bad-field')
+  assert.equal(of(data, 'http://127.0.0.1:1'), 'wrong-origin')
+  assert.equal(of(data, 'http://localhost:43123'), 'wrong-origin')
+  assert.equal(of(data, 'null'), 'opaque-origin')
+  assert.equal(of('os-optics.ready'), 'not-object')
+  assert.equal(of({ type: 'os-optics.navigate', v: 1, url: 'http://x' }), 'unknown-type')
+  assert.equal(of({ type: 'os-optics.auth.challenge', v: 1, nonce: 'N'.repeat(43), instance_id: 'i' }), 'unknown-type')
+  assert.equal(of({ ...data, v: undefined }), 'bad-version')
+  assert.equal(of({ ...data, v: 2 }), 'bad-version')
+  assert.equal(of({ ...data, instance_id: undefined }), 'bad-field')
+  assert.equal(of({ ...data, instance_id: '../x' }), 'bad-field')
+  assert.equal(of({ ...data, node_id: '<script>' }), 'bad-field')
+  assert.equal(of({ ...data, case: 'x'.repeat(301) }), 'bad-field')
+  assert.equal(of({ ...data, auto: 'yes' }), 'bad-field')
+  assert.equal(of({ type: 'os-optics.auth.proof', v: 1, instance_id: 'i', nonce: 'short', proof: 'P'.repeat(43) }), 'bad-field')
+  assert.equal(of({ type: 'os-optics.auth.proof', v: 1, instance_id: 'i', nonce: 'N'.repeat(43), proof: 'P'.repeat(44) }), 'bad-field')
+  assert.equal(of({ type: 'os-optics.auth.proof', v: 1, instance_id: 'i', nonce: 'N'.repeat(43), proof: 'P/'.repeat(21) + 'P' }), 'bad-field')
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', pad: 'x'.repeat(5000) }), 'too-large')
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', capabilities: 'context' }), 'bad-field')
+  assert.equal(of({ type: 'os-optics.ready', v: 1, instance_id: 'i', capabilities: [{ context: true }] }), 'bad-field')
   assert.equal(reason(acceptViewerMessage({ source: frame, origin, data }, { window: null, origin })), 'no-frame')
 })
 
-test('select messages carry only valid node ids', () => {
-  assert.deepEqual(selectMessage('n-1'), { type: 'os-optics.select', node_id: 'n-1' })
+test('select messages carry only a valid node id and the focus context', () => {
+  assert.deepEqual(selectMessage('n-1'), { type: 'os-optics.select', v: 1, node_id: 'n-1' })
+  assert.deepEqual(selectMessage('n-1', { branch: 'feat', context: '/w/repo' }), { type: 'os-optics.select', v: 1, node_id: 'n-1', branch: 'feat', context: '/w/repo' })
+  assert.deepEqual(selectMessage(undefined, { context: '/w/repo' }), { type: 'os-optics.select', v: 1, context: '/w/repo' })
+  assert.deepEqual(selectMessage(undefined, { branch: 'b', context: 'x'.repeat(301) }), { type: 'os-optics.select', v: 1, branch: 'b' }, 'an over-long context is left out')
+  assert.equal(selectMessage(undefined, {}), undefined)
   assert.equal(selectMessage('javascript:alert(1)//<x>'), undefined)
 })
 

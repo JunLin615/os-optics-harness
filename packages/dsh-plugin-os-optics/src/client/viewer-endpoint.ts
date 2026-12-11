@@ -1,24 +1,53 @@
 /**
  * Viewer endpoint file reader: validates the `.os-optics/run/viewer.json`
- * shape published by the Kit Viewer (os-optics-kit#143) before the workbench
- * frames anything. Framework-free so it runs under `node --test`.
+ * descriptor published by `os-optics-kit view --embed` (os-optics-kit#143)
+ * before the workbench probes or frames anything. Framework-free so it runs
+ * under `node --test`.
  *
  * v1 endpoint contract: the embedded Viewer binds the literal `127.0.0.1` on
- * an OS-assigned port and publishes `http://127.0.0.1:<port>/…`. That is the
- * only accepted form. `localhost` (which a browser resolves to `::1` and/or
- * `127.0.0.1`), `[::1]` and every other host are refused here, before the
- * pool probes or frames anything. `instance_id` is a public correlation and
- * readiness marker, not proof of the Viewer's identity (see README).
+ * an OS-assigned port and publishes `http://127.0.0.1:<port>/`. `localhost`
+ * (which a browser resolves to `::1` and/or `127.0.0.1`), `[::1]` and every
+ * other host are refused here.
+ *
+ * A Kit descriptor (`schema: "os-optics-kit.viewer-endpoint"`, `schema_version: 1`)
+ * must be exactly canonical: `url` is `http://127.0.0.1:<port>/` and its
+ * `origin`, `host` and `port` members agree with it. A descriptor without
+ * `schema` is the test-fixture form: the same authority rules, but a path or
+ * query after it is tolerated (the boundary tests point it at redirecting and
+ * self-navigating fixture pages). Either form must carry `instance_id` and the
+ * per-instance `secret`, and either gets the same identity handshake
+ * (viewer-auth.ts) before its frame is revealed. `instance_id` alone is a
+ * public correlation marker, not proof of identity.
  */
+
+import { ViewerCredential } from './viewer-auth.ts'
 
 /** Workspace-relative path of the endpoint file the Viewer publishes. */
 export const VIEWER_ENDPOINT_PATH = '.os-optics/run/viewer.json'
 
-/** Largest endpoint file the workbench reads (the real file is a few hundred bytes). */
+/** Largest endpoint file the workbench reads (the real file is about a kilobyte). */
 export const VIEWER_ENDPOINT_MAX_BYTES = 16 * 1024
+
+/** The Kit's descriptor schema (os-optics-kit `viewer/endpoint.py`). */
+export const VIEWER_ENDPOINT_SCHEMA = 'os-optics-kit.viewer-endpoint'
+export const VIEWER_ENDPOINT_SCHEMA_VERSION = 1
+
+/** Instance ids the workbench accepts (the Kit draws 32 hex digits). */
+const INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+
+/**
+ * Whether a string is an instance id the workbench accepts.
+ * @param value - candidate.
+ * @returns true for 1-128 characters of `[A-Za-z0-9._:-]`, starting alphanumeric.
+ */
+export function validInstanceId(value: unknown): value is string {
+  return typeof value === 'string' && INSTANCE_ID.test(value)
+}
 
 /** Validated Viewer endpoint. Unknown fields in the file are ignored. */
 export interface ViewerEndpoint {
+  /** `kit-v1`: a canonical Kit descriptor; `fixture`: the schema-less test form. */
+  readonly form: 'kit-v1' | 'fixture'
   /** Exact URL the iframe loads. */
   readonly url: string
   /** Serialized origin every message must match, e.g. `http://127.0.0.1:43123`. */
@@ -27,15 +56,34 @@ export interface ViewerEndpoint {
   readonly port: number
   /**
    * Viewer process instance; a change means the Viewer restarted. A public
-   * correlation and readiness marker only: anything that can read the
-   * descriptor or the Viewer's page can name it, so it proves no identity.
+   * correlation marker: the handshake proves it with `credential`.
    */
-  readonly instanceId: string | undefined
+  readonly instanceId: string
+  /**
+   * The per-instance secret, opaque: it verifies proofs and never serializes.
+   * Strip it (`publicEndpoint`) before an endpoint leaves the pool.
+   */
+  readonly credential: ViewerCredential
   readonly pid: number | undefined
   readonly kitVersion: string | undefined
   readonly channel: string | undefined
   readonly treeRoot: string | undefined
   readonly startedAt: string | undefined
+  /** The workspace the Viewer serves, as the descriptor names it. */
+  readonly workspace: string | undefined
+}
+
+/** An endpoint without its credential: what the programmatic API and the DOM may show. */
+export type PublicViewerEndpoint = Omit<ViewerEndpoint, 'credential'>
+
+/**
+ * Copy an endpoint without its credential.
+ * @param endpoint - validated endpoint.
+ * @returns the same fields minus `credential`.
+ */
+export function publicEndpoint(endpoint: ViewerEndpoint): PublicViewerEndpoint {
+  const { credential: _credential, ...rest } = endpoint
+  return rest
 }
 
 /** Why an endpoint was refused. */
@@ -54,6 +102,16 @@ export type ViewerEndpointRefusal =
   | 'bad-port'
   | 'credentials-in-url'
   | 'bad-url'
+  /** A `schema` other than the Kit's viewer-endpoint v1. */
+  | 'unsupported-schema'
+  /** A Kit descriptor whose `url` is not exactly `http://127.0.0.1:<port>/`, or whose `origin`, `host` or `port` disagree with it. */
+  | 'not-canonical'
+  /** No usable `instance_id`. */
+  | 'missing-instance'
+  /** No `secret`: the Viewer's identity could never be verified. */
+  | 'no-secret'
+  /** A `secret` that is not canonical unpadded base64url of at least 32 bytes. */
+  | 'bad-secret'
 
 /** Result of reading an endpoint document. */
 export type ViewerEndpointResult =
@@ -118,8 +176,13 @@ function authorityOf(raw: string): string {
   return end === -1 ? rest : rest.slice(0, end)
 }
 
-function optionalString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length <= 512 ? value : undefined
+function optionalString(value: unknown, max = 512): string | undefined {
+  return typeof value === 'string' && value.length <= max ? value : undefined
+}
+
+function embedDisabled(embed: unknown): boolean {
+  if (embed === false) return true
+  return embed !== null && typeof embed === 'object' && (embed as Record<string, unknown>).enabled === false
 }
 
 /**
@@ -139,28 +202,54 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
   const record = doc as Record<string, unknown>
   if (typeof record.url !== 'string' || record.url === '') return { ok: false, reason: 'missing-url' }
   // A Viewer started without --embed keeps its default frame policy; framing it would only fail.
-  if (record.embed === false) return { ok: false, reason: 'not-embeddable' }
+  if (embedDisabled(record.embed)) return { ok: false, reason: 'not-embeddable' }
   const checked = checkViewerUrl(record.url)
   if (!checked.ok) return { ok: false, reason: checked.reason, detail: record.url.slice(0, 200) }
+  let form: ViewerEndpoint['form'] = 'fixture'
+  if (record.schema !== undefined || record.schema_version !== undefined) {
+    if (record.schema !== VIEWER_ENDPOINT_SCHEMA || record.schema_version !== VIEWER_ENDPOINT_SCHEMA_VERSION) {
+      return { ok: false, reason: 'unsupported-schema', detail: String(record.schema).slice(0, 80) }
+    }
+    form = 'kit-v1'
+    // The Kit publishes exactly http://127.0.0.1:<port>/ (endpoint.py canonical_port).
+    if (record.url !== `${checked.origin}/`) return { ok: false, reason: 'not-canonical', detail: record.url.slice(0, 200) }
+  }
+  // Whatever the form, members that restate the address must agree with the URL.
+  if ((form === 'kit-v1' || record.origin !== undefined) && record.origin !== checked.origin) {
+    return { ok: false, reason: 'not-canonical', detail: `origin ${String(record.origin).slice(0, 80)}` }
+  }
+  if ((form === 'kit-v1' || record.port !== undefined) && record.port !== checked.port) {
+    return { ok: false, reason: 'not-canonical', detail: `port ${String(record.port).slice(0, 20)}` }
+  }
+  if ((form === 'kit-v1' || record.host !== undefined) && record.host !== '127.0.0.1') {
+    return { ok: false, reason: 'not-canonical', detail: `host ${String(record.host).slice(0, 80)}` }
+  }
+  const instanceId = record.instance_id
+  if (!validInstanceId(instanceId)) return { ok: false, reason: 'missing-instance' }
+  const secret = ViewerCredential.fromDescriptor(record.secret)
+  if (!secret.ok) return { ok: false, reason: secret.reason }
   const pid = typeof record.pid === 'number' && Number.isInteger(record.pid) ? record.pid : undefined
   return {
     ok: true,
     endpoint: {
+      form,
       url: checked.url,
       origin: checked.origin,
       port: checked.port,
-      instanceId: optionalString(record.instance_id),
+      instanceId,
+      credential: secret.credential,
       pid,
       kitVersion: optionalString(record.kit_version),
-      channel: optionalString(record.channel),
-      treeRoot: optionalString(record.tree_root),
+      channel: optionalString(record.channel, 4096),
+      treeRoot: optionalString(record.tree_root, 4096),
       startedAt: optionalString(record.started_at),
+      workspace: optionalString(record.workspace, 4096),
     },
   }
 }
 
 /**
- * Whether two endpoints address the same Viewer process at the same URL.
+ * Whether two endpoints address the same Viewer process at the same URL with the same secret.
  * @param a - previous endpoint.
  * @param b - next endpoint.
  * @returns true when no reload is needed.
@@ -168,4 +257,5 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
 export function sameViewer(a: ViewerEndpoint | undefined, b: ViewerEndpoint | undefined): boolean {
   if (a === undefined || b === undefined) return a === b
   return a.url === b.url && a.instanceId === b.instanceId && a.pid === b.pid && a.startedAt === b.startedAt
+    && a.credential.equals(b.credential)
 }

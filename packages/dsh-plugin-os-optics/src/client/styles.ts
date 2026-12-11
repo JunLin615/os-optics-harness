@@ -47,6 +47,10 @@ export const WORKBENCH_CSS = `
 [data-os-optics-run-status="failed"] .osw-dot { background: var(--dsw-alias-state-error-primary, #d64545); }
 [data-os-optics-run-status="needs-input"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #d98a00); }
 .osw-context { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+.osw-layout-reason { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+.osw-follow { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; white-space: nowrap; }
+.osw-follow[data-held="true"] { border-color: var(--dsw-alias-interactive-fg, #3b6fd8); }
+.osw-follow:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
 .osw-selection { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
 .osw-modes { display: inline-flex; border: 1px solid var(--osw-border); border-radius: 8px; overflow: hidden; flex: none; }
 .osw-modes button, .osw-iconbtn, .osw-pill button {
@@ -110,7 +114,10 @@ export const WORKBENCH_CSS = `
 .osw-corner { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; display: none; z-index: 10;
   background: linear-gradient(135deg, transparent 50%, var(--osw-border) 50%); }
 [data-presentation="floating"] .osw-corner { display: block; }
+/* A mode change the agent asked for fades in; with reduced motion it simply happens. */
+@keyframes osw-layout-in { from { opacity: .4; } to { opacity: 1; } }
 @media (prefers-reduced-motion: no-preference) {
   .osw-chat { transition: box-shadow .15s ease; }
+  [data-layout-source="layout"] .osw-chat { animation: osw-layout-in .2s ease-out; }
 }
 `

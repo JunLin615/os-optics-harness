@@ -55,6 +55,9 @@ jobs:
       - name: DSH pin smoke test
         run: npm run test:smoke
 
+      - name: Kit integration tests (skip unless OS_OPTICS_KIT_* point at a Kit)
+        run: npm run test:integration
+
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 

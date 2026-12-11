@@ -111,6 +111,8 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<string> {
 async function expectVisibleViewer(page: Page, ws: WorkspaceHandle): Promise<void> {
   await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveAttribute('data-os-optics-viewer-url', ws.viewer.url)
   await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-state', 'connected', { timeout: 20_000 })
+  // Each focus change re-challenges a cached Viewer; it is messaged again once it has answered.
+  await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-authenticated', 'true', { timeout: 20_000 })
   await expect(page.locator('[data-composer-input]')).toHaveCount(1)
 }
 

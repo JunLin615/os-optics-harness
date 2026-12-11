@@ -12,19 +12,33 @@
  *        pool[url]? ── none ──▶ probe ── dead ──▶ disconnected (pool untouched)
  *            │                    ├── redirect ──▶ refused: redirect (pool untouched, redirect not followed)
  *            │                    └── alive ──▶ add entry (evict LRU hidden entry)
- *            └── cached ──▶ same Viewer ─▶ show without remount
- *                           live instance named ─▶ adopt descriptor, show
+ *            └── cached ──▶ same Viewer ─▶ show without remount (fresh challenge)
+ *                           verified instance, same secret ─▶ adopt descriptor, show
  *                           older descriptor ─▶ refused: stale-descriptor
- *                           iframe announced another instance ─▶ refused: wrong-instance
+ *                           frame proved another instance ─▶ refused: wrong-instance
+ *                           proof failed or timed out ─▶ refused: auth-failed | auth-timeout (reload with backoff)
  *                           newer/unordered ─▶ probe ─▶ reload entry
  *                                                               ▼
- *                      connecting ──ready──▶ connected ──probe fails──▶ disconnected
- *                          ▲                                               │
- *                          └───────────── probe recovers (reload) ─────────┘
+ *     connecting ──document load──▶ challenge ──verified proof──▶ connected ──probe fails──▶ disconnected
+ *          ▲                                                                                     │
+ *          └──────────────────────────── probe recovers (reload) ───────────────────────────────┘
+ *
+ * Identity (viewer-auth.ts). Every document the Viewer iframe loads gets a
+ * fresh `os-optics.auth.challenge` for the entry's descriptor. The entry is
+ * `connected` (shown, messaged, its messages accepted) only once a proof for
+ * that exact nonce verified with the descriptor's secret, from the iframe's
+ * own window at the exact Viewer origin, before the challenge timed out; each
+ * nonce is accepted once. When the entry was confirmed for an earlier
+ * descriptor, a second "witness" challenge names that one, so a frame that is
+ * still the earlier Viewer is recognized (`wrong-instance`) without a reload
+ * loop. Each focus change that shows a cached Viewer sends a new challenge:
+ * selections the Viewer posted before answering it (for the previous Session)
+ * arrive before its proof and are refused, and workspace context goes out
+ * only after it.
  *
  * A dead or stale descriptor never creates an entry, evicts a cached Viewer
  * or reloads a live one, and an iframe is shown only for a descriptor whose
- * instance it has not contradicted.
+ * instance and secret it proved.
  *
  * Destination boundary (see viewer-frame.ts): a probe that is redirected out
  * of the Viewer origin refuses the descriptor (`redirect`) without following
@@ -34,10 +48,12 @@
  * keeps navigating away cannot make the pool retry in a loop.
  */
 import { cell, type Cell, type Observable } from './observable.ts'
+import { BRIDGE_VERSION, newNonce } from './viewer-auth.ts'
 import { boundarySource, type ProbeResult, type ViewerFrameHandle } from './viewer-frame.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
-  acceptViewerMessage, type ViewerContextMessage, type ViewerMessageLike, type ViewerOutbound, type ViewerRejection,
+  acceptViewerMessage, selectMessage,
+  type SelectionDetail, type ViewerContextMessage, type ViewerInbound, type ViewerMessageLike, type ViewerOutbound, type ViewerRejection,
 } from './viewer-protocol.ts'
 
 /** Connection state shown for the focused Session. */
@@ -61,6 +77,10 @@ export type PoolRefusal =
   | 'boundary-unavailable'
   /** The descriptor names the workbench page's own origin, which a frame boundary cannot contain. */
   | 'host-origin'
+  /** The frame answered no challenge for the descriptor before the timeout. */
+  | 'auth-timeout'
+  /** A proof did not verify with the descriptor's secret (or the frame proved the same instance with another secret). */
+  | 'auth-failed'
 
 /** Why an entry is held back for the descriptor it was loaded for. */
 export interface EntryBlock {
@@ -87,6 +107,13 @@ export interface FocusTarget {
   readonly branch?: string | undefined
 }
 
+/** Why the descriptor an entry was loaded for could not be verified. */
+export interface AuthFailure {
+  readonly endpoint: ViewerEndpoint
+  readonly reason: 'auth-timeout' | 'auth-failed'
+  readonly at: number
+}
+
 /** One pooled Viewer iframe. */
 export interface PoolEntry {
   readonly url: string
@@ -95,21 +122,34 @@ export interface PoolEntry {
   /** Iframe generation; a change remounts this entry's iframe (reload). */
   readonly frameKey: number
   readonly state: EntryState
-  /** Instance the loaded iframe announced in its last `ready` (may differ from `endpoint.instanceId`). */
-  readonly readyInstanceId: string | undefined
-  /** Counts accepted `ready` messages; a new one means the Viewer (re)loaded and needs theme, insets and context again. */
+  /**
+   * Instance the current document proved with a verified proof (normally
+   * `endpoint.instanceId`; a witness proof can name the earlier one).
+   */
+  readonly verifiedInstanceId: string | undefined
+  /** Documents the iframe loaded; a load invalidates the authentication. */
+  readonly loadSeq: number
+  /** The current document answered the latest challenge (cleared by a new one, a load or a loss). */
+  readonly authed: boolean
+  /** Counts verified proofs; a new one means the Viewer needs theme, insets and context again. */
   readonly readySeq: number
+  /** Set while the descriptor `endpoint` could not be verified. */
+  readonly authFailure: AuthFailure | undefined
+  /** Page kind the Viewer announced in its last `ready` (`live`, `audit`, `classic`, ...). */
+  readonly page: string | undefined
+  /** Context id the focus context was last sent for through `os-optics.select`. */
+  readonly selectContextId: string | undefined
   readonly lastUsed: number
-  /** Context id last sent to this Viewer, if any. */
+  /** Context id last sent to this Viewer as `os-optics.context` (fixture extension), if any. */
   readonly contextId: string | undefined
   /**
    * The Viewer echoes `context_id` (its `ready` listed the `context` capability,
    * or it echoed one). From then on a selection without `context_id` is refused.
    */
   readonly contextAware: boolean
-  /** Last descriptor a matching `ready` confirmed for this frame. */
+  /** Last descriptor a verified proof confirmed for this frame. */
   readonly confirmed: ViewerEndpoint | undefined
-  /** Descriptors a `ready` from the live instance contradicted; never reloaded for again while that instance answers. */
+  /** Descriptors the live instance's proof contradicted; never reloaded for again while that instance answers. */
   readonly refuted: readonly { readonly endpoint: ViewerEndpoint; readonly instance: string }[]
   /** Set while this entry is refused for `blocked.endpoint` (redirecting probe, blocked navigation). */
   readonly blocked: EntryBlock | undefined
@@ -132,6 +172,8 @@ export interface PoolSnapshot {
   readonly capacity: number
   /** Last node the visible Viewer reported for the current focus. */
   readonly selection: string | null | undefined
+  /** The rest of that selection (page, case, attempt, ...). */
+  readonly selectionDetail: SelectionDetail | undefined
   readonly accepted: number
   readonly rejected: Readonly<Partial<Record<ViewerRejection, number>>>
   /** Outcome of the last endpoint read (`ok`, `missing:<code>`, `error:<message>`), for diagnostics. */
@@ -160,6 +202,10 @@ export interface ViewerPoolDeps {
   readonly readyTimeoutMs?: number
   /** Maximum pooled iframes, including the visible one. */
   readonly capacity?: number
+  /** A challenge not answered by a verified proof within this many ms has failed. */
+  readonly authTimeoutMs?: number
+  /** Nonce source (tests); defaults to NONCE_BYTES from the platform CSPRNG. */
+  readonly nonce?: () => string
   /** Origin of the page hosting the pool; a descriptor naming it is refused (`host-origin`). */
   readonly hostOrigin?: string
 }
@@ -169,6 +215,30 @@ export const VIEWER_POOL_CAPACITY = 4
 const HISTORY_LIMIT = 64
 const EVICTION_LIMIT = 32
 const BLOCK_LIMIT = 32
+/** Default bound on one challenge: the Kit answers within one loopback round trip. */
+export const AUTH_TIMEOUT_MS = 5000
+/** Messages held while a proof of the same frame is being verified. */
+const VERIFY_QUEUE_LIMIT = 16
+
+/** What a document that has not (yet) answered a challenge holds: nothing proved, nothing sent. */
+const UNVERIFIED = {
+  verifiedInstanceId: undefined,
+  authed: false,
+  contextId: undefined,
+  selectContextId: undefined,
+} as const satisfies Partial<PoolEntry>
+
+/** One outstanding challenge. */
+interface Challenge {
+  readonly nonce: string
+  /** The descriptor whose instance and secret the proof must match. */
+  readonly endpoint: ViewerEndpoint
+  /** `identify`: a new document; `epoch`: a focus change on a verified document; `witness`: the entry's earlier descriptor. */
+  readonly purpose: 'identify' | 'epoch' | 'witness'
+  readonly frameKey: number
+  readonly loadSeq: number
+  readonly issuedAt: number
+}
 
 /** Owns one window's Viewer iframes. */
 export class ViewerPool {
@@ -184,6 +254,15 @@ export class ViewerPool {
   private readonly readyTimeouts = new Map<string, number>()
   /** Consecutive failed probes per URL; one miss is tolerated before showing disconnected. */
   private readonly probeFailures = new Map<string, number>()
+  /** Outstanding challenges per entry URL (never in the snapshot). */
+  private readonly challenges = new Map<string, Challenge[]>()
+  /** Entries with a proof being verified, and the messages from their frame held meanwhile. */
+  private readonly verifying = new Map<string, { event: ViewerMessageLike; receiver: unknown }[]>()
+  /** Proof verifications in flight (see `idle`). */
+  private readonly pending = new Set<Promise<void>>()
+  private readonly pendingUrls = new WeakMap<Promise<void>, string>()
+  private readonly authTimeoutMs: number
+  private readonly makeNonce: () => string
   private readonly abort = new AbortController()
   private focusAbort: AbortController | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -198,6 +277,8 @@ export class ViewerPool {
     this.now = deps.now ?? Date.now
     this.pollMs = deps.pollMs ?? 1000
     this.readyTimeoutMs = deps.readyTimeoutMs ?? 10_000
+    this.authTimeoutMs = deps.authTimeoutMs ?? AUTH_TIMEOUT_MS
+    this.makeNonce = deps.nonce ?? newNonce
     const capacity = Math.max(1, Math.min(VIEWER_POOL_CAPACITY, deps.capacity ?? VIEWER_POOL_CAPACITY))
     this.cell = cell<PoolSnapshot>({
       focus: undefined,
@@ -209,6 +290,7 @@ export class ViewerPool {
       entries: [],
       capacity,
       selection: undefined,
+      selectionDetail: undefined,
       accepted: 0,
       rejected: {},
       lastRead: undefined,
@@ -234,6 +316,13 @@ export class ViewerPool {
     this.focusAbort?.abort()
     if (this.timer !== undefined) clearTimeout(this.timer)
     this.frames.clear()
+    this.challenges.clear()
+    this.verifying.clear()
+  }
+
+  /** Resolves once no proof verification is in flight (tests, diagnostics). */
+  async idle(): Promise<void> {
+    while (this.pending.size > 0) await Promise.all([...this.pending])
   }
 
   /**
@@ -264,6 +353,7 @@ export class ViewerPool {
       visibleUrl: undefined,
       refusal: undefined,
       selection: undefined,
+      selectionDetail: undefined,
       lastRead: undefined,
     }))
     this.setState(state)
@@ -294,6 +384,34 @@ export class ViewerPool {
   }
 
   /**
+   * The entry's Viewer iframe finished loading a document (first load, reload,
+   * or a navigation inside the Viewer origin). Whatever the frame proved
+   * before is void: it is challenged again for the descriptor it was loaded
+   * for (and, when that changed, for the one it was last confirmed for).
+   * @param url - the entry URL.
+   * @param frameKey - the iframe generation that loaded.
+   */
+  frameLoaded(url: string, frameKey: number): void {
+    if (this.abort.signal.aborted) return
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (entry === undefined || entry.frameKey !== frameKey) return
+    this.challenges.delete(url)
+    this.verifying.delete(url)
+    const wasConnected = entry.state === 'connected'
+    this.updateEntry(url, {
+      loadSeq: entry.loadSeq + 1,
+      ...UNVERIFIED,
+      ...(wasConnected ? { state: 'connecting' } : {}),
+    })
+    if (wasConnected) this.connectingSince.set(url, this.now())
+    if (this.cell.getSnapshot().visibleUrl === url) {
+      this.cell.update(s => ({ ...s, selection: undefined, selectionDetail: undefined }))
+      if (wasConnected) this.setState('connecting')
+    }
+    this.challenge(url, 'identify')
+  }
+
+  /**
    * The browser stopped a navigation of an entry's Viewer iframe, or its
    * boundary could not be set up. The entry is refused for its current
    * descriptor and is not reloaded until a newer descriptor restarts it.
@@ -310,9 +428,11 @@ export class ViewerPool {
       ? `${url} navigated toward ${blocked === '' ? 'a non-network URL' : blocked.slice(0, 200)}`
       : `${url}: ${blocked.slice(0, 200)}`
     this.recordBlock(url, kind, blocked)
+    this.challenges.delete(url)
+    this.verifying.delete(url)
     // The iframe now holds the browser's error page (or nothing): it is no longer that Viewer.
     this.updateEntry(url, {
-      state: 'disconnected', readyInstanceId: undefined, contextId: undefined,
+      state: 'disconnected', ...UNVERIFIED,
       blocked: { endpoint: entry.endpoint, reason: kind, detail },
     })
     if (this.cell.getSnapshot().visibleUrl === url) this.refuse({ reason: kind, detail })
@@ -322,7 +442,7 @@ export class ViewerPool {
    * Validate one window message and apply it.
    * @param event - the received message event.
    * @param receiver - the window the message was delivered to (a boundary window, or the DSH window).
-   * @returns whether it was accepted.
+   * @returns whether it was accepted (a proof: accepted for verification).
    */
   handleMessage(event: ViewerMessageLike, receiver: unknown): boolean {
     let url: string | undefined
@@ -338,48 +458,25 @@ export class ViewerPool {
     const result = acceptViewerMessage(event, { window: frame.window, origin: entry.origin })
     if (!result.ok) return this.reject(result.reason)
     const message = result.message
+    if (message.type === 'os-optics.auth.proof') return this.receiveProof(entry, message)
+    const queue = this.verifying.get(entry.url)
+    if (queue !== undefined) {
+      // A proof of this frame is being verified; whatever it posted after it waits for the verdict.
+      if (queue.length >= VERIFY_QUEUE_LIMIT) return this.reject('unauthenticated')
+      queue.push({ event, receiver })
+      return true
+    }
+    if (!entry.authed) return this.reject('unauthenticated')
+    if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
-      // A cached entry may finish loading while hidden; its liveness is still tracked.
-      // The announced instance is recorded even when it is not the one the
-      // descriptor names, so that Viewer's own descriptor can reuse the frame.
-      this.readyTimeouts.delete(entry.url)
-      const expected = entry.endpoint.instanceId
-      const contradicted = expected !== undefined && message.instanceId !== undefined && message.instanceId !== expected
-      // Refutations hold only while the same instance answers.
-      const refuted = entry.refuted.filter(r => r.instance === message.instanceId)
-      this.updateEntry(entry.url, {
-        state: 'connected',
-        readyInstanceId: message.instanceId,
-        readySeq: entry.readySeq + 1,
-        contextId: undefined,
-        contextAware: message.capabilities.includes('context'),
-        ...(contradicted
-          ? {
-            refuted: [...refuted.filter(r => !sameViewer(r.endpoint, entry.endpoint)), { endpoint: entry.endpoint, instance: message.instanceId! }].slice(-8),
-            // Go back to the descriptor this instance was confirmed for, so
-            // later descriptors are compared with the Viewer actually there.
-            ...(entry.confirmed !== undefined && entry.confirmed.instanceId === message.instanceId ? { endpoint: entry.confirmed } : {}),
-          }
-          : { refuted, confirmed: entry.endpoint }),
-      })
-      if (contradicted) {
-        // Not the Viewer the descriptor names (e.g. a stale descriptor whose port
-        // another Viewer now serves): it is never shown or messaged for that descriptor.
-        if (entry.url === this.cell.getSnapshot().visibleUrl) {
-          this.refuse({ reason: 'wrong-instance', detail: `${entry.url} announced ${message.instanceId}, not ${expected}` })
-        }
-        return this.reject('wrong-instance')
-      }
+      const contextAware = entry.contextAware || message.capabilities.includes('context')
+      this.updateEntry(entry.url, { page: message.page, contextAware })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
-      if (entry.url === this.cell.getSnapshot().visibleUrl) {
-        this.setState('connected')
-        this.sendContext()
-      }
+      if (entry.url === this.cell.getSnapshot().visibleUrl) this.sendContext()
       return true
     }
     // Selection: only the visible Viewer, and only for the current focus context.
     if (entry.url !== snapshot.visibleUrl) return this.reject('not-focused')
-    // A (re)loading frame has not yet proved which Viewer instance it is.
     if (entry.state !== 'connected') return this.reject('not-ready')
     if (message.contextId === undefined) {
       // A context-aware Viewer always echoes the context; a bare selection may predate the current one.
@@ -389,19 +486,20 @@ export class ViewerPool {
     } else if (!entry.contextAware) {
       this.updateEntry(entry.url, { contextAware: true })
     }
-    this.cell.update(s => ({ ...s, selection: message.nodeId, accepted: s.accepted + 1 }))
+    this.cell.update(s => ({ ...s, selection: message.nodeId, selectionDetail: message.detail, accepted: s.accepted + 1 }))
     return true
   }
 
   /**
-   * Post one message to the visible, connected Viewer at its exact origin.
+   * Post one message to the visible Viewer at its exact origin, only while
+   * its current document has answered the latest challenge.
    * @param message - outbound message.
    * @returns whether it was sent.
    */
   post(message: ViewerOutbound): boolean {
     const { visibleUrl, entries } = this.cell.getSnapshot()
     const entry = entries.find(e => e.url === visibleUrl)
-    if (entry === undefined || entry.state !== 'connected') return false
+    if (entry === undefined || entry.state !== 'connected' || !entry.authed) return false
     const frame = this.frames.get(entry.url)
     if (frame === undefined) return false
     return frame.post(message, entry.origin)
@@ -436,15 +534,25 @@ export class ViewerPool {
     this.cell.update(s => ({ ...s, entries: s.entries.map(e => (e.url === url ? { ...e, ...changes } : e)) }))
   }
 
-  /** Send the focus context to the visible Viewer once per context id. */
+  /**
+   * Send the focus context to the visible, authenticated Viewer once per
+   * context id: the Session's branch and working directory through
+   * `os-optics.select`, and, to a Viewer that announced the `context`
+   * capability, the full `os-optics.context`.
+   */
   private sendContext(): void {
     const s = this.cell.getSnapshot()
     const entry = s.entries.find(e => e.url === s.visibleUrl)
-    if (entry === undefined || entry.state !== 'connected' || s.focus === undefined || s.contextId === undefined) return
-    if (entry.contextId === s.contextId) return
+    if (entry === undefined || entry.state !== 'connected' || !entry.authed || s.focus === undefined || s.contextId === undefined) return
     const f = s.focus
+    if (entry.selectContextId !== s.contextId) {
+      const select = selectMessage(undefined, { branch: f.branch, context: f.workingDirectory ?? f.workspacePath })
+      if (select === undefined || this.post(select)) this.updateEntry(entry.url, { selectContextId: s.contextId })
+    }
+    if (!entry.contextAware || entry.contextId === s.contextId) return
     const message: ViewerContextMessage = {
       type: 'os-optics.context',
+      v: BRIDGE_VERSION,
       context_id: s.contextId,
       session_id: f.sessionId,
       ...(f.workspaceId === undefined ? {} : { workspace_id: f.workspaceId }),
@@ -456,6 +564,140 @@ export class ViewerPool {
     if (this.post(message)) this.updateEntry(entry.url, { contextId: s.contextId })
   }
 
+  /**
+   * Challenge the entry's current document. `identify` and `epoch` name the
+   * entry's descriptor; when the entry was last confirmed for another
+   * descriptor, a `witness` challenge names that one too, so a frame that is
+   * still the earlier Viewer is recognized rather than reloaded again.
+   * @param url - the entry URL.
+   * @param purpose - `identify` for a new document, `epoch` for a focus change.
+   */
+  private challenge(url: string, purpose: 'identify' | 'epoch'): void {
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    const frame = this.frames.get(url)
+    if (entry === undefined || frame === undefined || entry.loadSeq === 0) return
+    const issuedAt = this.now()
+    const issue = (endpoint: ViewerEndpoint, kind: Challenge['purpose']): void => {
+      const nonce = this.makeNonce()
+      const list = this.challenges.get(url) ?? []
+      list.push({ nonce, endpoint, purpose: kind, frameKey: entry.frameKey, loadSeq: entry.loadSeq, issuedAt })
+      this.challenges.set(url, list.slice(-4))
+      frame.post({ type: 'os-optics.auth.challenge', v: BRIDGE_VERSION, nonce, instance_id: endpoint.instanceId }, entry.origin)
+    }
+    this.challenges.delete(url)
+    // The bridge answers only the latest challenge for its own instance, so the witness goes first.
+    if (entry.confirmed !== undefined && !sameViewer(entry.confirmed, entry.endpoint)) issue(entry.confirmed, 'witness')
+    issue(entry.endpoint, purpose)
+  }
+
+  /** Check a proof against the challenge it answers; the verdict is applied asynchronously. */
+  private receiveProof(entry: PoolEntry, message: Extract<ViewerInbound, { type: 'os-optics.auth.proof' }>): boolean {
+    const list = this.challenges.get(entry.url) ?? []
+    const index = list.findIndex(c => c.nonce === message.nonce)
+    if (index < 0) return this.reject('unknown-challenge')
+    const challenge = list[index]!
+    // Each nonce is accepted once.
+    list.splice(index, 1)
+    if (list.length === 0) this.challenges.delete(entry.url)
+    if (challenge.frameKey !== entry.frameKey || challenge.loadSeq !== entry.loadSeq) return this.reject('unknown-challenge')
+    if (this.now() - challenge.issuedAt > this.authTimeoutMs) {
+      this.authFailed(entry.url, challenge, 'auth-timeout')
+      return this.reject('unknown-challenge')
+    }
+    if (message.instanceId !== challenge.endpoint.instanceId) {
+      this.authFailed(entry.url, challenge, 'auth-failed')
+      return this.reject('bad-proof')
+    }
+    if (!this.verifying.has(entry.url)) this.verifying.set(entry.url, [])
+    const work = challenge.endpoint.credential
+      .verify(message.nonce, message.instanceId, entry.origin, message.proof)
+      .catch(() => false)
+      .then((ok) => { this.verified(entry.url, challenge, ok) })
+      .finally(() => {
+        this.pending.delete(work)
+        if (this.pendingFor(entry.url) > 0) return
+        const held = this.verifying.get(entry.url) ?? []
+        this.verifying.delete(entry.url)
+        for (const m of held) this.handleMessage(m.event, m.receiver)
+      })
+    this.pending.add(work)
+    this.pendingUrls.set(work, entry.url)
+    return true
+  }
+
+  private pendingFor(url: string): number {
+    let count = 0
+    for (const work of this.pending) if (this.pendingUrls.get(work) === url) count += 1
+    return count
+  }
+
+  /**
+   * A challenge naming the entry's descriptor was answered wrongly or too
+   * late: the document is not shown or messaged for that descriptor.
+   */
+  private authFailed(url: string, challenge: Challenge, reason: AuthFailure['reason']): void {
+    // A failed witness says only that the frame is not the earlier Viewer either.
+    if (challenge.purpose === 'witness') return
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (entry === undefined || entry.frameKey !== challenge.frameKey || entry.loadSeq !== challenge.loadSeq) return
+    if (!sameCredentialed(entry.endpoint, challenge.endpoint)) return
+    this.challenges.delete(url)
+    this.updateEntry(url, {
+      state: entry.state === 'disconnected' ? 'disconnected' : 'connecting',
+      ...UNVERIFIED,
+      authFailure: { endpoint: entry.endpoint, reason, at: this.now() },
+    })
+    if (this.cell.getSnapshot().visibleUrl === url) {
+      this.refuse({ reason, detail: `${url} did not prove ${entry.endpoint.instanceId}` })
+    }
+  }
+
+  /** Apply a proof's verdict, if the document it was asked of is still there. */
+  private verified(url: string, challenge: Challenge, ok: boolean): void {
+    if (this.abort.signal.aborted) return
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (entry === undefined || entry.frameKey !== challenge.frameKey || entry.loadSeq !== challenge.loadSeq) return
+    const visible = this.cell.getSnapshot().visibleUrl === url
+    if (!ok) {
+      this.reject('bad-proof')
+      this.authFailed(url, challenge, 'auth-failed')
+      return
+    }
+    this.challenges.delete(url)
+    this.readyTimeouts.delete(url)
+    const instance = challenge.endpoint.instanceId
+    if (challenge.purpose === 'witness') {
+      // Still the earlier Viewer: never shown or messaged for the newer descriptor.
+      const refuted = [
+        ...entry.refuted.filter(r => r.instance === instance && !sameViewer(r.endpoint, entry.endpoint)),
+        { endpoint: entry.endpoint, instance },
+      ].slice(-8)
+      this.updateEntry(url, {
+        state: 'connected', endpoint: challenge.endpoint, confirmed: challenge.endpoint, refuted,
+        verifiedInstanceId: instance, authed: true, authFailure: undefined, readySeq: entry.readySeq + 1,
+        contextId: undefined, selectContextId: undefined,
+      })
+      this.reject('wrong-instance')
+      if (visible) {
+        const reason = entry.endpoint.instanceId === instance ? 'auth-failed' : 'wrong-instance'
+        this.refuse({ reason, detail: `${url} proved ${instance}, not ${entry.endpoint.instanceId}` })
+      }
+      return
+    }
+    if (!sameCredentialed(entry.endpoint, challenge.endpoint)) return
+    this.updateEntry(url, {
+      state: 'connected', verifiedInstanceId: instance, confirmed: entry.endpoint, authed: true, authFailure: undefined,
+      readySeq: entry.readySeq + 1, contextId: undefined, selectContextId: undefined,
+      // Refutations hold only while the same instance answers.
+      refuted: entry.refuted.filter(r => r.instance === instance),
+    })
+    this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
+    if (visible) {
+      this.setState('connected')
+      this.sendContext()
+    }
+  }
+
   /** Make the cached entry at `url` the visible one, optionally adopting a descriptor that names its live instance. */
   private reveal(url: string, adopt?: ViewerEndpoint): void {
     const now = this.now()
@@ -464,11 +706,21 @@ export class ViewerPool {
       selection: x.visibleUrl === url ? x.selection : undefined,
       visibleUrl: url,
       refusal: undefined,
-      entries: x.entries.map(e => (e.url !== url ? e : { ...e, ...(adopt === undefined ? {} : { endpoint: adopt, confirmed: adopt }), lastUsed: now })),
+      selectionDetail: x.visibleUrl === url ? x.selectionDetail : undefined,
+      entries: x.entries.map(e => (e.url !== url
+        ? e
+        : {
+          ...e,
+          ...(adopt === undefined ? {} : { endpoint: adopt, confirmed: adopt }),
+          lastUsed: now,
+          // A new focus epoch: nothing is sent, and no selection is taken, until the frame answers again.
+          ...UNVERIFIED,
+          ...(e.state === 'connected' ? { verifiedInstanceId: e.verifiedInstanceId } : {}),
+        })),
     }))
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)!
     this.setState(entry.state)
-    if (entry.state === 'connected') this.sendContext()
+    if (entry.state !== 'disconnected') this.challenge(url, entry.state === 'connected' ? 'epoch' : 'identify')
   }
 
   /** Reload the cached entry at the descriptor's URL for a restarted Viewer and show it. */
@@ -476,17 +728,20 @@ export class ViewerPool {
     const now = this.now()
     this.cell.update(x => ({
       ...x,
-      selection: x.visibleUrl === endpoint.url ? x.selection : undefined,
+      selection: undefined,
+      selectionDetail: undefined,
       visibleUrl: endpoint.url,
       refusal: undefined,
       entries: x.entries.map(e => (e.url !== endpoint.url
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          readyInstanceId: undefined, contextId: undefined, contextAware: false, lastUsed: now, blocked: undefined,
+          ...UNVERIFIED, contextAware: false, page: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
+    this.challenges.delete(endpoint.url)
+    this.verifying.delete(endpoint.url)
     this.connectingSince.set(endpoint.url, now)
     this.readyTimeouts.delete(endpoint.url)
     this.probeFailures.delete(endpoint.url)
@@ -507,17 +762,20 @@ export class ViewerPool {
       this.connectingSince.delete(victim.url)
       this.readyTimeouts.delete(victim.url)
       this.probeFailures.delete(victim.url)
+      this.challenges.delete(victim.url)
+      this.verifying.delete(victim.url)
       evictions.push({ url: victim.url, at: now })
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      readyInstanceId: undefined, readySeq: 0, lastUsed: now, contextId: undefined, contextAware: false,
+      ...UNVERIFIED, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, lastUsed: now, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)
     this.cell.update(x => ({
       ...x,
       selection: undefined,
+      selectionDetail: undefined,
       visibleUrl: endpoint.url,
       refusal: undefined,
       entries: [...entries, entry],
@@ -528,7 +786,7 @@ export class ViewerPool {
 
   /** Show nothing for the focused Session without touching the pool. */
   private hide(): void {
-    this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal: undefined, selection: undefined }))
+    this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal: undefined, selection: undefined, selectionDetail: undefined }))
   }
 
   private readyTimeoutFor(url: string): number {
@@ -541,7 +799,9 @@ export class ViewerPool {
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined) return
     this.frames.delete(url)
-    this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', readyInstanceId: undefined, contextId: undefined })
+    this.challenges.delete(url)
+    this.verifying.delete(url)
+    this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', ...UNVERIFIED, authFailure: undefined })
     if (url === this.cell.getSnapshot().visibleUrl) this.setState('connecting')
   }
 
@@ -644,8 +904,24 @@ export class ViewerPool {
       this.refuse({ reason: 'stale-descriptor', detail: `${endpoint.url} started ${endpoint.startedAt ?? '?'}, cached Viewer started ${existing?.endpoint.startedAt ?? '?'}` })
       return
     }
+    if (decision === 'unverified') {
+      const failure = existing!.authFailure!
+      const alive = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
+      if (stale()) return
+      const current = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+      if (current?.authFailure !== failure) return
+      if (alive === 'alive' && this.now() - failure.at > this.readyTimeoutFor(endpoint.url)) {
+        // Try again, backing off like a missing ready: a Viewer may have been restarting.
+        this.readyTimeouts.set(endpoint.url, (this.readyTimeouts.get(endpoint.url) ?? 0) + 1)
+        this.cell.update(s => ({ ...s, visibleUrl: endpoint.url, refusal: undefined }))
+        this.reload(endpoint.url)
+        return
+      }
+      this.refuse({ reason: failure.reason, detail: `${endpoint.url} did not prove ${endpoint.instanceId}` })
+      return
+    }
     if (decision === 'mismatch') {
-      this.refuse({ reason: 'wrong-instance', detail: `${endpoint.url} announced ${existing?.readyInstanceId ?? '?'}, not ${endpoint.instanceId ?? '?'}` })
+      this.refuse({ reason: 'wrong-instance', detail: `${endpoint.url} proved ${existing?.verifiedInstanceId ?? '?'}, not ${endpoint.instanceId}` })
       return
     }
     if (decision === 'new' || decision === 'restart') {
@@ -691,12 +967,25 @@ export class ViewerPool {
       // One missed probe (a busy Viewer, a slow loopback answer) does not tear down a connected frame.
       if (failures < 2 && entry.state === 'connected') return
       if (entry.state !== 'disconnected') {
-        this.updateEntry(entry.url, { state: 'disconnected', readyInstanceId: undefined, contextId: undefined })
+        // Viewer lost: whatever its document proved no longer holds.
+        this.challenges.delete(entry.url)
+        this.verifying.delete(entry.url)
+        this.updateEntry(entry.url, { state: 'disconnected', ...UNVERIFIED })
       }
       this.setState('disconnected')
       return
     }
     this.probeFailures.delete(entry.url)
+    if (this.challengeExpired(entry)) {
+      // The frame answered no challenge in time: not shown for this descriptor.
+      this.challenges.delete(entry.url)
+      this.updateEntry(entry.url, {
+        state: 'connecting', ...UNVERIFIED,
+        authFailure: { endpoint: entry.endpoint, reason: 'auth-timeout', at: this.now() },
+      })
+      this.refuse({ reason: 'auth-timeout', detail: `${entry.url} answered no challenge within ${this.authTimeoutMs} ms` })
+      return
+    }
     if (entry.state === 'disconnected') {
       this.reload(entry.url)
     } else if (entry.state === 'connecting' && this.now() - (this.connectingSince.get(entry.url) ?? 0) > this.readyTimeoutFor(entry.url)) {
@@ -708,10 +997,18 @@ export class ViewerPool {
     }
   }
 
+  /** The entry's document left a challenge naming its descriptor unanswered past the timeout. */
+  private challengeExpired(entry: PoolEntry): boolean {
+    if (entry.authed || entry.state === 'disconnected' || this.verifying.has(entry.url)) return false
+    const now = this.now()
+    return (this.challenges.get(entry.url) ?? []).some(c => c.purpose !== 'witness' && c.frameKey === entry.frameKey
+      && c.loadSeq === entry.loadSeq && now - c.issuedAt > this.authTimeoutMs)
+  }
+
   private refuse(refusal: { readonly reason: PoolRefusal; readonly detail?: string }): void {
     const s = this.cell.getSnapshot()
     if (s.state === 'refused' && s.visibleUrl === undefined && s.refusal?.reason === refusal.reason && s.refusal.detail === refusal.detail) return
-    this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal, selection: undefined }))
+    this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal, selection: undefined, selectionDetail: undefined }))
     this.setState('refused')
   }
 }
@@ -719,22 +1016,33 @@ export class ViewerPool {
 /**
  * How a descriptor relates to the cached entry at its URL.
  * - `show`: the entry was loaded for this descriptor.
- * - `adopt`: the iframe announced the instance this descriptor names; reuse it without a reload.
- * - `mismatch`: the iframe announced a different instance than this descriptor names
+ * - `adopt`: the frame proved the instance this descriptor names, with the
+ *   same secret; reuse it without a reload (a fresh challenge still follows).
+ * - `mismatch`: the frame proved a different instance than this descriptor names
  *   (now, or after an earlier reload for it while the same instance answers).
+ * - `unverified`: the frame could not prove this descriptor (failed or timed-out challenge).
  * - `stale`: this descriptor started no later than the one the entry was loaded for.
  * - `restart`: a newer (or unordered) descriptor; reload the entry once the URL answers.
  */
-function decide(entry: PoolEntry, endpoint: ViewerEndpoint): 'show' | 'adopt' | 'mismatch' | 'stale' | 'restart' {
-  const live = entry.readyInstanceId
+function decide(entry: PoolEntry, endpoint: ViewerEndpoint): 'show' | 'adopt' | 'mismatch' | 'unverified' | 'stale' | 'restart' {
+  const live = entry.verifiedInstanceId
   const named = endpoint.instanceId
   if (live !== undefined && entry.refuted.some(r => r.instance === live && sameViewer(r.endpoint, endpoint))) return 'mismatch'
-  if (sameViewer(entry.endpoint, endpoint)) return live !== undefined && named !== undefined && live !== named ? 'mismatch' : 'show'
-  if (live !== undefined && named !== undefined && live === named) return 'adopt'
+  if (sameViewer(entry.endpoint, endpoint)) {
+    if (live !== undefined && live !== named) return 'mismatch'
+    if (entry.authFailure !== undefined && sameViewer(entry.authFailure.endpoint, endpoint)) return 'unverified'
+    return 'show'
+  }
+  if (live !== undefined && live === named && entry.confirmed !== undefined && sameCredentialed(entry.confirmed, endpoint)) return 'adopt'
   const started = Date.parse(endpoint.startedAt ?? '')
   const cached = Date.parse(entry.endpoint.startedAt ?? '')
   if (!Number.isNaN(started) && !Number.isNaN(cached) && started <= cached) return 'stale'
   return 'restart'
+}
+
+/** Same instance and same secret: a proof for one is a proof for the other. */
+function sameCredentialed(a: ViewerEndpoint, b: ViewerEndpoint): boolean {
+  return a.instanceId === b.instanceId && a.credential.equals(b.credential)
 }
 
 function sameFocus(a: FocusTarget | undefined, b: FocusTarget | undefined): boolean {

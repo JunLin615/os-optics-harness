@@ -26,7 +26,8 @@ import {
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
 } from './layout.ts'
 import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.ts'
-import { VIEWER_ENDPOINT_PATH } from './viewer-endpoint.ts'
+import { publicEndpoint, VIEWER_ENDPOINT_PATH, type PublicViewerEndpoint } from './viewer-endpoint.ts'
+import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
 import { selectMessage } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
@@ -58,15 +59,30 @@ export interface ObservedInteraction {
   readonly at: number
 }
 
-/** Viewer view returned by `viewer()`: the focused Session's state, its visible entry and the pool. */
+/** Viewer view returned by `viewer()`: the focused Session's state, its visible entry and the pool (never a secret). */
 export interface WorkbenchViewerView extends Omit<PoolSnapshot, 'entries' | 'focus'> {
   readonly sessionId: string | undefined
   readonly focus: PoolSnapshot['focus']
-  /** The visible entry's endpoint, iframe generation and announced instance. */
-  readonly endpoint: PoolSnapshot['entries'][number]['endpoint'] | undefined
+  /** The visible entry's endpoint (without its credential), iframe generation and proved instance. */
+  readonly endpoint: PublicViewerEndpoint | undefined
   readonly frameKey: number
-  readonly readyInstanceId: string | undefined
-  readonly pool: readonly { readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean; readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined }[]
+  readonly verifiedInstanceId: string | undefined
+  /** The visible Viewer's current document answered the latest challenge. */
+  readonly authenticated: boolean
+  /** Page kind the visible Viewer announced. */
+  readonly page: string | undefined
+  readonly pool: readonly {
+    readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean
+    readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined
+    readonly authenticated: boolean; readonly verifiedInstanceId: string | undefined; readonly authFailure: string | undefined
+  }[]
+}
+
+/** `ui.layout` follower view returned by `layoutFollow()`. */
+export interface WorkbenchLayoutFollowView extends LayoutFollowState {
+  /** Session whose workspace events file is tailed, if any. */
+  readonly tailedSessionId: string | undefined
+  readonly tail: TailStats | undefined
 }
 
 /** The workbench's programmatic face (fixtures, tests and the product launcher). */
@@ -78,8 +94,12 @@ export interface OsOpticsWorkbenchApi {
   layout(): WorkbenchLayoutState
   /** Viewer state for the focused Session plus the window's iframe pool, or undefined while the panel is not mounted. */
   viewer(): WorkbenchViewerView | undefined
-  /** Send `os-optics.select` to the connected Viewer. */
+  /** Send `os-optics.select` (with the focused Session's branch and working context) to the authenticated Viewer. */
   selectNode(nodeId: string): boolean
+  /** `ui.layout` follower state (pin, followed event, counters). */
+  layoutFollow(): WorkbenchLayoutFollowView
+  /** The "Follow agent" button: unpin and follow the newest fresh agent event. */
+  followAgent(): void
   /** Every pending interaction (approval, question, plan review) observed since page load. */
   observedInteractions(): readonly ObservedInteraction[]
   /** Run-status transitions the workbench displayed since page load. */
@@ -141,6 +161,13 @@ export function apply(ctx: Context): void {
     return layout.getSnapshot() !== before
   }
 
+  // ---- ui.layout events: page-wide follower, tail of the focused Session's workspace ----
+  const follower = new LayoutFollower({
+    currentMode: () => layout.getSnapshot().mode,
+    apply: (mode) => { setMode(mode, 'layout') },
+  })
+  ctx.effect(() => () => { follower.dispose() }, 'os-optics: layout follower')
+
   // ---- Theme for the Viewer bridge ----
   const scheme = cell<'light' | 'dark'>(ctx.theme.getTheme().active.colorScheme)
   ctx.on('theme/change', (snapshot) => { scheme.set(snapshot.active.colorScheme) })
@@ -181,12 +208,59 @@ export function apply(ctx: Context): void {
   let pool: ViewerPool | undefined
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
+  // ---- Events tail over the same Remote; read-only, never written back ----
+  const tailFiles = (sessionId: SessionId): TailFiles => {
+    const files = ctx.remote.workspaceFiles
+    const missing = (error: unknown): boolean => {
+      const code = (error as { code?: string }).code
+      return code === 'workspace-file/not-found' || code === 'workspace-file/not-regular-file'
+    }
+    const fail = (error: unknown): never => { throw new Error((error as { code?: string }).code ?? 'workspace-file/error') }
+    return {
+      stat: async (signal) => {
+        const result = await files.stat(sessionId, EVENTS_PATH, signal)
+        if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
+        if (result.value.bytes !== undefined) return { kind: 'ok', size: result.value.bytes }
+        const probe = await files.readBytes(sessionId, EVENTS_PATH, { range: { offset: 0, length: 1 } }, signal)
+        if (!probe.ok) return missing(probe.error) ? { kind: 'absent' } : fail(probe.error)
+        if (probe.value.bytes === undefined) throw new Error('workspace-file/size-unknown')
+        return { kind: 'ok', size: probe.value.bytes }
+      },
+      readBytes: async (offset, length, signal) => {
+        const result = await files.readBytes(sessionId, EVENTS_PATH, { range: { offset, length } }, signal)
+        if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
+        return { kind: 'ok', data: result.value.data, eof: result.value.eof }
+      },
+      changes: (signal) => files.changes(sessionId, EVENTS_PATH, signal),
+    }
+  }
+  let tail: { key: string; sessionId: string; tail: LayoutTail } | undefined
+  const followTail = (): void => {
+    const target = focus.getSnapshot().target
+    const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}`
+    if (tail?.key === key) return
+    tail?.tail.dispose()
+    tail = undefined
+    follower.detach()
+    if (target === undefined) return
+    const next = new LayoutTail(tailFiles(target.sessionId as SessionId), (lines, done) => { follower.receive(lines, done) })
+    tail = { key, sessionId: target.sessionId, tail: next }
+    next.start()
+  }
+  ctx.effect(() => {
+    const off = focus.subscribe(followTail)
+    followTail()
+    return () => { off(); tail?.tail.dispose(); tail = undefined }
+  }, 'os-optics: tail ui.layout events')
+
   const controls: WorkbenchControls = {
     layout,
     scheme,
     focus,
+    layoutFollow: follower.state,
     t,
-    setMode: (mode) => { setMode(mode, 'manual') },
+    setMode: (mode) => { follower.manual(); setMode(mode, 'manual') },
+    followAgent: () => { follower.followAgent() },
     setDockWidth: (width) => { layout.update(s => (s.dockWidth === width ? s : { ...s, dockWidth: width, source: 'manual', revision: s.revision + 1 })) },
     setFloat: (rect: FloatRect) => {
       layout.update(s => (s.float.x === rect.x && s.float.y === rect.y && s.float.width === rect.width && s.float.height === rect.height
@@ -214,12 +288,15 @@ export function apply(ctx: Context): void {
     return {
       ...rest,
       sessionId: s.focus?.sessionId,
-      endpoint: visible?.endpoint,
+      endpoint: visible === undefined ? undefined : publicEndpoint(visible.endpoint),
       frameKey: visible?.frameKey ?? 0,
-      readyInstanceId: visible?.readyInstanceId,
+      verifiedInstanceId: visible?.verifiedInstanceId,
+      authenticated: visible?.authed ?? false,
+      page: visible?.page,
       pool: entries.map(e => ({
         url: e.url, origin: e.origin, frameKey: e.frameKey, state: e.state,
         visible: e.url === s.visibleUrl, lastUsed: e.lastUsed, contextId: e.contextId, blocked: e.blocked?.reason,
+        authenticated: e.authed, verifiedInstanceId: e.verifiedInstanceId, authFailure: e.authFailure?.reason,
       })),
     }
   }
@@ -235,9 +312,12 @@ export function apply(ctx: Context): void {
     layout: () => layout.getSnapshot(),
     viewer: () => (pool === undefined ? undefined : viewerView(pool)),
     selectNode: (nodeId) => {
-      const message = selectMessage(nodeId)
+      const target = focus.getSnapshot().target
+      const message = selectMessage(nodeId, { branch: target?.branch, context: target?.workingDirectory ?? target?.workspacePath })
       return message !== undefined && pool !== undefined && pool.post(message)
     },
+    layoutFollow: () => ({ ...follower.state.getSnapshot(), tailedSessionId: tail?.sessionId, tail: tail?.tail.diagnostics() }),
+    followAgent: () => { follower.followAgent() },
     observedInteractions: () => [...interactions],
     runStatusHistory: () => [...runHistory],
   }

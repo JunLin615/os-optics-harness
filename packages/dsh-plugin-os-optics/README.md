@@ -66,7 +66,14 @@ The presentation and geometry persist in `localStorage` (`osOptics.workbench.lay
 
 ## Viewer endpoint (`.os-optics/run/viewer.json`)
 
-The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-optics-kit/issues/143). The focused Session's file is polled once per second.
+The endpoint file is the one `os-optics-kit view --embed` writes ([kit#143](https://github.com/JunLin615/os-optics-kit/issues/143)): mode 0600 in a 0700 `.os-optics/run/`. The focused Session's file is polled once per second.
+
+**Two forms.**
+
+- **Kit v1** (`schema: "os-optics-kit.viewer-endpoint"`, `schema_version: 1`). `url` must be exactly `http://127.0.0.1:<port>/`, and `origin`, `host` and `port` must agree with it. Any other `schema` or version is refused as `unsupported-schema`; a URL with a path, query or fragment as `not-canonical`.
+- **Fixture** (no `schema`). The same authority rules, but a path after the authority is tolerated, because the boundary tests point it at redirecting and self-navigating fixture pages.
+
+Both forms must carry `instance_id` (`missing-instance`) and the per-instance `secret`: unpadded base64url of 32 to 256 bytes (`no-secret`, `bad-secret`). The secret is held in an opaque credential object that prints as `[secret]` and is stripped from everything the workbench exposes (the programmatic API, the DOM, diagnostics).
 
 **v1 endpoint scope.** The embedded Viewer binds the literal `127.0.0.1` on an OS-assigned port (`port=0`) and publishes `http://127.0.0.1:<port>/`. That is the only form this prototype embeds:
 
@@ -78,7 +85,21 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 - A refused descriptor is refused before the probe or the frame requests anything (`boundary.spec.ts` checks this with request detectors and controls).
 - The DSH page's own origin may differ from the Viewer's: it can be served from `127.0.0.1`, `localhost` or `dsh-app:`. The Viewer stub's `frame-ancestors` list keeps all of them.
 
-**Identity is out of scope here.** `instance_id` (and `pid`, `started_at`) in the descriptor are public correlation and readiness markers. Anything that can read the descriptor or load the Viewer page can repeat them, so they do not prove which process is serving the port. The formal Viewer identity check is defined in the updated body of kit#143 for the production Kit Viewer and its trusted launcher: a per-instance shared secret and an HMAC challenge bound to the Viewer-serving channel. This prototype does not implement that check and does not depend on it. What it enforces is the destination: the browser keeps the probe and the frame on the approved `127.0.0.1:<port>` origin, with exact source and origin checks on the bridge.
+**Identity handshake (bridge v1).** `instance_id`, `pid` and `started_at` are public markers; what proves the serving process is the secret. It is the protocol of the Kit's `embed-bridge.js`:
+
+1. Each time a Viewer document loads (and on every focus change that reveals it), the workbench posts `{type: "os-optics.auth.challenge", v: 1, nonce, instance_id}` to the exact Viewer origin. The nonce is 32 bytes from `crypto.getRandomValues`, unpadded base64url.
+2. The page asks its own server, same-origin, for `/api/embed/proof?nonce&instance_id` and posts `{type: "os-optics.auth.proof", v: 1, nonce, instance_id, proof}`.
+3. The workbench verifies `proof` = HMAC-SHA-256(secret, UTF-8 of the JSON array `["os-optics.viewer-auth.v1", nonce, instance_id, origin]`) with `crypto.subtle.verify`. The secret never leaves the workbench: it is not in a URL, a message, a log or the DOM.
+
+Until a proof verifies, the frame stays hidden and gets no application message: no `select`, context, insets or theme. Anything it posts other than a proof is refused as `unauthenticated`. The proof is accepted once:
+
+- only for an outstanding nonce (`unknown-challenge`; a replayed or foreign nonce is refused), issued to the same document load of the same frame;
+- only for the instance its descriptor names (`bad-proof`, and `auth-failed` for the entry);
+- only within 5 s of the challenge. After that the nonce is dropped and the entry is refused as `auth-timeout`; the frame is reloaded with the same backoff as a Viewer that never announced itself.
+
+A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authentication is cleared, and a new challenge issued, on every load event of the Viewer iframe (any navigation), on replacing the iframe, on a descriptor or instance change, on a reload, and when the Viewer is lost (a failed probe or a blocked navigation). So a process that takes over the port after a restart cannot inherit the earlier Viewer's standing, and a same-instance descriptor with a different secret is refused. Messages that arrive while a proof is being verified wait for the verdict (at most 16).
+
+**Every message is checked** for the entry's boundary window as receiver, the Viewer iframe's window as source, the exact origin (an opaque `"null"` origin is refused as `opaque-origin`), `v: 1` (`bad-version`), and, once authenticated, the verified `instance_id` (`wrong-instance`). The Kit bridge ignores, without losing its authentication, a challenge naming another instance; it answers only the newest challenge for its own.
 
 **Refused:**
 
@@ -104,17 +125,25 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 **Bridge rules:**
 
 - Every inbound message must come from a pooled Viewer iframe's `contentWindow`, be delivered to that entry's boundary window, and carry that entry's exact origin. It must also be a known type with valid fields, and at most 4 KiB.
-- Inbound types: `os-optics.ready`, `os-optics.selection`.
-  - `ready` from a hidden entry only updates that entry's liveness.
-  - A `ready` naming a different `instance_id` than the descriptor is rejected, and the focused Session shows `wrong-instance` instead of that iframe.
-  - A Viewer that never sends `ready` is reloaded with backoff (10 s, 20 s, 40 s, then 60 s).
+- Inbound types: `os-optics.auth.proof`, `os-optics.ready` (`{v, instance_id, page}`), `os-optics.selection` (`{v, instance_id, page, node_id?, stream?, auto?, case?, attempt?, context_id?}`). Every type but the proof is accepted only after the handshake.
+  - `ready` records the page kind (`classic`, `live`, `tree`) and any `capabilities`.
+  - A proof for an instance other than the descriptor's is refused, and the focused Session shows `wrong-instance` instead of that iframe.
+  - A Viewer that never proves itself is reloaded with backoff (10 s, 20 s, 40 s, then 60 s).
   - One missed liveness probe is tolerated before the state becomes **disconnected**.
   - A selection is accepted only from the visible Viewer once it has announced itself (`not-focused`, `not-ready` otherwise).
   - If a selection carries a `context_id`, it must be the context last sent to that Viewer for the current focus (`stale-context` otherwise).
   - A Viewer is **context-aware** once its `ready` lists `capabilities: ["context"]` or once it echoes a context. From then on, a selection without `context_id` is refused (`missing-context`), because it may have been produced for an earlier Session. A reload resets this until the next `ready`.
-- Outbound types: `os-optics.select`, `os-optics.insets`, `os-optics.theme` and `os-optics.context`. They go only to the visible, connected Viewer at its exact origin, through its boundary's relay.
+- Outbound types, all with `v: 1`: `os-optics.auth.challenge`; then, only to the visible, authenticated Viewer: `os-optics.select`, `os-optics.insets`, `os-optics.theme` (`{theme: "light" | "dark"}`) and `os-optics.context`. They go to its exact origin, through its boundary's relay.
 
-**Focus context (prototype).** On every focus change the visible Viewer receives one `os-optics.context` message, also when several Sessions share its URL:
+**Focus context.** On every focus change the visible Viewer is challenged again (a new epoch: whatever it posts before the new proof is refused) and, once it proves itself, receives one Kit `os-optics.select` naming the focused Session's workspace or branch, also when several Sessions share its URL:
+
+```json
+{ "type": "os-optics.select", "v": 1, "branch": "dsh-…", "context": "/…/optics-repo/.agents/worktrees/dsh-…" }
+```
+
+`context` is the Session's working directory, or its workspace when they are the same; `branch` is sent when the runtime reports one. `selectNode(id)` adds `node_id`. The Viewer's `os-optics.selection` is reflected in the workbench's selection label (node, stream, or the live page's case and attempt).
+
+A Viewer that announces `capabilities: ["context"]` in `ready` (the test stub does; the Kit does not yet) also receives the fixture-level `os-optics.context` message:
 
 ```json
 { "type": "os-optics.context", "context_id": "ctx-7", "session_id": "session-…",
@@ -125,7 +154,17 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 - `working_directory` is sent when it differs from the workspace.
 - `branch` is sent when the runtime reports one. In 0.2.2-rc.5 that means the worktree projection of the experimental forge bundle.
 - A Viewer echoes `context_id` in `os-optics.selection` and announces that it does with `capabilities: ["context"]` in `os-optics.ready`.
-- The payload, the echo and the capability are a fixture-level proposal; the production shape is still to be agreed under kit#143. A Viewer without the capability still works, but until it echoes a context, a bare selection that arrives after a focus change on a shared URL cannot be told apart from a current one.
+- The payload, the echo and the capability are a fixture-level proposal; the Kit's v1 bridge carries the context in `select` instead. For a Viewer without the capability, the focus epoch above is the guard: a selection is accepted only after the proof that follows the focus change, which the Kit bridge sends before its first selection of that epoch.
+
+## Agent layout requests (`ui.layout`)
+
+The workbench follows the agent's presentation hints from the focused Session's `.os-optics/events.jsonl`, written by `os-optics-kit node layout docked|floating|minimized [--reason TEXT]`. It reads the file through the `workspace-files` Remote and never writes to it.
+
+- **Tailing.** On attach it reads the last 64 KiB and drops the partial first line; after that it reads from its byte offset as the file changes (the Remote's change stream, with a 2 s poll if the stream fails). It starts again from the tail when the file shrinks, is replaced or removed, when the byte before its offset is not a newline, or on the Kit's rotation marker.
+- **Lines.** A line over 4 KiB is skipped whole. Only lines of type `ui.layout` with `chat_mode` exactly `docked`, `floating` or `minimized` are used; any other value or malformed field is counted as invalid and never followed. `source` is `agent` by default (`agent`, `script` or `user`). `reason` is shown as plain text: control and bidirectional characters are removed and it is cut at 200 characters.
+- **Staleness.** An event holds for `ttl_s` seconds (default 600; a value above 86400 is invalid) from its own time `t`. On attach only the newest fresh event of the tail applies; older and expired ones are ignored. When the event in force expires and the presentation is still the one it set, the previous presentation is restored.
+- **Pacing.** Events within 400 ms coalesce into the newest one, and two applied transitions are at least 1.5 s apart. Duplicate `seq` values are ignored. The transition animates only under `prefers-reduced-motion: no-preference`.
+- **Manual pin.** Choosing a mode by hand pins it. While pinned, agent and script events are held, not applied; the **Follow agent** button appears and applies the newest held event that is still fresh, then unpins. A reload also unpins. `applyUiLayout` stays a direct entry point that bypasses the follower.
 
 ## Programmatic surface
 
@@ -136,7 +175,9 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 | `applyUiLayout({ chat_mode })` | Applies `docked`, `floating` or `minimized`. Any other field or value is refused with a reason and is never followed. |
 | `layout()` | The current presentation state. |
 | `viewer()` | Viewer state for the focused Session, the visible entry, the pool, evictions and diagnostic counters. |
-| `selectNode(id)` | Sends `os-optics.select`. |
+| `selectNode(id)` | Sends `os-optics.select` with `node_id` and the focused context. |
+| `layoutFollow()` | The `ui.layout` follower: pinned, the event in force and its reason, whether an event is held, and ignored counts by cause. |
+| `followAgent()` | Same as the **Follow agent** button. |
 | `observedInteractions()` | Evidence only: every pending approval or question seen in any Session. The workbench never answers one. |
 | `runStatusHistory()` | Evidence only: the run statuses the workbench displayed. |
 
@@ -151,9 +192,21 @@ npm run build          # lib/index.js (Host stub) + lib/client.js (browser bundl
 npm run typecheck
 npm run test:unit      # node --test: endpoint, protocol, layout, Viewer pool, unattended audit
 npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on
+npm run test:integration  # the real Kit Viewer and layout writer; skips without a Kit
 npx playwright install chromium
 npm run test:e2e       # real `dsh web` 0.2.2-rc.5 + mock model + Viewer stub, in Chromium
 ```
+
+### Kit integration tests
+
+`test/integration/kit-viewer.test.ts` starts the real `os-optics-kit view --embed` in a temporary workspace and checks:
+
+- the descriptor's permissions and that it parses as `kit-v1`;
+- that its `/api/embed/proof` answers verify with WebCrypto, and that wrong nonces, instances and origins do not; the route refuses another instance (409), a cross-site fetch (403) and a bad nonce (400);
+- the pool's full handshake through a frame that relays challenges to the real server as `embed-bridge.js` does, ending with the context `select`, and that the secret never crosses a window;
+- the real `node layout` writer's events, tailed from disk into the follower (replay, live event, pin and **Follow agent**).
+
+Point it at a Kit with `OS_OPTICS_KIT_PYTHON` (default `python3`), `OS_OPTICS_KIT_PYTHONPATH` (for a checkout: `<kit>/tools`) and optionally `OS_OPTICS_KIT_PROJECT` (default: the checkout's `cases/detector-measurements/project.json`). Each test skips, with the reason, when that Kit cannot run it: no `view --embed` before kit#162, or no `node layout`.
 
 ### End-to-end tests
 
@@ -213,11 +266,15 @@ The multi-session test enables the bundle once at setup through the plugin manag
 
 **The focused blank Session is reused.** The host reuses a blank Session for **New session in \<workspace\>** when the focused Session is already that workspace's blank, and its row likewise re-opens the focused Session. Both reset the main panel without changing the Session. The workbench then leaves that reset alone, so the host's conversation view shows; the **OS Optics** entry returns to the workbench.
 
-**The pool is lost when the panel closes.** The pool lives in the workbench panel. If the user leaves the workbench for another main panel, its iframes are released, and re-opening the panel loads them again.
+**The pool is lost when the panel closes** (#12). The pool lives in the workbench panel. If the user leaves the workbench for another main panel, its iframes are released, and re-opening the panel loads them again. A window-lifetime pool would need a DOM position that never moves, because reparenting an iframe reloads it.
 
-**Only `127.0.0.1` Viewers are embedded (v1).** A Viewer that advertises `localhost` or `[::1]` is refused, not translated. Chromium also rejects `http://[::1]:*` in CSP sources (reported as unsupported in `frame-ancestors`), so a DSH page served from `[::1]` would need another way to authorise that ancestor. The test stub keeps its `frame-ancestors` list for the parent origins, and the DSH page here is served from `127.0.0.1`.
+**Only `127.0.0.1` Viewers are embedded (v1).** A Viewer that advertises `localhost` or `[::1]` is refused, not translated.
 
-**No Viewer identity proof.** `instance_id` is a correlation and readiness marker only. Another local process that obtains the port, or a page that repeats the marker, is not detected by this prototype. The shared-secret challenge that closes this is specified in kit#143 for the production Kit Viewer and launcher, outside this PR.
+**IPv6 DSH parents are unsupported** (#15). Chromium rejects `http://[::1]:*` in `frame-ancestors` ("does not support the source expression"), so a Viewer cannot authorise a DSH page served from `[::1]`. Serve DSH from `127.0.0.1`, `localhost` or `dsh-app:`; the OS Optics launcher binds `127.0.0.1`. The Kit's `--parent-origin` and the test stub's `frame-ancestors` list therefore name IPv4 and `localhost` parents only.
+
+**The handshake trusts the descriptor file.** The secret is as private as `.os-optics/run/viewer.json` (mode 0600 in a 0700 directory, on the same account). A process of the same user that can read it can impersonate the Viewer; that is outside this boundary. The proof is bound to the origin, so it cannot be replayed to another port.
+
+**Tree-page selections are not yet sent.** The Kit bridge reflects the classic and live pages' selection. The design-tree page reports its selection only once it dispatches `os-optics:selection-changed` (kit#161 and kit#137).
 
 **The destination boundary is verified in Chromium only.** It is verified on DSH Web in Playwright Chromium. It has not been run on DSH Desktop, whose Electron renderer is Chromium-based but serves the app from `dsh-app://app/`; the boundary document would inherit that origin. It has not been run in other browsers either.
 
