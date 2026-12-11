@@ -8,6 +8,8 @@
 //       otherwise                 -> one tool call for the scenario, finish_reason "tool_calls"
 //   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap;
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
+//   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
+//   `finish_reason` (`noTool`, `finish`).
 // GET /v1/models answers an OpenAI model list.
 //
 // Library:  const mock = await startMockModel({ logFile })   // { origin, port, baseURL, stop(), requests() }
@@ -64,6 +66,28 @@ export const SCENARIOS = Object.freeze({
     },
     final: 'MOCK-FINAL: escalation finished',
   },
+  // NEGATIVE CONTROL: a question asked from code (PTC `run_code`, needs the `ptc` agent preset).
+  'nested-ask': {
+    tool: 'run_code',
+    args: {
+      description: 'Negative control: ask a question from code',
+      code: "return await tools.ask_user_question({ questions: [{ id: 'os-optics-nested', header: 'Confirm', question: 'Nested negative control: continue?', options: [{ label: 'Continue', description: 'Continue.' }, { label: 'Stop', description: 'Stop.' }], multi_select: false }] })",
+    },
+    final: 'MOCK-FINAL: nested question finished',
+  },
+  // NEGATIVE CONTROL: a workflow whose child agent asks a question (the child runs the ask-user scenario).
+  'workflow-ask': {
+    tool: 'workflow',
+    args: {
+      meta: { name: 'nested-ask-control', description: 'Negative control: a child agent asks a question' },
+      script: "return await agent('[os-optics-mock:ask-user] Child of the workflow negative control.')",
+    },
+    final: 'MOCK-FINAL: workflow finished',
+  },
+  // NEGATIVE CONTROL: the model endpoint fails (HTTP 500), so the turn ends `error`.
+  'server-error': { http: 500, final: 'unused' },
+  // NEGATIVE CONTROL: the answer is cut off (`finish_reason: length`), so the turn ends `max-tokens`.
+  truncated: { noTool: true, finish: 'length', final: 'MOCK-TRUNCATED: the answer was cut' },
 })
 
 function contentText(c) {
@@ -106,7 +130,8 @@ export function classify(body) {
     }
   }
   const s = SCENARIOS[scenario]
-  if (lastRole === 'tool') {
+  if (s.http !== undefined) return { classification: 'http-error', scenario, status: s.http, lastRole, toolResult }
+  if (lastRole === 'tool' || s.noTool === true) {
     let delayMs = 0
     let tag = null
     for (const m of messages) {
@@ -121,7 +146,7 @@ export function classify(body) {
       }
     }
     const text = tag === null ? s.final : `${s.final} [task ${tag}]`
-    return { classification: 'final', scenario, text, lastRole, toolResult, delayMs }
+    return { classification: 'final', scenario, text, lastRole, toolResult, delayMs, finish: s.finish ?? 'stop' }
   }
   return { classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult }
 }
@@ -133,8 +158,8 @@ function chunk(id, delta, finish = null) {
 function usageChunk(id) {
   return { id, object: 'chat.completion.chunk', created, model: MOCK_MODEL_ID, choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }
 }
-function textFrames(id, text) {
-  return [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: text }), chunk(id, {}, 'stop'), usageChunk(id)]
+function textFrames(id, text, finish = 'stop') {
+  return [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: text }), chunk(id, {}, finish), usageChunk(id)]
 }
 function toolFrames(id, callId, name, args) {
   return [
@@ -189,9 +214,15 @@ export async function startMockModel({ logFile } = {}) {
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
         const c = classify(body)
         const id = `chatcmpl-os-optics-${n}`
+        if (c.classification === 'http-error') {
+          record({ ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: c.status })
+          res.writeHead(c.status, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: `os-optics mock: scripted HTTP ${c.status}`, type: 'server_error' } }))
+          return
+        }
         const frames = c.classification === 'tool-call'
           ? toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs)
-          : textFrames(id, c.text)
+          : textFrames(id, c.text, c.finish)
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,

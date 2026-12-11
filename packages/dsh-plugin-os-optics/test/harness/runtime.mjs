@@ -119,6 +119,24 @@ function findSessionTrace(sessionsRoot, sessionId) {
   return undefined
 }
 
+/** Every Session trace file under the store, with its header line. */
+function listSessionHeaders(sessionsRoot) {
+  const out = []
+  if (!existsSync(sessionsRoot)) return out
+  const stack = [sessionsRoot]
+  while (stack.length > 0) {
+    const dir = stack.pop()
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) { stack.push(full); continue }
+      if (!/^session\.v\d+\.jsonl$/.test(entry.name)) continue
+      const first = readFileSync(full, 'utf8').split('\n', 1)[0]
+      try { out.push({ file: full, header: JSON.parse(first) }) } catch { /* partially written */ }
+    }
+  }
+  return out
+}
+
 function baseEnv(root, dshHome) {
   return {
     PATH: [NODE_BIN_DIR, join(PKG_DIR, 'node_modules/.bin'), '/usr/local/bin', '/usr/bin', '/bin'].join(':'),
@@ -284,6 +302,23 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
     const registration = await api('workspace', 'create', { path: workspace })
 
     const sessionsRoot = join(dshHome, 'sessions')
+    // Descendant Sessions (subagent, workflow, fork children) by their header's parentSession, recursively.
+    const childTraces = (sessionId) => {
+      const headers = listSessionHeaders(sessionsRoot)
+      const out = []
+      const queue = [sessionId]
+      const seen = new Set(queue)
+      while (queue.length > 0) {
+        const parent = queue.shift()
+        for (const { header } of headers) {
+          if (header?.parentSession !== parent || typeof header.id !== 'string' || seen.has(header.id)) continue
+          seen.add(header.id)
+          queue.push(header.id)
+          out.push({ sessionId: header.id, parentSessionId: parent, trace: sessionTrace(header.id) })
+        }
+      }
+      return out
+    }
     const sessionTrace = sessionId => {
       const found = findSessionTrace(sessionsRoot, sessionId)
       if (found === undefined) return []
@@ -368,6 +403,7 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
       writeViewerEndpoint,
       removeViewerEndpoint() { rmSync(endpointFile, { force: true }) },
       sessionTrace,
+      childTraces,
       waitForTrace,
       dshLog: () => redactToken(`${stdoutText}${stderrText}`),
       stop() {

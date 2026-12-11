@@ -1,26 +1,32 @@
 /**
  * Multi-session focus. Covers:
- * - independently running tasks in different workspaces, and on two branches
- *   (worktrees) of one workspace, switched through the host's own session
- *   controls;
+ * - overlapping tasks in different workspaces, and on two branches of one
+ *   workspace, created with the host's New session and forge New worktree
+ *   controls and switched through the host's session rows;
  * - the workbench and its Viewer pool following the focused Session;
  * - drafts surviving focus and layout changes, and cached Viewers returning
  *   as the same iframe;
+ * - late Viewer replies from a hidden iframe or an earlier context refused;
  * - eviction at the pool cap;
- * - independent focus and layout in two tabs.
+ * - independent focus and layout in two tabs;
+ * - stale, mismatched and dead descriptors never showing the wrong Viewer.
+ * The forge bundle is enabled once at setup through the plugin manager; no
+ * worktree or Session focus is made through the API.
  */
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Frame, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { createServer, type AddressInfo } from 'node:net'
 import { openWorkbench, startRuntime, submitBrief, workbenchProbe, type Runtime, type TraceRecord, type ViewerReport } from './support.ts'
 
 interface WorkspaceHandle {
   readonly name: string
   readonly path: string
   readonly workspaceId: string
-  readonly viewer: { readonly url: string; readonly origin: string; reports(): ViewerReport[] }
+  readonly viewer: { readonly url: string; readonly origin: string; readonly instanceId: string; reports(): ViewerReport[] }
+  writeViewerEndpoint?(overrides?: Record<string, unknown>): string
 }
 type MultiRuntime = Runtime & { addWorkspace(options: { name: string; path?: string; shareViewerWith?: WorkspaceHandle }): Promise<WorkspaceHandle> }
 
@@ -42,8 +48,9 @@ test.beforeAll(async () => {
   alpha = await rt.addWorkspace({ name: 'alpha' })
   beta = await rt.addWorkspace({ name: 'beta' })
   gamma = await rt.addWorkspace({ name: 'gamma' })
-  // A git repository whose branches run as worktrees of one workspace (the
-  // runtime's experimental forge bundle provides session worktrees).
+  // A git repository whose branches run as worktrees of one workspace. The
+  // runtime's experimental forge bundle (disabled by default) provides the
+  // worktree service and its New worktree option; it is enabled once here.
   const repoPath = join(rt.root, 'workspaces', 'optics-repo')
   mkdirSync(repoPath, { recursive: true })
   const git = (...args: string[]): void => {
@@ -110,6 +117,12 @@ async function expectVisibleViewer(page: Page, ws: WorkspaceHandle): Promise<voi
 const frameOf = (page: Page, ws: WorkspaceHandle) => page.locator(`[data-os-optics-pool-entry="${ws.viewer.url}"] iframe`)
 const markFrame = (page: Page, ws: WorkspaceHandle, mark: string) => frameOf(page, ws).evaluate((el, m) => { (el as unknown as { __osMark: string }).__osMark = m }, mark)
 const frameMark = (page: Page, ws: WorkspaceHandle) => frameOf(page, ws).evaluate(el => (el as unknown as { __osMark?: string }).__osMark)
+/** The Viewer stub's document inside a pool iframe (for its test hooks). */
+async function stubFrame(page: Page, ws: WorkspaceHandle): Promise<Frame> {
+  const frame = await (await frameOf(page, ws).elementHandle())?.contentFrame()
+  if (frame === null || frame === undefined) throw new Error(`no frame for ${ws.viewer.url}`)
+  return frame
+}
 const loads = (ws: WorkspaceHandle) => ws.viewer.reports().filter(r => r.kind === 'loaded').length
 const contexts = (ws: WorkspaceHandle) => ws.viewer.reports()
   .filter(r => r.kind === 'received' && (r.message as { type?: string }).type === 'os-optics.context')
@@ -127,7 +140,13 @@ test('overlapping tasks in two workspaces keep running unfocused while the workb
   await expectVisibleViewer(page, alpha)
   await markFrame(page, alpha, 'alpha-frame')
   const alphaLoads = loads(alpha)
-  await submitBrief(page, 'Design the alpha relay. [os-optics-mock-delay:7000] [os-optics-mock-tag:alpha]')
+  // Replies alpha's Viewer builds now, for this focus, to be delivered late.
+  const alphaFrame = await stubFrame(page, alpha)
+  await expect.poll(() => alphaFrame.evaluate(() => (window as any).__osViewerStub.context()?.session_id)).toBe(a)
+  const alphaLate = await alphaFrame.evaluate(() => (window as any).__osViewerStub.hold('late/alpha'))
+  const alphaLateBare = await alphaFrame.evaluate(() => (window as any).__osViewerStub.hold('late/alpha-bare', true))
+  const rejected = async (reason: string): Promise<number> => (await workbenchProbe(page)).viewer?.rejected[reason] ?? 0
+  await submitBrief(page, 'Design the alpha relay. [os-optics-mock-delay:12000] [os-optics-mock-tag:alpha]')
   await rt.waitForTrace(a, r => r.some(x => x.type === 'turn/start'))
 
   // Task B in workspace beta while A is still running.
@@ -135,21 +154,33 @@ test('overlapping tasks in two workspaces keep running unfocused while the workb
   await expectVisibleViewer(page, beta)
   await markFrame(page, beta, 'beta-frame')
   const betaLoads = loads(beta)
-  await submitBrief(page, 'Design the beta expander. [os-optics-mock-delay:7000] [os-optics-mock-tag:beta]')
-  const bStart = await rt.waitForTrace(b, r => r.some(x => x.type === 'turn/start'))
+  await submitBrief(page, 'Design the beta expander. [os-optics-mock-delay:10000] [os-optics-mock-tag:beta]')
+  await rt.waitForTrace(b, r => r.some(x => x.type === 'turn/start'))
+  // A late reply from the previously focused (now hidden) iframe is refused.
+  const notFocused = await rejected('not-focused')
+  expect(await alphaFrame.evaluate(t => (window as any).__osViewerStub.release(t), alphaLate)).toBe(true)
+  await expect.poll(() => rejected('not-focused')).toBe(notFocused + 1)
   expect(rt.sessionTrace(a).some(r => r.type === 'turn/end'), 'A is still running when B starts').toBe(false)
-  expect(bStart.some(r => r.type === 'turn/end')).toBe(false)
   // A draft in B (not submitted) and a presentation change before leaving.
   await page.locator('[data-os-optics-chat] [data-composer-input]').click()
   await page.keyboard.type('Beta draft: check the 4f spacing')
   await page.locator('[data-os-optics-mode-button="floating"]').click()
 
   // Back to A: same Viewer iframe element, not reloaded; the one composer is A's.
+  expect(rt.sessionTrace(b).some(r => r.type === 'turn/end'), 'B is still running when it loses focus').toBe(false)
   await focusSession(page, alpha, a)
+  expect(rt.sessionTrace(b).some(r => r.type === 'turn/end'), 'B keeps running after it lost focus').toBe(false)
   await expectVisibleViewer(page, alpha)
   expect(await frameMark(page, alpha)).toBe('alpha-frame')
   expect(loads(alpha)).toBe(alphaLoads)
   await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-presentation', 'floating')
+  // Visible again under a new context: the replies built for the earlier focus still cannot select.
+  await expect.poll(() => contexts(alpha).filter(c => c.session_id === a).length).toBe(2)
+  const [stale, missing] = [await rejected('stale-context'), await rejected('missing-context')]
+  for (const token of [alphaLate, alphaLateBare]) expect(await alphaFrame.evaluate(t => (window as any).__osViewerStub.release(t), token)).toBe(true)
+  await expect.poll(() => rejected('stale-context')).toBe(stale + 1)
+  await expect.poll(() => rejected('missing-context')).toBe(missing + 1)
+  expect((await workbenchProbe(page)).viewer?.selection ?? null).toBeNull()
   expect(await composerText(page)).not.toContain('Beta draft')
 
   // B finishes while A is focused; A finishes too.
@@ -185,24 +216,39 @@ test('overlapping tasks in two workspaces keep running unfocused while the workb
   sessions.b = b
 })
 
-test('two branches of one workspace share one Viewer iframe and switch its context', async ({ page }) => {
+test('two branch Sessions of one workspace, made with the host New session and New worktree controls, run overlapping tasks on one Viewer', async ({ page }) => {
+  const gitOut = (...args: string[]): string => execFileSync('git', args, { cwd: repo.path, encoding: 'utf8' }).trim()
+  const headBefore = `${gitOut('symbolic-ref', 'HEAD')} ${gitOut('rev-parse', 'HEAD')}`
+  const refsBefore = gitOut('for-each-ref', '--format=%(refname) %(objectname)').split('\n')
   await openWorkbench(page, rt)
+  const workbench = page.locator('[data-os-optics-workbench]')
+  const worktreeToggle = workbench.getByRole('checkbox', { name: 'New worktree' })
+
+  // Session on the main checkout: the host's New worktree option is offered in the workbench, and left off.
   const main = await newSessionIn(page, repo)
+  await expect(worktreeToggle).toBeVisible()
+  await expect(worktreeToggle).not.toBeChecked()
   await expectVisibleViewer(page, repo)
   await markFrame(page, repo, 'repo-frame')
   const repoLoads = loads(repo)
-  await submitBrief(page, 'Review the main branch design. [os-optics-mock-tag:main]')
-  await rt.waitForTrace(main, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  await submitBrief(page, 'Review the main branch design. [os-optics-mock-delay:20000] [os-optics-mock-tag:main]')
+  await rt.waitForTrace(main, r => r.some(x => x.type === 'turn/start'))
+  await page.locator('[data-os-optics-chat] [data-composer-input]').click()
+  await page.keyboard.type('Main draft: compare the field curvature')
 
-  // A second Session of the same workspace, started on a new worktree branch.
+  // Second Session of the same workspace, on a new worktree branch, through the same visible controls.
   const feature = await newSessionIn(page, repo)
   expect(feature).not.toBe(main)
-  await rt.api('forgePanel', 'requestWorktree', undefined, { args: { sessionId: feature, from: null } })
-  await submitBrief(page, 'Try a cemented doublet on a branch. [os-optics-mock-tag:feature]')
-  const featureTrace = await rt.waitForTrace(feature, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
-  const created = featureTrace.find(r => r.type === 'plugin:worktree/created')
+  await expect(worktreeToggle).toBeVisible()
+  await worktreeToggle.check()
+  await expect(workbench.locator('[data-forge-worktree] button[aria-haspopup="menu"]')).toContainText('main')
+  await submitBrief(page, 'Try a cemented doublet on a branch. [os-optics-mock-delay:9000] [os-optics-mock-tag:feature]')
+  const featureStart = await rt.waitForTrace(feature, r => r.some(x => x.type === 'turn/start'), { timeoutMs: 30_000 })
+  const created = featureStart.find(r => r.type === 'plugin:worktree/created')
   const branch = String(created?.data?.branch ?? '')
-  expect(branch).not.toBe('')
+  expect(branch).toMatch(/^dsh-/)
+  expect(String(created?.data?.path)).toContain(branch)
+  expect(rt.sessionTrace(main).some(r => r.type === 'turn/end'), 'the main-checkout task is still running').toBe(false)
 
   // Same Viewer URL: the very same iframe, no reload, a new context naming the branch.
   await expectVisibleViewer(page, repo)
@@ -211,23 +257,69 @@ test('two branches of one workspace share one Viewer iframe and switch its conte
   await expect.poll(() => contexts(repo).some(c => c.session_id === feature && c.branch === branch)).toBe(true)
   const featureContext = contexts(repo).findLast(c => c.session_id === feature)!
   expect(featureContext.workspace_name).toBe('optics-repo')
-  expect(featureContext.working_directory).toContain(branch)
+  expect(featureContext.working_directory).toContain(`.agents/worktrees/${branch}`)
 
+  // Replies the shared Viewer builds for the branch Session's context, delivered only after focus moves.
+  const viewerFrame = await stubFrame(page, repo)
+  await expect.poll(() => viewerFrame.evaluate(() => (window as any).__osViewerStub.context()?.session_id)).toBe(feature)
+  const lateEcho = await viewerFrame.evaluate(() => (window as any).__osViewerStub.hold('late/feature'))
+  const lateBare = await viewerFrame.evaluate(() => (window as any).__osViewerStub.hold('late/bare', true))
+
+  // Focus the main-checkout Session through its row while both tasks still run.
+  await page.locator('[data-os-optics-mode-button="floating"]').click()
+  expect(rt.sessionTrace(feature).some(r => r.type === 'turn/end'), 'the branch task is still running when it loses focus').toBe(false)
   await focusSession(page, repo, main)
+  expect(rt.sessionTrace(feature).some(r => r.type === 'turn/end'), 'the branch task keeps running after it lost focus').toBe(false)
   await expectVisibleViewer(page, repo)
   expect(await frameMark(page, repo)).toBe('repo-frame')
-  expect(loads(repo)).toBe(repoLoads)
   await expect.poll(() => contexts(repo).at(-1)?.session_id).toBe(main)
+  await expect.poll(() => viewerFrame.evaluate(() => (window as any).__osViewerStub.context()?.session_id)).toBe(main)
+  expect(rt.sessionTrace(main).some(r => r.type === 'turn/end'), 'main still running after the focus change').toBe(false)
+  await expect.poll(() => composerText(page)).toContain('Main draft: compare the field curvature')
   const mainContext = contexts(repo).at(-1)!
   expect(mainContext.branch).toBeUndefined()
   expect(mainContext.context_id).not.toBe(featureContext.context_id)
-  const probe = await workbenchProbe(page)
-  expect(probe.viewer?.pool?.filter(e => e.url === repo.viewer.url)).toHaveLength(1)
 
-  // Selection is tied to the current context: the stub echoes it and the workbench accepts it.
+  const before = (await workbenchProbe(page)).viewer!
+  for (const token of [lateEcho, lateBare]) expect(await viewerFrame.evaluate(t => (window as any).__osViewerStub.release(t), token)).toBe(true)
+  await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['stale-context'] ?? 0).toBe((before.rejected['stale-context'] ?? 0) + 1)
+  await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['missing-context'] ?? 0).toBe((before.rejected['missing-context'] ?? 0) + 1)
+  expect((await workbenchProbe(page)).viewer?.selection ?? null).toBeNull()
+  // The current Session's own selection is accepted, and later stale replies cannot overwrite it.
   expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('lens/L2'))).toBe(true)
   await expect(page.locator('[data-os-optics-selection]')).toContainText('lens/L2')
+  await viewerFrame.evaluate(t => (window as any).__osViewerStub.release(t), lateEcho)
+  await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['stale-context'] ?? 0).toBe((before.rejected['stale-context'] ?? 0) + 2)
+  expect((await workbenchProbe(page)).viewer?.selection).toBe('lens/L2')
+
+  // Both tasks finish on their own, neither interrupted by the focus changes, and they overlapped.
+  const featureTrace = await rt.waitForTrace(feature, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  const mainTrace = await rt.waitForTrace(main, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  for (const t of [mainTrace, featureTrace]) {
+    expect(t.filter(r => r.type === 'turn/end').map(r => r.data?.reason?.kind)).toEqual(['completed'])
+  }
+  expect(turnTime(mainTrace, 'turn/start')).toBeLessThan(turnTime(featureTrace, 'turn/start'))
+  expect(turnTime(featureTrace, 'turn/start')).toBeLessThan(turnTime(mainTrace, 'turn/end'))
   await expect(page.locator('[data-os-optics-chat]')).toContainText('[task main]')
+  await expect(page.locator('[data-os-optics-chat]')).not.toContainText('[task feature]')
+  await expect(page.locator('[data-composer-input]')).toHaveCount(1)
+
+  // Back to the branch Session: its conversation, the same iframe, the branch context again.
+  await focusSession(page, repo, feature)
+  await expectVisibleViewer(page, repo)
+  expect(await frameMark(page, repo)).toBe('repo-frame')
+  await expect(page.locator('[data-os-optics-chat]')).toContainText('[task feature]')
+  await expect(workbench).toHaveAttribute('data-presentation', 'floating')
+  await page.locator('[data-os-optics-mode-button="docked"]').click()
+  expect(loads(repo)).toBe(repoLoads)
+  expect((await workbenchProbe(page)).viewer?.pool?.filter(e => e.url === repo.viewer.url)).toHaveLength(1)
+
+  // No shared ref moved: the main checkout is where it was; the only new ref is the Session's own branch.
+  expect(`${gitOut('symbolic-ref', 'HEAD')} ${gitOut('rev-parse', 'HEAD')}`).toBe(headBefore)
+  const refsAfter = gitOut('for-each-ref', '--format=%(refname) %(objectname)').split('\n')
+  expect(refsAfter.filter(r => !refsBefore.includes(r))).toEqual([`refs/heads/${branch} ${headBefore.split(' ')[1]}`])
+  expect(refsBefore.filter(r => !refsAfter.includes(r))).toEqual([])
+  expect(gitOut('status', '--porcelain')).toBe('')
   sessions.main = main
   sessions.feature = feature
 })
@@ -273,6 +365,8 @@ test('the pool keeps four Viewers and evicts the least recently used hidden one'
   probe = await workbenchProbe(page)
   expect(probe.viewer?.evictions?.map(e => e.url)).toEqual([primary.viewer.url, alpha.viewer.url])
   expect(page.context().pages()).toHaveLength(1)
+  sessions.p = p
+  sessions.g = g
 })
 
 test('two tabs keep independent focus, Viewer and presentation', async ({ context }) => {
@@ -317,4 +411,91 @@ test('two tabs keep independent focus, Viewer and presentation', async ({ contex
   await two.reload()
   await expect(two.locator('[data-os-optics-workbench]')).toHaveAttribute('data-presentation', 'docked', { timeout: 30_000 })
   expect(context.pages()).toHaveLength(2)
+})
+
+test('a stale, mismatched or dead descriptor never swaps in the wrong Viewer or evicts a live one', async ({ page }) => {
+  // A workspace whose descriptor names alpha's Viewer URL but not alpha's Viewer.
+  const delta = await rt.addWorkspace({ name: 'delta', shareViewerWith: alpha })
+  delta.writeViewerEndpoint!({ instance_id: 'viewer-fixture-stale', started_at: '2026-01-01T00:00:00.000Z' })
+  const d = await finishedSession(delta, 'delta')
+  await page.addInitScript((id) => {
+    if (sessionStorage.getItem('os-optics-test-seeded') === null) {
+      sessionStorage.setItem('os-optics-test-seeded', '1')
+      localStorage.setItem('dsh.sessions.current', JSON.stringify({ sessionId: id }))
+    }
+  }, sessions.a!)
+  await page.goto(rt.url)
+  await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessions.a!, { timeout: 30_000 })
+  await expectVisibleViewer(page, alpha)
+  for (const [ws, id] of [[beta, sessions.b!], [gamma, sessions.g!], [repo, sessions.main!]] as const) {
+    await focusSession(page, ws, id)
+    await expectVisibleViewer(page, ws)
+  }
+  await focusSession(page, alpha, sessions.a!)
+  await expectVisibleViewer(page, alpha)
+  await markFrame(page, alpha, 'alpha-live')
+  const poolUrls = [alpha.viewer.url, beta.viewer.url, gamma.viewer.url, repo.viewer.url]
+  expect((await workbenchProbe(page)).viewer?.pool?.map(e => e.url)).toEqual(poolUrls)
+  const alphaLoads = loads(alpha)
+  const overlay = page.locator('[data-os-optics-viewer-overlay]')
+  const deltaContexts = () => contexts(alpha).filter(c => c.session_id === d).length
+
+  // 1. Older descriptor for a cached URL: refused, the live Viewer is neither shown nor reloaded.
+  await focusSession(page, delta, d)
+  await expect(overlay).toHaveAttribute('data-os-optics-viewer-overlay', 'refused')
+  await expect(overlay).toContainText('stale-descriptor')
+  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
+  await page.waitForTimeout(2500) // a few polls
+  expect(await frameMark(page, alpha)).toBe('alpha-live')
+  expect(loads(alpha)).toBe(alphaLoads)
+  expect(deltaContexts()).toBe(0)
+
+  // 2. Unordered descriptor naming another instance: one reload, then the
+  //    announced instance contradicts it, so the frame stays hidden and refused.
+  delta.writeViewerEndpoint!({ instance_id: 'viewer-fixture-other', started_at: undefined })
+  await expect(overlay).toContainText('wrong-instance', { timeout: 15_000 })
+  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
+  await page.waitForTimeout(2500)
+  expect(loads(alpha)).toBe(alphaLoads + 1)
+  expect(deltaContexts()).toBe(0)
+  expect((await workbenchProbe(page)).viewer?.rejected['wrong-instance']).toBeGreaterThanOrEqual(1)
+
+  // Alpha's own descriptor adopts the reloaded frame: no second reload.
+  await focusSession(page, alpha, sessions.a!)
+  await expectVisibleViewer(page, alpha)
+  expect(loads(alpha)).toBe(alphaLoads + 1)
+  await expect.poll(() => contexts(alpha).at(-1)?.session_id).toBe(sessions.a)
+  await markFrame(page, alpha, 'alpha-adopted')
+  // Refocusing the refuted Session: refused at once, the live Viewer is not reloaded again.
+  await focusSession(page, delta, d)
+  await expect(overlay).toContainText('wrong-instance')
+  await page.waitForTimeout(2500)
+  expect(loads(alpha)).toBe(alphaLoads + 1)
+  expect(await frameMark(page, alpha)).toBe('alpha-adopted')
+  await focusSession(page, alpha, sessions.a!)
+  await expectVisibleViewer(page, alpha)
+  expect(await frameMark(page, alpha)).toBe('alpha-adopted')
+
+  // 3. Dead descriptor with a full pool: disconnected, nothing created, nothing evicted.
+  const deadPort = await new Promise<number>((resolve, reject) => {
+    const server = createServer()
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as AddressInfo
+      server.close(() => resolve(port))
+    })
+    server.on('error', reject)
+  })
+  delta.writeViewerEndpoint!({ url: `http://127.0.0.1:${deadPort}/`, instance_id: 'viewer-fixture-dead', started_at: new Date().toISOString() })
+  await focusSession(page, delta, d)
+  await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-state', 'disconnected', { timeout: 15_000 })
+  await page.waitForTimeout(2500)
+  const probe = await workbenchProbe(page)
+  expect(probe.viewer?.pool?.map(e => e.url)).toEqual(poolUrls)
+  expect(probe.viewer?.evictions ?? []).toEqual([])
+  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
+  expect(await frameMark(page, alpha)).toBe('alpha-adopted')
+  await focusSession(page, alpha, sessions.a!)
+  await expectVisibleViewer(page, alpha)
+  expect(await frameMark(page, alpha)).toBe('alpha-adopted')
+  expect(loads(alpha)).toBe(alphaLoads + 1)
 })

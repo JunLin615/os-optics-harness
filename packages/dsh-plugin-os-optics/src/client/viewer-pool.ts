@@ -9,11 +9,21 @@
  *
  *   focus(session) ─▶ read descriptor ─▶ no-endpoint | refused | endpoint(url)
  *                                                               │
- *          pool[url] (create, or reuse without remount; evict LRU hidden entry)
+ *        pool[url]? ── none ──▶ probe ── dead ──▶ disconnected (pool untouched)
+ *            │                    └── alive ──▶ add entry (evict LRU hidden entry)
+ *            └── cached ──▶ same Viewer ─▶ show without remount
+ *                           live instance named ─▶ adopt descriptor, show
+ *                           older descriptor ─▶ refused: stale-descriptor
+ *                           iframe announced another instance ─▶ refused: wrong-instance
+ *                           newer/unordered ─▶ probe ─▶ reload entry
  *                                                               ▼
  *                      connecting ──ready──▶ connected ──probe fails──▶ disconnected
  *                          ▲                                               │
  *                          └───────────── probe recovers (reload) ─────────┘
+ *
+ * A dead or stale descriptor never creates an entry, evicts a cached Viewer
+ * or reloads a live one, and an iframe is shown only for a descriptor whose
+ * instance it has not contradicted.
  */
 import { cell, type Cell, type Observable } from './observable.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
@@ -26,6 +36,14 @@ export type ViewerState = 'no-session' | 'no-endpoint' | 'refused' | 'connecting
 
 /** Liveness of one pooled Viewer. */
 export type EntryState = 'connecting' | 'connected' | 'disconnected'
+
+/** Why the focused Session's Viewer is not shown. */
+export type PoolRefusal =
+  | ViewerEndpointRefusal
+  /** The descriptor is older than the one the cached Viewer at its URL was loaded for. */
+  | 'stale-descriptor'
+  /** The iframe at the descriptor's URL announced a different instance than the descriptor names. */
+  | 'wrong-instance'
 
 /** Result of reading the endpoint file. */
 export type EndpointRead =
@@ -53,12 +71,22 @@ export interface PoolEntry {
   /** Iframe generation; a change remounts this entry's iframe (reload). */
   readonly frameKey: number
   readonly state: EntryState
+  /** Instance the loaded iframe announced in its last `ready` (may differ from `endpoint.instanceId`). */
   readonly readyInstanceId: string | undefined
   /** Counts accepted `ready` messages; a new one means the Viewer (re)loaded and needs theme, insets and context again. */
   readonly readySeq: number
   readonly lastUsed: number
   /** Context id last sent to this Viewer, if any. */
   readonly contextId: string | undefined
+  /**
+   * The Viewer echoes `context_id` (its `ready` listed the `context` capability,
+   * or it echoed one). From then on a selection without `context_id` is refused.
+   */
+  readonly contextAware: boolean
+  /** Last descriptor a matching `ready` confirmed for this frame. */
+  readonly confirmed: ViewerEndpoint | undefined
+  /** Descriptors a `ready` from the live instance contradicted; never reloaded for again while that instance answers. */
+  readonly refuted: readonly { readonly endpoint: ViewerEndpoint; readonly instance: string }[]
 }
 
 /** Immutable pool snapshot. */
@@ -70,7 +98,7 @@ export interface PoolSnapshot {
   readonly contextId: string | undefined
   /** State shown for the focused Session. */
   readonly state: ViewerState
-  readonly refusal: { readonly reason: ViewerEndpointRefusal; readonly detail?: string } | undefined
+  readonly refusal: { readonly reason: PoolRefusal; readonly detail?: string } | undefined
   /** URL of the visible entry, if the focused Session has a usable endpoint. */
   readonly visibleUrl: string | undefined
   /** Entries in insertion order (render order never changes, so iframes never move in the DOM). */
@@ -128,6 +156,8 @@ export class ViewerPool {
   private running = false
   private ticking: Promise<void> | undefined
   private contextCounter = 0
+  /** Descriptor last read for the current focus. */
+  private focusEndpoint: ViewerEndpoint | undefined
 
   constructor(deps: ViewerPoolDeps) {
     this.deps = deps
@@ -164,6 +194,7 @@ export class ViewerPool {
 
   /** Stop polling and abort in-flight reads. */
   dispose(): void {
+    this.running = false
     this.abort.abort()
     this.focusAbort?.abort()
     if (this.timer !== undefined) clearTimeout(this.timer)
@@ -176,6 +207,7 @@ export class ViewerPool {
    * @param target - the focused Session and its workspace context.
    */
   focus(target: FocusTarget | undefined): void {
+    if (this.abort.signal.aborted) return
     const current = this.cell.getSnapshot()
     if (sameFocus(current.focus, target)) return
     const sessionChanged = current.focus?.sessionId !== target?.sessionId
@@ -187,6 +219,7 @@ export class ViewerPool {
     }
     this.focusAbort?.abort()
     this.focusAbort = new AbortController()
+    this.focusEndpoint = undefined
     const state: ViewerState = target === undefined ? 'no-session' : 'no-endpoint'
     this.cell.update(s => ({
       ...s,
@@ -236,15 +269,37 @@ export class ViewerPool {
     if (!result.ok) return this.reject(result.reason)
     const message = result.message
     if (message.type === 'os-optics.ready') {
-      // A Viewer that announces a different instance than the descriptor names is
-      // not the focused workspace's Viewer (e.g. a stale descriptor whose port was reused).
+      // A cached entry may finish loading while hidden; its liveness is still tracked.
+      // The announced instance is recorded even when it is not the one the
+      // descriptor names, so that Viewer's own descriptor can reuse the frame.
+      this.readyTimeouts.delete(entry.url)
       const expected = entry.endpoint.instanceId
-      if (expected !== undefined && message.instanceId !== undefined && message.instanceId !== expected) {
+      const contradicted = expected !== undefined && message.instanceId !== undefined && message.instanceId !== expected
+      // Refutations hold only while the same instance answers.
+      const refuted = entry.refuted.filter(r => r.instance === message.instanceId)
+      this.updateEntry(entry.url, {
+        state: 'connected',
+        readyInstanceId: message.instanceId,
+        readySeq: entry.readySeq + 1,
+        contextId: undefined,
+        contextAware: message.capabilities.includes('context'),
+        ...(contradicted
+          ? {
+            refuted: [...refuted.filter(r => !sameViewer(r.endpoint, entry.endpoint)), { endpoint: entry.endpoint, instance: message.instanceId! }].slice(-8),
+            // Go back to the descriptor this instance was confirmed for, so
+            // later descriptors are compared with the Viewer actually there.
+            ...(entry.confirmed !== undefined && entry.confirmed.instanceId === message.instanceId ? { endpoint: entry.confirmed } : {}),
+          }
+          : { refuted, confirmed: entry.endpoint }),
+      })
+      if (contradicted) {
+        // Not the Viewer the descriptor names (e.g. a stale descriptor whose port
+        // another Viewer now serves): it is never shown or messaged for that descriptor.
+        if (entry.url === this.cell.getSnapshot().visibleUrl) {
+          this.refuse({ reason: 'wrong-instance', detail: `${entry.url} announced ${message.instanceId}, not ${expected}` })
+        }
         return this.reject('wrong-instance')
       }
-      // A cached entry may finish loading while hidden; its liveness is still tracked.
-      this.readyTimeouts.delete(entry.url)
-      this.updateEntry(entry.url, { state: 'connected', readyInstanceId: message.instanceId, readySeq: entry.readySeq + 1, contextId: undefined })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) {
         this.setState('connected')
@@ -254,7 +309,16 @@ export class ViewerPool {
     }
     // Selection: only the visible Viewer, and only for the current focus context.
     if (entry.url !== snapshot.visibleUrl) return this.reject('not-focused')
-    if (message.contextId !== undefined && message.contextId !== snapshot.contextId) return this.reject('stale-context')
+    // A (re)loading frame has not yet proved which Viewer instance it is.
+    if (entry.state !== 'connected') return this.reject('not-ready')
+    if (message.contextId === undefined) {
+      // A context-aware Viewer always echoes the context; a bare selection may predate the current one.
+      if (entry.contextAware) return this.reject('missing-context')
+    } else if (message.contextId !== snapshot.contextId || entry.contextId !== snapshot.contextId) {
+      return this.reject('stale-context')
+    } else if (!entry.contextAware) {
+      this.updateEntry(entry.url, { contextAware: true })
+    }
     this.cell.update(s => ({ ...s, selection: message.nodeId, accepted: s.accepted + 1 }))
     return true
   }
@@ -323,32 +387,46 @@ export class ViewerPool {
     if (this.post(message)) this.updateEntry(entry.url, { contextId: s.contextId })
   }
 
-  /** Show `endpoint` for the focused Session: reuse its entry or add one, evicting the LRU hidden entry. */
-  private show(endpoint: ViewerEndpoint): void {
+  /** Make the cached entry at `url` the visible one, optionally adopting a descriptor that names its live instance. */
+  private reveal(url: string, adopt?: ViewerEndpoint): void {
+    const now = this.now()
+    this.cell.update(x => ({
+      ...x,
+      selection: x.visibleUrl === url ? x.selection : undefined,
+      visibleUrl: url,
+      refusal: undefined,
+      entries: x.entries.map(e => (e.url !== url ? e : { ...e, ...(adopt === undefined ? {} : { endpoint: adopt, confirmed: adopt }), lastUsed: now })),
+    }))
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)!
+    this.setState(entry.state)
+    if (entry.state === 'connected') this.sendContext()
+  }
+
+  /** Reload the cached entry at the descriptor's URL for a restarted Viewer and show it. */
+  private restartEntry(endpoint: ViewerEndpoint): void {
+    const now = this.now()
+    this.cell.update(x => ({
+      ...x,
+      selection: x.visibleUrl === endpoint.url ? x.selection : undefined,
+      visibleUrl: endpoint.url,
+      refusal: undefined,
+      entries: x.entries.map(e => (e.url !== endpoint.url
+        ? e
+        : {
+          ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
+          readyInstanceId: undefined, contextId: undefined, contextAware: false, lastUsed: now,
+        })),
+    }))
+    this.connectingSince.set(endpoint.url, now)
+    this.readyTimeouts.delete(endpoint.url)
+    this.probeFailures.delete(endpoint.url)
+    this.setState('connecting')
+  }
+
+  /** Add an entry for a live descriptor and show it, evicting the least recently used hidden entries at capacity. */
+  private addEntry(endpoint: ViewerEndpoint): void {
     const s = this.cell.getSnapshot()
     const now = this.now()
-    const existing = s.entries.find(e => e.url === endpoint.url)
-    if (existing !== undefined) {
-      const restarted = !sameViewer(existing.endpoint, endpoint)
-      this.cell.update(x => ({
-        ...x,
-        visibleUrl: endpoint.url,
-        refusal: undefined,
-        entries: x.entries.map(e => (e.url !== endpoint.url
-          ? e
-          : restarted
-            ? { ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting', readyInstanceId: undefined, contextId: undefined, lastUsed: now }
-            : { ...e, lastUsed: now })),
-      }))
-      if (restarted) {
-        this.connectingSince.set(endpoint.url, now)
-        this.readyTimeouts.delete(endpoint.url)
-      }
-      const entry = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)!
-      this.setState(entry.state)
-      if (entry.state === 'connected') this.sendContext()
-      return
-    }
     let entries = s.entries
     const evictions = [...s.evictions]
     while (entries.length >= s.capacity) {
@@ -363,17 +441,24 @@ export class ViewerPool {
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      readyInstanceId: undefined, readySeq: 0, lastUsed: now, contextId: undefined,
+      readyInstanceId: undefined, readySeq: 0, lastUsed: now, contextId: undefined, contextAware: false,
+      confirmed: undefined, refuted: [],
     }
     this.connectingSince.set(endpoint.url, now)
     this.cell.update(x => ({
       ...x,
+      selection: undefined,
       visibleUrl: endpoint.url,
       refusal: undefined,
       entries: [...entries, entry],
       evictions: evictions.slice(-EVICTION_LIMIT),
     }))
     this.setState('connecting')
+  }
+
+  /** Show nothing for the focused Session without touching the pool. */
+  private hide(): void {
+    this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal: undefined, selection: undefined }))
   }
 
   private readyTimeoutFor(url: string): number {
@@ -397,6 +482,7 @@ export class ViewerPool {
   }
 
   private async tick(): Promise<void> {
+    if (this.abort.signal.aborted) return
     if (this.ticking !== undefined) return this.ticking
     this.ticking = this.tickOnce().finally(() => { this.ticking = undefined })
     return this.ticking
@@ -430,7 +516,8 @@ export class ViewerPool {
       return
     }
     if (result.kind === 'missing') {
-      this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal: undefined, selection: undefined }))
+      this.focusEndpoint = undefined
+      this.hide()
       this.setState('no-endpoint')
       return
     }
@@ -444,11 +531,33 @@ export class ViewerPool {
       return
     }
     const endpoint = parsed.endpoint
-    const before = this.cell.getSnapshot()
-    const visible = before.entries.find(e => e.url === before.visibleUrl)
-    if (visible === undefined || visible.url !== endpoint.url || !sameViewer(visible.endpoint, endpoint)) {
-      if (visible !== undefined && visible.url !== endpoint.url) this.cell.update(s => ({ ...s, selection: undefined }))
-      this.show(endpoint)
+    this.focusEndpoint = endpoint
+    const existing = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+    const decision = existing === undefined ? 'new' : decide(existing, endpoint)
+    if (decision === 'stale') {
+      this.refuse({ reason: 'stale-descriptor', detail: `${endpoint.url} started ${endpoint.startedAt ?? '?'}, cached Viewer started ${existing?.endpoint.startedAt ?? '?'}` })
+      return
+    }
+    if (decision === 'mismatch') {
+      this.refuse({ reason: 'wrong-instance', detail: `${endpoint.url} announced ${existing?.readyInstanceId ?? '?'}, not ${endpoint.instanceId ?? '?'}` })
+      return
+    }
+    if (decision === 'new' || decision === 'restart') {
+      // Probe before touching the pool: a dead descriptor must neither evict a
+      // cached Viewer nor reload one that another Session still shows.
+      const reachable = await this.deps.probe(endpoint.url, signal).catch(() => false)
+      if (stale()) return
+      if (!reachable) {
+        this.hide()
+        this.setState('disconnected')
+        return
+      }
+      if (decision === 'new') this.addEntry(endpoint)
+      else this.restartEntry(endpoint)
+      return
+    }
+    if (decision === 'adopt' || this.cell.getSnapshot().visibleUrl !== endpoint.url) {
+      this.reveal(endpoint.url, decision === 'adopt' ? endpoint : undefined)
     }
     const alive = await this.deps.probe(endpoint.url, signal).catch(() => false)
     if (stale()) return
@@ -479,10 +588,33 @@ export class ViewerPool {
     }
   }
 
-  private refuse(refusal: { readonly reason: ViewerEndpointRefusal; readonly detail?: string }): void {
+  private refuse(refusal: { readonly reason: PoolRefusal; readonly detail?: string }): void {
+    const s = this.cell.getSnapshot()
+    if (s.state === 'refused' && s.visibleUrl === undefined && s.refusal?.reason === refusal.reason && s.refusal.detail === refusal.detail) return
     this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal, selection: undefined }))
     this.setState('refused')
   }
+}
+
+/**
+ * How a descriptor relates to the cached entry at its URL.
+ * - `show`: the entry was loaded for this descriptor.
+ * - `adopt`: the iframe announced the instance this descriptor names; reuse it without a reload.
+ * - `mismatch`: the iframe announced a different instance than this descriptor names
+ *   (now, or after an earlier reload for it while the same instance answers).
+ * - `stale`: this descriptor started no later than the one the entry was loaded for.
+ * - `restart`: a newer (or unordered) descriptor; reload the entry once the URL answers.
+ */
+function decide(entry: PoolEntry, endpoint: ViewerEndpoint): 'show' | 'adopt' | 'mismatch' | 'stale' | 'restart' {
+  const live = entry.readyInstanceId
+  const named = endpoint.instanceId
+  if (live !== undefined && entry.refuted.some(r => r.instance === live && sameViewer(r.endpoint, endpoint))) return 'mismatch'
+  if (sameViewer(entry.endpoint, endpoint)) return live !== undefined && named !== undefined && live !== named ? 'mismatch' : 'show'
+  if (live !== undefined && named !== undefined && live === named) return 'adopt'
+  const started = Date.parse(endpoint.startedAt ?? '')
+  const cached = Date.parse(entry.endpoint.startedAt ?? '')
+  if (!Number.isNaN(started) && !Number.isNaN(cached) && started <= cached) return 'stale'
+  return 'restart'
 }
 
 function sameFocus(a: FocusTarget | undefined, b: FocusTarget | undefined): boolean {

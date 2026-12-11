@@ -8,7 +8,9 @@ const expected = { window: frame, origin }
 
 test('accepts ready and selection only from the framed window at the endpoint origin', () => {
   const ready = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', protocol: 1, instance_id: 'i' } }, expected)
-  assert.deepEqual(ready, { ok: true, message: { type: 'os-optics.ready', instanceId: 'i', protocol: 1 } })
+  assert.deepEqual(ready, { ok: true, message: { type: 'os-optics.ready', instanceId: 'i', protocol: 1, capabilities: [] } })
+  const aware = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', protocol: 1, capabilities: ['context'] } }, expected)
+  assert.deepEqual(aware, { ok: true, message: { type: 'os-optics.ready', instanceId: undefined, protocol: 1, capabilities: ['context'] } })
   const sel = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', node_id: 'n-0007' } }, expected)
   assert.deepEqual(sel, { ok: true, message: { type: 'os-optics.selection', nodeId: 'n-0007', contextId: undefined } })
 })
@@ -24,6 +26,8 @@ test('rejects other windows, other origins, sandboxed null origins and bad paylo
   assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.navigate', url: 'http://x' } }, expected)), 'unknown-type')
   assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', node_id: '<script>' } }, expected)), 'bad-field')
   assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', pad: 'x'.repeat(5000) } }, expected)), 'too-large')
+  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', capabilities: 'context' } }, expected)), 'bad-field')
+  assert.equal(reason(acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', capabilities: [{ context: true }] } }, expected)), 'bad-field')
   assert.equal(reason(acceptViewerMessage({ source: frame, origin, data }, { window: null, origin })), 'no-frame')
 })
 

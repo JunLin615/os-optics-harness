@@ -207,17 +207,15 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   useEffect(() => {
     if (connected) pool.post({ type: 'os-optics.theme', scheme })
   }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
+  // Keyed by the Viewer document too, so a reloaded or re-announced Viewer gets its insets again.
   const lastInsets = useRef('')
-  useEffect(() => {
-    lastInsets.current = ''
-  }, [visible?.url, visible?.frameKey, visible?.readySeq])
   useLayoutEffect(() => {
     if (!connected) return
     const frame = boxOf(viewerRef.current)
     if (frame === undefined) return
     const chat = layout.mode === 'docked' ? undefined : boxOf(chatRef.current)
     const insets = computeInsets(layout.mode, frame, chat)
-    const key = JSON.stringify(insets)
+    const key = JSON.stringify([visible?.url, visible?.frameKey, visible?.readySeq, insets])
     if (key === lastInsets.current) return
     lastInsets.current = key
     pool.post({ type: 'os-optics.insets', ...insets })
@@ -326,9 +324,10 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
       ? 'active'
       : session.promptAttempted ? 'engaging' : 'blank'
   const settling = sessionId !== undefined && shell === 'blank' && session?.openState === 'loading' && summaryBlank !== true
-  // The workbench shows the transcript and composer directly; the centered
-  // hero (with its product artwork) is only needed to pick a workspace.
-  const hero = sessionId === undefined
+  // Same rule as the shipped embedded conversation: a blank Session gets the
+  // hero, whose options slot carries host Session options such as the forge
+  // bundle's "New worktree" toggle and base-branch picker.
+  const hero = sessionId === undefined || (shell === 'blank' && (session?.openState === 'open' || summaryBlank === true))
   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
 
   const status: RunStatus = sessionId === undefined
@@ -412,7 +411,7 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
       data-os-optics-pool-size={snapshot.entries.length}
     >
       {snapshot.entries.map(entry => (
-        <PoolFrame key={entry.url} pool={pool} entry={entry} visible={entry.url === visible?.url} t={t} />
+        <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
       ))}
       <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
         {overlay}
@@ -421,8 +420,11 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
   )
 }
 
-function PoolFrame({ pool, entry, visible, t }: { pool: ViewerPool; entry: PoolEntry; visible: boolean; t: WorkbenchT }): ReactNode {
+function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
   const { url } = entry
+  // A (re)loading frame is not displayed until it announces the instance its
+  // descriptor names; a disconnected one stays visible, dimmed by the overlay.
+  const visible = selected && entry.state !== 'connecting'
   const attach = useCallback((element: HTMLIFrameElement | null) => {
     pool.attachFrame(url, element?.contentWindow ?? null)
   }, [pool, url])
@@ -435,7 +437,7 @@ function PoolFrame({ pool, entry, visible, t }: { pool: ViewerPool; entry: PoolE
         title={t('viewer.title')}
         name="os-optics-viewer"
         tabIndex={visible ? undefined : -1}
-        {...(visible ? { 'data-os-optics-viewer-frame': '' } : {})}
+        {...(selected ? { 'data-os-optics-viewer-frame': '' } : {})}
         data-os-optics-pool-frame={entry.frameKey}
         // Own origin (needed for the origin check) and scripts only: no
         // popups, no top navigation, no forms, no modals.

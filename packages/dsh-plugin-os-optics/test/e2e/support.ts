@@ -5,6 +5,7 @@
  */
 import { expect, type Page, type TestInfo } from '@playwright/test'
 import { writeFileSync } from 'node:fs'
+import type { AuditEvidence, ChildTrace, TraceRecord } from '../support/unattended-audit.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { startWorkbenchRuntime } from '../harness/runtime.mjs'
 
@@ -24,6 +25,7 @@ export interface Runtime {
   writeViewerEndpoint(overrides?: Record<string, unknown> | string): string
   removeViewerEndpoint(): void
   sessionTrace(sessionId: string): TraceRecord[]
+  childTraces(sessionId: string): ChildTrace[]
   waitForTrace(sessionId: string, predicate: (records: TraceRecord[]) => boolean, options?: { timeoutMs?: number }): Promise<TraceRecord[]>
   dshLog(): string
   stop(): Promise<void>
@@ -41,7 +43,7 @@ export interface ViewerHandle {
 
 export interface ViewerReport { kind: string; [key: string]: unknown }
 export interface MockRequest { seq: number; classification: string; scenario: string | null; toolNames?: string[]; lastRole?: string | null; [key: string]: unknown }
-export interface TraceRecord { type: string; seq?: number; data?: any }
+export type { TraceRecord }
 
 /** Tarball built and packed once by the global setup. */
 export function pluginTarball(): string {
@@ -142,30 +144,16 @@ export async function submitBrief(page: Page, brief: string): Promise<void> {
   await page.keyboard.press('Enter')
 }
 
-/** Human-sourced inputs in a Session trace (the prompt splice and its user message). */
-export function humanInputs(trace: TraceRecord[]): { splices: TraceRecord[]; messages: TraceRecord[] } {
-  const splices = trace.filter(r => r.type === 'agent/inbox/spliced'
-    && Array.isArray(r.data?.inserted) && r.data.inserted.some((m: any) => m?.source?.kind === 'user'))
-  const messages = trace.filter(r => r.type === 'user/message' && r.data?.source?.kind === 'user')
-  return { splices, messages }
-}
-
-const BLOCKING_TOOLS = new Set(['ask_user_question', 'exit_plan_mode'])
+export { humanInputs, terminalOutcome, unattendedViolations } from '../support/unattended-audit.ts'
 
 /** Everything gathered after a run to decide whether it was unattended. */
-export interface UnattendedEvidence {
-  readonly sessionId: string
-  readonly trace: TraceRecord[]
-  readonly state: any
-  readonly wait: any
-  readonly projections: any
+export interface UnattendedEvidence extends AuditEvidence {
   readonly workbench: WorkbenchProbe
-  readonly inputsAfterSubmit: { type: string; target: string }[]
-  readonly pages: number
 }
 
 /**
- * Collect runtime state, trace and UI evidence without touching the page's input.
+ * Collect runtime state, the root and child traces, and UI evidence, without
+ * touching the page's input.
  */
 export async function collectEvidence(page: Page, rt: Runtime, sessionId: string): Promise<UnattendedEvidence> {
   const [state, wait, projections] = await Promise.all([
@@ -173,56 +161,19 @@ export async function collectEvidence(page: Page, rt: Runtime, sessionId: string
     rt.api('session', 'wait', { sessionId, timeoutMs: 1500 }).then((w: any) => ({ reason: w?.reason, state: w?.state })),
     rt.api('session', 'projections', { sessionId }),
   ])
+  const workbench = await workbenchProbe(page)
   return {
     sessionId,
     trace: rt.sessionTrace(sessionId),
+    children: rt.childTraces(sessionId),
     state,
     wait,
     projections,
-    workbench: await workbenchProbe(page),
+    workbench,
+    observedInteractions: workbench.observedInteractions,
     inputsAfterSubmit: await readInputSentinel(page),
     pages: page.context().pages().length,
   }
-}
-
-/**
- * Every reason the run was NOT an unattended one-submission run. Empty means
- * it was. The checks read the durable trace, the live Session state, the
- * projections, the workbench's own observation of pending interactions and
- * the page's trusted input events, so hiding a blocked prompt in the UI
- * cannot make this pass.
- */
-export function unattendedViolations(e: UnattendedEvidence): string[] {
-  const v: string[] = []
-  const { splices, messages } = humanInputs(e.trace)
-  if (splices.length !== 1) v.push(`expected exactly 1 human prompt splice, found ${splices.length}`)
-  if (messages.length !== 1) v.push(`expected exactly 1 human user/message, found ${messages.length}`)
-  for (const r of e.trace) {
-    if (r.type === 'approval/asked' || r.type === 'approval/decided') v.push(`trace has ${r.type} (seq ${r.seq})`)
-    if (r.type === 'tool/call' && BLOCKING_TOOLS.has(r.data?.name)) v.push(`trace has blocking tool/call ${r.data.name} (seq ${r.seq})`)
-    if (r.type === 'plan/mode' && r.data?.active === true) v.push(`trace entered plan mode (seq ${r.seq})`)
-  }
-  const ends = e.trace.filter(r => r.type === 'turn/end')
-  const last = ends.at(-1)
-  if (last === undefined) v.push('no turn/end in the trace (not terminal)')
-  else if (last.data?.reason?.kind === 'blocked' || last.data?.reason?.kind === 'interrupted' || last.data?.reason?.kind === 'aborted') {
-    v.push(`turn ended ${last.data.reason.kind}`)
-  }
-  for (const [label, source] of [['session/state', e.state], ['session/wait', e.wait?.state]] as const) {
-    const pendingInput = source?.pendingInput
-    if (!Array.isArray(pendingInput)) v.push(`${label} has no pendingInput field`)
-    else if (pendingInput.length > 0) v.push(`${label} pendingInput is ${JSON.stringify(pendingInput)}`)
-    if (source?.running !== false) v.push(`${label} running is ${JSON.stringify(source?.running)}, not false`)
-  }
-  if (e.wait?.reason !== 'idle') v.push(`session/wait reason is ${JSON.stringify(e.wait?.reason)}, not "idle"`)
-  const values = e.projections?.values ?? {}
-  if (values.plan?.active === true || values.plan?.pending === true) v.push(`plan projection is ${JSON.stringify(values.plan)}`)
-  const activeQuestions = values.userQuestions?.active
-  if (Array.isArray(activeQuestions) && activeQuestions.length > 0) v.push(`userQuestions projection has ${activeQuestions.length} active`)
-  if (e.workbench.observedInteractions.length > 0) v.push(`workbench observed pending interactions: ${JSON.stringify(e.workbench.observedInteractions)}`)
-  if (e.inputsAfterSubmit.length > 0) v.push(`${e.inputsAfterSubmit.length} trusted input events after submission: ${JSON.stringify(e.inputsAfterSubmit.slice(0, 5))}`)
-  if (e.pages !== 1) v.push(`expected 1 page (no popups), found ${e.pages}`)
-  return v
 }
 
 /** Write evidence JSON beside the test output and attach it to the report. */

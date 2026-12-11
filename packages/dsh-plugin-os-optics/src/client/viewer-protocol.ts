@@ -5,14 +5,21 @@
  * `os-optics.selection` come back. Inbound messages are accepted only from
  * the framed window at the endpoint origin.
  *
- * `os-optics.context` (and the optional `context_id` echoed in a selection)
- * is a fixture-level proposal for the focus payload; the production bridge
- * shape still needs agreement under kit#143.
+ * `os-optics.context`, the `context_id` echoed in a selection and the
+ * `capabilities: ['context']` field of `os-optics.ready` are a fixture-level
+ * proposal for the focus payload; the production bridge shape still needs
+ * agreement under kit#143.
  */
 
 /** Messages the Viewer may send to the workbench. */
 export type ViewerInbound =
-  | { readonly type: 'os-optics.ready'; readonly instanceId: string | undefined; readonly protocol: number | undefined }
+  | {
+    readonly type: 'os-optics.ready'
+    readonly instanceId: string | undefined
+    readonly protocol: number | undefined
+    /** Prototype: `context` means the Viewer echoes `context_id` in every selection. */
+    readonly capabilities: readonly string[]
+  }
   | { readonly type: 'os-optics.selection'; readonly nodeId: string | null; readonly contextId: string | undefined }
 
 /** Messages the workbench sends to the Viewer. */
@@ -49,7 +56,9 @@ export type ViewerRejection =
   | 'unknown-type'
   | 'bad-field'
   | 'not-focused'
+  | 'not-ready'
   | 'stale-context'
+  | 'missing-context'
   | 'wrong-instance'
 
 /** The minimal shape of a `MessageEvent` the guard reads. */
@@ -63,6 +72,8 @@ export interface ViewerMessageLike {
 export const VIEWER_MESSAGE_MAX_BYTES = 4096
 
 const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/
+const CAPABILITY = /^[a-z][a-z0-9-]{0,31}$/
+const MAX_CAPABILITIES = 16
 
 /**
  * Decide whether one window message comes from the framed Viewer and decode it.
@@ -99,7 +110,12 @@ export function acceptViewerMessage(
       if (protocol !== undefined && (typeof protocol !== 'number' || !Number.isInteger(protocol))) {
         return { ok: false, reason: 'bad-field' }
       }
-      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, protocol } }
+      const capabilities = record.capabilities
+      if (capabilities !== undefined && (!Array.isArray(capabilities) || capabilities.length > MAX_CAPABILITIES
+        || !capabilities.every(c => typeof c === 'string' && CAPABILITY.test(c)))) {
+        return { ok: false, reason: 'bad-field' }
+      }
+      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, protocol, capabilities: (capabilities ?? []) as string[] } }
     }
     case 'os-optics.selection': {
       const nodeId = record.node_id

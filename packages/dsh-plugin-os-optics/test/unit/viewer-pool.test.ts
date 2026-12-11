@@ -2,8 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ViewerPool, type EndpointRead } from '../../src/client/viewer-pool.ts'
 
-function endpointText(port: number, instance: string, host = '127.0.0.1'): string {
-  return JSON.stringify({ url: `http://${host}:${port}/`, instance_id: instance, embed: true })
+function endpointText(port: number, instance: string, host = '127.0.0.1', startedAt?: string): string {
+  return JSON.stringify({ url: `http://${host}:${port}/`, instance_id: instance, embed: true, ...(startedAt === undefined ? {} : { started_at: startedAt }) })
 }
 
 /** A pool over fake files (one per Session), fake liveness and a manual clock. */
@@ -14,12 +14,19 @@ function harness(capacity?: number) {
   const posted: { url: string; data: any; target: string }[] = []
   const frames = new Map<string, { postMessage: (data: unknown, target: string) => void }>()
   let gate: Promise<void> | undefined
+  let probeGate: Promise<void> | undefined
+  const counts = { reads: 0, probes: 0 }
   const pool = new ViewerPool({
     readEndpoint: async (sessionId) => {
+      counts.reads += 1
       if (gate !== undefined) await gate
       return files.get(sessionId) ?? { kind: 'missing' }
     },
-    probe: async url => alive.get(url) ?? true,
+    probe: async (url) => {
+      counts.probes += 1
+      if (probeGate !== undefined) await probeGate
+      return alive.get(url) ?? true
+    },
     now: () => clock,
     pollMs: 1_000_000,
     readyTimeoutMs: 5000,
@@ -34,15 +41,22 @@ function harness(capacity?: number) {
     return f
   }
   /** Mount (attach) every entry's iframe and let it announce itself. */
-  const mountAndReady = (url: string, instance?: string) => {
+  const mountAndReady = (url: string, instance?: string, capabilities?: string[]) => {
     pool.attachFrame(url, frame(url))
-    return pool.handleMessage({ source: frame(url), origin: new URL(url).origin, data: { type: 'os-optics.ready', instance_id: instance } })
+    return pool.handleMessage({ source: frame(url), origin: new URL(url).origin, data: { type: 'os-optics.ready', instance_id: instance, ...(capabilities === undefined ? {} : { capabilities }) } })
   }
+  /** Post a selection from the iframe at `url`. */
+  const select = (url: string, nodeId: string, contextId?: string) => pool.handleMessage({
+    source: frame(url), origin: new URL(url).origin,
+    data: { type: 'os-optics.selection', node_id: nodeId, ...(contextId === undefined ? {} : { context_id: contextId }) },
+  })
+  const contexts = (url?: string) => posted.filter(p => p.data.type === 'os-optics.context' && (url === undefined || p.url === url)).map(p => p.data)
   return {
-    pool, files, alive, posted, frame, mountAndReady,
+    pool, files, alive, posted, frame, mountAndReady, select, contexts, counts,
     snap: () => pool.snapshot.getSnapshot(),
     advance: (ms: number) => { clock += ms },
     hold: () => { let release!: () => void; gate = new Promise(r => { release = r }); return () => { gate = undefined; release() } },
+    holdProbe: () => { let release!: () => void; probeGate = new Promise(r => { release = r }); return () => { probeGate = undefined; release() } },
   }
 }
 
@@ -222,18 +236,28 @@ test('capacity is capped at four', () => {
   assert.equal(harness(2).snap().capacity, 2)
 })
 
-test('a ready from a different instance than the descriptor names is rejected', async () => {
+test('a ready from a different instance than the descriptor names is rejected and its iframe hidden', async () => {
   const h = harness()
   const url = 'http://127.0.0.1:47000/'
   h.files.set('A', { kind: 'ok', text: endpointText(47000, 'expected') })
   h.pool.focus({ sessionId: 'A' })
   await h.pool.pollNow()
   assert.equal(h.mountAndReady(url, 'someone-else'), false)
-  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
+  assert.equal(h.snap().visibleUrl, undefined, 'the wrong Viewer is not shown')
   assert.equal(h.snap().rejected['wrong-instance'], 1)
-  assert.equal(h.posted.filter(p => p.data.type === 'os-optics.context').length, 0, 'no context to the wrong Viewer')
+  assert.equal(h.pool.post({ type: 'os-optics.select', node_id: 'n' }), false)
+  assert.equal(h.contexts().length, 0, 'no context to the wrong Viewer')
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'wrong-instance', 'polling keeps it refused without a reload')
+  assert.equal(h.snap().entries[0]!.frameKey, 1)
+  // The iframe loads the named instance again: the next poll shows it.
   assert.equal(h.mountAndReady(url, 'expected'), true)
+  await h.pool.pollNow()
   assert.equal(h.snap().state, 'connected')
+  assert.equal(h.snap().visibleUrl, url)
+  assert.equal(h.contexts(url).length, 1)
 })
 
 test('ready timeouts back off instead of reloading at a fixed rate', async () => {
@@ -282,4 +306,259 @@ test('a focus change during an in-flight read reads the new Session right after'
   } finally {
     h.pool.dispose()
   }
+})
+
+test('a dead descriptor neither creates an entry nor evicts a cached Viewer', async () => {
+  const h = harness()
+  for (const [i, sid] of ['A', 'B', 'C', 'D'].entries()) {
+    h.files.set(sid, { kind: 'ok', text: endpointText(51000 + i, sid) })
+    h.pool.focus({ sessionId: sid })
+    h.advance(10)
+    await h.pool.pollNow()
+    h.mountAndReady(`http://127.0.0.1:${51000 + i}/`, sid)
+  }
+  const dead = 'http://127.0.0.1:51009/'
+  h.alive.set(dead, false)
+  h.files.set('E', { kind: 'ok', text: endpointText(51009, 'E') })
+  h.pool.focus({ sessionId: 'E' })
+  h.advance(10)
+  await h.pool.pollNow()
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'disconnected')
+  assert.equal(h.snap().visibleUrl, undefined)
+  assert.equal(h.snap().entries.length, 4)
+  assert.ok(h.snap().entries.every(e => e.url !== dead && e.frameKey === 1 && e.state === 'connected'), 'cached Viewers untouched')
+  assert.deepEqual(h.snap().evictions, [])
+
+  // Once it answers, it is added and only then evicts the least recently used hidden entry.
+  h.alive.set(dead, true)
+  await h.pool.pollNow()
+  assert.equal(h.snap().visibleUrl, dead)
+  assert.deepEqual(h.snap().evictions.map(e => e.url), ['http://127.0.0.1:51000/'])
+})
+
+test('an older descriptor for a cached URL is refused without reloading or showing that Viewer', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:52000/'
+  h.files.set('live', { kind: 'ok', text: endpointText(52000, 'live', '127.0.0.1', '2026-12-11T10:00:00Z') })
+  h.files.set('old', { kind: 'ok', text: endpointText(52000, 'gone', '127.0.0.1', '2026-12-10T09:00:00Z') })
+  h.pool.focus({ sessionId: 'live' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'live')
+  const probes = h.counts.probes
+  h.pool.focus({ sessionId: 'old' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'stale-descriptor')
+  assert.equal(h.snap().visibleUrl, undefined)
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'the live Viewer is not reloaded')
+  assert.equal(h.counts.probes, probes, 'not even probed')
+  assert.equal(h.contexts(url).length, 1, 'the old Session context never reaches the live Viewer')
+
+  h.pool.focus({ sessionId: 'live' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(h.snap().entries[0]!.frameKey, 1)
+})
+
+test('an unordered mismatched descriptor reloads once; the wrong Viewer stays hidden and its own Session reuses it', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:53000/'
+  h.files.set('A', { kind: 'ok', text: endpointText(53000, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(53000, 'b-old') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().entries[0]!.frameKey, 2, 'no start times: treated as a restart')
+  assert.equal(h.select(url, 'too-early'), false, 'the reloading frame may not select yet')
+  assert.equal(h.snap().rejected['not-ready'], 1)
+  assert.equal(h.mountAndReady(url, 'a'), false, 'but the URL still serves A')
+  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
+  assert.equal(h.snap().visibleUrl, undefined)
+  await h.pool.pollNow()
+  assert.equal(h.snap().entries[0]!.frameKey, 2, 'no reload loop')
+  assert.ok(h.contexts(url).every(c => c.session_id === 'A'), 'B context never sent')
+
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(h.snap().visibleUrl, url)
+  assert.equal(h.snap().entries[0]!.frameKey, 2, "A's descriptor adopts the loaded frame")
+  assert.equal(h.snap().entries[0]!.endpoint.instanceId, 'a')
+  assert.equal(h.contexts(url).at(-1)?.session_id, 'A')
+
+  // Alternating focus never reloads the live Viewer again for the refuted descriptor.
+  for (let i = 0; i < 3; i++) {
+    h.pool.focus({ sessionId: 'B' })
+    await h.pool.pollNow()
+    assert.equal(h.snap().refusal?.reason, 'wrong-instance')
+    h.pool.focus({ sessionId: 'A' })
+    await h.pool.pollNow()
+    assert.equal(h.snap().state, 'connected')
+  }
+  assert.equal(h.snap().entries[0]!.frameKey, 2)
+
+  // If the URL's instance changes, the refutation no longer holds and B may restart it.
+  h.mountAndReady(url, 'b-old')
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  assert.notEqual(h.snap().refusal?.reason, 'wrong-instance')
+})
+
+test('a wrong-instance reload keeps the live Viewer start time, so an older descriptor stays refused as stale', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:53100/'
+  h.files.set('A', { kind: 'ok', text: endpointText(53100, 'a', '127.0.0.1', '2026-12-11T10:00:00Z') })
+  h.files.set('S', { kind: 'ok', text: endpointText(53100, 'old', '127.0.0.1', '2026-01-01T00:00:00Z') })
+  h.files.set('D', { kind: 'ok', text: endpointText(53100, 'other') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  h.pool.focus({ sessionId: 'D' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
+  assert.equal(h.snap().entries[0]!.frameKey, 2)
+  h.pool.focus({ sessionId: 'S' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'stale-descriptor')
+  assert.equal(h.snap().entries[0]!.frameKey, 2, 'not reloaded for the older descriptor')
+})
+
+test('a probe that finishes after a focus change is discarded', async () => {
+  const h = harness()
+  h.files.set('A', { kind: 'ok', text: endpointText(54000, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(54001, 'b') })
+  h.pool.focus({ sessionId: 'A' })
+  const release = h.holdProbe()
+  const inFlight = h.pool.pollNow()
+  await new Promise(r => setTimeout(r, 0))
+  h.pool.focus({ sessionId: 'B' })
+  release()
+  await inFlight
+  assert.equal(h.snap().staleReads, 1)
+  assert.equal(h.snap().entries.length, 0, "A's probe result added nothing")
+  await h.pool.pollNow()
+  assert.deepEqual(h.snap().entries.map(e => e.url), ['http://127.0.0.1:54001/'])
+})
+
+test('a context-aware shared Viewer: delayed selections from an earlier context, or without one, never overwrite the current selection', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:55000/'
+  h.files.set('main', { kind: 'ok', text: endpointText(55000, 'shared') })
+  h.files.set('branch', { kind: 'ok', text: endpointText(55000, 'shared') })
+  h.pool.focus({ sessionId: 'main', branch: 'main' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'shared', ['context'])
+  assert.equal(h.snap().entries[0]!.contextAware, true)
+  const first = h.contexts(url)[0]!.context_id
+  assert.equal(h.select(url, 'main-node', first), true)
+
+  h.pool.focus({ sessionId: 'branch', branch: 'feature' })
+  await h.pool.pollNow()
+  const second = h.contexts(url).at(-1)!.context_id
+  assert.notEqual(second, first)
+  assert.equal(h.snap().selection, undefined, 'the previous Session selection is not carried over')
+  assert.equal(h.select(url, 'branch-node', second), true)
+
+  // Late replies produced for the main Session context arrive now.
+  assert.equal(h.select(url, 'late-main', first), false)
+  assert.equal(h.select(url, 'late-bare'), false)
+  assert.equal(h.select(url, 'never-sent', 'ctx-999'), false)
+  assert.deepEqual(h.snap().rejected, { 'stale-context': 2, 'missing-context': 1 })
+  assert.equal(h.snap().selection, 'branch-node')
+})
+
+test('a Viewer becomes context-aware when it echoes a context; earlier bare selections were still accepted', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:56000/'
+  h.files.set('A', { kind: 'ok', text: endpointText(56000, 'v') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'v')
+  assert.equal(h.snap().entries[0]!.contextAware, false)
+  assert.equal(h.select(url, 'bare'), true, 'a Viewer without the context capability may send bare selections')
+  assert.equal(h.select(url, 'echoed', h.contexts(url)[0]!.context_id), true)
+  assert.equal(h.snap().entries[0]!.contextAware, true)
+  assert.equal(h.select(url, 'bare-again'), false)
+  assert.equal(h.snap().rejected['missing-context'], 1)
+  // A reload (new ready without the capability) resets it.
+  h.mountAndReady(url, 'v')
+  assert.equal(h.snap().entries[0]!.contextAware, false)
+})
+
+test('delayed messages from a previously focused iframe are refused, also after focus returns to it', async () => {
+  const h = harness()
+  const a = 'http://127.0.0.1:57000/'
+  const b = 'http://127.0.0.1:57001/'
+  h.files.set('A', { kind: 'ok', text: endpointText(57000, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(57001, 'b') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(a, 'a', ['context'])
+  const ctxA1 = h.contexts(a)[0]!.context_id
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  h.mountAndReady(b, 'b', ['context'])
+  assert.equal(h.select(b, 'b-node', h.contexts(b)[0]!.context_id), true)
+  assert.equal(h.select(a, 'late-a', ctxA1), false)
+  assert.equal(h.snap().rejected['not-focused'], 1)
+  assert.equal(h.snap().selection, 'b-node')
+
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  const ctxA2 = h.contexts(a).at(-1)!.context_id
+  assert.notEqual(ctxA2, ctxA1)
+  assert.equal(h.select(a, 'late-a', ctxA1), false)
+  assert.equal(h.select(a, 'late-bare'), false)
+  assert.equal(h.select(b, 'late-b', h.contexts(b)[0]!.context_id), false)
+  assert.equal(h.snap().selection, undefined)
+  assert.equal(h.select(a, 'a-node', ctxA2), true)
+  assert.equal(h.snap().selection, 'a-node')
+  assert.deepEqual(h.snap().rejected, { 'not-focused': 2, 'stale-context': 1, 'missing-context': 1 })
+})
+
+test('a disconnected cached Viewer recovers when its Session is focused again', async () => {
+  const h = harness()
+  const a = 'http://127.0.0.1:58100/'
+  h.files.set('A', { kind: 'ok', text: endpointText(58100, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(58101, 'b') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(a, 'a')
+  h.alive.set(a, false)
+  await h.pool.pollNow()
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'disconnected')
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  h.alive.set(a, true)
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.snap().entries.find(e => e.url === a)!.frameKey, 2, 'reloaded once it answers')
+  h.mountAndReady(a, 'a')
+  assert.equal(h.snap().state, 'connected')
+})
+
+test('after dispose nothing is read, probed, accepted or posted', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:59100/'
+  h.files.set('A', { kind: 'ok', text: endpointText(59100, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(59101, 'b') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  h.pool.dispose()
+  const { reads, probes } = h.counts
+  h.pool.start()
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  await new Promise(r => setTimeout(r, 5))
+  assert.deepEqual(h.counts, { reads, probes })
+  assert.equal(h.snap().focus?.sessionId, 'A')
+  assert.equal(h.pool.post({ type: 'os-optics.select', node_id: 'n' }), false)
+  assert.equal(h.pool.handleMessage({ source: h.frame(url), origin: 'http://127.0.0.1:59100', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
 })

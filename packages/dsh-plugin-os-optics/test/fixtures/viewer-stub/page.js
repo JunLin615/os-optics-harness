@@ -8,8 +8,12 @@
   const ancestorOrigins = Array.from(location.ancestorOrigins || [])
   const framed = window.parent !== window
   const parentOrigin = framed && ancestorOrigins.length > 0 ? ancestorOrigins[0] : null
+  const params = new URLSearchParams(location.search)
+  // Prototype capability (kit#143 still to agree): `context` = every selection echoes context_id.
+  const capabilities = params.get('capabilities') === 'none' ? [] : ['context']
   let seq = 0
   let context = null
+  const held = []
 
   // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
   function report(entry) {
@@ -62,9 +66,7 @@
     const data = event.data
     if (data.type === 'os-optics.select') {
       $('selected').textContent = data.node_id
-      const reply = { type: 'os-optics.selection', node_id: data.node_id }
-      if (context !== null) reply.context_id = context.context_id
-      window.parent.postMessage(reply, parentOrigin)
+      window.parent.postMessage(selectionReply(data.node_id, context), parentOrigin)
     } else if (data.type === 'os-optics.context') {
       context = data
       $('context').textContent = [data.session_id, data.workspace_name, data.branch].filter(Boolean).join(' · ')
@@ -77,10 +79,30 @@
     report({ kind: 'received', origin: event.origin, message: safeClone(data) })
   })
 
+  function selectionReply(nodeId, ctx, bare = false) {
+    const reply = { type: 'os-optics.selection', node_id: nodeId }
+    if (!bare && capabilities.includes('context') && ctx !== null) reply.context_id = ctx.context_id
+    return reply
+  }
+
+  // Test hook for delayed replies: `hold` builds a selection reply for the context
+  // the Viewer has now; `release` posts it later, after the focus has moved on.
+  window.__osViewerStub = Object.freeze({
+    context: () => (context === null ? null : { ...context }),
+    hold: (nodeId, bare = false) => { held.push(selectionReply(nodeId, context, bare)); return held.length - 1 },
+    release: (index) => {
+      const message = held[index]
+      if (message === undefined || parentOrigin === null) return false
+      window.parent.postMessage(message, parentOrigin)
+      report({ kind: 'released', message })
+      return true
+    },
+  })
+
   report({ kind: 'loaded', href: location.href, ancestorOrigins, framed })
 
   if (parentOrigin !== null) {
-    window.parent.postMessage({ type: 'os-optics.ready', protocol: 1, instance_id: instanceId, kit_version: 'fixture' }, parentOrigin)
+    window.parent.postMessage({ type: 'os-optics.ready', protocol: 1, instance_id: instanceId, kit_version: 'fixture', capabilities }, parentOrigin)
     report({ kind: 'ready-posted', targetOrigin: parentOrigin })
   } else {
     report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })

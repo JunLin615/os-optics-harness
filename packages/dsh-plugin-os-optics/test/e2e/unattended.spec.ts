@@ -8,8 +8,25 @@
 import { expect, test } from '@playwright/test'
 import {
   armInputSentinel, collectEvidence, humanInputs, installInputSentinel, openWorkbench,
-  saveEvidence, startRuntime, submitBrief, unattendedViolations, workbenchProbe, type Runtime,
+  saveEvidence, startRuntime, submitBrief, terminalOutcome, unattendedViolations, workbenchProbe, type Runtime,
+  type TraceRecord,
 } from './support.ts'
+
+/** One line per meaningful trace record, for the PR evidence. */
+function conciseTrace(trace: readonly TraceRecord[]): string[] {
+  const skip = new Set(['session', 'step/start', 'step/end', 'request/header', 'request/context', 'system/message', 'session/title', 'session/title-llm-request'])
+  return trace.filter(r => !skip.has(r.type) && !(r.type === 'user/message' && r.data?.source?.kind !== 'user')).map((r) => {
+    const d = r.data ?? {}
+    const detail = r.type === 'turn/end' ? `reason=${d.reason?.kind}`
+      : r.type === 'tool/call' ? `name=${d.name}`
+        : r.type === 'tool/result' ? `isError=${d.message?.isError}`
+          : r.type === 'user/message' ? `source=${d.source?.kind}`
+            : r.type === 'agent/inbox/spliced' ? `target=${d.target} sources=${(d.inserted ?? []).map((m: any) => m?.source?.kind).join(',')}`
+              : ['permission/preset', 'sandbox/mode', 'approval/policy'].includes(r.type) ? JSON.stringify(d)
+                : ''
+    return `${r.seq} ${r.type}${detail === '' ? '' : ` ${detail}`}`
+  })
+}
 
 const BRIEF = 'Design a 3x Galilean beam expander for a 633 nm HeNe laser with a 1 mm input beam.'
 
@@ -43,6 +60,9 @@ test('one submitted brief reaches a terminal answer with zero further human acti
     elapsedMs,
     sessionId,
     traceTypes: evidence.trace.map(r => r.type),
+    conciseTrace: conciseTrace(evidence.trace),
+    terminal: terminalOutcome(evidence.trace),
+    children: evidence.children.length,
     state: evidence.state,
     wait: evidence.wait,
     workbench: evidence.workbench,
@@ -54,6 +74,10 @@ test('one submitted brief reaches a terminal answer with zero further human acti
 
   // Zero required human actions, judged from the runtime, not the UI.
   expect(unattendedViolations(evidence)).toEqual([])
+  // A well-defined terminal outcome: one turn, ended `completed`; no child Session.
+  expect(terminalOutcome(evidence.trace)).toEqual({ outcome: 'delivered', kind: 'completed' })
+  expect(evidence.trace.filter(r => r.type === 'turn/start')).toHaveLength(1)
+  expect(evidence.children).toEqual([])
 
   // The single human input is the brief, and it went to the workbench's Session.
   const { messages } = humanInputs(trace)

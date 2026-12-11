@@ -66,6 +66,7 @@ Everything the run produces stays under `root`:
 | `api(namespace, method, request, { args })` | `POST /api/<ns>/<method>` with `{type:'client-request', rpcId, method, payload:{args:{request}}}`. It returns `result.value` and throws on failure; the error carries `.status`, `.code` and `.details`. If `request` is `undefined`, it sends `args: {}`, for example `api('session', 'modelCatalog')`. `{ args }` overrides the args object. |
 | `apiRaw(...)` | The same call, returning `{ status, body }` without throwing. |
 | `sessionTrace(sessionId)` | Parses `$DSH_HOME/sessions/**/<sessionId>/session.v*.jsonl`. It returns `[]` until the file exists and throws if only a `.zstd` trace exists. Line 1 is the `{type:'session',…}` header. |
+| `childTraces(sessionId)` | Every descendant Session (subagent, workflow or fork child), found by the `parentSession` field of each trace header, recursively. Returns `[{ sessionId, parentSessionId, trace }]`. |
 | `waitForTrace(sessionId, predicate, { timeoutMs = 30000 })` | Polls `sessionTrace` until `predicate(records)` is true. |
 | `dshLog()` | The stdout and stderr text of `dsh web`, with the token redacted. |
 | `stop()` | Sends SIGTERM to the dsh process group and SIGKILL after 10 s. It also reaps any tool subprocesses and stops both fixtures. The root is removed only when `OS_OPTICS_WB_CLEAN=1`. |
@@ -100,6 +101,10 @@ The mock is stateless and picks a scenario from the first user message that cont
 | `capability-error` | `os_optics_raytrace {surface:1}`, a tool the runtime does not expose | `MOCK-TERMINAL: required capability os_optics_raytrace is unavailable; …` |
 | `ask-user` (negative control) | `ask_user_question {questions:[{id,header,question,options,multi_select}]}` | `MOCK-FINAL: answered` |
 | `escalate` (negative control) | `bash {description, command:'echo os-optics-escalation-negative-control', sandbox_permissions:'danger-full-access', justification}` | `MOCK-FINAL: escalation finished` |
+| `nested-ask` (negative control) | `run_code {description, code}` whose code calls `tools.ask_user_question(…)`; needs a Session with the `ptc` agent preset | `MOCK-FINAL: nested question finished` |
+| `workflow-ask` (negative control) | `workflow {meta, script}` whose one `agent()` child runs the `ask-user` scenario | `MOCK-FINAL: workflow finished` |
+| `server-error` (negative control) | none: every model request answers HTTP 500, so the turn ends `error` | none |
+| `truncated` (negative control) | none: the first answer is final text with `finish_reason: length`, so the turn ends `max-tokens` | `MOCK-TRUNCATED: the answer was cut` |
 
 Two optional markers apply to any scenario:
 
@@ -108,7 +113,7 @@ Two optional markers apply to any scenario:
 
 Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text`.
 
-The `classification` values are `tool-call`, `final`, `title`, `models` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.
+The `classification` values are `tool-call`, `final`, `title`, `models`, `http-error` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.
 
 ## Observed traces (dsh 0.2.2-rc.5, web profile, API-driven: `session/create` + `session/prompt` + `session/wait`)
 
