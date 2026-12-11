@@ -1,0 +1,5 @@
+# OS Optics workbench: one Loader row naming this package. The row has no
+# Host behaviour; it lets the Web client load the browser bundle.
+- insert:
+    - id: os-optics-workbench
+      name: '@os-optics/dsh-plugin-os-optics'

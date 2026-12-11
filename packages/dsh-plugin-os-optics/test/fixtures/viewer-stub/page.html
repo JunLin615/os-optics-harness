@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="os-optics-instance-id" content="{{INSTANCE_ID}}">
+  <title>OS Optics Viewer (fixture)</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.4 system-ui, sans-serif; }
+    body { margin: 0; padding: 12px; background: #eef3f8; color: #102030; }
+    body[data-theme="dark"] { background: #10161d; color: #e6edf3; }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+    dt { font-weight: 600; }
+    dd { margin: 0; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <h1 id="title">OS Optics Viewer (fixture)</h1>
+  <dl>
+    <dt>Instance</dt><dd id="instance">{{INSTANCE_ID}}</dd>
+    <dt>Parent</dt><dd id="parent-origin">(none)</dd>
+    <dt>Selected</dt><dd id="selected">(none)</dd>
+    <dt>Insets</dt><dd id="insets">(none)</dd>
+    <dt>Theme</dt><dd id="theme">(none)</dd>
+    <dt>Context</dt><dd id="context">(none)</dd>
+  </dl>
+  <script src="/page.js"></script>
+</body>
+</html>

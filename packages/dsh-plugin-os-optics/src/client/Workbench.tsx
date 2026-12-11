@@ -1,0 +1,492 @@
+/**
+ * OS Optics workbench React surface.
+ *
+ * - The root `main` panel owns the window-level chrome: header, presentation
+ *   controls, chat card geometry, run status and the Viewer iframe pool. It
+ *   never remounts when the focused Session changes, so cached Viewers keep
+ *   their documents (and WebGL state).
+ * - Its session-maybe child follows the host's focused main Session and holds
+ *   only the one embedded Conversation occurrence; it reports the focused
+ *   Session and its run status up to the panel.
+ */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { CSSProperties, PointerEvent as ReactPointerEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
+import type { PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
+import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
+import { ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
+import { computeInsets, type Box } from './viewer-protocol.ts'
+import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
+import type { Observable } from './observable.ts'
+import type { WorkbenchDict } from './locales.ts'
+
+/** Slot key of the session-maybe child declared by the workbench `main` entry. */
+export const SESSION_SLOT = 'osOptics.workbench.session'
+
+/** Run status shown in the chat header and the minimized pill. */
+export type RunStatus = 'no-session' | 'ready' | 'running' | 'needs-input' | 'finished' | 'failed'
+
+/** Translate function over the workbench dictionary. */
+export type WorkbenchT = (key: keyof WorkbenchDict) => string
+
+/** The focused Session as reported by the session child. */
+export interface FocusReport {
+  readonly target: FocusTarget | undefined
+  readonly status: RunStatus
+}
+
+/** Plain callbacks and sources the apply world hands to the panel and its child. */
+export interface WorkbenchControls {
+  readonly layout: Observable<WorkbenchLayoutState>
+  readonly scheme: Observable<'light' | 'dark'>
+  readonly focus: Observable<FocusReport>
+  setMode(mode: ChatMode): void
+  setDockWidth(width: number): void
+  setFloat(rect: FloatRect): void
+  /** Called by the session child whenever the focused Session, its context or its status changes. */
+  reportFocus(report: FocusReport): void
+  createPool(): ViewerPool
+  publishPool(pool: ViewerPool | undefined): void
+  readonly t: WorkbenchT
+}
+
+/** Owner props the panel passes to its session child. */
+export interface WorkbenchSessionOwnerProps {
+  /** Marker field: the child derives everything from standard props and its inject face. */
+  readonly children?: never
+}
+
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface SlotMap {
+    /** OS Optics workbench body bound to the current main Session (or none). */
+    'osOptics.workbench.session': { kind: 'single'; scope: 'session-maybe'; owner: WorkbenchSessionOwnerProps }
+  }
+}
+
+function useObservable<T>(source: Observable<T>): T {
+  return useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
+}
+
+/** OS Optics mark: a biconvex lens on an optical axis. */
+export function OsOpticsMark({ size }: { size: number }): ReactNode {
+  return (
+    <svg width={size} height={size} viewBox="0 0 36 36" aria-hidden="true" focusable="false">
+      <path d="M18 3c5 4 7.5 9 7.5 15S23 29 18 33c-5-4-7.5-9-7.5-15S13 7 18 3z" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinejoin="round" />
+      <path d="M2 18h32" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      <circle cx="18" cy="18" r="2.6" fill="currentColor" />
+    </svg>
+  )
+}
+
+/** Sidebar panel icon (the sidebar owns the button and its label). */
+export function WorkbenchPanelIcon({ size }: PropsRuntime<'sidebar.panellist'>): ReactNode {
+  return <OsOpticsMark size={size} />
+}
+
+function boxOf(element: Element | null): Box | undefined {
+  if (element === null) return undefined
+  const r = element.getBoundingClientRect()
+  if (r.width === 0 && r.height === 0) return undefined
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+type PanelProps = PropsRuntime<'main'> & PropsRenderSlots<'osOptics.workbench.session'> & { readonly controls: WorkbenchControls }
+
+/** Root `main` occupant: the workbench chrome, the Viewer pool and the session child. */
+export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode {
+  const { t } = controls
+  const layout = useObservable(controls.layout)
+  const scheme = useObservable(controls.scheme)
+  const focus = useObservable(controls.focus)
+  const sessionId = focus.target?.sessionId
+  const status = focus.status
+
+  // ---- Viewer pool: one per mounted panel (per window) ----
+  const [pool] = useState(() => controls.createPool())
+  useEffect(() => {
+    controls.publishPool(pool)
+    // Viewers post to their boundary window, never here: whatever arrives here
+    // (forgeries, other frames, a Viewer posting to `top`) is counted and dropped.
+    const onMessage = (event: MessageEvent): void => { pool.handleMessage(event, window) }
+    window.addEventListener('message', onMessage)
+    pool.start()
+    return () => {
+      window.removeEventListener('message', onMessage)
+      pool.dispose()
+      controls.publishPool(undefined)
+    }
+  }, [controls, pool])
+  useEffect(() => { pool.focus(focus.target) }, [pool, focus.target])
+  const viewer = useObservable(pool.snapshot)
+  const visible = viewer.entries.find(e => e.url === viewer.visibleUrl)
+
+  // ---- Geometry ----
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const chatRef = useRef<HTMLElement | null>(null)
+  const viewerRef = useRef<HTMLDivElement | null>(null)
+  const [stage, setStage] = useState<{ width: number; height: number } | undefined>(undefined)
+  useLayoutEffect(() => {
+    const el = stageRef.current
+    if (el === null) return
+    const measure = (): void => {
+      const r = el.getBoundingClientRect()
+      setStage(prev => (prev !== undefined && prev.width === r.width && prev.height === r.height ? prev : { width: r.width, height: r.height }))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => { observer.disconnect() }
+  }, [])
+  const dockWidth = clampDockWidth(layout.dockWidth, stage?.width)
+  const float = clampFloat(layout.float, stage)
+
+  const style = {
+    '--osw-dock-width': `${dockWidth}px`,
+    '--osw-float-x': `${float.x}px`,
+    '--osw-float-y': `${float.y}px`,
+    '--osw-float-w': `${float.width}px`,
+    '--osw-float-h': `${float.height}px`,
+  } as CSSProperties
+
+  // ---- Dock separator drag / keyboard ----
+  const onSeparatorPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    const target = event.currentTarget
+    target.setPointerCapture(event.pointerId)
+    const startX = event.clientX
+    const startWidth = dockWidth
+    const move = (e: PointerEvent): void => { controls.setDockWidth(clampDockWidth(startWidth + e.clientX - startX, stageRef.current?.getBoundingClientRect().width)) }
+    const up = (): void => {
+      target.removeEventListener('pointermove', move)
+      target.removeEventListener('pointerup', up)
+      target.removeEventListener('pointercancel', up)
+    }
+    target.addEventListener('pointermove', move)
+    target.addEventListener('pointerup', up)
+    target.addEventListener('pointercancel', up)
+    event.preventDefault()
+  }, [controls, dockWidth])
+  const onSeparatorKey = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 64 : 16
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      controls.setDockWidth(clampDockWidth(dockWidth + (event.key === 'ArrowRight' ? step : -step), stage?.width))
+      event.preventDefault()
+    }
+  }, [controls, dockWidth, stage])
+
+  // ---- Floating card move / resize ----
+  const startFloatGesture = useCallback((event: ReactPointerEvent<HTMLElement>, kind: 'move' | 'resize') => {
+    if (event.button !== 0 || layout.mode !== 'floating') return
+    if (kind === 'move' && (event.target as Element).closest('button') !== null) return
+    const target = event.currentTarget
+    target.setPointerCapture(event.pointerId)
+    const start = { x: event.clientX, y: event.clientY, rect: float }
+    const move = (e: PointerEvent): void => {
+      const dx = e.clientX - start.x
+      const dy = e.clientY - start.y
+      const next: FloatRect = kind === 'move'
+        ? { ...start.rect, x: start.rect.x + dx, y: start.rect.y + dy }
+        : { ...start.rect, width: start.rect.width + dx, height: start.rect.height + dy }
+      const r = stageRef.current?.getBoundingClientRect()
+      controls.setFloat(clampFloat(next, r === undefined ? undefined : { width: r.width, height: r.height }))
+    }
+    const up = (): void => {
+      target.removeEventListener('pointermove', move)
+      target.removeEventListener('pointerup', up)
+      target.removeEventListener('pointercancel', up)
+    }
+    target.addEventListener('pointermove', move)
+    target.addEventListener('pointerup', up)
+    target.addEventListener('pointercancel', up)
+    event.preventDefault()
+  }, [controls, float, layout.mode])
+
+  // ---- Viewer bridge: theme and insets for the visible Viewer ----
+  const connected = visible?.state === 'connected'
+  useEffect(() => {
+    if (connected) pool.post({ type: 'os-optics.theme', scheme })
+  }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
+  // Keyed by the Viewer document too, so a reloaded or re-announced Viewer gets its insets again.
+  const lastInsets = useRef('')
+  useLayoutEffect(() => {
+    if (!connected) return
+    const frame = boxOf(viewerRef.current)
+    if (frame === undefined) return
+    const chat = layout.mode === 'docked' ? undefined : boxOf(chatRef.current)
+    const insets = computeInsets(layout.mode, frame, chat)
+    const key = JSON.stringify([visible?.url, visible?.frameKey, visible?.readySeq, insets])
+    if (key === lastInsets.current) return
+    lastInsets.current = key
+    pool.post({ type: 'os-optics.insets', ...insets })
+  })
+
+  const viewerState = viewer.state
+  const restoreMode = layout.expandedMode
+  return (
+    <div
+      className="osw-root"
+      data-os-optics-workbench=""
+      data-presentation={layout.mode}
+      data-layout-source={layout.source}
+      data-layout-revision={layout.revision}
+      data-session-id={sessionId ?? ''}
+      style={style}
+    >
+      <header className="osw-header" data-os-optics-header="">
+        <div className="osw-brand" data-os-optics-brand="">
+          <OsOpticsMark size={22} />
+          <span className="osw-brand-name">{t('product.name')}</span>
+          <span className="osw-brand-sub">{t('product.workbench')}</span>
+        </div>
+        {focus.target?.workspaceName !== undefined
+          ? (
+            <span className="osw-context" data-os-optics-context="" title={focus.target.workspacePath}>
+              {focus.target.branch === undefined ? focus.target.workspaceName : `${focus.target.workspaceName} · ${focus.target.branch}`}
+            </span>
+          )
+          : null}
+        <span className="osw-spacer" />
+        {viewer.selection != null
+          ? <span className="osw-selection" data-os-optics-selection={viewer.selection}>{`${t('viewer.selection')}: ${viewer.selection}`}</span>
+          : null}
+        <span className="osw-badge" role="status" data-os-optics-viewer-badge={viewerState}>
+          <span className="osw-dot" />
+          {t(`viewer.state.${viewerState}` as keyof WorkbenchDict)}
+        </span>
+        <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="">
+          {(['docked', 'floating', 'minimized'] as const).map(mode => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={layout.mode === mode}
+              data-os-optics-mode-button={mode}
+              onClick={() => { controls.setMode(mode) }}
+            >
+              {t(`mode.${mode}`)}
+            </button>
+          ))}
+        </div>
+      </header>
+      <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
+        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')}>
+          <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={layout.mode === 'floating' ? t('mode.move') : undefined}>
+            <span className="osw-chat-title">{t('chat.title')}</span>
+            <span className="osw-spacer" />
+            <span className="osw-badge" role="status" aria-live="polite" data-os-optics-run-status={status}>
+              <span className="osw-dot" />
+              {t(`status.${status}`)}
+            </span>
+          </div>
+          <div className="osw-pill" data-os-optics-pill="" data-os-optics-run-status={status} role="status" aria-live="polite">
+            <OsOpticsMark size={16} />
+            <span className="osw-dot" />
+            <span>{`${t('product.name')} · ${t(`status.${status}`)}`}</span>
+            <button type="button" data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
+          </div>
+          <div className="osw-chat-body" data-os-optics-chat-body="">
+            {renderSlot(SESSION_SLOT, {})}
+          </div>
+          <div className="osw-corner" data-os-optics-resize="corner" title={t('mode.resizeCard')} onPointerDown={e => { startFloatGesture(e, 'resize') }} />
+        </aside>
+        <div
+          className="osw-separator"
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label={t('mode.resize')}
+          aria-valuenow={dockWidth}
+          data-os-optics-resize="dock"
+          onPointerDown={onSeparatorPointerDown}
+          onKeyDown={onSeparatorKey}
+        />
+        <ViewerPoolView pool={pool} snapshot={viewer} visible={visible} t={t} viewerRef={viewerRef} />
+      </div>
+    </div>
+  )
+}
+
+type SessionChildProps = PropsRuntime<'osOptics.workbench.session'> & PropsRenderFactories & { readonly controls: WorkbenchControls }
+
+/** Session child: the one embedded Conversation occurrence for the focused Session. */
+export function WorkbenchSession(props: SessionChildProps): ReactNode {
+  const { sessionId, useSession, useConversation, useSessions, useSessionStatus, useProjection, renderFactorySlot, controls } = props
+
+  // ---- Conversation phase (mirrors the shipped main/embedded hosts) ----
+  const session = useSession(s => s)
+  const conversation = useConversation(s => s)
+  const summaryBlank = useSessions(s => (sessionId === undefined ? undefined : s.byId[sessionId]?.blank))
+  const cwd = useSessions(s => (sessionId === undefined ? undefined : s.byId[sessionId]?.cwd))
+  const pending = useSessionStatus(s => (sessionId === undefined ? undefined : s.get(sessionId)?.pendingInteraction))
+  const shell = session === undefined || conversation === undefined
+    ? 'blank'
+    : conversation.activeTargets.size > 0 || (!session.blank && !session.awaitingFirstTurn) || session.running
+      ? 'active'
+      : session.promptAttempted ? 'engaging' : 'blank'
+  const settling = sessionId !== undefined && shell === 'blank' && session?.openState === 'loading' && summaryBlank !== true
+  // Same rule as the shipped embedded conversation: a blank Session gets the
+  // hero, whose options slot carries host Session options such as the forge
+  // bundle's "New worktree" toggle and base-branch picker.
+  const hero = sessionId === undefined || (shell === 'blank' && (session?.openState === 'open' || summaryBlank === true))
+  const phase = settling ? 'settling' : hero ? 'hero' : 'active'
+
+  const status: RunStatus = sessionId === undefined
+    ? 'no-session'
+    : pending !== undefined
+      ? 'needs-input'
+      : session?.running === true
+        ? 'running'
+        : session?.lastAgentError != null
+          ? 'failed'
+          : session !== undefined && !session.blank && !session.awaitingFirstTurn ? 'finished' : 'ready'
+
+  // Optional context: the working directory projection, and the experimental
+  // forge bundle's worktree projection (absent unless that bundle is enabled).
+  const readProjection = useProjection as unknown as <S>(key: string, selector: (value: unknown) => S) => S
+  const workingDirectory = readProjection('workingDirectory', v => (typeof v === 'string' ? v : undefined))
+  const branch = readProjection('forgeWorktree', v => {
+    const b = (v as { branch?: unknown } | null | undefined)?.branch
+    return typeof b === 'string' && b !== '' ? b : undefined
+  })
+  const target = useMemo<FocusTarget | undefined>(
+    () => (sessionId === undefined ? undefined : focusTarget(sessionId, cwd, workingDirectory, branch)),
+    [sessionId, cwd, workingDirectory, branch],
+  )
+  useEffect(() => { controls.reportFocus({ target, status }) }, [controls, target, status])
+
+  return renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero })
+}
+
+/**
+ * Focus context from what the host exposes for a Session: its workspace
+ * directory and name, its current working directory when that differs (a
+ * worktree), and the worktree branch when the runtime reports one.
+ */
+export function focusTarget(sessionId: string, cwd: string | undefined, workingDirectory?: string, branch?: string): FocusTarget {
+  const base: { -readonly [K in keyof FocusTarget]: FocusTarget[K] } = { sessionId }
+  if (cwd !== undefined && cwd !== '') {
+    const name = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1)
+    base.workspacePath = cwd
+    base.workspaceName = name === undefined || name === '' ? cwd : name
+  }
+  if (workingDirectory !== undefined && workingDirectory !== '' && workingDirectory !== cwd) base.workingDirectory = workingDirectory
+  if (branch !== undefined) base.branch = branch
+  return base
+}
+
+const OVERLAY_TEXT: Record<ViewerState, keyof WorkbenchDict> = {
+  'no-session': 'viewer.no-session',
+  'no-endpoint': 'viewer.no-endpoint',
+  'refused': 'viewer.refused',
+  'connecting': 'viewer.connecting',
+  'connected': 'viewer.connected',
+  'disconnected': 'viewer.disconnected',
+}
+
+/**
+ * The per-window pool of same-page loopback iframes plus the state overlay.
+ * Entries render in insertion order and are only hidden, never moved, so a
+ * cached Viewer keeps its document when it becomes visible again.
+ */
+function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
+  pool: ViewerPool
+  snapshot: PoolSnapshot
+  visible: PoolEntry | undefined
+  t: WorkbenchT
+  viewerRef: { current: HTMLDivElement | null }
+}): ReactNode {
+  const { state } = snapshot
+  const overlay = state === 'connected'
+    ? undefined
+    : state === 'refused'
+      ? `${t('viewer.refused')}: ${snapshot.refusal?.reason ?? ''}`
+      : t(OVERLAY_TEXT[state])
+  return (
+    <div
+      className="osw-viewer"
+      ref={viewerRef}
+      data-os-optics-viewer-state={state}
+      data-os-optics-viewer-origin={visible?.origin ?? ''}
+      data-os-optics-frame-key={visible?.frameKey ?? 0}
+      data-os-optics-pool-size={snapshot.entries.length}
+    >
+      {snapshot.entries.map(entry => (
+        <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
+      ))}
+      <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
+        {overlay}
+      </div>
+    </div>
+  )
+}
+
+function relayNonce(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(18))
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * One pooled Viewer: a boundary iframe (same origin as DSH, never scriptable
+ * by the Viewer) whose CSP `frame-src` names only the approved Viewer origin,
+ * and inside it the Viewer iframe. See viewer-frame.ts for what the browser
+ * enforces there.
+ */
+function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
+  const { url, origin, frameKey } = entry
+  // A (re)loading frame is not displayed until it announces the instance its
+  // descriptor names; a disconnected one stays visible, dimmed by the overlay.
+  const visible = selected && entry.state !== 'connecting'
+  // A fresh relay nonce for every boundary document (every frame generation).
+  const srcDoc = useMemo(() => boundaryDocument(origin, relayNonce()), [origin, frameKey])
+  const title = t('viewer.title')
+  const onLoad = useCallback((event: { currentTarget: HTMLIFrameElement }) => {
+    const boundary = event.currentTarget
+    if (boundary.dataset.osOpticsMounted !== undefined) return
+    boundary.dataset.osOpticsMounted = ''
+    const mounted = mountViewer(boundary, url, title, {
+      onBlocked: (blocked) => { pool.frameBlocked(url, frameKey, 'navigation-blocked', blocked) },
+      onMessage: (message, receiver) => { pool.handleMessage(message, receiver) },
+    })
+    if (mounted.ok) pool.attachFrame(url, frameKey, mounted.handle)
+    else pool.frameBlocked(url, frameKey, 'boundary-unavailable', mounted.reason)
+  }, [pool, url, frameKey, title])
+  const boundaryRef = useRef<HTMLIFrameElement | null>(null)
+  const detach = useCallback((element: HTMLIFrameElement | null) => {
+    boundaryRef.current = element
+    if (element === null) pool.attachFrame(url, frameKey, null)
+  }, [pool, url, frameKey])
+  // The Viewer iframe is built once per boundary; keep its accessible title in step with the locale.
+  useEffect(() => {
+    const inner = boundaryRef.current?.contentDocument?.querySelector('iframe')
+    if (inner != null && inner.title !== title) inner.title = title
+  }, [title])
+  return (
+    <div className="osw-pool-slot" data-os-optics-pool-entry={url} data-visible={visible ? 'true' : 'false'} aria-hidden={!visible}>
+      <iframe
+        key={frameKey}
+        ref={detach}
+        srcDoc={srcDoc}
+        onLoad={onLoad}
+        title={title}
+        tabIndex={visible ? undefined : -1}
+        {...(selected ? { 'data-os-optics-viewer-frame': '' } : {})}
+        data-os-optics-pool-frame={frameKey}
+        data-os-optics-viewer-url={url}
+        // Same flags as the Viewer iframe inside it, which can never exceed
+        // them: own origin (needed for the origin check) and scripts only. No
+        // popups, no top navigation, no forms, no modals.
+        sandbox={FRAME_SANDBOX}
+        // Loopback ports share the DSH page's site and host cookies: the
+        // boundary and every frame below it use an ephemeral, cookie-less
+        // partition, so the DSH session cookie is never sent to (or readable
+        // by) whatever listens there.
+        {...{ credentialless: '' }}
+        referrerPolicy="no-referrer"
+        allow=""
+      />
+    </div>
+  )
+}

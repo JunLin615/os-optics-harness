@@ -1,0 +1,201 @@
+/**
+ * Shared helpers for the workbench browser tests: runtime lifecycle, opening
+ * the workbench, the post-submission input sentinel, and the unattended-run
+ * evidence check used by both the acceptance test and its negative controls.
+ */
+import { expect, type Frame, type Page, type TestInfo } from '@playwright/test'
+import { writeFileSync } from 'node:fs'
+import type { AuditEvidence, ChildTrace, TraceRecord } from '../support/unattended-audit.ts'
+// @ts-expect-error -- plain ESM harness without declarations
+import { startWorkbenchRuntime } from '../harness/runtime.mjs'
+
+/** The subset of the harness runtime the specs use. */
+export interface Runtime {
+  readonly root: string
+  readonly workspace: string
+  readonly url: string
+  readonly origin: string
+  readonly endpointFile: string
+  readonly logsDir: string
+  readonly registration: { workspace: { workspaceId: string; path: string } }
+  readonly mock: { requests(): MockRequest[]; readonly origin: string }
+  readonly viewer: ViewerHandle
+  api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
+  /** Restart the Viewer stub on 127.0.0.1: a new OS-assigned port by default, or `port` for a deliberate same-port restart. */
+  restartViewer(options?: { port?: number; sameInstance?: boolean }): Promise<ViewerHandle>
+  writeViewerEndpoint(overrides?: Record<string, unknown> | string): string
+  removeViewerEndpoint(): void
+  sessionTrace(sessionId: string): TraceRecord[]
+  childTraces(sessionId: string): ChildTrace[]
+  waitForTrace(sessionId: string, predicate: (records: TraceRecord[]) => boolean, options?: { timeoutMs?: number }): Promise<TraceRecord[]>
+  dshLog(): string
+  stop(): Promise<void>
+}
+
+export interface ViewerHandle {
+  readonly origin: string
+  readonly url: string
+  readonly port: number
+  readonly host: string
+  readonly instanceId: string
+  stop(): Promise<void>
+  reports(): ViewerReport[]
+  /** Every request this listener received (in memory): path, Host header, Sec-Fetch-Dest, local socket address. */
+  requests(): { method: string; path: string; host: string | null; dest: string | null; socket: string; time: string }[]
+}
+
+export interface ViewerReport { kind: string; [key: string]: unknown }
+export interface MockRequest { seq: number; classification: string; scenario: string | null; toolNames?: string[]; lastRole?: string | null; [key: string]: unknown }
+export type { TraceRecord }
+
+/** Tarball built and packed once by the global setup. */
+export function pluginTarball(): string {
+  const tarball = process.env.OS_OPTICS_WB_TARBALL
+  if (tarball === undefined || tarball === '') throw new Error('OS_OPTICS_WB_TARBALL is not set (global setup did not run)')
+  return tarball
+}
+
+/** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
+export async function startRuntime(label: string): Promise<Runtime> {
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball() }) as Runtime
+}
+
+/** Workbench API exposed by the plugin on the page. */
+export interface WorkbenchProbe {
+  version: string
+  layout: { mode: string; source: string; revision: number }
+  viewer: {
+    state: string; frameKey: number; selection?: string | null; rejected: Record<string, number>; accepted: number
+    endpoint?: { origin: string; url: string }; refusal?: { reason: string }; history: { state: string }[]
+    pool?: { url: string; frameKey: number; state: string; visible: boolean }[]; evictions?: { url: string }[]; staleReads?: number
+  } | undefined
+  observedInteractions: { sessionId: string; kind: string; key: string }[]
+  runStatusHistory: { sessionId?: string; status: string }[]
+}
+
+export async function workbenchProbe(page: Page): Promise<WorkbenchProbe> {
+  return await page.evaluate(() => {
+    const api = globalThis.__OS_OPTICS_WORKBENCH__
+    if (api === undefined) throw new Error('workbench API missing')
+    return {
+      version: api.version,
+      layout: api.layout(),
+      viewer: api.viewer(),
+      observedInteractions: [...api.observedInteractions()],
+      runStatusHistory: [...api.runStatusHistory()],
+    } as never
+  })
+}
+
+/**
+ * The Viewer document inside the visible pooled boundary iframe
+ * (`[data-os-optics-viewer-frame]` is the boundary; the Viewer is its only child frame).
+ */
+export async function viewerDocument(page: Page): Promise<Frame> {
+  let found: Frame | undefined
+  await expect.poll(async () => {
+    const boundary = await (await page.locator('[data-os-optics-viewer-frame]').elementHandle())?.contentFrame()
+    found = boundary?.childFrames()[0]
+    return found !== undefined && found.url().startsWith('http')
+  }).toBe(true)
+  return found!
+}
+
+/**
+ * Open the runtime URL and wait until the OS Optics workbench is the main
+ * panel, bound to the main Session, with one composer and a connected Viewer.
+ * @returns the bound Session id.
+ */
+export async function openWorkbench(page: Page, rt: Runtime, { viewer = 'connected' }: { viewer?: string } = {}): Promise<string> {
+  await page.goto(rt.url)
+  const workbench = page.locator('[data-os-optics-workbench]')
+  await expect(workbench).toBeVisible({ timeout: 30_000 })
+  await expect(workbench).not.toHaveAttribute('data-session-id', '', { timeout: 30_000 })
+  await expect(page.locator('[data-composer-input]')).toHaveCount(1, { timeout: 30_000 })
+  if (viewer !== 'any') {
+    await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-state', viewer, { timeout: 30_000 })
+  }
+  const sessionId = await workbench.getAttribute('data-session-id')
+  expect(sessionId).toMatch(/^session-/)
+  return sessionId!
+}
+
+/**
+ * Install a capturing listener for trusted user-input events in the DSH
+ * document (where every approval, question and permission control lives).
+ * Playwright's mouse and keyboard input arrives as trusted events, so after
+ * `armInputSentinel` any further test (or human) action on the DSH page shows
+ * up here. Script-dispatched (untrusted) events and input inside the Viewer
+ * iframe are not counted; the runtime-side checks cover those paths.
+ */
+export async function installInputSentinel(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const w = window as unknown as { __osInput?: { armed: boolean; events: { type: string; target: string; at: number }[] } }
+    if (w.__osInput !== undefined) return
+    const state = { armed: false, events: [] as { type: string; target: string; at: number }[] }
+    w.__osInput = state
+    const types = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu', 'keydown', 'keyup', 'beforeinput', 'input', 'paste', 'drop', 'wheel', 'touchstart', 'compositionstart', 'submit']
+    for (const type of types) {
+      window.addEventListener(type, (event) => {
+        if (!state.armed || !event.isTrusted) return
+        const t = event.target as Element | null
+        state.events.push({ type, target: t?.tagName ?? String(t), at: Date.now() })
+      }, { capture: true })
+    }
+  })
+}
+
+export async function armInputSentinel(page: Page): Promise<void> {
+  await page.evaluate(() => { (window as unknown as { __osInput: { armed: boolean } }).__osInput.armed = true })
+}
+
+export async function readInputSentinel(page: Page): Promise<{ type: string; target: string }[]> {
+  return await page.evaluate(() => [...(window as unknown as { __osInput: { events: { type: string; target: string }[] } }).__osInput.events])
+}
+
+/** Type a brief into the single composer and submit it with Enter (the one user action under test). */
+export async function submitBrief(page: Page, brief: string): Promise<void> {
+  const composer = page.locator('[data-os-optics-chat] [data-composer-input]')
+  await composer.click()
+  await page.keyboard.type(brief)
+  await page.keyboard.press('Enter')
+}
+
+export { humanInputs, terminalOutcome, unattendedViolations } from '../support/unattended-audit.ts'
+
+/** Everything gathered after a run to decide whether it was unattended. */
+export interface UnattendedEvidence extends AuditEvidence {
+  readonly workbench: WorkbenchProbe
+}
+
+/**
+ * Collect runtime state, the root and child traces, and UI evidence, without
+ * touching the page's input.
+ */
+export async function collectEvidence(page: Page, rt: Runtime, sessionId: string): Promise<UnattendedEvidence> {
+  const [state, wait, projections] = await Promise.all([
+    rt.api('session', 'state', { sessionId }),
+    rt.api('session', 'wait', { sessionId, timeoutMs: 1500 }).then((w: any) => ({ reason: w?.reason, state: w?.state })),
+    rt.api('session', 'projections', { sessionId }),
+  ])
+  const workbench = await workbenchProbe(page)
+  return {
+    sessionId,
+    trace: rt.sessionTrace(sessionId),
+    children: rt.childTraces(sessionId),
+    state,
+    wait,
+    projections,
+    workbench,
+    observedInteractions: workbench.observedInteractions,
+    inputsAfterSubmit: await readInputSentinel(page),
+    pages: page.context().pages().length,
+  }
+}
+
+/** Write evidence JSON beside the test output and attach it to the report. */
+export async function saveEvidence(testInfo: TestInfo, name: string, value: unknown): Promise<void> {
+  const file = testInfo.outputPath(name)
+  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`)
+  await testInfo.attach(name, { path: file, contentType: 'application/json' })
+}

@@ -1,0 +1,69 @@
+{
+  "name": "@os-optics/dsh-plugin-os-optics",
+  "version": "0.1.0",
+  "description": "OS Optics workbench: the Viewer beside the real conversation, with docked, floating and minimized chat.",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "lib/index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "lib/client.js.map",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": "0.2.2-rc.5",
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-files"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:unit": "node --test \"test/unit/*.test.ts\"",
+    "test:smoke": "node scripts/smoke-pin.mjs",
+    "pack:plugin": "node scripts/pack.mjs",
+    "test:e2e": "playwright test",
+    "test": "npm run build && npm run typecheck && npm run test:unit && npm run test:smoke && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-store": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.2-rc.5",
+    "@playwright/test": "1.66.0",
+    "@types/node": "24.10.1",
+    "@types/react": "18.3.32",
+    "esbuild": "0.28.2",
+    "pnpm": "10.34.10",
+    "typescript": "5.9.3"
+  }
+}
