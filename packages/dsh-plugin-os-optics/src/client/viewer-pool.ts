@@ -26,11 +26,6 @@
  * or reloads a live one, and an iframe is shown only for a descriptor whose
  * instance it has not contradicted.
  *
- * IPv6 loopback (see viewer-frame.ts): an `[::1]` descriptor is framed at its
- * `localhost` alias. It needs `instance_id`, is refused as `alias-ambiguous`
- * while anything answers on `127.0.0.1` at its port, and every document its
- * frame loads must announce that instance before it is shown or messaged.
- *
  * Destination boundary (see viewer-frame.ts): a probe that is redirected out
  * of the Viewer origin refuses the descriptor (`redirect`) without following
  * it, and a Viewer iframe navigation the browser blocked refuses its
@@ -64,18 +59,6 @@ export type PoolRefusal =
   | 'navigation-blocked'
   /** The boundary document could not be set up, so the Viewer is not loaded. */
   | 'boundary-unavailable'
-  /**
-   * An `[::1]` descriptor while something answers on `127.0.0.1` at its port.
-   * Its `localhost` alias could reach either listener, so nothing is loaded,
-   * shown or messaged until `127.0.0.1` on that port is free again.
-   */
-  | 'alias-ambiguous'
-  /**
-   * An `[::1]` descriptor without `instance_id`. Its Viewer is framed at the
-   * `localhost` alias, which can also reach `127.0.0.1` on that port, so only
-   * an announced instance can prove which Viewer answered.
-   */
-  | 'instance-required'
   /** The descriptor names the workbench page's own origin, which a frame boundary cannot contain. */
   | 'host-origin'
 
@@ -106,11 +89,7 @@ export interface FocusTarget {
 
 /** One pooled Viewer iframe. */
 export interface PoolEntry {
-  /** Descriptor URL: the pool key. */
   readonly url: string
-  /** URL the iframe loads (`endpoint.frameUrl`; the `localhost` alias for an `[::1]` descriptor). */
-  readonly frameUrl: string
-  /** Origin of `frameUrl`: the frame boundary and the only accepted message origin. */
   readonly origin: string
   readonly endpoint: ViewerEndpoint
   /** Iframe generation; a change remounts this entry's iframe (reload). */
@@ -205,16 +184,6 @@ export class ViewerPool {
   private readonly readyTimeouts = new Map<string, number>()
   /** Consecutive failed probes per URL; one miss is tolerated before showing disconnected. */
   private readonly probeFailures = new Map<string, number>()
-  /** Whether a `ready` naming an instance arrived since the entry's Viewer iframe last loaded. */
-  private readonly readySinceLoad = new Map<string, boolean>()
-  /**
-   * Per frame generation: whether its Viewer announces before its load event
-   * (`before`, a synchronous `ready`) or after it (`after`), learnt from the
-   * generation's first document.
-   */
-  private readonly announceOrder = new Map<string, 'before' | 'after'>()
-  /** Hidden reloads of an aliased entry refused as `wrong-instance`, per URL and descriptor. */
-  private readonly aliasRetries = new Map<string, { endpoint: ViewerEndpoint; attempts: number }>()
   private readonly abort = new AbortController()
   private focusAbort: AbortController | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -325,41 +294,6 @@ export class ViewerPool {
   }
 
   /**
-   * The Viewer iframe of an entry loaded a document. The Viewer announces
-   * every document it loads with a `ready`. For an aliased entry, a new
-   * document may have come from another listener on the port (the `localhost`
-   * alias reaches `127.0.0.1` when `::1` does not accept), so a connected
-   * entry drops to `connecting`, hidden and sent nothing, until a `ready`
-   * names the descriptor's instance again. A Viewer that announces before
-   * its load event has already done so for this document if a `ready` came
-   * since the previous load; one that announces after it has not yet. Which
-   * of the two the Viewer does is learnt from the generation's first document.
-   * @param url - the entry URL.
-   * @param frameKey - the iframe generation that loaded.
-   */
-  frameLoaded(url: string, frameKey: number): void {
-    if (this.abort.signal.aborted) return
-    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
-    if (entry === undefined || entry.frameKey !== frameKey) return
-    const announced = this.readySinceLoad.get(url) === true
-    this.readySinceLoad.set(url, false)
-    const first = !this.announceOrder.has(url)
-    if (first) this.announceOrder.set(url, announced ? 'before' : 'after')
-    if (!entry.endpoint.aliased || entry.state !== 'connected') return
-    if (this.announceOrder.get(url) === 'after' ? !first : !announced) this.demote(url)
-  }
-
-  /** Hide a connected entry until its Viewer announces itself again; it gets nothing meanwhile. */
-  private demote(url: string): void {
-    this.updateEntry(url, { state: 'connecting', readyInstanceId: undefined, contextId: undefined, contextAware: false })
-    this.connectingSince.set(url, this.now())
-    if (this.cell.getSnapshot().visibleUrl === url) {
-      this.cell.update(s => ({ ...s, selection: undefined }))
-      this.setState('connecting')
-    }
-  }
-
-  /**
    * The browser stopped a navigation of an entry's Viewer iframe, or its
    * boundary could not be set up. The entry is refused for its current
    * descriptor and is not reloaded until a newer descriptor restarts it.
@@ -405,17 +339,10 @@ export class ViewerPool {
     if (!result.ok) return this.reject(result.reason)
     const message = result.message
     if (message.type === 'os-optics.ready') {
-      // An aliased frame may have reached another listener on the port; only a named instance can show which.
-      if (entry.endpoint.aliased && message.instanceId === undefined) {
-        if (entry.state === 'connected') this.demote(entry.url)
-        return this.reject('missing-instance')
-      }
       // A cached entry may finish loading while hidden; its liveness is still tracked.
       // The announced instance is recorded even when it is not the one the
       // descriptor names, so that Viewer's own descriptor can reuse the frame.
       this.readyTimeouts.delete(entry.url)
-      // This document announced itself (possibly as another instance): its load is not a new, silent document.
-      this.readySinceLoad.set(entry.url, true)
       const expected = entry.endpoint.instanceId
       const contradicted = expected !== undefined && message.instanceId !== undefined && message.instanceId !== expected
       // Refutations hold only while the same instance answers.
@@ -443,7 +370,6 @@ export class ViewerPool {
         }
         return this.reject('wrong-instance')
       }
-      this.aliasRetries.delete(entry.url)
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) {
         this.setState('connected')
@@ -556,13 +482,11 @@ export class ViewerPool {
       entries: x.entries.map(e => (e.url !== endpoint.url
         ? e
         : {
-          ...e, endpoint, frameUrl: endpoint.frameUrl, origin: endpoint.frameOrigin, frameKey: e.frameKey + 1, state: 'connecting',
+          ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
           readyInstanceId: undefined, contextId: undefined, contextAware: false, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
-    this.readySinceLoad.delete(endpoint.url)
-    this.announceOrder.delete(endpoint.url)
     this.connectingSince.set(endpoint.url, now)
     this.readyTimeouts.delete(endpoint.url)
     this.probeFailures.delete(endpoint.url)
@@ -582,14 +506,11 @@ export class ViewerPool {
       this.frames.delete(victim.url)
       this.connectingSince.delete(victim.url)
       this.readyTimeouts.delete(victim.url)
-      this.aliasRetries.delete(victim.url)
-      this.readySinceLoad.delete(victim.url)
-      this.announceOrder.delete(victim.url)
       this.probeFailures.delete(victim.url)
       evictions.push({ url: victim.url, at: now })
     }
     const entry: PoolEntry = {
-      url: endpoint.url, frameUrl: endpoint.frameUrl, origin: endpoint.frameOrigin, endpoint, frameKey: 1, state: 'connecting',
+      url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
       readyInstanceId: undefined, readySeq: 0, lastUsed: now, contextId: undefined, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
@@ -610,35 +531,6 @@ export class ViewerPool {
     this.cell.update(s => ({ ...s, visibleUrl: undefined, refusal: undefined, selection: undefined }))
   }
 
-  /**
-   * An aliased frame that announced another instance reached a different
-   * listener on the port: the browser falls back to `127.0.0.1` while `::1`
-   * does not accept, and later loads reuse that connection while it stays
-   * open, even after that listener stops accepting new connections (so the
-   * `alias-ambiguous` check no longer sees it) and the named Viewer is back on
-   * `::1`. While the descriptor is unchanged and the port answers, the entry
-   * is reloaded hidden with backoff (ready timeout, doubled up to 60 s). A
-   * frame that again announces another instance is refused again; nothing is
-   * shown or messaged until a ready names the descriptor's instance. An
-   * instance confirmed for another descriptor of the URL (another Session's
-   * Viewer) is not retried.
-   */
-  private async retryAlias(endpoint: ViewerEndpoint, signal: AbortSignal, stale: () => boolean): Promise<void> {
-    const prior = this.aliasRetries.get(endpoint.url)
-    const attempts = prior !== undefined && sameViewer(prior.endpoint, endpoint) ? prior.attempts : 0
-    // Measured from the entry's last load.
-    const wait = Math.min(this.readyTimeoutMs * 2 ** attempts, Math.max(this.readyTimeoutMs, 60_000))
-    if (this.now() - (this.connectingSince.get(endpoint.url) ?? this.now()) < wait) return
-    const reachable = await this.deps.probe(endpoint.frameUrl, signal).catch((): ProbeResult => 'dead')
-    if (stale() || reachable !== 'alive') return
-    const current = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
-    if (current === undefined || current.blocked !== undefined || decide(current, endpoint) !== 'mismatch') return
-    // The answering instance was confirmed for another descriptor of this URL (another Session's Viewer): not a stray listener.
-    if (current.confirmed !== undefined && current.readyInstanceId === current.confirmed.instanceId) return
-    this.aliasRetries.set(endpoint.url, { endpoint, attempts: attempts + 1 })
-    this.restartEntry(endpoint)
-  }
-
   private readyTimeoutFor(url: string): number {
     const attempts = this.readyTimeouts.get(url) ?? 0
     return Math.min(this.readyTimeoutMs * 2 ** attempts, Math.max(this.readyTimeoutMs, 60_000))
@@ -649,8 +541,6 @@ export class ViewerPool {
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined) return
     this.frames.delete(url)
-    this.readySinceLoad.delete(url)
-    this.announceOrder.delete(url)
     this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', readyInstanceId: undefined, contextId: undefined })
     if (url === this.cell.getSnapshot().visibleUrl) this.setState('connecting')
   }
@@ -722,34 +612,15 @@ export class ViewerPool {
     }
     const endpoint = parsed.endpoint
     this.focusEndpoint = endpoint
-    if (this.deps.hostOrigin !== undefined && (endpoint.origin === this.deps.hostOrigin || endpoint.frameOrigin === this.deps.hostOrigin)) {
+    if (this.deps.hostOrigin !== undefined && endpoint.origin === this.deps.hostOrigin) {
       // Same origin as the page itself: a frame there could script the host, so no boundary could contain it.
-      this.refuse({ reason: 'host-origin', detail: `${endpoint.frameOrigin} is the workbench page's own origin` })
+      this.refuse({ reason: 'host-origin', detail: `${endpoint.origin} is the workbench page's own origin` })
       return
     }
-    if (boundarySource(endpoint.frameOrigin) === undefined) {
-      // Nothing is requested from an origin the frame boundary cannot name.
-      this.refuse({ reason: 'boundary-unavailable', detail: `${endpoint.frameOrigin} cannot be named in the browser's frame-src policy` })
+    if (boundarySource(endpoint.origin) === undefined) {
+      // Defensive: the endpoint parser admits only 127.0.0.1, which the boundary can always name.
+      this.refuse({ reason: 'boundary-unavailable', detail: `${endpoint.origin} cannot be named in the browser's frame-src policy` })
       return
-    }
-    if (endpoint.aliased && endpoint.instanceId === undefined) {
-      this.refuse({ reason: 'instance-required', detail: `${endpoint.url} is framed as ${endpoint.frameOrigin}; without instance_id the answering Viewer cannot be verified` })
-      return
-    }
-    if (endpoint.twinUrl !== undefined) {
-      // The alias reaches 127.0.0.1 on the port when ::1 does not accept. While anything answers
-      // there, the alias could load either listener: nothing is loaded, shown or messaged.
-      const twin = await this.deps.probe(endpoint.twinUrl, signal).catch((): ProbeResult => 'dead')
-      if (stale()) return
-      if (twin !== 'dead') {
-        const cached = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
-        // Whatever document it holds may no longer be that Viewer's: it must announce itself again once usable.
-        if (cached !== undefined && cached.state !== 'disconnected') {
-          this.updateEntry(cached.url, { state: 'disconnected', readyInstanceId: undefined, contextId: undefined })
-        }
-        this.refuse({ reason: 'alias-ambiguous', detail: `${endpoint.url} is framed as ${endpoint.frameOrigin}, and ${new URL(endpoint.twinUrl).host} also answers` })
-        return
-      }
     }
     let existing = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
     if (existing?.blocked !== undefined && sameViewer(existing.blocked.endpoint, endpoint)) {
@@ -757,7 +628,7 @@ export class ViewerPool {
       // A blocked navigation or an unusable boundary holds until a newer descriptor restarts the entry.
       if (block.reason !== 'redirect') { this.refuse({ reason: block.reason, detail: block.detail }); return }
       // A redirecting probe: show nothing until the URL answers from its own origin again.
-      const again = await this.deps.probe(endpoint.frameUrl, signal).catch((): ProbeResult => 'dead')
+      const again = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
       if (stale()) return
       // The entry may have changed while the probe ran (a blocked navigation, a ready, an eviction):
       // only the block this probe was about is cleared, and the rest is decided on the current entry.
@@ -775,18 +646,17 @@ export class ViewerPool {
     }
     if (decision === 'mismatch') {
       this.refuse({ reason: 'wrong-instance', detail: `${endpoint.url} announced ${existing?.readyInstanceId ?? '?'}, not ${endpoint.instanceId ?? '?'}` })
-      if (endpoint.aliased) await this.retryAlias(endpoint, signal, stale)
       return
     }
     if (decision === 'new' || decision === 'restart') {
       // Probe before touching the pool: a dead descriptor must neither evict a
       // cached Viewer nor reload one that another Session still shows.
-      const reachable = await this.deps.probe(endpoint.frameUrl, signal).catch((): ProbeResult => 'dead')
+      const reachable = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
       if (stale()) return
       if (reachable === 'redirect') {
         // Not followed: the descriptor is refused and the pool (and any cached frame at this URL) is untouched.
         this.recordBlock(endpoint.url, 'redirect', endpoint.url)
-        this.refuse({ reason: 'redirect', detail: `${endpoint.frameUrl} redirected out of ${endpoint.frameOrigin}` })
+        this.refuse({ reason: 'redirect', detail: `${endpoint.url} redirected out of ${endpoint.origin}` })
         return
       }
       if (reachable === 'dead') {
@@ -801,7 +671,7 @@ export class ViewerPool {
     if (decision === 'adopt' || this.cell.getSnapshot().visibleUrl !== endpoint.url) {
       this.reveal(endpoint.url, decision === 'adopt' ? endpoint : undefined)
     }
-    const probed = await this.deps.probe(endpoint.frameUrl, signal).catch((): ProbeResult => 'dead')
+    const probed = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
     if (stale()) return
     const after = this.cell.getSnapshot()
     if (after.visibleUrl !== endpoint.url) return
@@ -809,7 +679,7 @@ export class ViewerPool {
     if (entry === undefined) return
     if (probed === 'redirect') {
       // The URL now redirects elsewhere: hide this Viewer, keep its frame as is, never follow.
-      const detail = `${endpoint.frameUrl} redirected out of ${endpoint.frameOrigin}`
+      const detail = `${endpoint.url} redirected out of ${endpoint.origin}`
       this.recordBlock(entry.url, 'redirect', endpoint.url)
       this.updateEntry(entry.url, { blocked: { endpoint: entry.endpoint, reason: 'redirect', detail } })
       this.refuse({ reason: 'redirect', detail })

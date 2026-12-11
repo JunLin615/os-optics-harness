@@ -410,7 +410,6 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
       ref={viewerRef}
       data-os-optics-viewer-state={state}
       data-os-optics-viewer-origin={visible?.origin ?? ''}
-      data-os-optics-descriptor-origin={visible?.endpoint.origin ?? ''}
       data-os-optics-frame-key={visible?.frameKey ?? 0}
       data-os-optics-pool-size={snapshot.entries.length}
     >
@@ -436,12 +435,10 @@ function relayNonce(): string {
  * enforces there.
  */
 function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
-  const { url, frameUrl, origin, frameKey } = entry
+  const { url, origin, frameKey } = entry
   // A (re)loading frame is not displayed until it announces the instance its
   // descriptor names; a disconnected one stays visible, dimmed by the overlay.
-  // An aliased ([::1]) frame is displayed only while connected: once
-  // disconnected, its document may have come from another listener on the port.
-  const visible = selected && (entry.endpoint.aliased ? entry.state === 'connected' : entry.state !== 'connecting')
+  const visible = selected && entry.state !== 'connecting'
   // A fresh relay nonce for every boundary document (every frame generation).
   const srcDoc = useMemo(() => boundaryDocument(origin, relayNonce()), [origin, frameKey])
   const title = t('viewer.title')
@@ -449,14 +446,13 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
     const boundary = event.currentTarget
     if (boundary.dataset.osOpticsMounted !== undefined) return
     boundary.dataset.osOpticsMounted = ''
-    const mounted = mountViewer(boundary, frameUrl, title, {
+    const mounted = mountViewer(boundary, url, title, {
       onBlocked: (blocked) => { pool.frameBlocked(url, frameKey, 'navigation-blocked', blocked) },
       onMessage: (message, receiver) => { pool.handleMessage(message, receiver) },
-      onLoad: () => { pool.frameLoaded(url, frameKey) },
     })
     if (mounted.ok) pool.attachFrame(url, frameKey, mounted.handle)
     else pool.frameBlocked(url, frameKey, 'boundary-unavailable', mounted.reason)
-  }, [pool, url, frameUrl, frameKey, title])
+  }, [pool, url, frameKey, title])
   const boundaryRef = useRef<HTMLIFrameElement | null>(null)
   const detach = useCallback((element: HTMLIFrameElement | null) => {
     boundaryRef.current = element
@@ -479,7 +475,6 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
         {...(selected ? { 'data-os-optics-viewer-frame': '' } : {})}
         data-os-optics-pool-frame={frameKey}
         data-os-optics-viewer-url={url}
-        data-os-optics-frame-url={frameUrl}
         // Same flags as the Viewer iframe inside it, which can never exceed
         // them: own origin (needed for the origin check) and scripts only. No
         // popups, no top navigation, no forms, no modals.

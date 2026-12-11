@@ -2,6 +2,13 @@
  * Viewer endpoint file reader: validates the `.os-optics/run/viewer.json`
  * shape published by the Kit Viewer (os-optics-kit#143) before the workbench
  * frames anything. Framework-free so it runs under `node --test`.
+ *
+ * v1 endpoint contract: the embedded Viewer binds the literal `127.0.0.1` on
+ * an OS-assigned port and publishes `http://127.0.0.1:<port>/…`. That is the
+ * only accepted form. `localhost` (which a browser resolves to `::1` and/or
+ * `127.0.0.1`), `[::1]` and every other host are refused here, before the
+ * pool probes or frames anything. `instance_id` is a public correlation and
+ * readiness marker, not proof of the Viewer's identity (see README).
  */
 
 /** Workspace-relative path of the endpoint file the Viewer publishes. */
@@ -16,30 +23,13 @@ export interface ViewerEndpoint {
   readonly url: string
   /** Serialized origin every message must match, e.g. `http://127.0.0.1:43123`. */
   readonly origin: string
-  /** Host form as written in the file: `127.0.0.1`, `localhost` or `[::1]`. */
-  readonly host: LoopbackHost
-  /** Explicit TCP port. */
+  /** Explicit TCP port (the one the OS assigned to the Viewer). */
   readonly port: number
   /**
-   * URL the iframe and the liveness probe load. It is `url` itself, except for
-   * an `[::1]` descriptor: the browser's frame boundary (CSP) cannot name an
-   * IPv6 literal, so that Viewer is loaded at the same port, path and query
-   * under the browser-reserved name `localhost`, which Chromium resolves
-   * internally to loopback with `::1` first (see viewer-frame.ts).
+   * Viewer process instance; a change means the Viewer restarted. A public
+   * correlation and readiness marker only: anything that can read the
+   * descriptor or the Viewer's page can name it, so it proves no identity.
    */
-  readonly frameUrl: string
-  /** Origin of `frameUrl`: the frame boundary, and the origin every Viewer message must carry. */
-  readonly frameOrigin: string
-  /**
-   * `frameUrl` is the `localhost` alias of an `[::1]` descriptor. The alias may
-   * also reach `127.0.0.1` on that port, so such a Viewer is used only while
-   * nothing answers at `twinUrl`, and accepted only once its `ready` names the
-   * descriptor's `instance_id`.
-   */
-  readonly aliased: boolean
-  /** For an aliased descriptor, `http://127.0.0.1:<port>/`: the other address the alias can reach. */
-  readonly twinUrl: string | undefined
-  /** Viewer process instance; a change means the Viewer restarted. */
   readonly instanceId: string | undefined
   readonly pid: number | undefined
   readonly kitVersion: string | undefined
@@ -47,9 +37,6 @@ export interface ViewerEndpoint {
   readonly treeRoot: string | undefined
   readonly startedAt: string | undefined
 }
-
-/** Loopback host forms the workbench accepts. */
-export type LoopbackHost = '127.0.0.1' | 'localhost' | '[::1]'
 
 /** Why an endpoint was refused. */
 export type ViewerEndpointRefusal =
@@ -60,7 +47,10 @@ export type ViewerEndpointRefusal =
   | 'not-embeddable'
   | 'not-http'
   | 'not-loopback'
+  /** A loopback name other than the literal `127.0.0.1` (`localhost`, `[::1]`): outside the v1 contract. */
+  | 'unsupported-host'
   | 'no-explicit-port'
+  /** Port 0, out of range, or a scheme default port (80, 443): see `checkViewerUrl`. */
   | 'bad-port'
   | 'credentials-in-url'
   | 'bad-url'
@@ -70,19 +60,28 @@ export type ViewerEndpointResult =
   | { readonly ok: true; readonly endpoint: ViewerEndpoint }
   | { readonly ok: false; readonly reason: ViewerEndpointRefusal; readonly detail?: string }
 
-// Scheme, then exactly one allowed loopback host spelling, then an explicit
-// decimal port, then the end of the authority. Matching the raw text matters:
-// WHATWG URL parsing would normalize `127.1`, `0x7f.0.0.1` or `2130706433`
-// to 127.0.0.1 and drop a default `:80`, so the raw form decides.
-const AUTHORITY = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})(?=[/?#]|$)/i
+// Scheme, then the literal host 127.0.0.1, then an explicit decimal port,
+// then the end of the authority. Matching the raw text matters: WHATWG URL
+// parsing would normalize `127.1`, `0x7f.0.0.1` or `2130706433` to 127.0.0.1
+// and drop a default `:80`, so the raw form decides.
+const AUTHORITY = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})(?=[/?#]|$)/i
+
+/** Loopback names a browser could route somewhere other than 127.0.0.1 (`localhost` may resolve to `::1`). */
+const OTHER_LOOPBACK_NAMES = new Set(['localhost', '[::1]'])
+
+// Default ports. `http://127.0.0.1:80` serializes to the port-less origin
+// `http://127.0.0.1`, and a port-less CSP source also admits the scheme
+// upgrade to `https://127.0.0.1` (port 443, another listener), so the
+// boundary could not pin it. An OS-assigned Viewer port is never either.
+const DEFAULT_PORTS = new Set([80, 443])
 
 /**
- * Validate one Viewer URL: plain HTTP, a loopback host form, an explicit port.
+ * Validate one Viewer URL: plain HTTP, the literal host `127.0.0.1`, an explicit port.
  * @param raw - URL text from the endpoint file.
  * @returns the normalized parts, or the refusal reason.
  */
 export function checkViewerUrl(raw: string):
-  | { ok: true; url: string; origin: string; host: LoopbackHost; port: number }
+  | { ok: true; url: string; origin: string; port: number }
   | { ok: false; reason: ViewerEndpointRefusal } {
   const trimmed = raw.trim()
   if (trimmed !== raw || /[\s\\]/.test(raw)) return { ok: false, reason: 'bad-url' }
@@ -96,19 +95,21 @@ export function checkViewerUrl(raw: string):
   if (parsed.username !== '' || parsed.password !== '' || /^http:\/\/[^/?#]*@/i.test(raw)) {
     return { ok: false, reason: 'credentials-in-url' }
   }
+  const host = parsed.hostname.toLowerCase()
+  // `localhost` and `[::1]` (in any spelling the URL parser accepts, a trailing
+  // dot, or a `*.localhost` name the browser also maps to loopback) are refused whatever their port.
+  const bare = host.replace(/\.$/, '')
+  if (OTHER_LOOPBACK_NAMES.has(bare) || bare.endsWith('.localhost')) return { ok: false, reason: 'unsupported-host' }
   const match = AUTHORITY.exec(raw)
   if (match === null) {
-    const host = parsed.hostname.toLowerCase()
-    const loopbackName = host === '127.0.0.1' || host === 'localhost' || host === '[::1]'
-    // A loopback name without its own explicit port (or a default port that
-    // the parser elided) is a port problem; anything else is not loopback.
-    return { ok: false, reason: loopbackName && !/:[0-9]+(?=[/?#]|$)/.test(authorityOf(raw)) ? 'no-explicit-port' : 'not-loopback' }
+    // 127.0.0.1 without its own explicit port (or a default port that the
+    // parser elided) is a port problem; anything else is not the v1 host.
+    return { ok: false, reason: host === '127.0.0.1' && !/:[0-9]+(?=[/?#]|$)/.test(authorityOf(raw)) ? 'no-explicit-port' : 'not-loopback' }
   }
-  const port = Number(match[2])
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, reason: 'bad-port' }
-  const host = match[1]!.toLowerCase() as LoopbackHost
-  if (parsed.hostname.toLowerCase() !== host) return { ok: false, reason: 'not-loopback' }
-  return { ok: true, url: parsed.href, origin: parsed.origin, host, port }
+  const port = Number(match[1])
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || DEFAULT_PORTS.has(port)) return { ok: false, reason: 'bad-port' }
+  if (host !== '127.0.0.1') return { ok: false, reason: 'not-loopback' }
+  return { ok: true, url: parsed.href, origin: parsed.origin, port }
 }
 
 function authorityOf(raw: string): string {
@@ -142,18 +143,12 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
   const checked = checkViewerUrl(record.url)
   if (!checked.ok) return { ok: false, reason: checked.reason, detail: record.url.slice(0, 200) }
   const pid = typeof record.pid === 'number' && Number.isInteger(record.pid) ? record.pid : undefined
-  const frame = frameTargetOf(checked.url, checked.host)
   return {
     ok: true,
     endpoint: {
       url: checked.url,
       origin: checked.origin,
-      host: checked.host,
       port: checked.port,
-      frameUrl: frame.url,
-      frameOrigin: frame.origin,
-      aliased: frame.aliased,
-      twinUrl: frame.twinUrl,
       instanceId: optionalString(record.instance_id),
       pid,
       kitVersion: optionalString(record.kit_version),
@@ -162,23 +157,6 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
       startedAt: optionalString(record.started_at),
     },
   }
-}
-
-/**
- * The URL a validated Viewer URL is framed and probed at.
- * @param url - normalized Viewer URL.
- * @param host - its host form.
- * @returns the URL, its origin, whether it is the `localhost` alias of an `[::1]` URL, and then the
- *   `127.0.0.1` URL on the same port that the alias could also reach.
- */
-export function frameTargetOf(url: string, host: LoopbackHost): { url: string; origin: string; aliased: boolean; twinUrl: string | undefined } {
-  const parsed = new URL(url)
-  if (host !== '[::1]') return { url: parsed.href, origin: parsed.origin, aliased: false, twinUrl: undefined }
-  // Same scheme, port, path, query and fragment; only the host spelling changes.
-  parsed.hostname = 'localhost'
-  const twin = new URL(parsed.origin)
-  twin.hostname = '127.0.0.1'
-  return { url: parsed.href, origin: parsed.origin, aliased: true, twinUrl: twin.href }
 }
 
 /**

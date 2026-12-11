@@ -15,12 +15,10 @@ function policyOf(html: string): Map<string, string[]> {
   return out
 }
 
-test('only origins the browser can name in a CSP source get a boundary', () => {
+test('only a 127.0.0.1 origin gets a boundary', () => {
   assert.equal(boundarySource('http://127.0.0.1:43123'), 'http://127.0.0.1:43123')
-  assert.equal(boundarySource('http://localhost:8080'), 'http://localhost:8080')
-  // A serialized origin omits the default port; a CSP source without a port means exactly that port.
-  assert.equal(boundarySource('http://127.0.0.1'), 'http://127.0.0.1')
-  for (const origin of ['http://[::1]:43123', 'https://127.0.0.1:1', 'http://127.0.0.1:1 *', "http://127.0.0.1:1; frame-src *", 'http://example.test:80', '*', '']) {
+  // A port-less source would also admit https://127.0.0.1 (port 443) through the scheme upgrade.
+  for (const origin of ['http://127.0.0.1', 'http://localhost:8080', 'http://[::1]:43123', 'https://127.0.0.1:1', 'http://127.0.0.1:1 *', "http://127.0.0.1:1; frame-src *", 'http://example.test:80', '*', '']) {
     assert.equal(boundarySource(origin), undefined, origin)
   }
 })
@@ -49,10 +47,11 @@ test('the boundary refuses an origin or nonce that could widen its policy', () =
 })
 
 test('the probe document may connect to exactly the Viewer origin and runs no script', () => {
-  const html = probeDocument('http://localhost:5000')
+  const html = probeDocument('http://127.0.0.1:5000')
   const policy = policyOf(html)
   assert.deepEqual(policy.get('default-src'), ["'none'"])
-  assert.deepEqual(policy.get('connect-src'), ['http://localhost:5000'])
+  assert.deepEqual(policy.get('connect-src'), ['http://127.0.0.1:5000'])
   assert.ok(!/<script/i.test(html))
   assert.throws(() => probeDocument('http://[::1]:5000'))
+  assert.throws(() => probeDocument('http://localhost:5000'))
 })

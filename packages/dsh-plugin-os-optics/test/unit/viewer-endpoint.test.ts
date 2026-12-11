@@ -7,13 +7,11 @@ const doc = (overrides: Record<string, unknown>) => JSON.stringify({
   tree_root: '/w/.os-optics', channel: 'fixture', embed: true, started_at: '2026-12-11T00:00:00Z', ...overrides,
 })
 
-test('accepts the three loopback host forms with an explicit port', () => {
+test('accepts only the literal 127.0.0.1 host with an explicit port (the v1 endpoint form)', () => {
   for (const [url, origin] of [
     ['http://127.0.0.1:43123/', 'http://127.0.0.1:43123'],
-    ['http://localhost:8080/?tree=1', 'http://localhost:8080'],
-    ['http://[::1]:9000/live', 'http://[::1]:9000'],
-    ['HTTP://LOCALHOST:8080/', 'http://localhost:8080'],
-    ['http://127.0.0.1:80/', 'http://127.0.0.1'], // the serialized origin omits the default port, as MessageEvent.origin does,
+    ['http://127.0.0.1:8080/?tree=1', 'http://127.0.0.1:8080'],
+    ['HTTP://127.0.0.1:9000/live', 'http://127.0.0.1:9000'],
   ] as const) {
     const r = checkViewerUrl(url)
     assert.equal(r.ok, true, url)
@@ -21,10 +19,27 @@ test('accepts the three loopback host forms with an explicit port', () => {
   }
 })
 
+test('refuses localhost and IPv6 loopback whatever their spelling or port', () => {
+  for (const url of [
+    'http://localhost:8080/', 'HTTP://LOCALHOST:8080/', 'http://LocalHost:43123/x', 'http://localhost./', 'http://localhost/',
+    'http://localhost:80/', 'http://[::1]:9000/live', 'http://[::1]/', 'http://[0:0:0:0:0:0:0:1]:9000/', 'http://[::0001]:9000/',
+    'http://[::ffff:127.0.0.1]:9000/', 'http://[::1]:0/', 'http://viewer.localhost:9000/',
+  ]) {
+    const r = checkViewerUrl(url)
+    assert.equal(r.ok, false, url)
+    if (!r.ok) assert.ok(r.reason === 'unsupported-host' || r.reason === 'not-loopback', `${url}: ${r.reason}`)
+  }
+  // The plain spellings carry their own reason, so the refusal says why.
+  for (const url of ['http://localhost:8080/', 'HTTP://LOCALHOST:8080/', 'http://localhost/', 'http://localhost.:8080/', 'http://LOCALHOST./',
+    'http://viewer.localhost:9000/', 'http://[::1]:9000/', 'http://[0:0:0:0:0:0:0:1]:9000/']) {
+    const r = checkViewerUrl(url)
+    assert.equal(!r.ok && r.reason, 'unsupported-host', url)
+  }
+})
+
 test('refuses non-loopback, implicit ports, other schemes and disguised loopback', () => {
   const cases: [string, string][] = [
     ['http://127.0.0.1/', 'no-explicit-port'],
-    ['http://localhost/', 'no-explicit-port'],
     ['https://127.0.0.1:443/', 'not-http'],
     ['ws://127.0.0.1:9000/', 'not-http'],
     ['file:///etc/passwd', 'not-http'],
@@ -38,6 +53,11 @@ test('refuses non-loopback, implicit ports, other schemes and disguised loopback
     ['http://127.0.0.1.nip.io:8080/', 'not-loopback'],
     ['http://user:pw@127.0.0.1:8080/', 'credentials-in-url'],
     ['http://127.0.0.1:0/', 'bad-port'],
+    // Default ports: `:80` serializes to a port-less origin whose CSP source also admits https on 443.
+    ['http://127.0.0.1:80/', 'bad-port'],
+    ['http://127.0.0.1:080/', 'bad-port'],
+    ['http://127.0.0.1:00080/', 'bad-port'],
+    ['http://127.0.0.1:443/', 'bad-port'],
     ['http://127.0.0.1:65536/', 'bad-url'],
     [' http://127.0.0.1:8080/', 'bad-url'],
     ['not a url', 'bad-url'],
@@ -68,33 +88,20 @@ test('refuses malformed, non-embeddable and oversized endpoint files', () => {
   const bad = parseViewerEndpoint(doc({ url: 'http://evil.example:80/' }))
   assert.equal(bad.ok, false)
   if (!bad.ok) assert.equal(bad.reason, 'not-loopback')
+  for (const url of ['http://localhost:43123/', 'http://[::1]:43123/']) {
+    const r = parseViewerEndpoint(doc({ url }))
+    assert.equal(!r.ok && r.reason, 'unsupported-host', url)
+  }
 })
 
 test('a new instance or URL is a different viewer', () => {
   const a = parseViewerEndpoint(doc({}))
   const b = parseViewerEndpoint(doc({ instance_id: 'inst-b' }))
-  const c = parseViewerEndpoint(doc({ url: 'http://localhost:43123/' }))
+  const c = parseViewerEndpoint(doc({ url: 'http://127.0.0.1:43124/' }))
   assert.ok(a.ok && b.ok && c.ok)
   if (!(a.ok && b.ok && c.ok)) return
   assert.equal(sameViewer(a.endpoint, a.endpoint), true)
   assert.equal(sameViewer(a.endpoint, b.endpoint), false)
   assert.equal(sameViewer(a.endpoint, c.endpoint), false)
   assert.equal(sameViewer(undefined, a.endpoint), false)
-})
-
-test('an [::1] Viewer is framed at the same port, path and query under localhost; other forms are framed as written', () => {
-  const v6 = parseViewerEndpoint(JSON.stringify({ url: 'http://[::1]:9000/live?x=1', instance_id: 'i' }))
-  assert.ok(v6.ok)
-  assert.equal(v6.endpoint.url, 'http://[::1]:9000/live?x=1')
-  assert.equal(v6.endpoint.origin, 'http://[::1]:9000')
-  assert.equal(v6.endpoint.frameUrl, 'http://localhost:9000/live?x=1')
-  assert.equal(v6.endpoint.frameOrigin, 'http://localhost:9000')
-  assert.equal(v6.endpoint.aliased, true)
-  for (const url of ['http://127.0.0.1:9000/a', 'http://localhost:9000/a']) {
-    const r = parseViewerEndpoint(JSON.stringify({ url }))
-    assert.ok(r.ok)
-    assert.equal(r.endpoint.frameUrl, url)
-    assert.equal(r.endpoint.frameOrigin, new URL(url).origin)
-    assert.equal(r.endpoint.aliased, false)
-  }
 })

@@ -35,19 +35,9 @@
  * Paths are not part of the boundary: CSP source matching ignores paths after
  * a redirect, so the enforced unit is scheme, host and port.
  *
- * IPv6 loopback. Chromium's CSP host-source grammar has no IPv6 literal, so
- * `http://[::1]:port` cannot be named in `frame-src` or `connect-src`. Such a
- * descriptor is framed and probed at `http://localhost:port` instead (same
- * port, path and query; viewer-endpoint.ts `frameUrl`), with the boundary on
- * that exact origin. Chromium resolves `localhost` itself, never through the
- * OS hosts file or DNS, to the loopback addresses with `::1` first. A new
- * connection falls back to `127.0.0.1` on the same port only when `::1` does
- * not accept, but a connection that fell back can stay pooled and be reused.
- * The destination is therefore loopback port `port` only. The pool uses the
- * alias only while nothing answers at `http://127.0.0.1:port/` (probed with
- * its own exact boundary), requires `instance_id`, and shows and messages each
- * document only after a `ready` naming that instance (viewer-pool.ts). A
- * hostile local process can still defeat this (README, Known limits).
+ * Only the v1 endpoint form `http://127.0.0.1:<port>` is boundable. The pool
+ * never sees another host: the endpoint parser refuses `localhost`, `[::1]` and
+ * everything else before anything is requested.
  */
 
 /** Probe outcome for one Viewer URL. */
@@ -56,14 +46,15 @@ export type ProbeResult = 'alive' | 'dead' | 'redirect'
 /** Name of the relay function the boundary document defines. */
 export const RELAY_NAME = '__osOpticsRelay'
 
-// A serialized origin omits the default port, so `http://127.0.0.1` is port 80
-// (a CSP source without a port matches exactly the scheme's default port).
-const BOUNDABLE_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?$/
+// Only an explicit, non-default port. A port-less source (`http://127.0.0.1`,
+// the serialized form of port 80) also admits `https://127.0.0.1` on port 443
+// through Chromium's scheme upgrade, so it would not pin one listener.
+const BOUNDABLE_ORIGIN = /^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/
 
 /**
  * The CSP source expression for an origin, when the browser can enforce it.
  * @param origin - serialized Viewer origin.
- * @returns the exact source expression, or undefined (for example an IPv6 literal).
+ * @returns the exact source expression, or undefined for any other origin.
  */
 export function boundarySource(origin: string): string | undefined {
   return BOUNDABLE_ORIGIN.test(origin) ? origin : undefined
@@ -203,8 +194,6 @@ export interface BoundaryCallbacks {
   onBlocked(blocked: string): void
   /** A message delivered to the boundary window. */
   onMessage(event: MessageEvent, receiver: Window): void
-  /** The Viewer iframe finished loading a document (once per navigation). */
-  onLoad(): void
 }
 
 /**
@@ -230,8 +219,6 @@ export function mountViewer(boundary: HTMLIFrameElement, url: string, title: str
   })
   win.addEventListener('message', (event) => { callbacks.onMessage(event, win) })
   const frame = doc.createElement('iframe')
-  // Every document the Viewer iframe loads, including ones the Viewer navigates to itself.
-  frame.addEventListener('load', () => { callbacks.onLoad() })
   frame.title = title
   frame.name = 'os-optics-viewer'
   frame.setAttribute('sandbox', FRAME_SANDBOX)

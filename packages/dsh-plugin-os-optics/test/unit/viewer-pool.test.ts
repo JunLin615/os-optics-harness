@@ -22,13 +22,6 @@ function harness(capacity?: number, hostOrigin?: string) {
   let gate: Promise<void> | undefined
   let probeGate: Promise<void> | undefined
   const counts = { reads: 0, probes: 0 }
-  /** Every URL probed, in order. */
-  const probed: string[] = []
-  /** `http://127.0.0.1:<port>/` for a port some descriptor names as `[::1]`: free (dead) unless a test says otherwise. */
-  const isTwin = (url: string) => {
-    const port = /^http:\/\/127\.0\.0\.1:(\d+)\/$/.exec(url)?.[1]
-    return port !== undefined && [...files.values()].some(f => f.kind === 'ok' && f.text.includes(`[::1]:${port}`))
-  }
   const pool = new ViewerPool({
     readEndpoint: async (sessionId) => {
       counts.reads += 1
@@ -37,10 +30,9 @@ function harness(capacity?: number, hostOrigin?: string) {
     },
     probe: async (url) => {
       counts.probes += 1
-      probed.push(url)
       if (probeGate !== undefined) await probeGate
       if (redirects.has(url)) return 'redirect'
-      return (alive.get(url) ?? !isTwin(url)) ? 'alive' : 'dead'
+      return (alive.get(url) ?? true) ? 'alive' : 'dead'
     },
     now: () => clock,
     pollMs: 1_000_000,
@@ -79,7 +71,7 @@ function harness(capacity?: number, hostOrigin?: string) {
   })
   const contexts = (url?: string) => posted.filter(p => p.data.type === 'os-optics.context' && (url === undefined || p.url === url)).map(p => p.data)
   return {
-    pool, files, alive, redirects, posted, probed, frame, handle, receive, frameKeyOf, TOP, mountAndReady, select, contexts, counts,
+    pool, files, alive, redirects, posted, frame, handle, receive, frameKeyOf, TOP, mountAndReady, select, contexts, counts,
     snap: () => pool.snapshot.getSnapshot(),
     post: (type: 'os-optics.theme') => pool.post({ type, scheme: 'dark' }),
     advance: (ms: number) => { clock += ms },
@@ -205,24 +197,24 @@ test('a read that finishes after a focus change is discarded', async () => {
 test('only the visible Viewer may report a selection; other windows and origins are rejected', async () => {
   const h = harness()
   h.files.set('A', { kind: 'ok', text: endpointText(44000, 'a') })
-  h.files.set('B', { kind: 'ok', text: endpointText(44001, 'b', 'localhost') })
+  h.files.set('B', { kind: 'ok', text: endpointText(44001, 'b') })
   h.pool.focus({ sessionId: 'A' })
   await h.pool.pollNow()
   h.mountAndReady('http://127.0.0.1:44000/')
   h.pool.focus({ sessionId: 'B' })
   await h.pool.pollNow()
-  h.mountAndReady('http://localhost:44001/')
+  h.mountAndReady('http://127.0.0.1:44001/')
   const hidden = h.frame('http://127.0.0.1:44000/')
   assert.equal(h.receive({ source: hidden, origin: 'http://127.0.0.1:44000', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
   assert.equal(h.snap().rejected['not-focused'], 1)
-  assert.equal(h.receive({ source: {}, origin: 'http://localhost:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+  assert.equal(h.receive({ source: {}, origin: 'http://127.0.0.1:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
   assert.equal(h.snap().rejected['wrong-source'], 1)
-  assert.equal(h.receive({ source: h.frame('http://localhost:44001/'), origin: 'http://127.0.0.1:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+  assert.equal(h.receive({ source: h.frame('http://127.0.0.1:44001/'), origin: 'http://127.0.0.1:44000', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
   assert.equal(h.snap().rejected['wrong-origin'], 1)
   // Outbound messages go only to the visible entry.
   h.posted.length = 0
   h.pool.post({ type: 'os-optics.select', node_id: 'n' })
-  assert.deepEqual(h.posted.map(p => p.url), ['http://localhost:44001/'])
+  assert.deepEqual(h.posted.map(p => p.url), ['http://127.0.0.1:44001/'])
 })
 
 test('a restarted Viewer on the same URL reloads its entry; a refused or missing endpoint hides the pool', async () => {
@@ -729,283 +721,23 @@ test('an unusable boundary refuses the Viewer instead of loading it unguarded', 
   assert.equal(h.snap().entries[0]!.frameKey, 1)
 })
 
-test('an IPv6 Viewer is framed and probed at its localhost alias and accepted only from that origin after its own instance announces itself', async () => {
-  const h = harness()
-  const url = 'http://[::1]:54600/'
-  const alias = 'http://localhost:54600/'
-  h.files.set('A', { kind: 'ok', text: endpointText(54600, 'a', '[::1]') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  assert.deepEqual(h.probed, ['http://127.0.0.1:54600/', alias], '127.0.0.1 on the port is checked first; the IPv6 literal is never probed')
-  const entry = h.snap().entries[0]!
-  assert.equal(entry.url, url, 'the descriptor URL stays the pool key')
-  assert.equal(entry.frameUrl, alias)
-  assert.equal(entry.origin, 'http://localhost:54600')
-  assert.equal(h.snap().state, 'connecting')
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  // A ready that names no instance cannot prove which listener answered.
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54600', data: { type: 'os-optics.ready' } }), false)
-  assert.equal(h.snap().rejected['missing-instance'], 1)
-  assert.equal(h.snap().state, 'connecting')
-  // The literal origin is not the framed origin.
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://[::1]:54600', data: { type: 'os-optics.ready', instance_id: 'a' } }), false)
-  assert.equal(h.snap().rejected['wrong-origin'], 1)
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54600', data: { type: 'os-optics.ready', instance_id: 'a' } }), true)
-  assert.equal(h.snap().state, 'connected')
-  assert.ok(h.posted.every(p => p.target === 'http://localhost:54600'), 'outbound messages target the framed origin only')
-  assert.ok(h.contexts(url).length > 0)
-})
-
-test('an aliased IPv6 Viewer answered by another instance on the port is refused, never shown or given context', async () => {
-  const h = harness()
-  const url = 'http://[::1]:54610/'
-  h.files.set('A', { kind: 'ok', text: endpointText(54610, 'v6-a', '[::1]') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54610', data: { type: 'os-optics.ready', instance_id: 'v4-impostor' } }), false)
-  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
-  assert.equal(h.snap().visibleUrl, undefined)
-  assert.deepEqual(h.contexts(url), [])
-  assert.equal(h.select(url, 'forged'), false)
-  await h.pool.pollNow()
-  assert.equal(h.snap().refusal?.reason, 'wrong-instance', 'stays refused while that instance answers')
-  // The intended Viewer restarts (newer descriptor): the entry reloads and its own instance is accepted.
-  h.files.set('A', { kind: 'ok', text: endpointText(54610, 'v6-a2', '[::1]', '2026-12-11T01:00:00Z') })
-  await h.pool.pollNow()
-  assert.equal(h.snap().state, 'connecting')
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54610', data: { type: 'os-optics.ready', instance_id: 'v6-a2' } }), true)
-  assert.equal(h.snap().state, 'connected')
-})
-
-test('an aliased entry answered by another instance is reloaded hidden with backoff until its own instance answers', async () => {
-  // The browser can reuse a connection to another listener on the port after the named Viewer is back on ::1.
-  const h = harness()
-  const url = 'http://[::1]:54620/'
-  const impostorReady = () => h.receive({ source: h.frame(url), origin: 'http://localhost:54620', data: { type: 'os-optics.ready', instance_id: 'v4-impostor' } })
-  h.files.set('A', { kind: 'ok', text: endpointText(54620, 'v6-a', '[::1]') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(impostorReady(), false)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  const key = h.frameKeyOf(url)
-  // Before the backoff (the ready timeout) nothing reloads.
-  h.advance(4000)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key)
-  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
-  // After it: one hidden reload (connecting frames are not shown), then refused again by the same answer.
-  h.advance(2000)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key + 1)
-  assert.equal(h.snap().state, 'connecting')
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(impostorReady(), false)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
-  assert.deepEqual(h.contexts(url), [])
-  // The next wait doubles: 5 s is not enough, 10 s is.
-  h.advance(6000)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key + 1)
-  // A dead port is not reloaded.
-  h.advance(5000)
-  h.alive.set('http://localhost:54620/', false)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key + 1)
-  h.alive.set('http://localhost:54620/', true)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key + 2)
-  // This time the named Viewer answers: shown, connected, given context.
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54620', data: { type: 'os-optics.ready', instance_id: 'v6-a' } }), true)
-  assert.equal(h.snap().state, 'connected')
-  assert.equal(h.snap().visibleUrl, url)
-  assert.ok(h.contexts(url).length > 0)
-})
-
-test('a non-aliased entry answered by another instance is not retried', async () => {
-  const h = harness()
-  const url = 'http://127.0.0.1:54630/'
-  h.files.set('A', { kind: 'ok', text: endpointText(54630, 'v4-a') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://127.0.0.1:54630', data: { type: 'os-optics.ready', instance_id: 'other' } }), false)
-  const key = h.frameKeyOf(url)
-  h.advance(120_000)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key)
-  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
-})
-
-test('an IPv6 Viewer is not used while anything answers on 127.0.0.1 at its port, and reloads once that is free', async () => {
-  const h = harness()
-  const url = 'http://[::1]:54640/'
-  const twin = 'http://127.0.0.1:54640/'
-  h.files.set('A', { kind: 'ok', text: endpointText(54640, 'v6-a', '[::1]') })
-  h.alive.set(twin, true)
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  assert.equal(h.snap().refusal?.reason, 'alias-ambiguous')
-  assert.deepEqual(h.snap().entries, [], 'nothing is loaded')
-  assert.deepEqual(h.probed, [twin], 'the alias is not even probed')
-  // Free: the Viewer loads and connects.
-  h.alive.set(twin, false)
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54640', data: { type: 'os-optics.ready', instance_id: 'v6-a' } }), true)
-  assert.equal(h.snap().state, 'connected')
-  const key = h.frameKeyOf(url)
-  // Something takes 127.0.0.1 on the port (say the IPv6 Viewer died and its probe would now reach that):
-  // hidden, nothing posted, selections refused.
-  h.alive.set(twin, true)
-  await h.pool.pollNow()
-  assert.equal(h.snap().refusal?.reason, 'alias-ambiguous')
-  assert.equal(h.snap().visibleUrl, undefined)
-  assert.equal(h.snap().entries[0]!.state, 'disconnected')
-  const posts = h.posted.length
-  h.post('os-optics.theme')
-  assert.equal(h.posted.length, posts)
-  assert.equal(h.select(url, 'stray'), false)
-  // Free again: the entry reloads and must announce itself again.
-  h.alive.set(twin, false)
-  await h.pool.pollNow()
-  assert.equal(h.frameKeyOf(url), key + 1)
-  assert.equal(h.snap().state, 'connecting')
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54640', data: { type: 'os-optics.ready', instance_id: 'v6-a' } }), true)
-  assert.equal(h.snap().state, 'connected')
-})
-
-test('a connected IPv6 Viewer whose frame loads a document that does not announce the instance is hidden until one does', async () => {
-  const h = harness()
-  const url = 'http://[::1]:54650/'
-  const ready = (data: Record<string, unknown>) => h.receive({ source: h.frame(url), origin: 'http://localhost:54650', data: { type: 'os-optics.ready', ...data } })
-  h.files.set('A', { kind: 'ok', text: endpointText(54650, 'v6-a', '[::1]') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(ready({ instance_id: 'v6-a' }), true)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().state, 'connected', 'the announcing document loaded')
-  // The Viewer reloads itself and announces again (ready before or after its load): stays connected.
-  assert.equal(ready({ instance_id: 'v6-a' }), true)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().state, 'connected')
-  // A document that never announces itself (it may come from 127.0.0.1 on the port).
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().state, 'connecting')
-  assert.equal(h.snap().entries[0]!.state, 'connecting')
-  const posts = h.posted.length
-  h.post('os-optics.theme')
-  assert.equal(h.posted.length, posts, 'nothing is posted to it')
-  assert.equal(h.select(url, 'stray'), false)
-  // Its own instance again: connected, context re-sent.
-  const contexts = h.contexts(url).length
-  assert.equal(ready({ instance_id: 'v6-a' }), true)
-  assert.equal(h.snap().state, 'connected')
-  assert.ok(h.contexts(url).length > contexts)
-  // A ready without an instance from a connected frame hides it as well.
-  assert.equal(ready({}), false)
-  assert.equal(h.snap().rejected['missing-instance'], 1)
-  assert.equal(h.snap().state, 'connecting')
-  assert.equal(h.select(url, 'stray'), false)
-  // A stale generation's load is ignored.
-  assert.equal(ready({ instance_id: 'v6-a' }), true)
-  h.pool.frameLoaded(url, h.frameKeyOf(url) - 1)
-  assert.equal(h.snap().state, 'connected')
-})
-
-test('an IPv6 Viewer that announces after its load event is hidden on each new document until it announces again', async () => {
-  const h = harness()
-  const url = 'http://[::1]:54680/'
-  const ready = () => h.receive({ source: h.frame(url), origin: 'http://localhost:54680', data: { type: 'os-optics.ready', instance_id: 'v6-a' } })
-  h.files.set('A', { kind: 'ok', text: endpointText(54680, 'v6-a', '[::1]') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  // First document: load, then ready (after async start-up).
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(ready(), true)
-  assert.equal(h.snap().state, 'connected')
-  // A new document loads: the previous document's ready does not count for it.
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().state, 'connecting')
-  const posts = h.posted.length
-  h.post('os-optics.theme')
-  assert.equal(h.posted.length, posts)
-  assert.equal(h.select(url, 'stray'), false)
-  assert.equal(ready(), true)
-  assert.equal(h.snap().state, 'connected')
-})
-
-test('a non-aliased Viewer is not hidden by a load without a ready', async () => {
-  const h = harness()
-  const url = 'http://127.0.0.1:54660/'
-  h.files.set('A', { kind: 'ok', text: endpointText(54660, 'v4-a') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  assert.equal(h.mountAndReady(url, 'v4-a'), true)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().state, 'connected')
-})
-
-test('an IPv6 Viewer another Session confirmed is not reloaded by the alias retry for a descriptor naming another instance', async () => {
-  const h = harness()
-  const url = 'http://[::1]:54670/'
-  h.files.set('S1', { kind: 'ok', text: endpointText(54670, 'v6-a', '[::1]', '2026-12-11T01:00:00Z') })
-  h.files.set('S2', { kind: 'ok', text: endpointText(54670, 'v6-z', '[::1]') })
-  h.pool.focus({ sessionId: 'S1' })
-  await h.pool.pollNow()
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54670', data: { type: 'os-optics.ready', instance_id: 'v6-a' } }), true)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  h.pool.focus({ sessionId: 'S2' })
-  await h.pool.pollNow()
-  // No start time to order it: treated as a restart once, and the frame answers with S1's instance
-  // (its ready, then its load event, as the browser delivers them).
-  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url))
-  assert.equal(h.receive({ source: h.frame(url), origin: 'http://localhost:54670', data: { type: 'os-optics.ready', instance_id: 'v6-a' } }), false)
-  h.pool.frameLoaded(url, h.frameKeyOf(url))
-  assert.equal(h.snap().refusal?.reason, 'wrong-instance')
-  const key = h.frameKeyOf(url)
-  for (let i = 0; i < 6; i += 1) {
-    h.advance(1_000)
+test('localhost, IPv6 and non-loopback descriptors are refused before anything is probed or framed', async () => {
+  for (const [host, reason] of [['localhost', 'unsupported-host'], ['LOCALHOST', 'unsupported-host'], ['[::1]', 'unsupported-host'], ['[0:0:0:0:0:0:0:1]', 'unsupported-host'], ['viewer.example', 'not-loopback'], ['127.1', 'not-loopback']] as const) {
+    const h = harness()
+    h.alive.set(`http://${host}:54600/`, true)
+    h.files.set('A', { kind: 'ok', text: endpointText(54600, 'a', host) })
+    h.pool.focus({ sessionId: 'A' })
+    for (let i = 0; i < 3; i++) await h.pool.pollNow()
+    assert.equal(h.snap().refusal?.reason, reason, host)
+    assert.equal(h.counts.probes, 0, host)
+    assert.equal(h.snap().entries.length, 0, host)
+    assert.equal(h.snap().visibleUrl, undefined, host)
+    // A valid 127.0.0.1 descriptor afterwards is embedded as usual (the refusal is not sticky).
+    h.files.set('A', { kind: 'ok', text: endpointText(54601, 'a') })
     await h.pool.pollNow()
-    assert.equal(h.snap().refusal?.reason, 'wrong-instance')
+    assert.equal(h.snap().state, 'connecting', host)
+    assert.equal(h.counts.probes, 1, host)
   }
-  for (let i = 0; i < 6; i += 1) {
-    h.advance(30_000)
-    await h.pool.pollNow()
-  }
-  assert.equal(h.frameKeyOf(url), key, 'no hidden reloads of S1\'s Viewer')
-  h.pool.focus({ sessionId: 'S1' })
-  await h.pool.pollNow()
-  assert.equal(h.snap().state, 'connected')
-  assert.equal(h.frameKeyOf(url), key)
-})
-
-test('an IPv6 descriptor without instance_id is refused before anything is probed', async () => {
-  const h = harness()
-  h.files.set('A', { kind: 'ok', text: JSON.stringify({ url: 'http://[::1]:54620/', embed: true }) })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  assert.equal(h.snap().refusal?.reason, 'instance-required')
-  assert.equal(h.counts.probes, 0)
-  assert.equal(h.snap().entries.length, 0)
-})
-
-test('an IPv6 descriptor whose alias is the page origin is refused', async () => {
-  const h = harness(undefined, 'http://localhost:54630')
-  h.files.set('A', { kind: 'ok', text: endpointText(54630, 'a', '[::1]') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  assert.equal(h.snap().refusal?.reason, 'host-origin')
-  assert.equal(h.counts.probes, 0)
 })
 
 test('Viewer messages are accepted only on their own boundary window', async () => {
@@ -1075,17 +807,20 @@ test("a descriptor naming the page's own origin is refused before anything is pr
   await h.pool.pollNow()
   assert.equal(h.snap().refusal?.reason, 'host-origin')
   assert.equal(h.counts.probes, 0)
-  // Another spelling of loopback is another origin, and is embedded as usual.
-  h.files.set('A', { kind: 'ok', text: endpointText(55000, 'a', 'localhost') })
+  // Another port on 127.0.0.1 is another origin, and is embedded as usual.
+  h.files.set('A', { kind: 'ok', text: endpointText(55001, 'a') })
   await h.pool.pollNow()
   assert.equal(h.snap().state, 'connecting')
 })
 
-test('an explicit :80 loopback Viewer gets a boundary (its origin omits the default port)', async () => {
-  const h = harness()
-  h.files.set('A', { kind: 'ok', text: endpointText(80, 'a') })
-  h.pool.focus({ sessionId: 'A' })
-  await h.pool.pollNow()
-  assert.equal(h.snap().state, 'connecting')
-  assert.equal(h.snap().visibleUrl, 'http://127.0.0.1/')
+test('a default-port (:80, :443) Viewer is refused before anything is probed: its boundary could not pin one listener', async () => {
+  for (const port of [80, 443]) {
+    const h = harness()
+    h.files.set('A', { kind: 'ok', text: endpointText(port, 'a') })
+    h.pool.focus({ sessionId: 'A' })
+    await h.pool.pollNow()
+    assert.equal(h.snap().refusal?.reason, 'bad-port', String(port))
+    assert.equal(h.counts.probes, 0)
+    assert.equal(h.snap().entries.length, 0)
+  }
 })

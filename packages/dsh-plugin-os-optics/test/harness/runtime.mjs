@@ -153,9 +153,10 @@ function baseEnv(root, dshHome) {
 
 /**
  * Start an isolated `dsh web` runtime with the mock model, the Viewer stub and the plugin tarball installed.
- * @param {{ label?: string, pluginTarball: string, viewer?: { host?: '127.0.0.1'|'localhost'|'::1' } }} options
+ * Every Viewer stub binds 127.0.0.1 on an OS-assigned port (port 0) and is advertised at that actual port.
+ * @param {{ label?: string, pluginTarball: string }} options
  */
-export async function startWorkbenchRuntime({ label = 'run', pluginTarball, viewer: viewerOptions = {} } = {}) {
+export async function startWorkbenchRuntime({ label = 'run', pluginTarball } = {}) {
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
   const expectedDsh = pkg.engines?.dsh
@@ -185,7 +186,7 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
   try {
     // (2) fixtures on dynamic loopback ports.
     mock = await startMockModel({ logFile: join(logs, 'mock-requests.jsonl') })
-    viewer = await startViewerStub({ host: viewerOptions.host ?? '127.0.0.1', reportFile })
+    viewer = await startViewerStub({ reportFile })
 
     // (8, early) runtime version pin: the installed CLI must be exactly the engines.dsh pin.
     const env = baseEnv(root, dshHome)
@@ -342,14 +343,14 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
 
     // Extra workspaces for multi-session scenarios, each with its own Viewer stub (or sharing one).
     const extraViewers = []
-    const addWorkspace = async ({ name, path, shareViewerWith, host = '127.0.0.1' } = {}) => {
+    const addWorkspace = async ({ name, path, shareViewerWith } = {}) => {
       if (typeof name !== 'string' || !/^[a-z0-9-]{1,40}$/.test(name)) throw new Error(`addWorkspace: bad name ${JSON.stringify(name)}`)
       const dir = resolve(path ?? join(root, 'workspaces', name))
       mkdirSync(dir, { recursive: true })
       let ownViewer
       const wsReportFile = join(logs, `viewer-reports-${name}.jsonl`)
       if (shareViewerWith === undefined) {
-        ownViewer = await startViewerStub({ host, reportFile: wsReportFile })
+        ownViewer = await startViewerStub({ reportFile: wsReportFile })
         extraViewers.push(ownViewer)
       }
       const handle = {
@@ -394,10 +395,11 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
       get viewer() { return viewer },
       api,
       apiRaw,
-      async restartViewer({ host = viewer.host, port = 0, sameInstance = false } = {}) {
+      // port 0 (default): a new OS-assigned port; a fixed port only for a deliberate same-port restart.
+      async restartViewer({ port = 0, sameInstance = false } = {}) {
         const previous = viewer
         await previous.stop()
-        viewer = await startViewerStub({ host, port, reportFile, instanceId: sameInstance ? previous.instanceId : undefined })
+        viewer = await startViewerStub({ port, reportFile, instanceId: sameInstance ? previous.instanceId : undefined })
         return viewer
       },
       writeViewerEndpoint,

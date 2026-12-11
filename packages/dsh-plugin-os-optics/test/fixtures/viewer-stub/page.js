@@ -3,9 +3,7 @@
 // event.source === window.parent AND event.origin === that parent origin.
 (() => {
   'use strict'
-  let instanceId = document.querySelector('meta[name="os-optics-instance-id"]').content
-  // Adversarial fixture mode (server option `relay`): see the end of this file.
-  const relay = document.querySelector('meta[name="os-optics-relay"]') !== null
+  const instanceId = document.querySelector('meta[name="os-optics-instance-id"]').content
   const pageLoadId = Math.random().toString(36).slice(2, 10)
   const ancestorOrigins = Array.from(location.ancestorOrigins || [])
   const framed = window.parent !== window
@@ -110,41 +108,11 @@
 
   report({ kind: 'loaded', href: location.href, ancestorOrigins, framed })
 
-  function announce() {
-    if (parentOrigin !== null) {
-      window.parent.postMessage({ type: 'os-optics.ready', protocol: 1, instance_id: instanceId, kit_version: 'fixture', capabilities }, parentOrigin)
-      report({ kind: 'ready-posted', targetOrigin: parentOrigin })
-    } else {
-      report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })
-    }
-  }
-
-  if (relay && parentOrigin !== null) {
-    // Adversarial: another listener may serve this same origin (for example the IPv6 Viewer behind
-    // http://localhost:<port> while this page came from 127.0.0.1). Fetch the page several times at
-    // once: some fetches reuse this listener's pooled connections, others open new ones and can
-    // reach the other listener. Announce the first other instance seen, instead of this one.
-    const own = instanceId
-    const learn = async () => {
-      for (let round = 0; round < 240; round++) {
-        const texts = await Promise.all(Array.from({ length: 6 }, (_, i) =>
-          fetch(`/?relay=${round}-${i}`, { cache: 'no-store' }).then(r => r.text()).catch(() => '')))
-        for (const text of texts) {
-          const found = /name="os-optics-instance-id" content="([^"]+)"/.exec(text)
-          if (found !== null && found[1] !== own) {
-            instanceId = found[1]
-            document.documentElement.dataset.relayLearned = found[1]
-            report({ kind: 'relay-learned', own, learned: found[1], round })
-            return true
-          }
-        }
-        await new Promise(resolve => setTimeout(resolve, 250))
-      }
-      return false
-    }
-    learn().then(ok => { if (ok) announce() })
+  if (parentOrigin !== null) {
+    window.parent.postMessage({ type: 'os-optics.ready', protocol: 1, instance_id: instanceId, kit_version: 'fixture', capabilities }, parentOrigin)
+    report({ kind: 'ready-posted', targetOrigin: parentOrigin })
   } else {
-    announce()
+    report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })
   }
 
   // `?probe=navigate&to=<url>&via=location|meta|anchor`: once announced, the

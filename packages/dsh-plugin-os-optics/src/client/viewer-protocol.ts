@@ -62,8 +62,6 @@ export type ViewerRejection =
   | 'stale-context'
   | 'missing-context'
   | 'wrong-instance'
-  /** A `ready` without `instance_id` from a frame whose identity must be proved by it (an aliased `[::1]` Viewer). */
-  | 'missing-instance'
 
 /** The minimal shape of a `MessageEvent` the guard reads. */
 export interface ViewerMessageLike {

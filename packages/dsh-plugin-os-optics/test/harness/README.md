@@ -18,7 +18,7 @@ Nothing outside the run root is touched: no `~/.dsh`, no global pnpm store, and 
 | `scripts/pack.mjs` | `npm run pack:plugin`: packs the built plugin into `dist/` and prints the tarball path as the last stdout line |
 | `scripts/smoke-pin.mjs`, `test/smoke/` | `npm run test:smoke`: re-checks the pinned runtime facts the plugin depends on |
 
-## `startWorkbenchRuntime({ label, pluginTarball, viewer: { host } })`
+## `startWorkbenchRuntime({ label, pluginTarball })`
 
 Resolves to a `Runtime` with these members.
 
@@ -46,11 +46,11 @@ Everything the run produces stays under `root`:
 | Member | Purpose |
 | --- | --- |
 | `mock` | The `startMockModel` handle: `{ origin, port, baseURL, requests(), stop() }` |
-| `viewer` | A getter for the current stub handle: `{ origin, url, port, host, instanceId, reports(), stop() }` |
-| `restartViewer({ host, port = 0, sameInstance = false })` | Stops the stub and starts a new one with the same report file. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
+| `viewer` | A getter for the current stub handle: `{ origin, url, port, host, instanceId, reports(), requests(), stop() }`. `host` is always `127.0.0.1`. |
+| `restartViewer({ port = 0, sameInstance = false })` | Stops the stub and starts a new one on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
 | `writeViewerEndpoint(overrides)` | Writes `<workspace>/.os-optics/run/viewer.json` atomically (tmp file, then rename). |
 | `removeViewerEndpoint()` | Deletes the endpoint file. |
-| `addWorkspace({ name, path?, shareViewerWith?, host? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
+| `addWorkspace({ name, path?, shareViewerWith? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
 
 `writeViewerEndpoint` details:
 
@@ -183,17 +183,12 @@ A zero-interaction assertion therefore needs all of the following:
   - `GET /popup` and `GET /escaped` serve trivial pages.
   - `GET /redirect?to=<url>&when=always|navigate` answers `302` to `to`, either always or only for iframe navigations (`Sec-Fetch-Dest: iframe`). Any other request gets the viewer page, so a liveness probe sees a normal Viewer. Each request is recorded as `redirect-served` or `redirect-skipped {to, when, secFetchDest, secFetchMode}`.
   - `GET /?probe=navigate&to=<url>&via=location|meta|anchor` makes the page navigate its own frame to `to` 400 ms after it announces itself, and record `navigate-attempt {via, to}`.
-- **Response headers:** every response carries `Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* dsh-app:` and no `X-Frame-Options`.
-- **Hosts:**
-  - `127.0.0.1` binds and advertises that address.
-  - `localhost` binds 127.0.0.1 and advertises `http://localhost:<port>`.
-  - `::1` binds only `::1` and advertises `http://[::1]:<port>`. The workbench frames it at `http://localhost:<port>`. `viewer.spec.ts` and `boundary.spec.ts` check, from the server side, that it is reached over the IPv6 loopback interface.
-  - `startViewerStub({ host, port })` also runs a second, independent stub, for example an impostor on `127.0.0.1` at an IPv6 stub's port.
-  - `startViewerStub({ relay: true })` is a hostile fixture. Its page fetches its own origin several times at once until a response names another instance, then announces that instance instead of its own (`relay-learned {own, learned, round}`). The learning fetches close their connections, as do requests for `127.0.0.1` (the workbench's check of that address); other connections stay pooled for 10 minutes. `unlisten()` stops accepting connections and keeps the open ones.
-- **Request log:** `requests()` returns every request the stub served since it started, in memory, as `{ method, path, host, dest, socket, time }`. `host` is the `Host` header, `dest` is `Sec-Fetch-Dest`, and `socket` is the server-side local address (`::1` or `127.0.0.1`), which shows the interface the browser connected to.
+- **Response headers:** every response carries `Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* dsh-app:` and no `X-Frame-Options`. These are the parent (DSH page) origins it may be embedded by, independent of the Viewer's own endpoint.
+- **Host and port:** the stub binds only `127.0.0.1`, with port 0 by default, and advertises `http://127.0.0.1:<port>/` with the port the OS actually assigned. This is the v1 embedded-Viewer endpoint (kit#143). `restartViewer()` gets a new OS-assigned port; `restartViewer({ port, sameInstance: true })` is the deliberate same-port restart.
+- **Request log:** `requests()` returns every request the current listener received: method, path, `Host` header, `Sec-Fetch-Dest`, local socket address and time. `boundary.spec.ts` uses it to show that a refused `localhost` descriptor on the Viewer's own port was never requested.
 - **Reports:**
-  - The page sends `keepalive` `text/plain` POSTs. The server accepts them only from its own loopback origins, or from `Origin: null` for an opaque sandboxed copy, and stores `requestOrigin` with each one.
-  - Each stored report gets `time`, `serverInstanceId`, `serverOrigin`, `serverSocket` (the server-side local address) and `requestOrigin`. The page adds `instanceId`, `pageLoadId`, `pageSeq` and `pageOrigin`.
+  - The page sends `keepalive` `text/plain` POSTs. The server accepts them only from its own origin, or from `Origin: null` for an opaque sandboxed copy, and stores `requestOrigin` with each one.
+  - Each stored report gets `time`, `serverInstanceId`, `serverOrigin` and `requestOrigin`. The page adds `instanceId`, `pageLoadId`, `pageSeq` and `pageOrigin`.
   - **Arrival order is not guaranteed**, so sort by `pageSeq` within one `pageLoadId`.
   - `reports()` reads the report file, so reports survive `restartViewer()`.
 - **Report kinds:**
@@ -207,7 +202,7 @@ A zero-interaction assertion therefore needs all of the following:
   - `escape-attempt {vector, outcome}`
   - `escaped {path, href, topLevel, hasOpener}`, sent from `/popup` and `/escaped`
 
-**Observed in headless Chromium inside the real dsh page, before the destination boundary (all three host variants).** With the boundary, the Viewer's parent is the boundary document, which has the dsh origin, and the observations hold for `127.0.0.1`, `localhost`, and `[::1]` framed at its `localhost` alias (where `ancestorOrigins[0]` is still the dsh origin and the page's own origin is `http://localhost:<port>`):
+**Observed in headless Chromium inside the real dsh page.** With the destination boundary, the Viewer's parent is the boundary document, which has the dsh origin:
 
 - `ancestorOrigins[0]` was the dsh origin.
 - `ready` was posted to it.

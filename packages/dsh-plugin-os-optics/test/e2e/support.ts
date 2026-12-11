@@ -21,7 +21,8 @@ export interface Runtime {
   readonly mock: { requests(): MockRequest[]; readonly origin: string }
   readonly viewer: ViewerHandle
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
-  restartViewer(options?: { host?: string; port?: number; sameInstance?: boolean }): Promise<ViewerHandle>
+  /** Restart the Viewer stub on 127.0.0.1: a new OS-assigned port by default, or `port` for a deliberate same-port restart. */
+  restartViewer(options?: { port?: number; sameInstance?: boolean }): Promise<ViewerHandle>
   writeViewerEndpoint(overrides?: Record<string, unknown> | string): string
   removeViewerEndpoint(): void
   sessionTrace(sessionId: string): TraceRecord[]
@@ -38,10 +39,8 @@ export interface ViewerHandle {
   readonly host: string
   readonly instanceId: string
   stop(): Promise<void>
-  /** Relay stubs only: stop accepting connections, keeping the open ones. */
-  unlisten(): Promise<void>
   reports(): ViewerReport[]
-  /** Every request this listener received (in memory, this listener only). */
+  /** Every request this listener received (in memory): path, Host header, Sec-Fetch-Dest, local socket address. */
   requests(): { method: string; path: string; host: string | null; dest: string | null; socket: string; time: string }[]
 }
 
@@ -57,8 +56,8 @@ export function pluginTarball(): string {
 }
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
-export async function startRuntime(label: string, options: { viewer?: { host?: string } } = {}): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), ...options }) as Runtime
+export async function startRuntime(label: string): Promise<Runtime> {
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball() }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */
@@ -66,7 +65,7 @@ export interface WorkbenchProbe {
   version: string
   layout: { mode: string; source: string; revision: number }
   viewer: {
-    state: string; frameKey: number; readyInstanceId?: string; selection?: string | null; rejected: Record<string, number>; accepted: number
+    state: string; frameKey: number; selection?: string | null; rejected: Record<string, number>; accepted: number
     endpoint?: { origin: string; url: string }; refusal?: { reason: string }; history: { state: string }[]
     pool?: { url: string; frameKey: number; state: string; visible: boolean }[]; evictions?: { url: string }[]; staleReads?: number
   } | undefined
