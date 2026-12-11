@@ -1,0 +1,9 @@
+# Test-only overlay for the headless profile: replaces the one-shot task runner
+# with the read-only catalog probe, which exits once the profile is ready. Never
+# part of a product composition. The relative name resolves against this file.
+- id: headless-runner
+  name: '@deepseek-ai/dsh-headless'
+  disabled: true
+- insert:
+    - id: os-optics-catalog-probe
+      name: ./catalog-probe.mjs

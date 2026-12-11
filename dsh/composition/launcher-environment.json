@@ -1,0 +1,56 @@
+{
+  "schema": "os-optics-launcher-environment/1",
+  "runtime": "@deepseek-ai/dsh@0.2.2-rc.5",
+  "description": "Environment and overlay contract the OS Optics launcher applies to its private DeepSeek Harness runtime. Paths are relative to the OS Optics per-user data directory chosen by the installer. The model-access CI applies the same contract to a fresh test home.",
+  "paths": {
+    "HOME": "home",
+    "DSH_HOME": "home/.os-optics/runtime",
+    "DSH_AGENTS_HOME": "home/.os-optics/agents",
+    "TMPDIR": "tmp"
+  },
+  "set": {
+    "DSH_TELEMETRY_DISABLED": "1",
+    "DSH_TELEMETRY_MODE": "DISABLED"
+  },
+  "unset": [
+    "DSH_PERMISSION_MODE",
+    "DSH_TELEMETRY_OTLP_URL",
+    "DSH_PRODUCT_ANALYTICS_OTLP_URL",
+    "PI_CACHE_RETENTION",
+    "XDG_RUNTIME_DIR"
+  ],
+  "overlays": {
+    "common": [
+      "os-optics.patch.yml"
+    ],
+    "gui": [
+      "os-optics-gui.patch.yml"
+    ],
+    "lanOnly": [
+      "lan-only.patch.yml"
+    ],
+    "lanOnlyGui": [
+      "lan-only-gui.patch.yml"
+    ],
+    "optionalAccount": [
+      "optional/deepseek-account.patch.yml"
+    ],
+    "optionalAccountGui": [
+      "optional/deepseek-account-gui.patch.yml"
+    ]
+  },
+  "overlayOrder": [
+    "common",
+    "gui",
+    "lanOnly",
+    "lanOnlyGui",
+    "optionalAccount",
+    "optionalAccountGui"
+  ],
+  "optionalOverlays": [
+    "lanOnly",
+    "lanOnlyGui",
+    "optionalAccount",
+    "optionalAccountGui"
+  ]
+}
