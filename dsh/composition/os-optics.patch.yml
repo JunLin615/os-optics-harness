@@ -1,0 +1,47 @@
+# OS Optics runtime composition, common layer.
+#
+# Version: os-optics-composition/1
+# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5 (see ../package.json and ../package-lock.json)
+# Applies to: every OS Optics profile built on @deepseek-ai/dsh-base (headless, web, desktop).
+# Applied by: the OS Optics launcher as a `--patch` overlay, above the profile and home
+# user layers, so customers cannot widen these defaults by editing their own settings.
+#
+# Scope: OS Optics defaults and deployment gaps only. Provider settings, credential
+# storage, the built-in catalog and default-model selection stay with the pinned
+# runtime and are configured through its existing Settings -> Models page (which
+# writes the profile's own cordis.patch.yml). This file never touches `llm-pi-ai`,
+# `llm-deepseek` or `agent-default-model`.
+
+# Zero-intervention capability boundary: never ask for approval. A sandbox
+# escalation or any other approval request is rejected deterministically inside
+# the approval service before any answerer is consulted, and the tool returns an
+# explicit error to the model. The sandbox mode is not widened.
+- id: approval
+  name: '@deepseek-ai/dsh-user-approval'
+  config:
+    policy: never
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: never
+      workspace-write:
+        sandbox: workspace-write
+        approval: never
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+
+# DeepSeek account sign-in is omitted from default onboarding. API-key access,
+# including DeepSeek API-key access through the `llm-deepseek` route, third-party
+# catalog providers and custom endpoints remain available. To offer sign-in as an
+# explicitly optional provider feature, add the opt-in overlay
+# `optional/deepseek-account.patch.yml` after this file.
+- id: deepseek-account
+  name: '@deepseek-ai/dsh-deepseek-account'
+  disabled: true
+- id: llm-deepseek-account
+  name: '@deepseek-ai/dsh-llm-deepseek-account'
+  disabled: true

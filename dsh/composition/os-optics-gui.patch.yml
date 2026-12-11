@@ -1,0 +1,27 @@
+# OS Optics runtime composition, GUI layer (web and desktop profiles only).
+#
+# Version: os-optics-composition/1
+# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5
+# Apply after os-optics.patch.yml when the profile includes @deepseek-ai/dsh-web-app.
+# The headless profile has none of these entries.
+
+# Account sign-in UI is omitted from default onboarding together with the account
+# service disabled in os-optics.patch.yml. Settings -> Models keeps the DeepSeek
+# API-key card, third-party catalog providers and custom model APIs.
+- id: ui-settings-account
+  name: '@deepseek-ai/dsh-client-ui-settings-account'
+  disabled: true
+- id: ui-account-notifications
+  name: '@deepseek-ai/dsh-client-ui-account-notifications'
+  disabled: true
+
+# Desktop product analytics exports to the runtime vendor's collector by default and
+# is not covered by DSH_TELEMETRY_DISABLED (that switch disables only the session
+# telemetry row). OS Optics turns both rows off in the web and desktop profiles, including when the
+# optional account overlays are applied.
+- id: desktop-product-telemetry
+  name: '@deepseek-ai/dsh-host-product-telemetry-otel'
+  disabled: true
+- id: product-analytics
+  name: '@deepseek-ai/dsh-client-product-analytics'
+  disabled: true

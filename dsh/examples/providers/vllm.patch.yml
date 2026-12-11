@@ -1,0 +1,52 @@
+# OS Optics provider example: a vLLM OpenAI-compatible server on the customer LAN.
+#
+# Where it goes: the profile's own settings layer,
+#   $DSH_HOME/profiles/<profile>/cordis.patch.yml
+# which is the same document Settings -> Models writes. Add the route there, or
+# create it in Settings -> Models -> Add model provider -> Custom model API and add
+# the `compat` and `reasoningEfforts` fields here afterwards. One `llm-pi-ai` row
+# holds every pi-ai route: merge this route into an existing row instead of adding
+# a second row, because a row's config replaces the previous config as a whole.
+#
+# Server side (example):
+#   vllm serve Qwen/Qwen3-32B --host 0.0.0.0 --port 8000 \
+#     --max-model-len 32768 --api-key "$LAN_VLLM_API_KEY" \
+#     --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3
+#
+# Verified by CI against the loopback stub with only `baseURL` rewritten
+# (dsh/test/model-access.test.mjs). Reasoning, compaction and tool-call behaviour
+# of a real vLLM server are product integration checks.
+- id: llm-pi-ai
+  config:
+    providers:
+      lan-vllm:
+        displayName: LAN vLLM
+        api: openai-completions
+        baseURL: http://192.0.2.10:8000/v1
+        # The value passed to `vllm serve --api-key`. Without --api-key the server
+        # accepts any token, but the runtime still requires a non-empty one: store
+        # a placeholder such as `unused` under this name.
+        apiKeyEnv: LAN_VLLM_API_KEY
+        cacheRetention: none
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+          thinkingFormat: qwen-chat-template
+        models:
+          - id: Qwen/Qwen3-32B
+            name: Qwen3 32B (LAN vLLM)
+            # Equal to --max-model-len; the runtime budgets compaction against it.
+            contextWindow: 32768
+            # Output cap sent as max_tokens on every agent request.
+            maxTokens: 8192
+            input: [text]
+            # qwen-chat-template sends chat_template_kwargs.enable_thinking:
+            # false for `off`, true for `high`.
+            reasoningEfforts:
+              off:
+              high: high
+- id: agent-default-model
+  config:
+    provider: lan-vllm
+    model: Qwen/Qwen3-32B
