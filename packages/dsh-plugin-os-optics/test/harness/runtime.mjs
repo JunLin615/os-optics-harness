@@ -305,8 +305,45 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
       }
     }
 
+    // Extra workspaces for multi-session scenarios, each with its own Viewer stub (or sharing one).
+    const extraViewers = []
+    const addWorkspace = async ({ name, path, shareViewerWith, host = '127.0.0.1' } = {}) => {
+      if (typeof name !== 'string' || !/^[a-z0-9-]{1,40}$/.test(name)) throw new Error(`addWorkspace: bad name ${JSON.stringify(name)}`)
+      const dir = resolve(path ?? join(root, 'workspaces', name))
+      mkdirSync(dir, { recursive: true })
+      let ownViewer
+      const wsReportFile = join(logs, `viewer-reports-${name}.jsonl`)
+      if (shareViewerWith === undefined) {
+        ownViewer = await startViewerStub({ host, reportFile: wsReportFile })
+        extraViewers.push(ownViewer)
+      }
+      const handle = {
+        name,
+        path: dir,
+        endpointFile: join(dir, '.os-optics/run/viewer.json'),
+        get viewer() { return ownViewer ?? shareViewerWith.viewer },
+        writeViewerEndpoint(overrides = {}) {
+          const v = handle.viewer
+          const doc = {
+            url: v.url, pid: process.pid, instance_id: v.instanceId, kit_version: 'fixture',
+            tree_root: join(dir, '.os-optics'), channel: 'fixture', embed: true,
+            started_at: v.startedAt ?? new Date().toISOString(), ...overrides,
+          }
+          writeAtomic(handle.endpointFile, JSON.stringify(doc, null, 2) + '\n')
+          return handle.endpointFile
+        },
+        workspaceId: undefined,
+      }
+      if (ownViewer !== undefined) ownViewer.startedAt = new Date().toISOString()
+      handle.writeViewerEndpoint()
+      const created = await api('workspace', 'create', { path: dir })
+      handle.workspaceId = created.workspace.workspaceId
+      return handle
+    }
+
     let stopping
     const runtime = {
+      addWorkspace,
       root,
       dshHome,
       workspace,
@@ -346,6 +383,7 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, view
           process.off('exit', exitHook)
           await mock.stop()
           await viewer.stop()
+          for (const v of extraViewers) await v.stop()
           if (process.env.OS_OPTICS_WB_CLEAN === '1') rmSync(root, { recursive: true, force: true })
         })()
         return stopping

@@ -46,6 +46,7 @@ export const WORKBENCH_CSS = `
 [data-os-optics-viewer-badge="disconnected"] .osw-dot, [data-os-optics-viewer-badge="refused"] .osw-dot,
 [data-os-optics-run-status="failed"] .osw-dot { background: var(--dsw-alias-state-error-primary, #d64545); }
 [data-os-optics-run-status="needs-input"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #d98a00); }
+.osw-context { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
 .osw-selection { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
 .osw-modes { display: inline-flex; border: 1px solid var(--osw-border); border-radius: 8px; overflow: hidden; flex: none; }
 .osw-modes button, .osw-iconbtn, .osw-pill button {
@@ -65,6 +66,9 @@ export const WORKBENCH_CSS = `
 
 .osw-viewer { position: relative; grid-row: 1; grid-column: 3; min-width: 0; min-height: 0; background: var(--osw-base); }
 [data-presentation="floating"] .osw-viewer, [data-presentation="minimized"] .osw-viewer { grid-column: 1 / -1; }
+.osw-pool-slot { position: absolute; inset: 0; }
+/* Cached Viewers stay laid out at full size (no resize, no unload) but are invisible and inert. */
+.osw-pool-slot[data-visible="false"] { visibility: hidden; pointer-events: none; }
 .osw-viewer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--osw-base); }
 .osw-viewer-overlay {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;

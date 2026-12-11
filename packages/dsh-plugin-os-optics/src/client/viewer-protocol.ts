@@ -1,20 +1,43 @@
 /**
  * The parent side of the Viewer `postMessage` bridge (os-optics-kit#143):
- * `os-optics.select`, `os-optics.insets` and `os-optics.theme` go to the
- * Viewer; `os-optics.ready` and `os-optics.selection` come back. Inbound
- * messages are accepted only from the framed window at the endpoint origin.
+ * `os-optics.select`, `os-optics.insets`, `os-optics.theme` and the
+ * prototype `os-optics.context` go to the Viewer; `os-optics.ready` and
+ * `os-optics.selection` come back. Inbound messages are accepted only from
+ * the framed window at the endpoint origin.
+ *
+ * `os-optics.context` (and the optional `context_id` echoed in a selection)
+ * is a fixture-level proposal for the focus payload; the production bridge
+ * shape still needs agreement under kit#143.
  */
 
 /** Messages the Viewer may send to the workbench. */
 export type ViewerInbound =
   | { readonly type: 'os-optics.ready'; readonly instanceId: string | undefined; readonly protocol: number | undefined }
-  | { readonly type: 'os-optics.selection'; readonly nodeId: string | null }
+  | { readonly type: 'os-optics.selection'; readonly nodeId: string | null; readonly contextId: string | undefined }
 
 /** Messages the workbench sends to the Viewer. */
 export type ViewerOutbound =
   | { readonly type: 'os-optics.select'; readonly node_id: string }
   | { readonly type: 'os-optics.insets'; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
   | { readonly type: 'os-optics.theme'; readonly scheme: 'light' | 'dark' }
+  | ViewerContextMessage
+
+/**
+ * Focus context for a Viewer shared by several Sessions (prototype payload).
+ * Every field except `type`, `context_id` and `session_id` is optional and
+ * omitted when the runtime does not expose it.
+ */
+export interface ViewerContextMessage {
+  readonly type: 'os-optics.context'
+  /** Changes on every focus change; a Viewer echoes it in `os-optics.selection`. */
+  readonly context_id: string
+  readonly session_id: string
+  readonly workspace_id?: string
+  readonly workspace_path?: string
+  readonly workspace_name?: string
+  readonly working_directory?: string
+  readonly branch?: string
+}
 
 /** Why an inbound message was dropped. */
 export type ViewerRejection =
@@ -25,6 +48,8 @@ export type ViewerRejection =
   | 'too-large'
   | 'unknown-type'
   | 'bad-field'
+  | 'not-focused'
+  | 'stale-context'
 
 /** The minimal shape of a `MessageEvent` the guard reads. */
 export interface ViewerMessageLike {
@@ -77,9 +102,11 @@ export function acceptViewerMessage(
     }
     case 'os-optics.selection': {
       const nodeId = record.node_id
-      if (nodeId === null) return { ok: true, message: { type: 'os-optics.selection', nodeId: null } }
+      const contextId = record.context_id
+      if (contextId !== undefined && (typeof contextId !== 'string' || contextId.length > 128)) return { ok: false, reason: 'bad-field' }
+      if (nodeId === null) return { ok: true, message: { type: 'os-optics.selection', nodeId: null, contextId } }
       if (typeof nodeId !== 'string' || !NODE_ID.test(nodeId)) return { ok: false, reason: 'bad-field' }
-      return { ok: true, message: { type: 'os-optics.selection', nodeId } }
+      return { ok: true, message: { type: 'os-optics.selection', nodeId, contextId } }
     }
     default:
       return { ok: false, reason: 'unknown-type' }

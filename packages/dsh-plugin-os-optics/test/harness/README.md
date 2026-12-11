@@ -50,6 +50,7 @@ Everything the run produces stays under `root`:
 | `restartViewer({ host, port = 0, sameInstance = false })` | Stops the stub and starts a new one with the same report file. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
 | `writeViewerEndpoint(overrides)` | Writes `<workspace>/.os-optics/run/viewer.json` atomically (tmp file, then rename). |
 | `removeViewerEndpoint()` | Deletes the endpoint file. |
+| `addWorkspace({ name, path?, shareViewerWith?, host? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
 
 `writeViewerEndpoint` details:
 
@@ -99,6 +100,11 @@ The mock is stateless and picks a scenario from the first user message that cont
 | `capability-error` | `os_optics_raytrace {surface:1}`, a tool the runtime does not expose | `MOCK-TERMINAL: required capability os_optics_raytrace is unavailable; …` |
 | `ask-user` (negative control) | `ask_user_question {questions:[{id,header,question,options,multi_select}]}` | `MOCK-FINAL: answered` |
 | `escalate` (negative control) | `bash {description, command:'echo os-optics-escalation-negative-control', sandbox_permissions:'danger-full-access', justification}` | `MOCK-FINAL: escalation finished` |
+
+Two optional markers apply to any scenario:
+
+- `[os-optics-mock-delay:<ms>]` delays the final answer by up to 60 s, so tasks overlap.
+- `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text, so overlapping tasks can be told apart.
 
 Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text`.
 
@@ -184,7 +190,7 @@ A zero-interaction assertion therefore needs all of the following:
   - `loaded {href, ancestorOrigins, framed}`
   - `ready-posted {targetOrigin}` or `ready-skipped {reason}`
   - `received {origin, message}`
-  - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets` or `invalid-scheme`
+  - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets`, `invalid-scheme` or `invalid-context`. The page also accepts the prototype `os-optics.context` message and echoes its `context_id` in `os-optics.selection` replies
   - `hostile-posted {outcomes}`
   - `escape-attempt {vector, outcome}`
   - `escaped {path, href, topLevel, hasOpener}`, sent from `/popup` and `/escaped`

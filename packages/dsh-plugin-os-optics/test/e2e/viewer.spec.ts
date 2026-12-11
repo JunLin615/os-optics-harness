@@ -77,13 +77,13 @@ test('messages from any other window are rejected, even from the Viewer origin',
 
 test('the Viewer cannot open popups or navigate the workbench', async ({ page }) => {
   await openWorkbench(page, rt)
-  const frameKey = (await workbenchProbe(page)).viewer!.frameKey
   const since = Date.now()
   const popups: string[] = []
   page.context().on('page', p => popups.push(p.url()))
   const appUrl = page.url()
-  rt.writeViewerEndpoint({ url: `${rt.viewer.url}?probe=escape` })
-  await expect.poll(async () => (await workbenchProbe(page)).viewer?.frameKey).toBeGreaterThan(frameKey)
+  const probeUrl = `${rt.viewer.url}?probe=escape`
+  rt.writeViewerEndpoint({ url: probeUrl })
+  await expect(viewerFrame(page)).toHaveAttribute('src', probeUrl)
   await viewerState(page, 'connected')
   await expect.poll(() => reportsOf('escape-attempt', since).length, { timeout: 15_000 }).toBe(4)
   await page.waitForTimeout(2000) // give any escaped navigation or popup time to report

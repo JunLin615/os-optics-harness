@@ -10,7 +10,7 @@ test('accepts ready and selection only from the framed window at the endpoint or
   const ready = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.ready', protocol: 1, instance_id: 'i' } }, expected)
   assert.deepEqual(ready, { ok: true, message: { type: 'os-optics.ready', instanceId: 'i', protocol: 1 } })
   const sel = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', node_id: 'n-0007' } }, expected)
-  assert.deepEqual(sel, { ok: true, message: { type: 'os-optics.selection', nodeId: 'n-0007' } })
+  assert.deepEqual(sel, { ok: true, message: { type: 'os-optics.selection', nodeId: 'n-0007', contextId: undefined } })
 })
 
 test('rejects other windows, other origins, sandboxed null origins and bad payloads', () => {

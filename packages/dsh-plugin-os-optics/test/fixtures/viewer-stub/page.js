@@ -9,6 +9,7 @@
   const framed = window.parent !== window
   const parentOrigin = framed && ancestorOrigins.length > 0 ? ancestorOrigins[0] : null
   let seq = 0
+  let context = null
 
   // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
   function report(entry) {
@@ -31,6 +32,13 @@
         return ['left', 'top', 'right', 'bottom'].every(k => isFiniteNumber(data[k])) ? { ok: true } : { ok: false, reason: 'invalid-insets' }
       case 'os-optics.theme':
         return data.scheme === 'light' || data.scheme === 'dark' ? { ok: true } : { ok: false, reason: 'invalid-scheme' }
+      case 'os-optics.context': {
+        // Prototype focus payload (shape still to be agreed under kit#143).
+        const optional = ['workspace_id', 'workspace_path', 'workspace_name', 'working_directory', 'branch']
+        const ok = typeof data.context_id === 'string' && data.context_id !== '' && typeof data.session_id === 'string' && data.session_id !== ''
+          && optional.every(k => data[k] === undefined || typeof data[k] === 'string')
+        return ok ? { ok: true } : { ok: false, reason: 'invalid-context' }
+      }
       default:
         return { ok: false, reason: 'unknown-type' }
     }
@@ -54,7 +62,12 @@
     const data = event.data
     if (data.type === 'os-optics.select') {
       $('selected').textContent = data.node_id
-      window.parent.postMessage({ type: 'os-optics.selection', node_id: data.node_id }, parentOrigin)
+      const reply = { type: 'os-optics.selection', node_id: data.node_id }
+      if (context !== null) reply.context_id = context.context_id
+      window.parent.postMessage(reply, parentOrigin)
+    } else if (data.type === 'os-optics.context') {
+      context = data
+      $('context').textContent = [data.session_id, data.workspace_name, data.branch].filter(Boolean).join(' · ')
     } else if (data.type === 'os-optics.insets') {
       $('insets').textContent = `${data.left},${data.top},${data.right},${data.bottom}`
     } else if (data.type === 'os-optics.theme') {

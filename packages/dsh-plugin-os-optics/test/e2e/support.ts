@@ -16,6 +16,7 @@ export interface Runtime {
   readonly origin: string
   readonly endpointFile: string
   readonly logsDir: string
+  readonly registration: { workspace: { workspaceId: string; path: string } }
   readonly mock: { requests(): MockRequest[]; readonly origin: string }
   readonly viewer: ViewerHandle
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
@@ -58,7 +59,11 @@ export async function startRuntime(label: string, options: { viewer?: { host?: s
 export interface WorkbenchProbe {
   version: string
   layout: { mode: string; source: string; revision: number }
-  viewer: { state: string; frameKey: number; selection?: string | null; rejected: Record<string, number>; accepted: number; endpoint?: { origin: string; url: string }; refusal?: { reason: string }; history: { state: string }[] } | undefined
+  viewer: {
+    state: string; frameKey: number; selection?: string | null; rejected: Record<string, number>; accepted: number
+    endpoint?: { origin: string; url: string }; refusal?: { reason: string }; history: { state: string }[]
+    pool?: { url: string; frameKey: number; state: string; visible: boolean }[]; evictions?: { url: string }[]; staleReads?: number
+  } | undefined
   observedInteractions: { sessionId: string; kind: string; key: string }[]
   runStatusHistory: { sessionId?: string; status: string }[]
 }

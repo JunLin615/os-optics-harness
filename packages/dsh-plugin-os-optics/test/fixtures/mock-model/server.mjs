@@ -6,6 +6,8 @@
 //       (default `harmless-tool`)
 //   (c) last message role "tool"  -> final text for the scenario, finish_reason "stop"
 //       otherwise                 -> one tool call for the scenario, finish_reason "tool_calls"
+//   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap;
+//   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
 // GET /v1/models answers an OpenAI model list.
 //
 // Library:  const mock = await startMockModel({ logFile })   // { origin, port, baseURL, stop(), requests() }
@@ -19,6 +21,11 @@ export const MOCK_MODEL_ID = 'os-optics-mock-model'
 export const TITLE_TEXT = 'OS Optics brief'
 export const DEFAULT_SCENARIO = 'harmless-tool'
 const MARKER = /\[os-optics-mock:([a-z0-9-]+)\]/i
+/** Optional: delay the scenario's FINAL answer by this many ms (max 60 s), so runs can overlap. */
+const DELAY_MARKER = /\[os-optics-mock-delay:([0-9]{1,5})\]/i
+/** Optional: tag appended to the final text, so overlapping runs can be told apart. */
+const TAG_MARKER = /\[os-optics-mock-tag:([a-z0-9-]{1,32})\]/i
+export const MAX_DELAY_MS = 60_000
 
 /** Scenario table: the tool call the mock makes, and the final text after the tool result. */
 export const SCENARIOS = Object.freeze({
@@ -99,7 +106,23 @@ export function classify(body) {
     }
   }
   const s = SCENARIOS[scenario]
-  if (lastRole === 'tool') return { classification: 'final', scenario, text: s.final, lastRole, toolResult }
+  if (lastRole === 'tool') {
+    let delayMs = 0
+    let tag = null
+    for (const m of messages) {
+      if (m?.role !== 'user') continue
+      const text = contentText(m.content)
+      const d = DELAY_MARKER.exec(text)
+      const t = TAG_MARKER.exec(text)
+      if (d || t) {
+        if (d) delayMs = Math.min(MAX_DELAY_MS, Number(d[1]))
+        if (t) tag = t[1].toLowerCase()
+        break
+      }
+    }
+    const text = tag === null ? s.final : `${s.final} [task ${tag}]`
+    return { classification: 'final', scenario, text, lastRole, toolResult, delayMs }
+  }
   return { classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult }
 }
 
@@ -150,7 +173,7 @@ export async function startMockModel({ logFile } = {}) {
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', d => chunks.push(d))
-    req.on('end', () => {
+    req.on('end', async () => {
       const n = ++seq
       const path = (req.url ?? '').replace(/\?.*$/, '')
       const base = { seq: n, time: new Date().toISOString(), method: req.method, path, authorization: redactAuthorization(req.headers.authorization) }
@@ -173,6 +196,7 @@ export async function startMockModel({ logFile } = {}) {
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
           ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
+          ...(c.delayMs > 0 ? { delayMs: c.delayMs } : {}),
         })
         if (body?.stream === false) {
           // Non-streaming caller (never observed from dsh): answer the same decision as a whole completion.
@@ -185,6 +209,8 @@ export async function startMockModel({ logFile } = {}) {
             usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }))
           return
         }
+        if (c.delayMs > 0) await new Promise(resolve => { setTimeout(resolve, c.delayMs) })
+        if (res.destroyed || res.writableEnded) return
         writeSse(res, frames)
         return
       }
