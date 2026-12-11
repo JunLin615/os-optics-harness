@@ -6,7 +6,7 @@
  */
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
-import { openWorkbench, startRuntime, workbenchProbe, type Runtime } from './support.ts'
+import { armInputSentinel, installInputSentinel, openWorkbench, readInputSentinel, startRuntime, workbenchProbe, type Runtime } from './support.ts'
 
 const LAYOUT_FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/ui-layout/requests.json', import.meta.url), 'utf8')) as {
   requests: { request: unknown; expect: Record<string, unknown> }[]
@@ -84,6 +84,13 @@ test('OS Optics identity, one composer, and the docked column resizes the Viewer
   expect((await box(frame(page))).width).toBeGreaterThanOrEqual(239)
   const layout = (await workbenchProbe(page)).layout
   expect(layout.source).toBe('manual')
+
+  // Control for the unattended test's input sentinel: a real click is recorded.
+  await installInputSentinel(page)
+  await armInputSentinel(page)
+  await page.locator('[data-os-optics-mode-button="docked"]').click()
+  const seen = (await readInputSentinel(page)).map(e => e.type)
+  expect(seen).toEqual(expect.arrayContaining(['pointerdown', 'mousedown', 'click']))
 })
 
 test('floating card moves and resizes inside the panel; the Viewer gets the whole stage and side insets', async ({ page }) => {

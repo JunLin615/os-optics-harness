@@ -50,6 +50,7 @@ export type ViewerRejection =
   | 'bad-field'
   | 'not-focused'
   | 'stale-context'
+  | 'wrong-instance'
 
 /** The minimal shape of a `MessageEvent` the guard reads. */
 export interface ViewerMessageLike {

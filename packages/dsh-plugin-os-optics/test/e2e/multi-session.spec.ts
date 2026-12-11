@@ -180,6 +180,7 @@ test('overlapping tasks in two workspaces keep running unfocused while the workb
   const probe = await workbenchProbe(page)
   expect(probe.viewer?.state).toBe('connected')
   expect(page.context().pages()).toHaveLength(1)
+  for (const ws of [primary, alpha, beta]) expect(ws.viewer.reports().filter(r => r.kind === 'cookie-received')).toEqual([])
   sessions.a = a
   sessions.b = b
 })

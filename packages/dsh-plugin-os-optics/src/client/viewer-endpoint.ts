@@ -89,7 +89,7 @@ export function checkViewerUrl(raw: string):
   if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, reason: 'bad-port' }
   const host = match[1]!.toLowerCase() as LoopbackHost
   if (parsed.hostname.toLowerCase() !== host) return { ok: false, reason: 'not-loopback' }
-  return { ok: true, url: parsed.href, origin: `http://${host}:${port}`, host, port }
+  return { ok: true, url: parsed.href, origin: parsed.origin, host, port }
 }
 
 function authorityOf(raw: string): string {

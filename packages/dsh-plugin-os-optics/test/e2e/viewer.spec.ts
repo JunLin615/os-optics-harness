@@ -30,6 +30,8 @@ test('the Viewer is a same-page sandboxed loopback iframe and the bridge works b
   await expect(frame).toHaveAttribute('sandbox', 'allow-scripts allow-same-origin')
   await expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer')
   await expect(frame).toHaveAttribute('allow', '')
+  await expect(frame).toHaveAttribute('credentialless', '')
+  expect(await frame.evaluate(el => (el as HTMLIFrameElement & { credentialless?: boolean }).credentialless)).toBe(true)
   await expect(frame).toHaveAttribute('src', rt.viewer.url)
   await expect(viewerBox(page)).toHaveAttribute('data-os-optics-viewer-origin', rt.viewer.origin)
   // The iframe lives in the dsh page itself, not a popup or another tab.
@@ -47,6 +49,19 @@ test('the Viewer is a same-page sandboxed loopback iframe and the bridge works b
   await expect(page.locator('[data-os-optics-selection]')).toContainText('lens-group/L1')
   expect((await workbenchProbe(page)).viewer?.selection).toBe('lens-group/L1')
   for (const r of reportsOf('received')) expect(r.origin).toBe(rt.origin)
+  // The DSH session cookie (host 127.0.0.1, any port) never reached the Viewer.
+  expect(reportsOf('cookie-received')).toEqual([])
+  // Control: an ordinary iframe to the same loopback origin does carry the DSH cookie,
+  // so the empty result above is the workbench's doing, not the detector's blindness.
+  await page.evaluate((src) => {
+    const f = document.createElement('iframe')
+    f.src = src
+    f.dataset.cookieControl = ''
+    document.body.append(f)
+  }, `${rt.viewer.origin}/favicon.ico`)
+  await expect.poll(() => reportsOf('cookie-received').map(r => r.path)).toContain('/favicon.ico')
+  expect(reportsOf('cookie-received').flatMap(r => r.cookieNames as string[]).some(n => n.startsWith('dsh-auth'))).toBe(true)
+  await page.evaluate(() => document.querySelector('[data-cookie-control]')?.remove())
   // Invalid node ids are never sent.
   expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('../../etc'))).toBe(false)
 })

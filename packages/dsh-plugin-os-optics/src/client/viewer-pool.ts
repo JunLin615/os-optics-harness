@@ -54,6 +54,8 @@ export interface PoolEntry {
   readonly frameKey: number
   readonly state: EntryState
   readonly readyInstanceId: string | undefined
+  /** Counts accepted `ready` messages; a new one means the Viewer (re)loaded and needs theme, insets and context again. */
+  readonly readySeq: number
   readonly lastUsed: number
   /** Context id last sent to this Viewer, if any. */
   readonly contextId: string | undefined
@@ -116,6 +118,10 @@ export class ViewerPool {
   private readonly readyTimeoutMs: number
   private readonly windows = new Map<string, unknown>()
   private readonly connectingSince = new Map<string, number>()
+  /** Consecutive ready timeouts per URL, for reload backoff. */
+  private readonly readyTimeouts = new Map<string, number>()
+  /** Consecutive failed probes per URL; one miss is tolerated before showing disconnected. */
+  private readonly probeFailures = new Map<string, number>()
   private readonly abort = new AbortController()
   private focusAbort: AbortController | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -193,7 +199,14 @@ export class ViewerPool {
       lastRead: undefined,
     }))
     this.setState(state)
-    if (target !== undefined && this.running) void this.tick()
+    if (target !== undefined && this.running) {
+      // A tick already in flight belongs to the previous focus and will be discarded; read again right after it.
+      const generation = this.cell.getSnapshot().generation
+      void this.tick().then(() => {
+        if (this.cell.getSnapshot().generation === generation && this.cell.getSnapshot().lastRead === undefined) return this.tick()
+        return undefined
+      })
+    }
   }
 
   /**
@@ -223,8 +236,15 @@ export class ViewerPool {
     if (!result.ok) return this.reject(result.reason)
     const message = result.message
     if (message.type === 'os-optics.ready') {
+      // A Viewer that announces a different instance than the descriptor names is
+      // not the focused workspace's Viewer (e.g. a stale descriptor whose port was reused).
+      const expected = entry.endpoint.instanceId
+      if (expected !== undefined && message.instanceId !== undefined && message.instanceId !== expected) {
+        return this.reject('wrong-instance')
+      }
       // A cached entry may finish loading while hidden; its liveness is still tracked.
-      this.updateEntry(entry.url, { state: 'connected', readyInstanceId: message.instanceId })
+      this.readyTimeouts.delete(entry.url)
+      this.updateEntry(entry.url, { state: 'connected', readyInstanceId: message.instanceId, readySeq: entry.readySeq + 1, contextId: undefined })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) {
         this.setState('connected')
@@ -317,10 +337,13 @@ export class ViewerPool {
         entries: x.entries.map(e => (e.url !== endpoint.url
           ? e
           : restarted
-            ? { ...e, endpoint, frameKey: e.frameKey + 1, state: 'connecting', readyInstanceId: undefined, contextId: undefined, lastUsed: now }
+            ? { ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting', readyInstanceId: undefined, contextId: undefined, lastUsed: now }
             : { ...e, lastUsed: now })),
       }))
-      if (restarted) this.connectingSince.set(endpoint.url, now)
+      if (restarted) {
+        this.connectingSince.set(endpoint.url, now)
+        this.readyTimeouts.delete(endpoint.url)
+      }
       const entry = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)!
       this.setState(entry.state)
       if (entry.state === 'connected') this.sendContext()
@@ -334,11 +357,13 @@ export class ViewerPool {
       entries = entries.filter(e => e !== victim)
       this.windows.delete(victim.url)
       this.connectingSince.delete(victim.url)
+      this.readyTimeouts.delete(victim.url)
+      this.probeFailures.delete(victim.url)
       evictions.push({ url: victim.url, at: now })
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      readyInstanceId: undefined, lastUsed: now, contextId: undefined,
+      readyInstanceId: undefined, readySeq: 0, lastUsed: now, contextId: undefined,
     }
     this.connectingSince.set(endpoint.url, now)
     this.cell.update(x => ({
@@ -349,6 +374,11 @@ export class ViewerPool {
       evictions: evictions.slice(-EVICTION_LIMIT),
     }))
     this.setState('connecting')
+  }
+
+  private readyTimeoutFor(url: string): number {
+    const attempts = this.readyTimeouts.get(url) ?? 0
+    return Math.min(this.readyTimeoutMs * 2 ** attempts, Math.max(this.readyTimeoutMs, 60_000))
   }
 
   private reload(url: string): void {
@@ -427,15 +457,22 @@ export class ViewerPool {
     const entry = after.entries.find(e => e.url === endpoint.url)
     if (entry === undefined) return
     if (!alive) {
+      const failures = (this.probeFailures.get(entry.url) ?? 0) + 1
+      this.probeFailures.set(entry.url, failures)
+      // One missed probe (a busy Viewer, a slow loopback answer) does not tear down a connected frame.
+      if (failures < 2 && entry.state === 'connected') return
       if (entry.state !== 'disconnected') {
         this.updateEntry(entry.url, { state: 'disconnected', readyInstanceId: undefined, contextId: undefined })
       }
       this.setState('disconnected')
       return
     }
+    this.probeFailures.delete(entry.url)
     if (entry.state === 'disconnected') {
       this.reload(entry.url)
-    } else if (entry.state === 'connecting' && this.now() - (this.connectingSince.get(entry.url) ?? 0) > this.readyTimeoutMs) {
+    } else if (entry.state === 'connecting' && this.now() - (this.connectingSince.get(entry.url) ?? 0) > this.readyTimeoutFor(entry.url)) {
+      // Back off: each consecutive timeout doubles the wait (10 s, 20 s, 40 s, then 60 s).
+      this.readyTimeouts.set(entry.url, (this.readyTimeouts.get(entry.url) ?? 0) + 1)
       this.reload(entry.url)
     } else {
       this.setState(entry.state)

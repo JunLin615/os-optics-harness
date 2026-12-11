@@ -102,9 +102,12 @@ export async function openWorkbench(page: Page, rt: Runtime, { viewer = 'connect
 }
 
 /**
- * Install a capturing listener for trusted user-input events in the page.
- * Every input Playwright synthesizes through CDP is trusted, so after
- * `armInputSentinel` any further test (or human) action shows up here.
+ * Install a capturing listener for trusted user-input events in the DSH
+ * document (where every approval, question and permission control lives).
+ * Playwright's mouse and keyboard input arrives as trusted events, so after
+ * `armInputSentinel` any further test (or human) action on the DSH page shows
+ * up here. Script-dispatched (untrusted) events and input inside the Viewer
+ * iframe are not counted; the runtime-side checks cover those paths.
  */
 export async function installInputSentinel(page: Page): Promise<void> {
   await page.evaluate(() => {

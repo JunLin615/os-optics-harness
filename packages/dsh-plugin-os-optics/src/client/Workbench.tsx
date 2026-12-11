@@ -206,11 +206,11 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const connected = visible?.state === 'connected'
   useEffect(() => {
     if (connected) pool.post({ type: 'os-optics.theme', scheme })
-  }, [connected, pool, scheme, visible?.url, visible?.frameKey])
+  }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
   const lastInsets = useRef('')
   useEffect(() => {
     lastInsets.current = ''
-  }, [visible?.url, visible?.frameKey])
+  }, [visible?.url, visible?.frameKey, visible?.readySeq])
   useLayoutEffect(() => {
     if (!connected) return
     const frame = boxOf(viewerRef.current)
@@ -440,6 +440,10 @@ function PoolFrame({ pool, entry, visible, t }: { pool: ViewerPool; entry: PoolE
         // Own origin (needed for the origin check) and scripts only: no
         // popups, no top navigation, no forms, no modals.
         sandbox="allow-scripts allow-same-origin"
+        // Loopback ports share the DSH page's site and host cookies: load the
+        // Viewer in an ephemeral, cookie-less partition so the DSH session
+        // cookie is never sent to (or readable by) whatever listens there.
+        {...{ credentialless: '' }}
         referrerPolicy="no-referrer"
         allow=""
       />

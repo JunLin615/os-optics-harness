@@ -99,6 +99,13 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://viewer.invalid')
     const path = url.pathname
+    // Credential leak detector: record any request that arrives with cookies (names only, never values).
+    if (typeof req.headers.cookie === 'string' && req.headers.cookie !== '') {
+      const cookieNames = req.headers.cookie.split(';').map(c => c.split('=')[0].trim()).filter(Boolean)
+      const entry = { kind: 'cookie-received', path, cookieNames, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, requestOrigin: req.headers.origin ?? null }
+      memory.push(entry)
+      if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
+    }
     if ((req.method === 'GET' || req.method === 'HEAD') && path === '/healthz') {
       send(res, 204, { 'cache-control': 'no-store' }); return
     }

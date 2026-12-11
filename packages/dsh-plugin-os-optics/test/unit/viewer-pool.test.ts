@@ -68,6 +68,8 @@ test('walks no-session → no-endpoint → connecting → connected → disconne
 
   h.alive.set('http://127.0.0.1:43123/', false)
   await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connected', 'one missed probe is tolerated')
+  await h.pool.pollNow()
   assert.equal(h.snap().state, 'disconnected')
   assert.equal(h.pool.post({ type: 'os-optics.theme', scheme: 'dark' }), false)
 
@@ -218,4 +220,66 @@ test('a connecting Viewer that never announces itself is reloaded after the read
 test('capacity is capped at four', () => {
   assert.equal(harness(9).snap().capacity, 4)
   assert.equal(harness(2).snap().capacity, 2)
+})
+
+test('a ready from a different instance than the descriptor names is rejected', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:47000/'
+  h.files.set('A', { kind: 'ok', text: endpointText(47000, 'expected') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.mountAndReady(url, 'someone-else'), false)
+  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.snap().rejected['wrong-instance'], 1)
+  assert.equal(h.posted.filter(p => p.data.type === 'os-optics.context').length, 0, 'no context to the wrong Viewer')
+  assert.equal(h.mountAndReady(url, 'expected'), true)
+  assert.equal(h.snap().state, 'connected')
+})
+
+test('ready timeouts back off instead of reloading at a fixed rate', async () => {
+  const h = harness()
+  h.files.set('A', { kind: 'ok', text: endpointText(48000, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  const keys: number[] = []
+  for (let t = 0; t < 60; t++) {
+    h.advance(1000)
+    await h.pool.pollNow()
+    keys.push(h.snap().entries[0]!.frameKey)
+  }
+  // Reloads after ~5 s, then ~10 s, then ~20 s, then ~40 s (readyTimeoutMs 5000 in this harness).
+  const reloadsAt = keys.flatMap((k, i) => (i > 0 && k !== keys[i - 1] ? [i + 1] : (i === 0 && k !== 1 ? [1] : [])))
+  assert.deepEqual(reloadsAt.map((at, i) => (i === 0 ? at : at - reloadsAt[i - 1]!)), [6, 11, 21])
+})
+
+test('a Viewer that loads again (second ready) gets its context re-sent', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:49000/'
+  h.files.set('A', { kind: 'ok', text: endpointText(49000, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  h.mountAndReady(url, 'a')
+  assert.equal(h.snap().entries[0]!.readySeq, 2)
+  assert.equal(h.posted.filter(p => p.data.type === 'os-optics.context').length, 2)
+})
+
+test('a focus change during an in-flight read reads the new Session right after', async () => {
+  const h = harness()
+  h.files.set('A', { kind: 'ok', text: endpointText(50000, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(50001, 'b') })
+  h.pool.focus({ sessionId: 'A' })
+  const release = h.hold()
+  h.pool.start() // the read for A is now in flight
+  try {
+    await new Promise(r => setTimeout(r, 0))
+    h.pool.focus({ sessionId: 'B' })
+    release()
+    for (let i = 0; i < 20 && h.snap().visibleUrl === undefined; i++) await new Promise(r => setTimeout(r, 0))
+    assert.equal(h.snap().visibleUrl, 'http://127.0.0.1:50001/', 'B was read without waiting for the next poll')
+    assert.equal(h.snap().staleReads, 1)
+    assert.ok(!h.snap().entries.some(e => e.url === 'http://127.0.0.1:50000/'), "A's late result was discarded")
+  } finally {
+    h.pool.dispose()
+  }
 })

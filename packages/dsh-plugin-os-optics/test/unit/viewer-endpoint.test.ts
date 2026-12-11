@@ -13,7 +13,7 @@ test('accepts the three loopback host forms with an explicit port', () => {
     ['http://localhost:8080/?tree=1', 'http://localhost:8080'],
     ['http://[::1]:9000/live', 'http://[::1]:9000'],
     ['HTTP://LOCALHOST:8080/', 'http://localhost:8080'],
-    ['http://127.0.0.1:80/', 'http://127.0.0.1:80'],
+    ['http://127.0.0.1:80/', 'http://127.0.0.1'], // the serialized origin omits the default port, as MessageEvent.origin does,
   ] as const) {
     const r = checkViewerUrl(url)
     assert.equal(r.ok, true, url)
