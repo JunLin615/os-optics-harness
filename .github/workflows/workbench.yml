@@ -1,0 +1,76 @@
+# OS Optics workbench DSH plugin: build, typecheck, unit, DSH pin smoke, and real `dsh web` end-to-end tests.
+#
+# Owner CI policy: CI runs only for pull requests and once after a REAL merge to main (the `closed` event of a
+# merged pull request, checked out at its merge commit). No push, schedule or workflow_dispatch triggers.
+name: workbench
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - packages/dsh-plugin-os-optics/**
+      - .github/workflows/workbench.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pull request runs supersede each other; the post-merge run has its own group and is never cancelled by them.
+  group: workbench-pr-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'open' }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
+jobs:
+  workbench:
+    name: workbench plugin (build, unit, smoke, e2e)
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: packages/dsh-plugin-os-optics
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: DSH pin smoke test
+        run: npm run test:smoke
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: End-to-end tests (real dsh web)
+        run: npm run test:e2e
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbench-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || github.run_attempt }}
+          path: |
+            packages/dsh-plugin-os-optics/test-results
+            packages/dsh-plugin-os-optics/playwright-report
+            packages/dsh-plugin-os-optics/.e2e-runtime/**/*.jsonl
+            packages/dsh-plugin-os-optics/.e2e-runtime/**/logs/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14

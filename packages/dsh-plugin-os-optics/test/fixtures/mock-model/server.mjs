@@ -1,0 +1,237 @@
+// Deterministic OpenAI-compatible Chat Completions mock (SSE) for the OS Optics workbench tests.
+//
+// Stateless: every request is classified from its own content.
+//   (a) system prompt matches /concise title/i        -> text-only title "OS Optics brief"
+//   (b) scenario = marker `[os-optics-mock:<name>]` in the FIRST user message that contains one
+//       (default `harmless-tool`)
+//   (c) last message role "tool"  -> final text for the scenario, finish_reason "stop"
+//       otherwise                 -> one tool call for the scenario, finish_reason "tool_calls"
+// GET /v1/models answers an OpenAI model list.
+//
+// Library:  const mock = await startMockModel({ logFile })   // { origin, port, baseURL, stop(), requests() }
+// CLI:      node server.mjs --log <file> --port-file <file>
+import { createServer } from 'node:http'
+import { appendFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+export const MOCK_MODEL_ID = 'os-optics-mock-model'
+export const TITLE_TEXT = 'OS Optics brief'
+export const DEFAULT_SCENARIO = 'harmless-tool'
+const MARKER = /\[os-optics-mock:([a-z0-9-]+)\]/i
+
+/** Scenario table: the tool call the mock makes, and the final text after the tool result. */
+export const SCENARIOS = Object.freeze({
+  'harmless-tool': {
+    tool: 'todo_write',
+    args: { todos: [{ content: 'Record the OS Optics brief', status: 'completed' }] },
+    final: 'MOCK-FINAL: OS Optics brief processed. The harmless tool ran and the run is complete.',
+  },
+  'capability-error': {
+    tool: 'os_optics_raytrace',
+    args: { surface: 1 },
+    final: 'MOCK-TERMINAL: required capability os_optics_raytrace is unavailable; the run ends with an explicit failure and no further input is needed.',
+  },
+  // NEGATIVE CONTROL: blocking user question (schema: dsh/docs/tool-catalog.md `ask_user_question`).
+  'ask-user': {
+    tool: 'ask_user_question',
+    args: {
+      questions: [{
+        id: 'os-optics-negative-control',
+        header: 'Confirm',
+        question: 'Negative control: should the OS Optics run continue?',
+        options: [{ label: 'Continue', description: 'Continue the run.' }, { label: 'Stop', description: 'Stop the run.' }],
+        multi_select: false,
+      }],
+    },
+    final: 'MOCK-FINAL: answered',
+  },
+  // NEGATIVE CONTROL: harmless command that asks for a wider sandbox, so the runtime asks for approval.
+  escalate: {
+    tool: 'bash',
+    args: {
+      description: 'Print a negative-control marker',
+      command: 'echo os-optics-escalation-negative-control',
+      sandbox_permissions: 'danger-full-access',
+      justification: 'Negative control: this request must surface an approval prompt.',
+    },
+    final: 'MOCK-FINAL: escalation finished',
+  },
+})
+
+function contentText(c) {
+  if (typeof c === 'string') return c
+  if (Array.isArray(c)) return c.map(p => (typeof p === 'string' ? p : (p?.text ?? ''))).join('')
+  return ''
+}
+
+/**
+ * Classify one parsed chat-completions body. Exported for unit tests.
+ * @returns {{ classification: 'title'|'tool-call'|'final'|'unexpected', scenario: string|null, toolName?: string, text?: string, lastRole: string|null, toolResult: string|null }}
+ */
+export function classify(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : null
+  if (!messages || messages.length === 0) {
+    return { classification: 'unexpected', scenario: null, text: 'MOCK-UNEXPECTED: request had no messages.', lastRole: null, toolResult: null }
+  }
+  const last = messages[messages.length - 1]
+  const lastRole = typeof last?.role === 'string' ? last.role : null
+  const toolResult = lastRole === 'tool' ? contentText(last.content) : null
+  const system = messages.filter(m => m?.role === 'system' || m?.role === 'developer').map(m => contentText(m.content)).join('\n')
+  if (/concise title/i.test(system)) return { classification: 'title', scenario: null, text: TITLE_TEXT, lastRole, toolResult }
+
+  let scenario = DEFAULT_SCENARIO
+  let unknownScenario = null
+  for (const m of messages) {
+    if (m?.role !== 'user') continue
+    const hit = MARKER.exec(contentText(m.content))
+    if (hit) {
+      const name = hit[1].toLowerCase()
+      if (Object.hasOwn(SCENARIOS, name)) scenario = name
+      else unknownScenario = name
+      break
+    }
+  }
+  if (unknownScenario !== null) {
+    return {
+      classification: 'unexpected', scenario: unknownScenario, lastRole, toolResult,
+      text: `MOCK-UNEXPECTED: unknown scenario ${unknownScenario}.`,
+    }
+  }
+  const s = SCENARIOS[scenario]
+  if (lastRole === 'tool') return { classification: 'final', scenario, text: s.final, lastRole, toolResult }
+  return { classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult }
+}
+
+const created = 1700000000
+function chunk(id, delta, finish = null) {
+  return { id, object: 'chat.completion.chunk', created, model: MOCK_MODEL_ID, choices: [{ index: 0, delta, finish_reason: finish }] }
+}
+function usageChunk(id) {
+  return { id, object: 'chat.completion.chunk', created, model: MOCK_MODEL_ID, choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }
+}
+function textFrames(id, text) {
+  return [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: text }), chunk(id, {}, 'stop'), usageChunk(id)]
+}
+function toolFrames(id, callId, name, args) {
+  return [
+    chunk(id, { role: 'assistant', content: null, tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: '' } }] }),
+    chunk(id, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(args) } }] }),
+    chunk(id, {}, 'tool_calls'),
+    usageChunk(id),
+  ]
+}
+function writeSse(res, frames) {
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+  for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`)
+  res.write('data: [DONE]\n\n')
+  res.end()
+}
+
+function redactAuthorization(value) {
+  if (typeof value !== 'string' || value.length === 0) return null
+  return `<redacted len ${value.length}>`
+}
+
+/**
+ * Start the mock on 127.0.0.1 with an OS-assigned port.
+ * @param {{ logFile?: string }} [options] - JSONL request log (one line per request); omitted = memory only.
+ * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[] }>}
+ */
+export async function startMockModel({ logFile } = {}) {
+  if (logFile) mkdirSync(dirname(logFile), { recursive: true })
+  const entries = []
+  let seq = 0
+  const record = (entry) => {
+    entries.push(entry)
+    if (logFile) appendFileSync(logFile, JSON.stringify(entry) + '\n')
+  }
+
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', d => chunks.push(d))
+    req.on('end', () => {
+      const n = ++seq
+      const path = (req.url ?? '').replace(/\?.*$/, '')
+      const base = { seq: n, time: new Date().toISOString(), method: req.method, path, authorization: redactAuthorization(req.headers.authorization) }
+      if (req.method === 'GET' && /\/models$/.test(path)) {
+        record({ ...base, classification: 'models', scenario: null, toolNames: [], lastRole: null, toolResult: null })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ object: 'list', data: [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'os-optics-mock' }] }))
+        return
+      }
+      if (req.method === 'POST' && /\/chat\/completions$/.test(path)) {
+        let body
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
+        const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
+        const c = classify(body)
+        const id = `chatcmpl-os-optics-${n}`
+        const frames = c.classification === 'tool-call'
+          ? toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs)
+          : textFrames(id, c.text)
+        record({
+          ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
+          toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
+          ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
+        })
+        if (body?.stream === false) {
+          // Non-streaming caller (never observed from dsh): answer the same decision as a whole completion.
+          const message = c.classification === 'tool-call'
+            ? { role: 'assistant', content: null, tool_calls: [{ id: `call_os_optics_${n}`, type: 'function', function: { name: c.toolName, arguments: JSON.stringify(c.toolArgs) } }] }
+            : { role: 'assistant', content: c.text }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ id, object: 'chat.completion', created, model: MOCK_MODEL_ID,
+            choices: [{ index: 0, message, finish_reason: c.classification === 'tool-call' ? 'tool_calls' : 'stop' }],
+            usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }))
+          return
+        }
+        writeSse(res, frames)
+        return
+      }
+      record({ ...base, classification: 'unexpected', scenario: null, toolNames: [], lastRole: null, toolResult: null })
+      // Deterministic answer for an unexpected route: a 404 OpenAI-style error.
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: `os-optics mock: no route ${req.method} ${path}`, type: 'not_found' } }))
+    })
+  })
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve() })
+  })
+  const { port } = server.address()
+  const origin = `http://127.0.0.1:${port}`
+  let stopped
+  return {
+    origin,
+    port,
+    baseURL: `${origin}/v1`,
+    requests: () => entries.slice(),
+    stop() {
+      stopped ??= new Promise(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      })
+      return stopped
+    },
+  }
+}
+
+function argValue(argv, name) {
+  const i = argv.indexOf(name)
+  return i >= 0 ? argv[i + 1] : undefined
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const argv = process.argv.slice(2)
+  const logFile = argValue(argv, '--log')
+  const portFile = argValue(argv, '--port-file')
+  const mock = await startMockModel({ logFile })
+  if (portFile) {
+    mkdirSync(dirname(portFile), { recursive: true })
+    writeFileSync(`${portFile}.tmp`, String(mock.port))
+    renameSync(`${portFile}.tmp`, portFile)
+  }
+  console.log(`os-optics mock model: ${mock.baseURL}`)
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { mock.stop().then(() => process.exit(0)) })
+}

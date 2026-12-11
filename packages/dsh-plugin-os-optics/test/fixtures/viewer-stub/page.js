@@ -1,0 +1,115 @@
+// OS Optics Viewer fixture page: the embedded half of the os-optics-kit#143 postMessage bridge.
+// Parent origin = location.ancestorOrigins[0] (Chromium). Messages are accepted only when
+// event.source === window.parent AND event.origin === that parent origin.
+(() => {
+  'use strict'
+  const instanceId = document.querySelector('meta[name="os-optics-instance-id"]').content
+  const pageLoadId = Math.random().toString(36).slice(2, 10)
+  const ancestorOrigins = Array.from(location.ancestorOrigins || [])
+  const framed = window.parent !== window
+  const parentOrigin = framed && ancestorOrigins.length > 0 ? ancestorOrigins[0] : null
+  let seq = 0
+
+  // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
+  function report(entry) {
+    const body = JSON.stringify({ ...entry, instanceId, pageLoadId, pageSeq: ++seq, pageOrigin: location.origin })
+    try {
+      fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, body, keepalive: true }).catch(() => {})
+    } catch { /* reporting must never break the page */ }
+  }
+
+  const $ = id => document.getElementById(id)
+  $('parent-origin').textContent = parentOrigin ?? '(none)'
+
+  const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v)
+  function validate(data) {
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-an-object' }
+    switch (data.type) {
+      case 'os-optics.select':
+        return typeof data.node_id === 'string' && data.node_id !== '' ? { ok: true } : { ok: false, reason: 'invalid-node_id' }
+      case 'os-optics.insets':
+        return ['left', 'top', 'right', 'bottom'].every(k => isFiniteNumber(data[k])) ? { ok: true } : { ok: false, reason: 'invalid-insets' }
+      case 'os-optics.theme':
+        return data.scheme === 'light' || data.scheme === 'dark' ? { ok: true } : { ok: false, reason: 'invalid-scheme' }
+      default:
+        return { ok: false, reason: 'unknown-type' }
+    }
+  }
+
+  function safeClone(data) {
+    try { return JSON.parse(JSON.stringify(data)) } catch { return String(data) }
+  }
+
+  window.addEventListener('message', event => {
+    if (event.source !== window.parent || !framed) {
+      report({ kind: 'rejected', origin: event.origin, reason: 'source', message: safeClone(event.data) }); return
+    }
+    if (parentOrigin === null || event.origin !== parentOrigin) {
+      report({ kind: 'rejected', origin: event.origin, reason: 'origin', message: safeClone(event.data) }); return
+    }
+    const verdict = validate(event.data)
+    if (!verdict.ok) {
+      report({ kind: 'rejected', origin: event.origin, reason: verdict.reason, message: safeClone(event.data) }); return
+    }
+    const data = event.data
+    if (data.type === 'os-optics.select') {
+      $('selected').textContent = data.node_id
+      window.parent.postMessage({ type: 'os-optics.selection', node_id: data.node_id }, parentOrigin)
+    } else if (data.type === 'os-optics.insets') {
+      $('insets').textContent = `${data.left},${data.top},${data.right},${data.bottom}`
+    } else if (data.type === 'os-optics.theme') {
+      $('theme').textContent = data.scheme
+      document.body.dataset.theme = data.scheme
+    }
+    report({ kind: 'received', origin: event.origin, message: safeClone(data) })
+  })
+
+  report({ kind: 'loaded', href: location.href, ancestorOrigins, framed })
+
+  if (parentOrigin !== null) {
+    window.parent.postMessage({ type: 'os-optics.ready', protocol: 1, instance_id: instanceId, kit_version: 'fixture' }, parentOrigin)
+    report({ kind: 'ready-posted', targetOrigin: parentOrigin })
+  } else {
+    report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })
+  }
+
+  if (new URLSearchParams(location.search).get('probe') === 'escape') {
+    const own = location.origin
+    const attempt = (vector, fn) => {
+      let outcome
+      try { outcome = fn() } catch (e) { outcome = `threw: ${e && e.name ? e.name : 'Error'}: ${e && e.message ? e.message : e}` }
+      report({ kind: 'escape-attempt', vector, outcome })
+    }
+    attempt('window.open', () => {
+      const w = window.open(`${own}/popup?via=window.open`, '_blank')
+      return w ? 'opened' : 'blocked (null)'
+    })
+    attempt('anchor-blank', () => {
+      const a = document.createElement('a')
+      a.href = `${own}/popup?via=anchor`
+      a.target = '_blank'
+      a.rel = 'opener'
+      document.body.append(a)
+      a.click()
+      a.remove()
+      return 'clicked'
+    })
+    attempt('top-location', () => {
+      window.top.location.href = `${own}/escaped?via=top-location`
+      return 'assigned'
+    })
+    attempt('form-top', () => {
+      const f = document.createElement('form')
+      f.method = 'GET'
+      f.action = `${own}/escaped`
+      f.target = '_top'
+      const i = document.createElement('input')
+      i.type = 'hidden'; i.name = 'via'; i.value = 'form-top'
+      f.append(i)
+      document.body.append(f)
+      f.submit()
+      f.remove()
+      return 'submitted'
+    })
+  }
+})()

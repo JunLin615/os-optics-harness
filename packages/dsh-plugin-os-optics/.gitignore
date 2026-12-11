@@ -1,0 +1,6 @@
+node_modules/
+lib/
+dist/
+.e2e-runtime/
+test-results/
+playwright-report/

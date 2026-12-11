@@ -1,0 +1,132 @@
+/**
+ * The parent side of the Viewer `postMessage` bridge (os-optics-kit#143):
+ * `os-optics.select`, `os-optics.insets` and `os-optics.theme` go to the
+ * Viewer; `os-optics.ready` and `os-optics.selection` come back. Inbound
+ * messages are accepted only from the framed window at the endpoint origin.
+ */
+
+/** Messages the Viewer may send to the workbench. */
+export type ViewerInbound =
+  | { readonly type: 'os-optics.ready'; readonly instanceId: string | undefined; readonly protocol: number | undefined }
+  | { readonly type: 'os-optics.selection'; readonly nodeId: string | null }
+
+/** Messages the workbench sends to the Viewer. */
+export type ViewerOutbound =
+  | { readonly type: 'os-optics.select'; readonly node_id: string }
+  | { readonly type: 'os-optics.insets'; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
+  | { readonly type: 'os-optics.theme'; readonly scheme: 'light' | 'dark' }
+
+/** Why an inbound message was dropped. */
+export type ViewerRejection =
+  | 'no-frame'
+  | 'wrong-source'
+  | 'wrong-origin'
+  | 'not-object'
+  | 'too-large'
+  | 'unknown-type'
+  | 'bad-field'
+
+/** The minimal shape of a `MessageEvent` the guard reads. */
+export interface ViewerMessageLike {
+  readonly origin: string
+  readonly source: unknown
+  readonly data: unknown
+}
+
+/** Inbound messages larger than this (as JSON) are dropped. */
+export const VIEWER_MESSAGE_MAX_BYTES = 4096
+
+const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/
+
+/**
+ * Decide whether one window message comes from the framed Viewer and decode it.
+ * @param event - the received message.
+ * @param expected - the iframe's current window and the endpoint origin.
+ * @returns the decoded message or the rejection reason.
+ */
+export function acceptViewerMessage(
+  event: ViewerMessageLike,
+  expected: { readonly window: unknown; readonly origin: string | undefined },
+): { ok: true; message: ViewerInbound } | { ok: false; reason: ViewerRejection } {
+  if (expected.window === null || expected.window === undefined || expected.origin === undefined) {
+    return { ok: false, reason: 'no-frame' }
+  }
+  if (event.source !== expected.window) return { ok: false, reason: 'wrong-source' }
+  if (event.origin !== expected.origin) return { ok: false, reason: 'wrong-origin' }
+  const data = event.data
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-object' }
+  let size: number
+  try {
+    size = JSON.stringify(data).length
+  } catch {
+    return { ok: false, reason: 'not-object' }
+  }
+  if (size > VIEWER_MESSAGE_MAX_BYTES) return { ok: false, reason: 'too-large' }
+  const record = data as Record<string, unknown>
+  switch (record.type) {
+    case 'os-optics.ready': {
+      const instance = record.instance_id
+      const protocol = record.protocol
+      if (instance !== undefined && (typeof instance !== 'string' || instance.length > 256)) {
+        return { ok: false, reason: 'bad-field' }
+      }
+      if (protocol !== undefined && (typeof protocol !== 'number' || !Number.isInteger(protocol))) {
+        return { ok: false, reason: 'bad-field' }
+      }
+      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, protocol } }
+    }
+    case 'os-optics.selection': {
+      const nodeId = record.node_id
+      if (nodeId === null) return { ok: true, message: { type: 'os-optics.selection', nodeId: null } }
+      if (typeof nodeId !== 'string' || !NODE_ID.test(nodeId)) return { ok: false, reason: 'bad-field' }
+      return { ok: true, message: { type: 'os-optics.selection', nodeId } }
+    }
+    default:
+      return { ok: false, reason: 'unknown-type' }
+  }
+}
+
+/**
+ * Build a validated `os-optics.select` message.
+ * @param nodeId - design-tree node id.
+ * @returns the message, or undefined for an invalid id.
+ */
+export function selectMessage(nodeId: string): ViewerOutbound | undefined {
+  return NODE_ID.test(nodeId) ? { type: 'os-optics.select', node_id: nodeId } : undefined
+}
+
+/** Rectangle in CSS pixels. */
+export interface Box {
+  readonly left: number
+  readonly top: number
+  readonly right: number
+  readonly bottom: number
+}
+
+/** Chat presentation modes. */
+export type ChatMode = 'docked' | 'floating' | 'minimized'
+
+/**
+ * Insets of the Viewer frame covered by the chat surface, so the Viewer can
+ * keep its focus point and controls clear of it.
+ * @param mode - current presentation.
+ * @param frame - the Viewer iframe box.
+ * @param chat - the chat surface box (card or compact status), or undefined when not shown.
+ * @returns non-negative integer insets.
+ */
+export function computeInsets(mode: ChatMode, frame: Box, chat: Box | undefined): Omit<Extract<ViewerOutbound, { type: 'os-optics.insets' }>, 'type'> {
+  const zero = { left: 0, top: 0, right: 0, bottom: 0 }
+  if (mode === 'docked' || chat === undefined) return zero
+  const overlapX = Math.min(frame.right, chat.right) - Math.max(frame.left, chat.left)
+  const overlapY = Math.min(frame.bottom, chat.bottom) - Math.max(frame.top, chat.top)
+  if (overlapX <= 0 || overlapY <= 0) return zero
+  const clamp = (n: number): number => Math.max(0, Math.round(n))
+  if (mode === 'minimized') {
+    return { ...zero, bottom: clamp(frame.bottom - chat.top) }
+  }
+  const chatCenter = (chat.left + chat.right) / 2
+  const frameCenter = (frame.left + frame.right) / 2
+  return chatCenter <= frameCenter
+    ? { ...zero, left: clamp(chat.right - frame.left) }
+    : { ...zero, right: clamp(frame.right - chat.left) }
+}

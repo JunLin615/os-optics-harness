@@ -1,0 +1,189 @@
+// Loopback OS Optics Viewer stub, shaped after JunLin615/os-optics-kit#143 (`--embed` frame policy + postMessage bridge).
+//
+// Routes:
+//   GET  /          viewer page (page.html + page.js); `?probe=escape` also tries to escape the frame
+//   GET  /page.js   viewer script
+//   GET  /healthz   204, cache-control: no-store
+//   POST /report    same-origin JSON report from the page -> appended to reportFile (JSONL) and kept in memory
+//   GET  /hostile   page that posts forged os-optics.selection / os-optics.ready to `parent` with targetOrigin '*'
+//   GET  /popup, /escaped   trivial pages that report {kind:'escaped', path} when loaded
+// Every response carries FRAME_ANCESTORS as its Content-Security-Policy and no X-Frame-Options.
+//
+// Library: const viewer = await startViewerStub({ host, port, reportFile, instanceId })
+import { createServer } from 'node:http'
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+
+/** The approved embedding origins from os-optics-kit#143 (`--embed`). */
+export const FRAME_ANCESTORS = Object.freeze(["'self'", 'http://127.0.0.1:*', 'http://localhost:*', 'http://[::1]:*', 'dsh-app:'])
+export const FRAME_ANCESTORS_CSP = `frame-ancestors ${FRAME_ANCESTORS.join(' ')}`
+
+const MAX_REPORT_BYTES = 64 * 1024
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+}
+
+function hostBinding(host) {
+  switch (host) {
+    case '127.0.0.1': return { bind: '127.0.0.1', advertise: port => `http://127.0.0.1:${port}` }
+    case 'localhost': return { bind: '127.0.0.1', advertise: port => `http://localhost:${port}` }
+    case '::1': return { bind: '::1', advertise: port => `http://[::1]:${port}` }
+    default: throw new Error(`viewer stub: unsupported host ${JSON.stringify(host)} (use 127.0.0.1, localhost or ::1)`)
+  }
+}
+
+/** Read a JSONL file into an array; missing file = []; a torn last line is ignored. */
+function readReports(file) {
+  if (!file || !existsSync(file)) return []
+  const out = []
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (line.trim() === '') continue
+    try { out.push(JSON.parse(line)) } catch { /* torn line */ }
+  }
+  return out
+}
+
+function trivialReportPage(kind, path, instanceId) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>OS Optics Viewer fixture ${escapeHtml(path)}</title></head>
+<body><p id="escaped">OS Optics Viewer (fixture) ${escapeHtml(path)} ${escapeHtml(instanceId)}</p>
+<script>
+fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, keepalive: true,
+  body: JSON.stringify({ kind: ${JSON.stringify(kind)}, path: ${JSON.stringify(path)}, href: location.href,
+    ancestorOrigins: Array.from(location.ancestorOrigins || []), topLevel: window.top === window, hasOpener: !!window.opener }) })
+</script></body></html>`
+}
+
+function hostilePage(instanceId) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>OS Optics hostile fixture</title></head>
+<body><p>OS Optics hostile fixture ${escapeHtml(instanceId)}</p>
+<script>
+const forged = [
+  { type: 'os-optics.selection', node_id: 'forged' },
+  { type: 'os-optics.ready', protocol: 1, instance_id: 'forged', kit_version: 'forged' },
+]
+const outcomes = forged.map(message => {
+  try { window.parent.postMessage(message, '*'); return { message, outcome: 'posted' } }
+  catch (e) { return { message, outcome: 'threw: ' + e } }
+})
+fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, keepalive: true,
+  body: JSON.stringify({ kind: 'hostile-posted', href: location.href, targetOrigin: '*',
+    parentIsSelf: window.parent === window, ancestorOrigins: Array.from(location.ancestorOrigins || []), outcomes }) })
+</script></body></html>`
+}
+
+/**
+ * Start one viewer stub instance.
+ * @param {{ host?: '127.0.0.1'|'localhost'|'::1', port?: number, reportFile?: string, instanceId?: string }} [options]
+ * @returns {Promise<{ origin: string, url: string, port: number, host: string, instanceId: string, stop(): Promise<void>, reports(): object[] }>}
+ */
+export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile, instanceId } = {}) {
+  const binding = hostBinding(host)
+  const id = instanceId ?? `viewer-fixture-${randomUUID()}`
+  if (reportFile) mkdirSync(dirname(reportFile), { recursive: true })
+  const memory = []
+  const pageHtml = readFileSync(join(HERE, 'page.html'), 'utf8')
+  const pageJs = readFileSync(join(HERE, 'page.js'), 'utf8')
+  let origin = ''
+  let actualPort = 0
+
+  const send = (res, status, headers, body) => {
+    res.writeHead(status, { 'content-security-policy': FRAME_ANCESTORS_CSP, ...headers })
+    res.end(body)
+  }
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://viewer.invalid')
+    const path = url.pathname
+    if ((req.method === 'GET' || req.method === 'HEAD') && path === '/healthz') {
+      send(res, 204, { 'cache-control': 'no-store' }); return
+    }
+    if (req.method === 'POST' && path === '/report') {
+      const requestOrigin = req.headers.origin
+      // Same-origin page reports only. A sandboxed (opaque-origin) copy of the page sends Origin "null"; accept it
+      // but record it, so a test can tell the frame was opaque.
+      // Any loopback spelling of this same listener counts as same-origin content of this server.
+      const selfOrigins = [origin, `http://127.0.0.1:${actualPort}`, `http://localhost:${actualPort}`, `http://[::1]:${actualPort}`]
+      if (requestOrigin !== undefined && !selfOrigins.includes(requestOrigin) && requestOrigin !== 'null') {
+        send(res, 403, { 'content-type': 'text/plain; charset=utf-8' }, 'cross-origin report refused'); return
+      }
+      const chunks = []
+      let size = 0
+      req.on('data', d => {
+        size += d.length
+        if (size <= MAX_REPORT_BYTES) chunks.push(d)
+      })
+      req.on('end', () => {
+        if (size > MAX_REPORT_BYTES) { send(res, 413, { 'content-type': 'text/plain; charset=utf-8' }, 'too large'); return }
+        let body
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
+        if (body === null || typeof body !== 'object' || Array.isArray(body) || typeof body.kind !== 'string') {
+          send(res, 400, { 'content-type': 'text/plain; charset=utf-8' }, 'expected a JSON object with a string kind'); return
+        }
+        const entry = { ...body, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, requestOrigin: requestOrigin ?? null }
+        memory.push(entry)
+        if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
+        send(res, 204, { 'cache-control': 'no-store' })
+      })
+      return
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      send(res, 405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' }, 'method not allowed'); return
+    }
+    const html = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }
+    switch (path) {
+      case '/':
+        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id))); return
+      case '/page.js':
+        send(res, 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }, pageJs); return
+      case '/hostile':
+        send(res, 200, html, hostilePage(id)); return
+      case '/popup':
+      case '/escaped':
+        send(res, 200, html, trivialReportPage('escaped', path, id)); return
+      case '/favicon.ico':
+        send(res, 204, { 'cache-control': 'no-store' }); return
+      default:
+        send(res, 404, { 'content-type': 'text/plain; charset=utf-8' }, 'not found')
+    }
+  })
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, binding.bind, () => { server.off('error', reject); resolve() })
+  })
+  actualPort = server.address().port
+  origin = binding.advertise(actualPort)
+  let stopped
+  return {
+    origin,
+    url: `${origin}/`,
+    port: actualPort,
+    host,
+    instanceId: id,
+    reports: () => (reportFile ? readReports(reportFile) : memory.slice()),
+    stop() {
+      stopped ??= new Promise(resolve => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      })
+      return stopped
+    },
+  }
+}
+
+export { readReports }
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const argv = process.argv.slice(2)
+  const arg = name => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined }
+  const viewer = await startViewerStub({
+    host: arg('--host') ?? '127.0.0.1', port: Number(arg('--port') ?? 0), reportFile: arg('--report'), instanceId: arg('--instance-id'),
+  })
+  console.log(`os-optics viewer stub: ${viewer.url} ${viewer.instanceId}`)
+  for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { viewer.stop().then(() => process.exit(0)) })
+}

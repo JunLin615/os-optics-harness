@@ -1,0 +1,68 @@
+{
+  "description": "ui.layout-shaped presentation requests fed to applyUiLayout({ chat_mode }). Only the chat_mode enum is honoured; anything else is refused and never followed.",
+  "requests": [
+    {
+      "request": {
+        "chat_mode": "floating"
+      },
+      "expect": {
+        "applied": true,
+        "chat_mode": "floating"
+      }
+    },
+    {
+      "request": {
+        "chat_mode": "minimized",
+        "reason": "Long optimization running; the Viewer shows progress."
+      },
+      "expect": {
+        "applied": true,
+        "chat_mode": "minimized"
+      }
+    },
+    {
+      "request": {
+        "chat_mode": "fullscreen"
+      },
+      "expect": {
+        "applied": false,
+        "reason": "bad-chat-mode"
+      }
+    },
+    {
+      "request": {
+        "chat_mode": "docked",
+        "url": "http://example.com/"
+      },
+      "expect": {
+        "applied": false,
+        "reason": "unknown-field"
+      }
+    },
+    {
+      "request": {
+        "chat_mode": 3
+      },
+      "expect": {
+        "applied": false,
+        "reason": "bad-chat-mode"
+      }
+    },
+    {
+      "request": "docked",
+      "expect": {
+        "applied": false,
+        "reason": "not-object"
+      }
+    },
+    {
+      "request": {
+        "chat_mode": "docked"
+      },
+      "expect": {
+        "applied": true,
+        "chat_mode": "docked"
+      }
+    }
+  ]
+}
