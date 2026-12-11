@@ -1,0 +1,5 @@
+# Test-only overlay for the web profile: inserts the read-only catalog probe, which
+# exits once the web profile is ready. Never part of a product composition.
+- insert:
+    - id: os-optics-catalog-probe
+      name: ./catalog-probe.mjs

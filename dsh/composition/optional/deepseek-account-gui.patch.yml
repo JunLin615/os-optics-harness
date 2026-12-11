@@ -1,0 +1,13 @@
+# OS Optics optional provider feature: DeepSeek account sign-in, GUI layer (web and
+# desktop profiles only).
+#
+# Version: os-optics-composition/1
+# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5
+# Apply after optional/deepseek-account.patch.yml and os-optics-gui.patch.yml. It
+# restores the account settings section and the sign-in step of first-run onboarding.
+- id: ui-settings-account
+  name: '@deepseek-ai/dsh-client-ui-settings-account'
+  disabled: false
+- id: ui-account-notifications
+  name: '@deepseek-ai/dsh-client-ui-account-notifications'
+  disabled: false

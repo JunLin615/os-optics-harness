@@ -1,0 +1,6 @@
+# Documentation example: inserts magpie-session-header.mjs, resolved against this
+# file's directory. Apply as an extra `--patch` overlay, or copy the insert row into
+# the profile layer with an absolute `name`.
+- insert:
+    - id: magpie-session-header
+      name: ./magpie-session-header.mjs

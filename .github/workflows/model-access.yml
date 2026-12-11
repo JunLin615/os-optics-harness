@@ -1,0 +1,66 @@
+# Track 1 (harness#2): model access on the pinned DeepSeek Harness runtime.
+#
+# Runs the dsh/ suite against @deepseek-ai/dsh 0.2.2-rc.5 from a fresh OS Optics-owned
+# test home with a deterministic OpenAI-compatible loopback stub: no GPU, no live
+# credentials, and the whole suite inside a loopback-only network namespace.
+name: model-access
+
+on:
+  pull_request:
+    paths:
+      - 'dsh/**'
+      - 'docs/model-access.md'
+      - '.github/workflows/model-access.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'dsh/**'
+      - 'docs/model-access.md'
+      - '.github/workflows/model-access.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-access-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  model-access:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: dsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+          cache: npm
+          cache-dependency-path: dsh/package-lock.json
+
+      - name: Install the pinned runtime from the lockfile
+        # No install scripts: the headless runtime needs none of them.
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Check the generated LAN-only GUI layer
+        run: npm run check:generated
+
+      - name: Provide a loopback-only network namespace
+        # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; allow
+        # them on this throwaway runner so bwrap can create the namespace.
+        working-directory: .
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-net --dev-bind / / -- cat /proc/net/dev
+
+      - name: Model-access suite, offline
+        env:
+          OSO_TEST_ROOT: ${{ runner.temp }}/os-optics-model-access-tests
+        run: npm run test:netns

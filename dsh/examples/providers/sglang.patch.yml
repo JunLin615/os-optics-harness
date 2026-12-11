@@ -1,0 +1,40 @@
+# OS Optics provider example: an SGLang OpenAI-compatible server on the customer LAN.
+#
+# Where it goes: $DSH_HOME/profiles/<profile>/cordis.patch.yml, the document
+# Settings -> Models writes. Merge the route into the existing `llm-pi-ai` row.
+#
+# Server side (example):
+#   python -m sglang.launch_server --model-path Qwen/Qwen3-32B --host 0.0.0.0 \
+#     --port 30000 --context-length 32768 --api-key "$LAN_SGLANG_API_KEY" \
+#     --tool-call-parser qwen25 --reasoning-parser qwen3
+#
+# Verified by CI against the loopback stub with only `baseURL` rewritten. Real
+# SGLang reasoning, compaction and tool-call behaviour are product integration checks.
+- id: llm-pi-ai
+  config:
+    providers:
+      lan-sglang:
+        displayName: LAN SGLang
+        api: openai-completions
+        baseURL: http://192.0.2.12:30000/v1
+        # The value passed to --api-key, or a non-empty placeholder without one.
+        apiKeyEnv: LAN_SGLANG_API_KEY
+        cacheRetention: none
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          maxTokensField: max_tokens
+          thinkingFormat: qwen-chat-template
+        models:
+          - id: Qwen/Qwen3-32B
+            name: Qwen3 32B (LAN SGLang)
+            contextWindow: 32768
+            maxTokens: 8192
+            input: [text]
+            reasoningEfforts:
+              off:
+              high: high
+- id: agent-default-model
+  config:
+    provider: lan-sglang
+    model: Qwen/Qwen3-32B
