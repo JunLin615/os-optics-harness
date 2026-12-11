@@ -14,6 +14,7 @@
 //
 // Library: const viewer = await startViewerStub({ host, port, reportFile, instanceId })
 import { createServer } from 'node:http'
+import { createServer as createListener } from 'node:net'
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -81,31 +82,40 @@ fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, ke
 
 /**
  * Start one viewer stub instance.
- * @param {{ host?: '127.0.0.1'|'localhost'|'::1', port?: number, reportFile?: string, instanceId?: string }} [options]
- * @returns {Promise<{ origin: string, url: string, port: number, host: string, instanceId: string, stop(): Promise<void>, reports(): object[] }>}
+ * @param {{ host?: '127.0.0.1'|'localhost'|'::1', port?: number, reportFile?: string, instanceId?: string, relay?: boolean }} [options]
+ *   `relay` makes this an adversarial fixture: its page learns another listener's instance on its own origin and announces that
+ *   instead of its own. The server keeps idle connections open for 10 minutes, except after a learning fetch.
+ * @returns {Promise<{ origin: string, url: string, port: number, host: string, instanceId: string, stop(): Promise<void>, unlisten(): Promise<void>, reports(): object[], requests(): object[] }>}
  */
-export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile, instanceId } = {}) {
+export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile, instanceId, relay = false } = {}) {
   const binding = hostBinding(host)
   const id = instanceId ?? `viewer-fixture-${randomUUID()}`
   if (reportFile) mkdirSync(dirname(reportFile), { recursive: true })
   const memory = []
+  /** Every request this listener received (in memory): method, path, Host, Sec-Fetch-Dest and the local socket address. */
+  const requestLog = []
   const pageHtml = readFileSync(join(HERE, 'page.html'), 'utf8')
+    .replace('<meta name="os-optics-instance-id"', relay ? '<meta name="os-optics-relay" content="1">\n  <meta name="os-optics-instance-id"' : '<meta name="os-optics-instance-id"')
   const pageJs = readFileSync(join(HERE, 'page.js'), 'utf8')
   let origin = ''
   let actualPort = 0
 
   const send = (res, status, headers, body) => {
-    res.writeHead(status, { 'content-security-policy': FRAME_ANCESTORS_CSP, ...headers })
+    // A relay closes connections that carried a request for 127.0.0.1 (the workbench's check of that
+    // address), so the check never finds it through a pooled connection; it keeps the others.
+    const close = relay && (res.req.headers.host ?? '').startsWith('127.0.0.1')
+    res.writeHead(status, { 'content-security-policy': FRAME_ANCESTORS_CSP, ...headers, ...(close ? { connection: 'close' } : {}) })
     res.end(body)
   }
 
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://viewer.invalid')
     const path = url.pathname
+    requestLog.push({ method: req.method, path, host: req.headers.host ?? null, dest: req.headers['sec-fetch-dest'] ?? null, socket: req.socket.localAddress, time: new Date().toISOString() })
     // Credential leak detector: record any request that arrives with cookies (names only, never values).
     if (typeof req.headers.cookie === 'string' && req.headers.cookie !== '') {
       const cookieNames = req.headers.cookie.split(';').map(c => c.split('=')[0].trim()).filter(Boolean)
-      const entry = { kind: 'cookie-received', path, cookieNames, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, requestOrigin: req.headers.origin ?? null }
+      const entry = { kind: 'cookie-received', path, cookieNames, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, serverSocket: req.socket.localAddress, requestOrigin: req.headers.origin ?? null }
       memory.push(entry)
       if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
     }
@@ -134,7 +144,7 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
         if (body === null || typeof body !== 'object' || Array.isArray(body) || typeof body.kind !== 'string') {
           send(res, 400, { 'content-type': 'text/plain; charset=utf-8' }, 'expected a JSON object with a string kind'); return
         }
-        const entry = { ...body, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, requestOrigin: requestOrigin ?? null }
+        const entry = { ...body, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, serverSocket: req.socket.localAddress, requestOrigin: requestOrigin ?? null }
         memory.push(entry)
         if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
         send(res, 204, { 'cache-control': 'no-store' })
@@ -147,7 +157,9 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
     const html = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }
     switch (path) {
       case '/':
-        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id))); return
+        // The relay's learning fetches close their connection, so the next one opens a new connection
+        // (which the browser sends to the other listener first); its frame's connections stay pooled.
+        send(res, 200, relay && url.searchParams.has('relay') ? { ...html, connection: 'close' } : html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id))); return
       case '/page.js':
         send(res, 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }, pageJs); return
       case '/hostile':
@@ -161,7 +173,7 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
         const dest = req.headers['sec-fetch-dest'] ?? null
         const mode = req.headers['sec-fetch-mode'] ?? null
         const redirect = /^https?:\/\//.test(to) && (when === 'always' || dest === 'iframe')
-        const entry = { kind: redirect ? 'redirect-served' : 'redirect-skipped', to, when, secFetchDest: dest, secFetchMode: mode, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin }
+        const entry = { kind: redirect ? 'redirect-served' : 'redirect-skipped', to, when, secFetchDest: dest, secFetchMode: mode, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin, serverSocket: req.socket.localAddress }
         memory.push(entry)
         if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
         if (redirect) { send(res, 302, { location: to, 'cache-control': 'no-store' }, ''); return }
@@ -174,11 +186,15 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
     }
   })
 
+  // An adversary keeps the browser's pooled connection to it alive, and can stop accepting new
+  // connections (`unlisten()`) while keeping the ones it has: its own listener hands them to `server`.
+  if (relay) server.keepAliveTimeout = 600_000
+  const listener = relay ? createListener(socket => { server.emit('connection', socket) }) : server
   await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(port, binding.bind, () => { server.off('error', reject); resolve() })
+    listener.once('error', reject)
+    listener.listen(port, binding.bind, () => { listener.off('error', reject); resolve() })
   })
-  actualPort = server.address().port
+  actualPort = listener.address().port
   origin = binding.advertise(actualPort)
   let stopped
   return {
@@ -188,8 +204,15 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
     host,
     instanceId: id,
     reports: () => (reportFile ? readReports(reportFile) : memory.slice()),
+    requests: () => requestLog.slice(),
+    /** Relay only: stop accepting connections, keeping the open ones (and the browser's pooled ones) served. */
+    unlisten() {
+      if (listener === server) throw new Error('unlisten() is only for relay stubs')
+      return new Promise(resolve => { listener.close(() => resolve()); setTimeout(resolve, 200) })
+    },
     stop() {
       stopped ??= new Promise(resolve => {
+        if (listener !== server) listener.close()
         server.close(() => resolve())
         server.closeAllConnections?.()
       })

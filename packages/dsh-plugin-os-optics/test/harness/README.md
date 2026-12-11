@@ -187,10 +187,13 @@ A zero-interaction assertion therefore needs all of the following:
 - **Hosts:**
   - `127.0.0.1` binds and advertises that address.
   - `localhost` binds 127.0.0.1 and advertises `http://localhost:<port>`.
-  - `::1` binds and advertises `http://[::1]:<port>`. The workbench refuses that form (`ipv6-unsupported`), and `viewer.spec.ts` checks that nothing is requested from it.
+  - `::1` binds only `::1` and advertises `http://[::1]:<port>`. The workbench frames it at `http://localhost:<port>`. `viewer.spec.ts` and `boundary.spec.ts` check, from the server side, that it is reached over the IPv6 loopback interface.
+  - `startViewerStub({ host, port })` also runs a second, independent stub, for example an impostor on `127.0.0.1` at an IPv6 stub's port.
+  - `startViewerStub({ relay: true })` is a hostile fixture. Its page fetches its own origin several times at once until a response names another instance, then announces that instance instead of its own (`relay-learned {own, learned, round}`). The learning fetches close their connections, as do requests for `127.0.0.1` (the workbench's check of that address); other connections stay pooled for 10 minutes. `unlisten()` stops accepting connections and keeps the open ones.
+- **Request log:** `requests()` returns every request the stub served since it started, in memory, as `{ method, path, host, dest, socket, time }`. `host` is the `Host` header, `dest` is `Sec-Fetch-Dest`, and `socket` is the server-side local address (`::1` or `127.0.0.1`), which shows the interface the browser connected to.
 - **Reports:**
   - The page sends `keepalive` `text/plain` POSTs. The server accepts them only from its own loopback origins, or from `Origin: null` for an opaque sandboxed copy, and stores `requestOrigin` with each one.
-  - Each stored report gets `time`, `serverInstanceId`, `serverOrigin` and `requestOrigin`. The page adds `instanceId`, `pageLoadId`, `pageSeq` and `pageOrigin`.
+  - Each stored report gets `time`, `serverInstanceId`, `serverOrigin`, `serverSocket` (the server-side local address) and `requestOrigin`. The page adds `instanceId`, `pageLoadId`, `pageSeq` and `pageOrigin`.
   - **Arrival order is not guaranteed**, so sort by `pageSeq` within one `pageLoadId`.
   - `reports()` reads the report file, so reports survive `restartViewer()`.
 - **Report kinds:**
@@ -204,7 +207,7 @@ A zero-interaction assertion therefore needs all of the following:
   - `escape-attempt {vector, outcome}`
   - `escaped {path, href, topLevel, hasOpener}`, sent from `/popup` and `/escaped`
 
-**Observed in headless Chromium inside the real dsh page, before the destination boundary (all three host variants).** With the boundary, the Viewer's parent is the boundary document, which has the dsh origin, and the observations hold for `127.0.0.1` and `localhost`:
+**Observed in headless Chromium inside the real dsh page, before the destination boundary (all three host variants).** With the boundary, the Viewer's parent is the boundary document, which has the dsh origin, and the observations hold for `127.0.0.1`, `localhost`, and `[::1]` framed at its `localhost` alias (where `ancestorOrigins[0]` is still the dsh origin and the page's own origin is `http://localhost:<port>`):
 
 - `ancestorOrigins[0]` was the dsh origin.
 - `ready` was posted to it.

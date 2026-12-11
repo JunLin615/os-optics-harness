@@ -81,3 +81,20 @@ test('a new instance or URL is a different viewer', () => {
   assert.equal(sameViewer(a.endpoint, c.endpoint), false)
   assert.equal(sameViewer(undefined, a.endpoint), false)
 })
+
+test('an [::1] Viewer is framed at the same port, path and query under localhost; other forms are framed as written', () => {
+  const v6 = parseViewerEndpoint(JSON.stringify({ url: 'http://[::1]:9000/live?x=1', instance_id: 'i' }))
+  assert.ok(v6.ok)
+  assert.equal(v6.endpoint.url, 'http://[::1]:9000/live?x=1')
+  assert.equal(v6.endpoint.origin, 'http://[::1]:9000')
+  assert.equal(v6.endpoint.frameUrl, 'http://localhost:9000/live?x=1')
+  assert.equal(v6.endpoint.frameOrigin, 'http://localhost:9000')
+  assert.equal(v6.endpoint.aliased, true)
+  for (const url of ['http://127.0.0.1:9000/a', 'http://localhost:9000/a']) {
+    const r = parseViewerEndpoint(JSON.stringify({ url }))
+    assert.ok(r.ok)
+    assert.equal(r.endpoint.frameUrl, url)
+    assert.equal(r.endpoint.frameOrigin, new URL(url).origin)
+    assert.equal(r.endpoint.aliased, false)
+  }
+})

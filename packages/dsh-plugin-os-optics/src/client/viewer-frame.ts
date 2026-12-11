@@ -35,8 +35,19 @@
  * Paths are not part of the boundary: CSP source matching ignores paths after
  * a redirect, so the enforced unit is scheme, host and port.
  *
- * Chromium's CSP host-source grammar has no IPv6 literal, so `http://[::1]:port`
- * cannot be named; such endpoints are refused before anything is requested.
+ * IPv6 loopback. Chromium's CSP host-source grammar has no IPv6 literal, so
+ * `http://[::1]:port` cannot be named in `frame-src` or `connect-src`. Such a
+ * descriptor is framed and probed at `http://localhost:port` instead (same
+ * port, path and query; viewer-endpoint.ts `frameUrl`), with the boundary on
+ * that exact origin. Chromium resolves `localhost` itself, never through the
+ * OS hosts file or DNS, to the loopback addresses with `::1` first. A new
+ * connection falls back to `127.0.0.1` on the same port only when `::1` does
+ * not accept, but a connection that fell back can stay pooled and be reused.
+ * The destination is therefore loopback port `port` only. The pool uses the
+ * alias only while nothing answers at `http://127.0.0.1:port/` (probed with
+ * its own exact boundary), requires `instance_id`, and shows and messages each
+ * document only after a `ready` naming that instance (viewer-pool.ts). A
+ * hostile local process can still defeat this (README, Known limits).
  */
 
 /** Probe outcome for one Viewer URL. */
@@ -192,6 +203,8 @@ export interface BoundaryCallbacks {
   onBlocked(blocked: string): void
   /** A message delivered to the boundary window. */
   onMessage(event: MessageEvent, receiver: Window): void
+  /** The Viewer iframe finished loading a document (once per navigation). */
+  onLoad(): void
 }
 
 /**
@@ -217,6 +230,8 @@ export function mountViewer(boundary: HTMLIFrameElement, url: string, title: str
   })
   win.addEventListener('message', (event) => { callbacks.onMessage(event, win) })
   const frame = doc.createElement('iframe')
+  // Every document the Viewer iframe loads, including ones the Viewer navigates to itself.
+  frame.addEventListener('load', () => { callbacks.onLoad() })
   frame.title = title
   frame.name = 'os-optics-viewer'
   frame.setAttribute('sandbox', FRAME_SANDBOX)

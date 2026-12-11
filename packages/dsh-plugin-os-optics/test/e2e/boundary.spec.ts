@@ -20,7 +20,10 @@
  */
 import { expect, test, type Page } from '@playwright/test'
 import { createServer, type Server } from 'node:http'
-import { openWorkbench, startRuntime, viewerDocument, workbenchProbe, type Runtime, type ViewerReport } from './support.ts'
+import { join } from 'node:path'
+import { openWorkbench, startRuntime, viewerDocument, workbenchProbe, type Runtime, type ViewerHandle, type ViewerReport } from './support.ts'
+// @ts-expect-error -- plain ESM fixture without declarations
+import { startViewerStub } from '../fixtures/viewer-stub/server.mjs'
 
 let rt: Runtime
 let trap: Server
@@ -32,6 +35,12 @@ const EXTERNAL_HOST = 'hostile.os-optics.invalid'
 /** `http://hostile.os-optics.invalid:<trap port>`: resolved to the loopback trap, never to the network. */
 let EXTERNAL = ''
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])$/
+/**
+ * An IPv6-only Viewer, framed at its `localhost` alias. Nothing listens on 127.0.0.1 at its port: while
+ * something does, the workbench does not load the alias at all (viewer.spec.ts), so a navigation toward
+ * 127.0.0.1 on that port is proven blocked by the browser's own violation report naming it.
+ */
+let v6: ViewerHandle
 
 test.use({ launchOptions: { args: [`--host-resolver-rules=MAP ${EXTERNAL_HOST} 127.0.0.1`] } })
 test.describe.configure({ mode: 'serial' })
@@ -46,9 +55,11 @@ test.beforeAll(async () => {
   const trapPort = (trap.address() as { port: number }).port
   trapOrigin = `http://127.0.0.1:${trapPort}`
   EXTERNAL = `http://${EXTERNAL_HOST}:${trapPort}`
+  v6 = await startViewerStub({ host: '::1', reportFile: join(rt.logsDir, 'viewer-reports-boundary-v6.jsonl') })
 })
 test.afterAll(async () => {
   await rt?.stop()
+  await v6?.stop()
   await new Promise(resolve => trap?.close(resolve))
 })
 test.beforeEach(async ({ context }) => {
@@ -85,14 +96,14 @@ async function poolEntry(page: Page, url: string): Promise<{ frameKey: number; s
   return pool?.find(e => e.url === url)
 }
 
-/** Everything a blocked destination must not have caused. */
-async function expectNothingEscaped(page: Page, appUrl: string, trapPath: string, externalPath: string, since: number): Promise<void> {
+/** Everything a blocked destination must not have caused; `reports` reads the Viewer under test (default: the runtime's). */
+async function expectNothingEscaped(page: Page, appUrl: string, trapPath: string, externalPath: string, since: number, reports = reportsOf): Promise<void> {
   expect(hitsTo(trapPath)).toEqual([])
   expect(externalTo(externalPath)).toEqual([])
   expect(page.context().pages()).toHaveLength(1)
   expect(page.url()).toBe(appUrl)
-  expect(reportsOf('escaped', since)).toEqual([])
-  expect(reportsOf('cookie-received', since)).toEqual([])
+  expect(reports('escaped', since)).toEqual([])
+  expect(reports('cookie-received', since)).toEqual([])
 }
 
 test('detector controls: the trap records requests, direct external requests are intercepted, external redirect hops reach the trap', async ({ page }) => {
@@ -223,4 +234,103 @@ test('a same-origin redirect stays inside the boundary; a direct Viewer reconnec
   await expect(page.locator('[data-os-optics-selection]')).toContainText('boundary/reconnected')
   expect(reportsOf('cookie-received', since)).toEqual([])
   expect(trapHits.filter(h => !h.path.startsWith('/control-'))).toEqual([])
+})
+
+// ---- The same boundary for an IPv6-only Viewer, framed and probed at http://localhost:<port> ----
+
+const v6ReportsOf = (kind: string, since = 0): ViewerReport[] =>
+  v6.reports().filter(r => r.kind === kind && Date.parse(String(r.time)) >= since)
+const writeV6 = (path: string) => rt.writeViewerEndpoint({ url: `${v6.origin}${path}`, instance_id: v6.instanceId, started_at: new Date().toISOString() })
+
+test('IPv6 Viewer: the liveness probe refuses a redirect out of the alias origin without following it', async ({ page }) => {
+  await openWorkbench(page, rt)
+  const appUrl = page.url()
+  const since = Date.now()
+  const path = '/v6-probe'
+  const url = `${v6.origin}/redirect?when=always&to=${enc(`${trapOrigin}${path}`)}`
+  writeV6(`/redirect?when=always&to=${enc(`${trapOrigin}${path}`)}`)
+  await expect.poll(() => refusal(page)).toMatchObject({ state: 'refused', reason: 'redirect' })
+  expect((await refusal(page)).detail).toContain(`http://localhost:${v6.port}`)
+  await expect(viewerFrame(page)).toHaveCount(0)
+  expect(await poolEntry(page, url)).toBeUndefined()
+  // The probe reached the IPv6 listener through the alias, and got the 302.
+  const served = v6ReportsOf('redirect-served', since)
+  expect(served.length).toBeGreaterThan(0)
+  expect(served.every(r => r.secFetchDest === 'empty' && r.serverSocket === '::1')).toBe(true)
+  expect(v6.requests().filter(r => Date.parse(r.time) >= since).every(r => r.host === `localhost:${v6.port}`)).toBe(true)
+  await page.waitForTimeout(2500)
+  await expectNothingEscaped(page, appUrl, path, path, since, v6ReportsOf)
+  rt.writeViewerEndpoint()
+  await connectedTo(page, rt.viewer.url)
+})
+
+const V6_FRAME_TARGETS = [
+  { name: 'another loopback port', to: () => `${trapOrigin}/v6-frame-trap`, hits: () => hitsTo('/v6-frame-trap') },
+  // Nothing listens there (see above); the browser's violation report names it (checked below).
+  { name: '127.0.0.1 on the same port', to: () => `http://127.0.0.1:${v6.port}/v6-frame-v4`, hits: () => [] },
+  { name: 'the IPv6 literal on the same port', to: () => `${v6.origin}/v6-frame-literal`, hits: () => v6.requests().filter(r => r.path.startsWith('/v6-frame-literal')) },
+  { name: 'an external host', to: () => `${EXTERNAL}/v6-frame-ext`, hits: () => [...hitsTo('/v6-frame-ext'), ...externalTo('/v6-frame-ext')] },
+] as const
+
+for (const target of V6_FRAME_TARGETS) {
+  test(`IPv6 Viewer: a redirect to ${target.name} served only to the iframe is blocked before it is requested`, async ({ page }) => {
+    await openWorkbench(page, rt)
+    const appUrl = page.url()
+    const since = Date.now()
+    const to = target.to()
+    const url = `${v6.origin}/redirect?when=navigate&to=${enc(to)}`
+    writeV6(`/redirect?when=navigate&to=${enc(to)}`)
+    await expect.poll(() => refusal(page)).toMatchObject({ state: 'refused', reason: 'navigation-blocked' })
+    expect(v6ReportsOf('redirect-skipped', since).some(r => r.secFetchDest === 'empty')).toBe(true)
+    expect(v6ReportsOf('redirect-served', since).filter(r => r.secFetchDest === 'iframe' && r.serverSocket === '::1')).toHaveLength(1)
+    await expect(viewerFrame(page)).toHaveCount(0)
+    const entry = await poolEntry(page, url)
+    expect(entry).toMatchObject({ state: 'disconnected', blocked: 'navigation-blocked' })
+    await page.waitForTimeout(3000)
+    expect(await poolEntry(page, url)).toMatchObject({ frameKey: entry!.frameKey })
+    expect(target.hits()).toEqual([])
+    // The browser's own report names the destination it blocked.
+    expect((await refusal(page)).detail).toContain(new URL(to).host)
+    expect(page.context().pages()).toHaveLength(1)
+    expect(page.url()).toBe(appUrl)
+    expect(v6ReportsOf('escaped', since)).toEqual([])
+    expect(v6ReportsOf('cookie-received', since)).toEqual([])
+    rt.writeViewerEndpoint()
+    await connectedTo(page, rt.viewer.url)
+  })
+}
+
+test('IPv6 Viewer: navigating itself to 127.0.0.1 on the same port or another origin is blocked; a direct IPv6 Viewer connects', async ({ page }) => {
+  await openWorkbench(page, rt)
+  const appUrl = page.url()
+  for (const [label, to] of [['v4-same-port', `http://127.0.0.1:${v6.port}/v6-self-v4`], ['external', `${EXTERNAL}/v6-self-ext`]] as const) {
+    const since = Date.now()
+    const path = `/?probe=navigate&via=location&to=${enc(to)}&case=${label}`
+    writeV6(path)
+    await expect.poll(() => v6ReportsOf('navigate-attempt', since).filter(r => r.to === to).length).toBe(1)
+    await expect.poll(() => refusal(page)).toMatchObject({ state: 'refused', reason: 'navigation-blocked' })
+    expect((await refusal(page)).detail).toContain(new URL(to).host)
+    const url = `${v6.origin}${path}`
+    const entry = await poolEntry(page, url)
+    expect(entry).toMatchObject({ state: 'disconnected', blocked: 'navigation-blocked' })
+    await page.waitForTimeout(2000)
+    // Not reloaded: one document loaded for this descriptor, and the entry kept its generation.
+    expect(await poolEntry(page, url)).toMatchObject({ frameKey: entry!.frameKey })
+    expect(v6ReportsOf('loaded', since).filter(r => String(r.href).includes(`case=${label}`))).toHaveLength(1)
+    expect([...hitsTo('/v6-self-ext'), ...externalTo('/v6-self-ext')]).toEqual([])
+    expect(v6ReportsOf('escaped', since)).toEqual([])
+    expect(v6ReportsOf('cookie-received', since)).toEqual([])
+    expect(page.context().pages()).toHaveLength(1)
+    expect(page.url()).toBe(appUrl)
+  }
+  // The plain IPv6 Viewer: connected at the alias, served over ::1, and it answers a selection.
+  const since = Date.now()
+  writeV6('/')
+  await connectedTo(page, `${v6.origin}/`)
+  expect(new URL((await viewerDocument(page)).url()).origin).toBe(`http://localhost:${v6.port}`)
+  expect(v6.requests().filter(r => r.path === '/' && r.dest === 'iframe' && Date.parse(r.time) >= since).every(r => r.socket === '::1')).toBe(true)
+  expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('boundary/v6'))).toBe(true)
+  await expect(page.locator('[data-os-optics-selection]')).toContainText('boundary/v6')
+  rt.writeViewerEndpoint()
+  await connectedTo(page, rt.viewer.url)
 })

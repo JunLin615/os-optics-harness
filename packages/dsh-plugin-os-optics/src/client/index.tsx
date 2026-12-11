@@ -66,7 +66,7 @@ export interface WorkbenchViewerView extends Omit<PoolSnapshot, 'entries' | 'foc
   readonly endpoint: PoolSnapshot['entries'][number]['endpoint'] | undefined
   readonly frameKey: number
   readonly readyInstanceId: string | undefined
-  readonly pool: readonly { readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean; readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined }[]
+  readonly pool: readonly { readonly url: string; readonly frameUrl: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean; readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined }[]
 }
 
 /** The workbench's programmatic face (fixtures, tests and the product launcher). */
@@ -218,7 +218,7 @@ export function apply(ctx: Context): void {
       frameKey: visible?.frameKey ?? 0,
       readyInstanceId: visible?.readyInstanceId,
       pool: entries.map(e => ({
-        url: e.url, origin: e.origin, frameKey: e.frameKey, state: e.state,
+        url: e.url, frameUrl: e.frameUrl, origin: e.origin, frameKey: e.frameKey, state: e.state,
         visible: e.url === s.visibleUrl, lastUsed: e.lastUsed, contextId: e.contextId, blocked: e.blocked?.reason,
       })),
     }

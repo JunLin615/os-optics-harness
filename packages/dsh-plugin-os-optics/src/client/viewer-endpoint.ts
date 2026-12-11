@@ -20,6 +20,25 @@ export interface ViewerEndpoint {
   readonly host: LoopbackHost
   /** Explicit TCP port. */
   readonly port: number
+  /**
+   * URL the iframe and the liveness probe load. It is `url` itself, except for
+   * an `[::1]` descriptor: the browser's frame boundary (CSP) cannot name an
+   * IPv6 literal, so that Viewer is loaded at the same port, path and query
+   * under the browser-reserved name `localhost`, which Chromium resolves
+   * internally to loopback with `::1` first (see viewer-frame.ts).
+   */
+  readonly frameUrl: string
+  /** Origin of `frameUrl`: the frame boundary, and the origin every Viewer message must carry. */
+  readonly frameOrigin: string
+  /**
+   * `frameUrl` is the `localhost` alias of an `[::1]` descriptor. The alias may
+   * also reach `127.0.0.1` on that port, so such a Viewer is used only while
+   * nothing answers at `twinUrl`, and accepted only once its `ready` names the
+   * descriptor's `instance_id`.
+   */
+  readonly aliased: boolean
+  /** For an aliased descriptor, `http://127.0.0.1:<port>/`: the other address the alias can reach. */
+  readonly twinUrl: string | undefined
   /** Viewer process instance; a change means the Viewer restarted. */
   readonly instanceId: string | undefined
   readonly pid: number | undefined
@@ -123,6 +142,7 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
   const checked = checkViewerUrl(record.url)
   if (!checked.ok) return { ok: false, reason: checked.reason, detail: record.url.slice(0, 200) }
   const pid = typeof record.pid === 'number' && Number.isInteger(record.pid) ? record.pid : undefined
+  const frame = frameTargetOf(checked.url, checked.host)
   return {
     ok: true,
     endpoint: {
@@ -130,6 +150,10 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
       origin: checked.origin,
       host: checked.host,
       port: checked.port,
+      frameUrl: frame.url,
+      frameOrigin: frame.origin,
+      aliased: frame.aliased,
+      twinUrl: frame.twinUrl,
       instanceId: optionalString(record.instance_id),
       pid,
       kitVersion: optionalString(record.kit_version),
@@ -138,6 +162,23 @@ export function parseViewerEndpoint(text: string): ViewerEndpointResult {
       startedAt: optionalString(record.started_at),
     },
   }
+}
+
+/**
+ * The URL a validated Viewer URL is framed and probed at.
+ * @param url - normalized Viewer URL.
+ * @param host - its host form.
+ * @returns the URL, its origin, whether it is the `localhost` alias of an `[::1]` URL, and then the
+ *   `127.0.0.1` URL on the same port that the alias could also reach.
+ */
+export function frameTargetOf(url: string, host: LoopbackHost): { url: string; origin: string; aliased: boolean; twinUrl: string | undefined } {
+  const parsed = new URL(url)
+  if (host !== '[::1]') return { url: parsed.href, origin: parsed.origin, aliased: false, twinUrl: undefined }
+  // Same scheme, port, path, query and fragment; only the host spelling changes.
+  parsed.hostname = 'localhost'
+  const twin = new URL(parsed.origin)
+  twin.hostname = '127.0.0.1'
+  return { url: parsed.href, origin: parsed.origin, aliased: true, twinUrl: twin.href }
 }
 
 /**
