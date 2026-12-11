@@ -20,6 +20,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { computeInsets, type Box } from './viewer-protocol.ts'
+import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
 import type { WorkbenchDict } from './locales.ts'
 
@@ -108,7 +109,9 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const [pool] = useState(() => controls.createPool())
   useEffect(() => {
     controls.publishPool(pool)
-    const onMessage = (event: MessageEvent): void => { pool.handleMessage(event) }
+    // Viewers post to their boundary window, never here: whatever arrives here
+    // (forgeries, other frames, a Viewer posting to `top`) is counted and dropped.
+    const onMessage = (event: MessageEvent): void => { pool.handleMessage(event, window) }
     window.addEventListener('message', onMessage)
     pool.start()
     return () => {
@@ -420,31 +423,66 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
   )
 }
 
+function relayNonce(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(18))
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * One pooled Viewer: a boundary iframe (same origin as DSH, never scriptable
+ * by the Viewer) whose CSP `frame-src` names only the approved Viewer origin,
+ * and inside it the Viewer iframe. See viewer-frame.ts for what the browser
+ * enforces there.
+ */
 function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
-  const { url } = entry
+  const { url, origin, frameKey } = entry
   // A (re)loading frame is not displayed until it announces the instance its
   // descriptor names; a disconnected one stays visible, dimmed by the overlay.
   const visible = selected && entry.state !== 'connecting'
-  const attach = useCallback((element: HTMLIFrameElement | null) => {
-    pool.attachFrame(url, element?.contentWindow ?? null)
-  }, [pool, url])
+  // A fresh relay nonce for every boundary document (every frame generation).
+  const srcDoc = useMemo(() => boundaryDocument(origin, relayNonce()), [origin, frameKey])
+  const title = t('viewer.title')
+  const onLoad = useCallback((event: { currentTarget: HTMLIFrameElement }) => {
+    const boundary = event.currentTarget
+    if (boundary.dataset.osOpticsMounted !== undefined) return
+    boundary.dataset.osOpticsMounted = ''
+    const mounted = mountViewer(boundary, url, title, {
+      onBlocked: (blocked) => { pool.frameBlocked(url, frameKey, 'navigation-blocked', blocked) },
+      onMessage: (message, receiver) => { pool.handleMessage(message, receiver) },
+    })
+    if (mounted.ok) pool.attachFrame(url, frameKey, mounted.handle)
+    else pool.frameBlocked(url, frameKey, 'boundary-unavailable', mounted.reason)
+  }, [pool, url, frameKey, title])
+  const boundaryRef = useRef<HTMLIFrameElement | null>(null)
+  const detach = useCallback((element: HTMLIFrameElement | null) => {
+    boundaryRef.current = element
+    if (element === null) pool.attachFrame(url, frameKey, null)
+  }, [pool, url, frameKey])
+  // The Viewer iframe is built once per boundary; keep its accessible title in step with the locale.
+  useEffect(() => {
+    const inner = boundaryRef.current?.contentDocument?.querySelector('iframe')
+    if (inner != null && inner.title !== title) inner.title = title
+  }, [title])
   return (
     <div className="osw-pool-slot" data-os-optics-pool-entry={url} data-visible={visible ? 'true' : 'false'} aria-hidden={!visible}>
       <iframe
-        key={entry.frameKey}
-        ref={attach}
-        src={url}
-        title={t('viewer.title')}
-        name="os-optics-viewer"
+        key={frameKey}
+        ref={detach}
+        srcDoc={srcDoc}
+        onLoad={onLoad}
+        title={title}
         tabIndex={visible ? undefined : -1}
         {...(selected ? { 'data-os-optics-viewer-frame': '' } : {})}
-        data-os-optics-pool-frame={entry.frameKey}
-        // Own origin (needed for the origin check) and scripts only: no
+        data-os-optics-pool-frame={frameKey}
+        data-os-optics-viewer-url={url}
+        // Same flags as the Viewer iframe inside it, which can never exceed
+        // them: own origin (needed for the origin check) and scripts only. No
         // popups, no top navigation, no forms, no modals.
-        sandbox="allow-scripts allow-same-origin"
-        // Loopback ports share the DSH page's site and host cookies: load the
-        // Viewer in an ephemeral, cookie-less partition so the DSH session
-        // cookie is never sent to (or readable by) whatever listens there.
+        sandbox={FRAME_SANDBOX}
+        // Loopback ports share the DSH page's site and host cookies: the
+        // boundary and every frame below it use an ephemeral, cookie-less
+        // partition, so the DSH session cookie is never sent to (or readable
+        // by) whatever listens there.
         {...{ credentialless: '' }}
         referrerPolicy="no-referrer"
         allow=""

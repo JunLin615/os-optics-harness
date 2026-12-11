@@ -97,6 +97,13 @@
       report({ kind: 'released', message })
       return true
     },
+    // Protocol violation on purpose: a well-formed selection posted to `top` instead of `parent`.
+    postToTop: (nodeId) => {
+      if (window.top === window.parent) return false
+      window.top.postMessage(selectionReply(nodeId, context), '*')
+      report({ kind: 'posted-to-top', nodeId })
+      return true
+    },
   })
 
   report({ kind: 'loaded', href: location.href, ancestorOrigins, framed })
@@ -106,6 +113,29 @@
     report({ kind: 'ready-posted', targetOrigin: parentOrigin })
   } else {
     report({ kind: 'ready-skipped', reason: framed ? 'no-ancestor-origin' : 'not-framed' })
+  }
+
+  // `?probe=navigate&to=<url>&via=location|meta|anchor`: once announced, the
+  // Viewer itself tries to navigate its own frame to another destination.
+  if (params.get('probe') === 'navigate' && parentOrigin !== null) {
+    const to = params.get('to') ?? ''
+    const via = params.get('via') ?? 'location'
+    setTimeout(() => {
+      report({ kind: 'navigate-attempt', via, to })
+      if (via === 'meta') {
+        const m = document.createElement('meta')
+        m.httpEquiv = 'refresh'
+        m.content = `0;url=${to}`
+        document.head.append(m)
+      } else if (via === 'anchor') {
+        const a = document.createElement('a')
+        a.href = to
+        document.body.append(a)
+        a.click()
+      } else {
+        location.href = to
+      }
+    }, 400)
   }
 
   if (new URLSearchParams(location.search).get('probe') === 'escape') {

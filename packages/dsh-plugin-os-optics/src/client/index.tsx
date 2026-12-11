@@ -27,6 +27,7 @@ import {
 } from './layout.ts'
 import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.ts'
 import { VIEWER_ENDPOINT_PATH } from './viewer-endpoint.ts'
+import { probeViewer } from './viewer-frame.ts'
 import { selectMessage } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
@@ -65,7 +66,7 @@ export interface WorkbenchViewerView extends Omit<PoolSnapshot, 'entries' | 'foc
   readonly endpoint: PoolSnapshot['entries'][number]['endpoint'] | undefined
   readonly frameKey: number
   readonly readyInstanceId: string | undefined
-  readonly pool: readonly { readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean; readonly lastUsed: number; readonly contextId: string | undefined }[]
+  readonly pool: readonly { readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean; readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined }[]
 }
 
 /** The workbench's programmatic face (fixtures, tests and the product launcher). */
@@ -111,25 +112,6 @@ function writeLayoutStorage(key: string, value: string): void {
     globalThis.localStorage?.setItem(key, value)
   } catch {
     // Storage can be unavailable (private mode, quota); presentation still works in memory.
-  }
-}
-
-/**
- * Resolve true when any HTTP response arrives (opaque no-cors responses
- * included), false on a network failure. Loopback only: the URL was validated.
- */
-async function probeLoopback(url: string, signal: AbortSignal): Promise<boolean> {
-  try {
-    await fetch(url, {
-      mode: 'no-cors',
-      cache: 'no-store',
-      credentials: 'omit',
-      referrerPolicy: 'no-referrer',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(2500)]),
-    })
-    return true
-  } catch {
-    return false
   }
 }
 
@@ -221,7 +203,7 @@ export function apply(ctx: Context): void {
       runHistory.push({ sessionId, status: report.status, at: Date.now() })
       if (runHistory.length > 200) runHistory.shift()
     },
-    createPool: () => new ViewerPool({ readEndpoint, probe: probeLoopback }),
+    createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
     publishPool: (next) => { pool = next },
   }
 
@@ -237,7 +219,7 @@ export function apply(ctx: Context): void {
       readyInstanceId: visible?.readyInstanceId,
       pool: entries.map(e => ({
         url: e.url, origin: e.origin, frameKey: e.frameKey, state: e.state,
-        visible: e.url === s.visibleUrl, lastUsed: e.lastUsed, contextId: e.contextId,
+        visible: e.url === s.visibleUrl, lastUsed: e.lastUsed, contextId: e.contextId, blocked: e.blocked?.reason,
       })),
     }
   }

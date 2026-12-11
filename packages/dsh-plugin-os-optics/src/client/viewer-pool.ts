@@ -10,6 +10,7 @@
  *   focus(session) ─▶ read descriptor ─▶ no-endpoint | refused | endpoint(url)
  *                                                               │
  *        pool[url]? ── none ──▶ probe ── dead ──▶ disconnected (pool untouched)
+ *            │                    ├── redirect ──▶ refused: redirect (pool untouched, redirect not followed)
  *            │                    └── alive ──▶ add entry (evict LRU hidden entry)
  *            └── cached ──▶ same Viewer ─▶ show without remount
  *                           live instance named ─▶ adopt descriptor, show
@@ -24,8 +25,16 @@
  * A dead or stale descriptor never creates an entry, evicts a cached Viewer
  * or reloads a live one, and an iframe is shown only for a descriptor whose
  * instance it has not contradicted.
+ *
+ * Destination boundary (see viewer-frame.ts): a probe that is redirected out
+ * of the Viewer origin refuses the descriptor (`redirect`) without following
+ * it, and a Viewer iframe navigation the browser blocked refuses its
+ * descriptor (`navigation-blocked`) until a newer descriptor restarts it. A
+ * blocked entry is never reloaded for the same descriptor, so a Viewer that
+ * keeps navigating away cannot make the pool retry in a loop.
  */
 import { cell, type Cell, type Observable } from './observable.ts'
+import { boundarySource, type ProbeResult, type ViewerFrameHandle } from './viewer-frame.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
   acceptViewerMessage, type ViewerContextMessage, type ViewerMessageLike, type ViewerOutbound, type ViewerRejection,
@@ -44,6 +53,23 @@ export type PoolRefusal =
   | 'stale-descriptor'
   /** The iframe at the descriptor's URL announced a different instance than the descriptor names. */
   | 'wrong-instance'
+  /** The URL redirected out of its origin when probed; the redirect was not followed. */
+  | 'redirect'
+  /** The browser blocked a navigation of the Viewer iframe out of the approved origin. */
+  | 'navigation-blocked'
+  /** The boundary document could not be set up, so the Viewer is not loaded. */
+  | 'boundary-unavailable'
+  /** An IPv6 literal host: the browser's frame boundary (CSP) cannot name it. */
+  | 'ipv6-unsupported'
+  /** The descriptor names the workbench page's own origin, which a frame boundary cannot contain. */
+  | 'host-origin'
+
+/** Why an entry is held back for the descriptor it was loaded for. */
+export interface EntryBlock {
+  readonly endpoint: ViewerEndpoint
+  readonly reason: 'redirect' | 'navigation-blocked' | 'boundary-unavailable'
+  readonly detail: string
+}
 
 /** Result of reading the endpoint file. */
 export type EndpointRead =
@@ -87,6 +113,8 @@ export interface PoolEntry {
   readonly confirmed: ViewerEndpoint | undefined
   /** Descriptors a `ready` from the live instance contradicted; never reloaded for again while that instance answers. */
   readonly refuted: readonly { readonly endpoint: ViewerEndpoint; readonly instance: string }[]
+  /** Set while this entry is refused for `blocked.endpoint` (redirecting probe, blocked navigation). */
+  readonly blocked: EntryBlock | undefined
 }
 
 /** Immutable pool snapshot. */
@@ -113,6 +141,8 @@ export interface PoolSnapshot {
   /** Reads whose result was discarded because the focus changed while they ran. */
   readonly staleReads: number
   readonly evictions: readonly { readonly url: string; readonly at: number }[]
+  /** Navigations and probes stopped at the destination boundary (bounded). */
+  readonly boundaryBlocks: readonly { readonly url: string; readonly kind: 'redirect' | 'navigation-blocked' | 'boundary-unavailable'; readonly blocked: string; readonly at: number }[]
   /** Bounded state history for diagnostics and tests. */
   readonly history: readonly { readonly state: ViewerState; readonly at: number; readonly sessionId: string | undefined }[]
 }
@@ -121,20 +151,26 @@ export interface PoolSnapshot {
 export interface ViewerPoolDeps {
   /** Reader for one Session's endpoint file. */
   readonly readEndpoint: (sessionId: string, signal: AbortSignal) => Promise<EndpointRead>
-  /** Resolve true when an HTTP response arrives from the URL (any status), false on a network failure. */
-  readonly probe: (url: string, signal: AbortSignal) => Promise<boolean>
+  /**
+   * `alive` when an HTTP response arrives from the URL's own origin (any status),
+   * `redirect` when the URL redirected out of its origin (never followed), `dead` on a network failure.
+   */
+  readonly probe: (url: string, signal: AbortSignal) => Promise<ProbeResult>
   readonly now?: () => number
   readonly pollMs?: number
   /** Reload the visible frame if no `ready` arrives within this many ms while the Viewer answers HTTP. */
   readonly readyTimeoutMs?: number
   /** Maximum pooled iframes, including the visible one. */
   readonly capacity?: number
+  /** Origin of the page hosting the pool; a descriptor naming it is refused (`host-origin`). */
+  readonly hostOrigin?: string
 }
 
 /** Default and maximum pool size from the brief. */
 export const VIEWER_POOL_CAPACITY = 4
 const HISTORY_LIMIT = 64
 const EVICTION_LIMIT = 32
+const BLOCK_LIMIT = 32
 
 /** Owns one window's Viewer iframes. */
 export class ViewerPool {
@@ -144,7 +180,7 @@ export class ViewerPool {
   private readonly now: () => number
   private readonly pollMs: number
   private readonly readyTimeoutMs: number
-  private readonly windows = new Map<string, unknown>()
+  private readonly frames = new Map<string, ViewerFrameHandle>()
   private readonly connectingSince = new Map<string, number>()
   /** Consecutive ready timeouts per URL, for reload backoff. */
   private readonly readyTimeouts = new Map<string, number>()
@@ -180,6 +216,7 @@ export class ViewerPool {
       lastRead: undefined,
       staleReads: 0,
       evictions: [],
+      boundaryBlocks: [],
       history: [{ state: 'no-session', at: this.now(), sessionId: undefined }],
     })
     this.snapshot = this.cell
@@ -198,7 +235,7 @@ export class ViewerPool {
     this.abort.abort()
     this.focusAbort?.abort()
     if (this.timer !== undefined) clearTimeout(this.timer)
-    this.windows.clear()
+    this.frames.clear()
   }
 
   /**
@@ -243,29 +280,64 @@ export class ViewerPool {
   }
 
   /**
-   * Bind one entry's iframe window (or null when it unmounts).
+   * Bind one entry's mounted boundary (or unbind it with null when it unmounts).
    * @param url - the entry URL.
-   * @param win - the iframe's `contentWindow`.
+   * @param frameKey - the iframe generation the handle belongs to; a stale generation is ignored.
+   * @param handle - the Viewer window, the boundary window it posts to, and the relay.
    */
-  attachFrame(url: string, win: unknown): void {
-    if (win === null || win === undefined) this.windows.delete(url)
-    else this.windows.set(url, win)
+  attachFrame(url: string, frameKey: number, handle: ViewerFrameHandle | null): void {
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (handle === null) {
+      if (entry === undefined || entry.frameKey === frameKey) this.frames.delete(url)
+      return
+    }
+    if (entry === undefined || entry.frameKey !== frameKey || this.abort.signal.aborted) return
+    this.frames.set(url, handle)
+  }
+
+  /**
+   * The browser stopped a navigation of an entry's Viewer iframe, or its
+   * boundary could not be set up. The entry is refused for its current
+   * descriptor and is not reloaded until a newer descriptor restarts it.
+   * @param url - the entry URL.
+   * @param frameKey - the iframe generation that reported it.
+   * @param kind - what happened.
+   * @param blocked - what the browser reported as the blocked destination (or a reason).
+   */
+  frameBlocked(url: string, frameKey: number, kind: 'navigation-blocked' | 'boundary-unavailable', blocked: string): void {
+    if (this.abort.signal.aborted) return
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (entry === undefined || entry.frameKey !== frameKey) return
+    const detail = kind === 'navigation-blocked'
+      ? `${url} navigated toward ${blocked === '' ? 'a non-network URL' : blocked.slice(0, 200)}`
+      : `${url}: ${blocked.slice(0, 200)}`
+    this.recordBlock(url, kind, blocked)
+    // The iframe now holds the browser's error page (or nothing): it is no longer that Viewer.
+    this.updateEntry(url, {
+      state: 'disconnected', readyInstanceId: undefined, contextId: undefined,
+      blocked: { endpoint: entry.endpoint, reason: kind, detail },
+    })
+    if (this.cell.getSnapshot().visibleUrl === url) this.refuse({ reason: kind, detail })
   }
 
   /**
    * Validate one window message and apply it.
    * @param event - the received message event.
+   * @param receiver - the window the message was delivered to (a boundary window, or the DSH window).
    * @returns whether it was accepted.
    */
-  handleMessage(event: ViewerMessageLike): boolean {
+  handleMessage(event: ViewerMessageLike, receiver: unknown): boolean {
     let url: string | undefined
-    for (const [key, win] of this.windows) {
-      if (win === event.source) { url = key; break }
+    for (const [key, frame] of this.frames) {
+      if (frame.window === event.source) { url = key; break }
     }
     const snapshot = this.cell.getSnapshot()
     const entry = url === undefined ? undefined : snapshot.entries.find(e => e.url === url)
     if (entry === undefined) return this.reject('wrong-source')
-    const result = acceptViewerMessage(event, { window: this.windows.get(entry.url), origin: entry.origin })
+    const frame = this.frames.get(entry.url)!
+    // The protocol posts to `window.parent`, which is the entry's boundary window.
+    if (frame.receiver !== receiver) return this.reject('wrong-receiver')
+    const result = acceptViewerMessage(event, { window: frame.window, origin: entry.origin })
     if (!result.ok) return this.reject(result.reason)
     const message = result.message
     if (message.type === 'os-optics.ready') {
@@ -332,10 +404,9 @@ export class ViewerPool {
     const { visibleUrl, entries } = this.cell.getSnapshot()
     const entry = entries.find(e => e.url === visibleUrl)
     if (entry === undefined || entry.state !== 'connected') return false
-    const win = this.windows.get(entry.url) as { postMessage?: (data: unknown, targetOrigin: string) => void } | undefined
-    if (win === undefined || typeof win.postMessage !== 'function') return false
-    win.postMessage(message, entry.origin)
-    return true
+    const frame = this.frames.get(entry.url)
+    if (frame === undefined) return false
+    return frame.post(message, entry.origin)
   }
 
   /** Force one poll now. */
@@ -414,9 +485,10 @@ export class ViewerPool {
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          readyInstanceId: undefined, contextId: undefined, contextAware: false, lastUsed: now,
+          readyInstanceId: undefined, contextId: undefined, contextAware: false, lastUsed: now, blocked: undefined,
         })),
     }))
+    this.frames.delete(endpoint.url)
     this.connectingSince.set(endpoint.url, now)
     this.readyTimeouts.delete(endpoint.url)
     this.probeFailures.delete(endpoint.url)
@@ -433,7 +505,7 @@ export class ViewerPool {
       const victim = entries.filter(e => e.url !== s.visibleUrl).sort((a, b) => a.lastUsed - b.lastUsed)[0]
         ?? [...entries].sort((a, b) => a.lastUsed - b.lastUsed)[0]!
       entries = entries.filter(e => e !== victim)
-      this.windows.delete(victim.url)
+      this.frames.delete(victim.url)
       this.connectingSince.delete(victim.url)
       this.readyTimeouts.delete(victim.url)
       this.probeFailures.delete(victim.url)
@@ -442,7 +514,7 @@ export class ViewerPool {
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
       readyInstanceId: undefined, readySeq: 0, lastUsed: now, contextId: undefined, contextAware: false,
-      confirmed: undefined, refuted: [],
+      confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)
     this.cell.update(x => ({
@@ -470,8 +542,18 @@ export class ViewerPool {
     this.connectingSince.set(url, this.now())
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined) return
+    this.frames.delete(url)
     this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', readyInstanceId: undefined, contextId: undefined })
     if (url === this.cell.getSnapshot().visibleUrl) this.setState('connecting')
+  }
+
+  private recordBlock(url: string, kind: 'redirect' | 'navigation-blocked' | 'boundary-unavailable', blocked: string): void {
+    const at = this.now()
+    const value = blocked.slice(0, 200)
+    const last = this.cell.getSnapshot().boundaryBlocks.at(-1)
+    // A descriptor that keeps redirecting is recorded once, not on every poll.
+    if (last !== undefined && last.url === url && last.kind === kind && last.blocked === value) return
+    this.cell.update(s => ({ ...s, boundaryBlocks: [...s.boundaryBlocks, { url, kind, blocked: value, at }].slice(-BLOCK_LIMIT) }))
   }
 
   private async loop(): Promise<void> {
@@ -532,7 +614,35 @@ export class ViewerPool {
     }
     const endpoint = parsed.endpoint
     this.focusEndpoint = endpoint
-    const existing = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+    if (this.deps.hostOrigin !== undefined && endpoint.origin === this.deps.hostOrigin) {
+      // Same origin as the page itself: a frame there could script the host, so no boundary could contain it.
+      this.refuse({ reason: 'host-origin', detail: `${endpoint.origin} is the workbench page's own origin` })
+      return
+    }
+    if (boundarySource(endpoint.origin) === undefined) {
+      // Nothing is requested from an origin the frame boundary cannot name.
+      this.refuse(endpoint.host === '[::1]'
+        ? { reason: 'ipv6-unsupported', detail: `${endpoint.origin} cannot be named in the browser's frame-src policy` }
+        : { reason: 'boundary-unavailable', detail: `${endpoint.origin} cannot be named in the browser's frame-src policy` })
+      return
+    }
+    let existing = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+    if (existing?.blocked !== undefined && sameViewer(existing.blocked.endpoint, endpoint)) {
+      const block = existing.blocked
+      // A blocked navigation or an unusable boundary holds until a newer descriptor restarts the entry.
+      if (block.reason !== 'redirect') { this.refuse({ reason: block.reason, detail: block.detail }); return }
+      // A redirecting probe: show nothing until the URL answers from its own origin again.
+      const again = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
+      if (stale()) return
+      // The entry may have changed while the probe ran (a blocked navigation, a ready, an eviction):
+      // only the block this probe was about is cleared, and the rest is decided on the current entry.
+      const current = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+      if (current?.blocked !== block) return
+      if (again === 'redirect') { this.refuse({ reason: 'redirect', detail: block.detail }); return }
+      if (again === 'dead') { this.hide(); this.setState('disconnected'); return }
+      this.updateEntry(current.url, { blocked: undefined })
+      existing = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+    }
     const decision = existing === undefined ? 'new' : decide(existing, endpoint)
     if (decision === 'stale') {
       this.refuse({ reason: 'stale-descriptor', detail: `${endpoint.url} started ${endpoint.startedAt ?? '?'}, cached Viewer started ${existing?.endpoint.startedAt ?? '?'}` })
@@ -545,9 +655,15 @@ export class ViewerPool {
     if (decision === 'new' || decision === 'restart') {
       // Probe before touching the pool: a dead descriptor must neither evict a
       // cached Viewer nor reload one that another Session still shows.
-      const reachable = await this.deps.probe(endpoint.url, signal).catch(() => false)
+      const reachable = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
       if (stale()) return
-      if (!reachable) {
+      if (reachable === 'redirect') {
+        // Not followed: the descriptor is refused and the pool (and any cached frame at this URL) is untouched.
+        this.recordBlock(endpoint.url, 'redirect', endpoint.url)
+        this.refuse({ reason: 'redirect', detail: `${endpoint.url} redirected out of ${endpoint.origin}` })
+        return
+      }
+      if (reachable === 'dead') {
         this.hide()
         this.setState('disconnected')
         return
@@ -559,13 +675,21 @@ export class ViewerPool {
     if (decision === 'adopt' || this.cell.getSnapshot().visibleUrl !== endpoint.url) {
       this.reveal(endpoint.url, decision === 'adopt' ? endpoint : undefined)
     }
-    const alive = await this.deps.probe(endpoint.url, signal).catch(() => false)
+    const probed = await this.deps.probe(endpoint.url, signal).catch((): ProbeResult => 'dead')
     if (stale()) return
     const after = this.cell.getSnapshot()
     if (after.visibleUrl !== endpoint.url) return
     const entry = after.entries.find(e => e.url === endpoint.url)
     if (entry === undefined) return
-    if (!alive) {
+    if (probed === 'redirect') {
+      // The URL now redirects elsewhere: hide this Viewer, keep its frame as is, never follow.
+      const detail = `${endpoint.url} redirected out of ${endpoint.origin}`
+      this.recordBlock(entry.url, 'redirect', endpoint.url)
+      this.updateEntry(entry.url, { blocked: { endpoint: entry.endpoint, reason: 'redirect', detail } })
+      this.refuse({ reason: 'redirect', detail })
+      return
+    }
+    if (probed === 'dead') {
       const failures = (this.probeFailures.get(entry.url) ?? 0) + 1
       this.probeFailures.set(entry.url, failures)
       // One missed probe (a busy Viewer, a slow loopback answer) does not tear down a connected frame.

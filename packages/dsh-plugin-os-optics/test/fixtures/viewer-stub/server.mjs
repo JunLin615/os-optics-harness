@@ -7,6 +7,9 @@
 //   POST /report    same-origin JSON report from the page -> appended to reportFile (JSONL) and kept in memory
 //   GET  /hostile   page that posts forged os-optics.selection / os-optics.ready to `parent` with targetOrigin '*'
 //   GET  /popup, /escaped   trivial pages that report {kind:'escaped', path} when loaded
+//   GET  /redirect?to=<url>&when=always|navigate
+//                   302 to `to` (always, or only for iframe navigations, so a liveness probe
+//                   sees the viewer page); reports {kind:'redirect-served'|'redirect-skipped'}
 // Every response carries FRAME_ANCESTORS as its Content-Security-Policy and no X-Frame-Options.
 //
 // Library: const viewer = await startViewerStub({ host, port, reportFile, instanceId })
@@ -152,6 +155,18 @@ export async function startViewerStub({ host = '127.0.0.1', port = 0, reportFile
       case '/popup':
       case '/escaped':
         send(res, 200, html, trivialReportPage('escaped', path, id)); return
+      case '/redirect': {
+        const to = url.searchParams.get('to') ?? ''
+        const when = url.searchParams.get('when') ?? 'always'
+        const dest = req.headers['sec-fetch-dest'] ?? null
+        const mode = req.headers['sec-fetch-mode'] ?? null
+        const redirect = /^https?:\/\//.test(to) && (when === 'always' || dest === 'iframe')
+        const entry = { kind: redirect ? 'redirect-served' : 'redirect-skipped', to, when, secFetchDest: dest, secFetchMode: mode, time: new Date().toISOString(), serverInstanceId: id, serverOrigin: origin }
+        memory.push(entry)
+        if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
+        if (redirect) { send(res, 302, { location: to, 'cache-control': 'no-store' }, ''); return }
+        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id))); return
+      }
       case '/favicon.ico':
         send(res, 204, { 'cache-control': 'no-store' }); return
       default:

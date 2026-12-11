@@ -50,6 +50,8 @@ export interface ViewerContextMessage {
 export type ViewerRejection =
   | 'no-frame'
   | 'wrong-source'
+  /** From the Viewer's window, but delivered to a window other than its frame boundary (the protocol posts to `parent`). */
+  | 'wrong-receiver'
   | 'wrong-origin'
   | 'not-object'
   | 'too-large'

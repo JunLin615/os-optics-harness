@@ -109,18 +109,20 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<string> {
 }
 
 async function expectVisibleViewer(page: Page, ws: WorkspaceHandle): Promise<void> {
-  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveAttribute('src', ws.viewer.url)
+  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveAttribute('data-os-optics-viewer-url', ws.viewer.url)
   await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-state', 'connected', { timeout: 20_000 })
   await expect(page.locator('[data-composer-input]')).toHaveCount(1)
 }
 
+/** The pooled boundary iframe element for a workspace's Viewer (the Viewer iframe is inside it). */
 const frameOf = (page: Page, ws: WorkspaceHandle) => page.locator(`[data-os-optics-pool-entry="${ws.viewer.url}"] iframe`)
 const markFrame = (page: Page, ws: WorkspaceHandle, mark: string) => frameOf(page, ws).evaluate((el, m) => { (el as unknown as { __osMark: string }).__osMark = m }, mark)
 const frameMark = (page: Page, ws: WorkspaceHandle) => frameOf(page, ws).evaluate(el => (el as unknown as { __osMark?: string }).__osMark)
 /** The Viewer stub's document inside a pool iframe (for its test hooks). */
 async function stubFrame(page: Page, ws: WorkspaceHandle): Promise<Frame> {
-  const frame = await (await frameOf(page, ws).elementHandle())?.contentFrame()
-  if (frame === null || frame === undefined) throw new Error(`no frame for ${ws.viewer.url}`)
+  const boundary = await (await frameOf(page, ws).elementHandle())?.contentFrame()
+  const frame = boundary?.childFrames()[0]
+  if (frame === undefined) throw new Error(`no Viewer frame for ${ws.viewer.url}`)
   return frame
 }
 const loads = (ws: WorkspaceHandle) => ws.viewer.reports().filter(r => r.kind === 'loaded').length

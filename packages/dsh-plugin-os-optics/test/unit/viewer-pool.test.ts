@@ -7,12 +7,18 @@ function endpointText(port: number, instance: string, host = '127.0.0.1', starte
 }
 
 /** A pool over fake files (one per Session), fake liveness and a manual clock. */
-function harness(capacity?: number) {
+function harness(capacity?: number, hostOrigin?: string) {
   const files = new Map<string, EndpointRead>()
   const alive = new Map<string, boolean>()
+  /** URLs whose probe reports a redirect out of their origin. */
+  const redirects = new Set<string>()
   let clock = 0
   const posted: { url: string; data: any; target: string }[] = []
-  const frames = new Map<string, { postMessage: (data: unknown, target: string) => void }>()
+  /** Fake Viewer windows (the `event.source` of their messages), one per URL. */
+  const frames = new Map<string, { viewer: string }>()
+  /** Fake boundary windows (the window Viewer messages are delivered to). */
+  const receivers = new Map<unknown, { boundary: string }>()
+  const TOP = { top: true }
   let gate: Promise<void> | undefined
   let probeGate: Promise<void> | undefined
   const counts = { reads: 0, probes: 0 }
@@ -25,35 +31,49 @@ function harness(capacity?: number) {
     probe: async (url) => {
       counts.probes += 1
       if (probeGate !== undefined) await probeGate
-      return alive.get(url) ?? true
+      if (redirects.has(url)) return 'redirect'
+      return (alive.get(url) ?? true) ? 'alive' : 'dead'
     },
     now: () => clock,
     pollMs: 1_000_000,
     readyTimeoutMs: 5000,
     ...(capacity === undefined ? {} : { capacity }),
+    ...(hostOrigin === undefined ? {} : { hostOrigin }),
   })
   const frame = (url: string) => {
     let f = frames.get(url)
     if (f === undefined) {
-      f = { postMessage: (data: unknown, target: string) => { posted.push({ url, data, target }) } }
+      f = { viewer: url }
       frames.set(url, f)
+      receivers.set(f, { boundary: url })
     }
     return f
   }
+  const frameKeyOf = (url: string) => pool.snapshot.getSnapshot().entries.find(e => e.url === url)?.frameKey ?? 0
+  /** The mounted boundary for `url`'s current iframe generation. */
+  const handle = (url: string) => ({
+    window: frame(url),
+    receiver: receivers.get(frame(url)),
+    post: (data: unknown, target: string) => { posted.push({ url, data, target }); return true },
+  })
+  /** Deliver a message the way the browser would: to the boundary of the sending Viewer window, else to the DSH window. */
+  const receive = (event: { source: unknown; origin: string; data: unknown }, receiver: unknown = receivers.get(event.source) ?? TOP) =>
+    pool.handleMessage(event, receiver)
   /** Mount (attach) every entry's iframe and let it announce itself. */
   const mountAndReady = (url: string, instance?: string, capabilities?: string[]) => {
-    pool.attachFrame(url, frame(url))
-    return pool.handleMessage({ source: frame(url), origin: new URL(url).origin, data: { type: 'os-optics.ready', instance_id: instance, ...(capabilities === undefined ? {} : { capabilities }) } })
+    pool.attachFrame(url, frameKeyOf(url), handle(url))
+    return receive({ source: frame(url), origin: new URL(url).origin, data: { type: 'os-optics.ready', instance_id: instance, ...(capabilities === undefined ? {} : { capabilities }) } })
   }
   /** Post a selection from the iframe at `url`. */
-  const select = (url: string, nodeId: string, contextId?: string) => pool.handleMessage({
+  const select = (url: string, nodeId: string, contextId?: string) => receive({
     source: frame(url), origin: new URL(url).origin,
     data: { type: 'os-optics.selection', node_id: nodeId, ...(contextId === undefined ? {} : { context_id: contextId }) },
   })
   const contexts = (url?: string) => posted.filter(p => p.data.type === 'os-optics.context' && (url === undefined || p.url === url)).map(p => p.data)
   return {
-    pool, files, alive, posted, frame, mountAndReady, select, contexts, counts,
+    pool, files, alive, redirects, posted, frame, handle, receive, frameKeyOf, TOP, mountAndReady, select, contexts, counts,
     snap: () => pool.snapshot.getSnapshot(),
+    post: (type: 'os-optics.theme') => pool.post({ type, scheme: 'dark' }),
     advance: (ms: number) => { clock += ms },
     hold: () => { let release!: () => void; gate = new Promise(r => { release = r }); return () => { gate = undefined; release() } },
     holdProbe: () => { let release!: () => void; probeGate = new Promise(r => { release = r }); return () => { probeGate = undefined; release() } },
@@ -153,9 +173,9 @@ test('sessions sharing a Viewer URL reuse one iframe and get a fresh context per
 
   // A selection echoing the previous context is stale; the current one is accepted.
   const win = h.frame(url)
-  assert.equal(h.pool.handleMessage({ source: win, origin: 'http://127.0.0.1:42000', data: { type: 'os-optics.selection', node_id: 'n1', context_id: contexts[0].context_id } }), false)
+  assert.equal(h.receive({ source: win, origin: 'http://127.0.0.1:42000', data: { type: 'os-optics.selection', node_id: 'n1', context_id: contexts[0].context_id } }), false)
   assert.equal(h.snap().rejected['stale-context'], 1)
-  assert.equal(h.pool.handleMessage({ source: win, origin: 'http://127.0.0.1:42000', data: { type: 'os-optics.selection', node_id: 'n2', context_id: contexts[1].context_id } }), true)
+  assert.equal(h.receive({ source: win, origin: 'http://127.0.0.1:42000', data: { type: 'os-optics.selection', node_id: 'n2', context_id: contexts[1].context_id } }), true)
   assert.equal(h.snap().selection, 'n2')
 })
 
@@ -185,11 +205,11 @@ test('only the visible Viewer may report a selection; other windows and origins 
   await h.pool.pollNow()
   h.mountAndReady('http://localhost:44001/')
   const hidden = h.frame('http://127.0.0.1:44000/')
-  assert.equal(h.pool.handleMessage({ source: hidden, origin: 'http://127.0.0.1:44000', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+  assert.equal(h.receive({ source: hidden, origin: 'http://127.0.0.1:44000', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
   assert.equal(h.snap().rejected['not-focused'], 1)
-  assert.equal(h.pool.handleMessage({ source: {}, origin: 'http://localhost:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+  assert.equal(h.receive({ source: {}, origin: 'http://localhost:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
   assert.equal(h.snap().rejected['wrong-source'], 1)
-  assert.equal(h.pool.handleMessage({ source: h.frame('http://localhost:44001/'), origin: 'http://127.0.0.1:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+  assert.equal(h.receive({ source: h.frame('http://localhost:44001/'), origin: 'http://127.0.0.1:44001', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
   assert.equal(h.snap().rejected['wrong-origin'], 1)
   // Outbound messages go only to the visible entry.
   h.posted.length = 0
@@ -372,6 +392,9 @@ test('an unordered mismatched descriptor reloads once; the wrong Viewer stays hi
   h.pool.focus({ sessionId: 'B' })
   await h.pool.pollNow()
   assert.equal(h.snap().entries[0]!.frameKey, 2, 'no start times: treated as a restart')
+  assert.equal(h.select(url, 'too-early'), false, 'the old frame is detached by the reload')
+  assert.equal(h.snap().rejected['wrong-source'], 1)
+  h.pool.attachFrame(url, h.frameKeyOf(url), h.handle(url)) // the new boundary loaded
   assert.equal(h.select(url, 'too-early'), false, 'the reloading frame may not select yet')
   assert.equal(h.snap().rejected['not-ready'], 1)
   assert.equal(h.mountAndReady(url, 'a'), false, 'but the URL still serves A')
@@ -560,5 +583,232 @@ test('after dispose nothing is read, probed, accepted or posted', async () => {
   assert.deepEqual(h.counts, { reads, probes })
   assert.equal(h.snap().focus?.sessionId, 'A')
   assert.equal(h.pool.post({ type: 'os-optics.select', node_id: 'n' }), false)
-  assert.equal(h.pool.handleMessage({ source: h.frame(url), origin: 'http://127.0.0.1:59100', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+  assert.equal(h.receive({ source: h.frame(url), origin: 'http://127.0.0.1:59100', data: { type: 'os-optics.selection', node_id: 'x' } }), false)
+})
+
+// ---- Destination boundary: redirect refusal (probe) and blocked frame navigation ----
+
+test('a descriptor whose URL redirects out of its origin is refused; nothing is added, evicted or reloaded', async () => {
+  const h = harness(2)
+  const cached = 'http://127.0.0.1:54000/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54000, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(cached, 'a')
+  const redirecting = 'http://127.0.0.1:54001/'
+  h.redirects.add(redirecting)
+  h.files.set('B', { kind: 'ok', text: endpointText(54001, 'b') })
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'redirect')
+  assert.equal(h.snap().visibleUrl, undefined)
+  assert.deepEqual(h.snap().entries.map(e => e.url), [cached], 'no entry for the redirecting URL')
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'the cached Viewer was not reloaded')
+  assert.deepEqual(h.snap().boundaryBlocks.map(b => [b.url, b.kind]), [[redirecting, 'redirect']])
+  // Once the URL answers from its own origin, the Viewer is added as usual.
+  h.redirects.delete(redirecting)
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.snap().visibleUrl, redirecting)
+})
+
+test('a restart descriptor that redirects leaves the cached frame at that URL alone', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54100/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54100, 'a', '127.0.0.1', '2026-12-11T00:00:00Z') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  h.redirects.add(url)
+  h.files.set('A', { kind: 'ok', text: endpointText(54100, 'a2', '127.0.0.1', '2026-12-11T00:01:00Z') })
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'redirect')
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'not reloaded toward a redirect')
+  assert.equal(h.snap().entries[0]!.endpoint.instanceId, 'a', 'descriptor not adopted')
+})
+
+test('a visible Viewer whose URL starts redirecting is hidden without a reload and shown again when it answers', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54200/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54200, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connected')
+  h.redirects.add(url)
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'redirect')
+  assert.equal(h.snap().visibleUrl, undefined)
+  const probes = h.counts.probes
+  await h.pool.pollNow()
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'redirect', 'stays refused, no flapping')
+  assert.equal(h.counts.probes, probes + 2, 'one probe per poll, before anything is shown')
+  assert.equal(h.snap().entries[0]!.frameKey, 1)
+  assert.equal(h.post('os-optics.theme'), false, 'a refused Viewer gets no messages')
+  h.redirects.delete(url)
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(h.snap().visibleUrl, url)
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'same frame, never reloaded')
+})
+
+test('a blocked frame navigation refuses the descriptor, is never retried for it, and a newer descriptor restarts the entry', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54300/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54300, 'a', '127.0.0.1', '2026-12-11T00:00:00Z') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connected')
+  h.pool.frameBlocked(url, h.frameKeyOf(url), 'navigation-blocked', 'http://127.0.0.1:54999')
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'navigation-blocked')
+  assert.match(h.snap().refusal?.detail ?? '', /54999/)
+  assert.equal(h.snap().entries[0]!.state, 'disconnected')
+  assert.equal(h.post('os-optics.theme'), false)
+  const probes = h.counts.probes
+  for (let i = 0; i < 3; i++) { h.advance(60_000); await h.pool.pollNow() }
+  assert.equal(h.snap().refusal?.reason, 'navigation-blocked')
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'never reloaded for the same descriptor')
+  assert.equal(h.counts.probes, probes, 'not even probed')
+  // A late report from an older frame generation is ignored.
+  h.pool.frameBlocked(url, 0, 'navigation-blocked', 'x')
+  assert.equal(h.snap().boundaryBlocks.length, 1)
+  // The Viewer restarts: a newer descriptor reloads the entry and it reconnects.
+  h.files.set('A', { kind: 'ok', text: endpointText(54300, 'a2', '127.0.0.1', '2026-12-11T00:05:00Z') })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.snap().entries[0]!.frameKey, 2)
+  assert.equal(h.snap().entries[0]!.blocked, undefined)
+  h.mountAndReady(url, 'a2')
+  assert.equal(h.snap().state, 'connected')
+})
+
+test('a hidden cached Viewer that navigates away is refused when its Session is focused again', async () => {
+  const h = harness()
+  const a = 'http://127.0.0.1:54400/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54400, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(54401, 'b') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(a, 'a')
+  h.pool.focus({ sessionId: 'B' })
+  await h.pool.pollNow()
+  h.pool.frameBlocked(a, h.frameKeyOf(a), 'navigation-blocked', '')
+  assert.equal(h.snap().visibleUrl, 'http://127.0.0.1:54401/', 'the visible Viewer is unaffected')
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'navigation-blocked')
+  assert.match(h.snap().refusal?.detail ?? '', /non-network URL/)
+  assert.equal(h.snap().visibleUrl, undefined)
+})
+
+test('an unusable boundary refuses the Viewer instead of loading it unguarded', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54500/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54500, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.pool.frameBlocked(url, h.frameKeyOf(url), 'boundary-unavailable', 'boundary relay did not run')
+  assert.equal(h.snap().refusal?.reason, 'boundary-unavailable')
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'boundary-unavailable')
+  assert.equal(h.snap().entries[0]!.frameKey, 1)
+})
+
+test('an IPv6 literal Viewer is refused before anything is probed', async () => {
+  const h = harness()
+  h.files.set('A', { kind: 'ok', text: endpointText(54600, 'a', '[::1]') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'ipv6-unsupported')
+  assert.equal(h.counts.probes, 0)
+  assert.equal(h.snap().entries.length, 0)
+})
+
+test('Viewer messages are accepted only on their own boundary window', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54700/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54700, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  const ctx = h.contexts(url).at(-1)!.context_id
+  const selection = { source: h.frame(url), origin: 'http://127.0.0.1:54700', data: { type: 'os-optics.selection', node_id: 'n', context_id: ctx } }
+  assert.equal(h.receive(selection, h.TOP), false, 'posted to the DSH window (top) instead of its parent')
+  assert.equal(h.snap().rejected['wrong-receiver'], 1)
+  assert.equal(h.receive(selection, { boundary: 'other' }), false)
+  assert.equal(h.snap().rejected['wrong-receiver'], 2)
+  assert.equal(h.receive(selection), true)
+  // A stale handle (older generation) cannot replace the current one.
+  h.pool.attachFrame(url, 0, { window: {}, receiver: {}, post: () => true })
+  assert.equal(h.receive(selection), true)
+  // Detaching an older generation keeps the current handle.
+  h.pool.attachFrame(url, 0, null)
+  assert.equal(h.receive(selection), true)
+  h.pool.attachFrame(url, h.frameKeyOf(url), null)
+  assert.equal(h.receive(selection), false)
+})
+
+test('a redirect re-probe does not clear a navigation block that arrived while it ran', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54800/'
+  h.files.set('A', { kind: 'ok', text: endpointText(54800, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  h.mountAndReady(url, 'a')
+  h.redirects.add(url)
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'redirect')
+  // The URL answers again, but while that probe runs the hidden Viewer navigates away.
+  h.redirects.delete(url)
+  const release = h.holdProbe()
+  const tick = h.pool.pollNow()
+  await new Promise(r => setTimeout(r, 0))
+  h.pool.frameBlocked(url, h.frameKeyOf(url), 'navigation-blocked', 'http://127.0.0.1:1')
+  release()
+  await tick
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'navigation-blocked')
+  assert.equal(h.snap().entries[0]!.blocked?.reason, 'navigation-blocked')
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'not reloaded for the same descriptor')
+  assert.equal(h.snap().visibleUrl, undefined)
+})
+
+test('a descriptor that keeps redirecting is recorded once', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:54900/'
+  h.redirects.add(url)
+  h.files.set('A', { kind: 'ok', text: endpointText(54900, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  for (let i = 0; i < 4; i++) await h.pool.pollNow()
+  assert.equal(h.snap().boundaryBlocks.length, 1)
+  assert.equal(h.snap().refusal?.reason, 'redirect')
+})
+
+test("a descriptor naming the page's own origin is refused before anything is probed", async () => {
+  const h = harness(undefined, 'http://127.0.0.1:55000')
+  h.files.set('A', { kind: 'ok', text: endpointText(55000, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().refusal?.reason, 'host-origin')
+  assert.equal(h.counts.probes, 0)
+  // Another spelling of loopback is another origin, and is embedded as usual.
+  h.files.set('A', { kind: 'ok', text: endpointText(55000, 'a', 'localhost') })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connecting')
+})
+
+test('an explicit :80 loopback Viewer gets a boundary (its origin omits the default port)', async () => {
+  const h = harness()
+  h.files.set('A', { kind: 'ok', text: endpointText(80, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.pool.pollNow()
+  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.snap().visibleUrl, 'http://127.0.0.1/')
 })

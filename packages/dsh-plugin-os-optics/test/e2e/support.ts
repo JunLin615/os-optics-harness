@@ -3,7 +3,7 @@
  * the workbench, the post-submission input sentinel, and the unattended-run
  * evidence check used by both the acceptance test and its negative controls.
  */
-import { expect, type Page, type TestInfo } from '@playwright/test'
+import { expect, type Frame, type Page, type TestInfo } from '@playwright/test'
 import { writeFileSync } from 'node:fs'
 import type { AuditEvidence, ChildTrace, TraceRecord } from '../support/unattended-audit.ts'
 // @ts-expect-error -- plain ESM harness without declarations
@@ -82,6 +82,20 @@ export async function workbenchProbe(page: Page): Promise<WorkbenchProbe> {
       runStatusHistory: [...api.runStatusHistory()],
     } as never
   })
+}
+
+/**
+ * The Viewer document inside the visible pooled boundary iframe
+ * (`[data-os-optics-viewer-frame]` is the boundary; the Viewer is its only child frame).
+ */
+export async function viewerDocument(page: Page): Promise<Frame> {
+  let found: Frame | undefined
+  await expect.poll(async () => {
+    const boundary = await (await page.locator('[data-os-optics-viewer-frame]').elementHandle())?.contentFrame()
+    found = boundary?.childFrames()[0]
+    return found !== undefined && found.url().startsWith('http')
+  }).toBe(true)
+  return found!
 }
 
 /**

@@ -181,11 +181,13 @@ A zero-interaction assertion therefore needs all of the following:
   - `POST /report` accepts JSON from the page.
   - `GET /hostile` serves the forged-message page.
   - `GET /popup` and `GET /escaped` serve trivial pages.
+  - `GET /redirect?to=<url>&when=always|navigate` answers `302` to `to`, either always or only for iframe navigations (`Sec-Fetch-Dest: iframe`). Any other request gets the viewer page, so a liveness probe sees a normal Viewer. Each request is recorded as `redirect-served` or `redirect-skipped {to, when, secFetchDest, secFetchMode}`.
+  - `GET /?probe=navigate&to=<url>&via=location|meta|anchor` makes the page navigate its own frame to `to` 400 ms after it announces itself, and record `navigate-attempt {via, to}`.
 - **Response headers:** every response carries `Content-Security-Policy: frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* dsh-app:` and no `X-Frame-Options`.
 - **Hosts:**
   - `127.0.0.1` binds and advertises that address.
   - `localhost` binds 127.0.0.1 and advertises `http://localhost:<port>`.
-  - `::1` binds and advertises `http://[::1]:<port>`.
+  - `::1` binds and advertises `http://[::1]:<port>`. The workbench refuses that form (`ipv6-unsupported`), and `viewer.spec.ts` checks that nothing is requested from it.
 - **Reports:**
   - The page sends `keepalive` `text/plain` POSTs. The server accepts them only from its own loopback origins, or from `Origin: null` for an opaque sandboxed copy, and stores `requestOrigin` with each one.
   - Each stored report gets `time`, `serverInstanceId`, `serverOrigin` and `requestOrigin`. The page adds `instanceId`, `pageLoadId`, `pageSeq` and `pageOrigin`.
@@ -197,10 +199,12 @@ A zero-interaction assertion therefore needs all of the following:
   - `received {origin, message}`
   - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets`, `invalid-scheme` or `invalid-context`. The page also accepts the prototype `os-optics.context` message and echoes its `context_id` in `os-optics.selection` replies
   - `hostile-posted {outcomes}`
+  - `navigate-attempt {via, to}` and `posted-to-top {nodeId}`. The page's `window.__osViewerStub.postToTop(nodeId)` posts a well-formed selection to `top` instead of `parent`, which breaks the protocol on purpose
+  - `redirect-served` / `redirect-skipped {to, when, secFetchDest, secFetchMode}`, recorded by the server
   - `escape-attempt {vector, outcome}`
   - `escaped {path, href, topLevel, hasOpener}`, sent from `/popup` and `/escaped`
 
-**Observed in headless Chromium inside the real dsh page (all three host variants):**
+**Observed in headless Chromium inside the real dsh page, before the destination boundary (all three host variants).** With the boundary, the Viewer's parent is the boundary document, which has the dsh origin, and the observations hold for `127.0.0.1` and `localhost`:
 
 - `ancestorOrigins[0]` was the dsh origin.
 - `ready` was posted to it.

@@ -25,12 +25,32 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 **Viewer pool.** Each window keeps up to four same-page Viewer iframes, keyed by validated URL; the visible one counts toward the four.
 
 - On focus, the workbench reads the focused Session's `.os-optics/run/viewer.json`.
-- It shows that URL's iframe if it is cached, without a remount, so WebGL state survives. Otherwise it probes the URL first. Only when the URL answers does it add an iframe, evicting the least recently used hidden one. A dead descriptor shows **disconnected** and leaves the pool alone.
+- It shows that URL's iframe if it is cached, without a remount, so WebGL state survives. Otherwise it probes the URL first. Only when the URL answers from its own origin does it add an iframe, evicting the least recently used hidden one. A dead descriptor shows **disconnected** and leaves the pool alone. A URL that redirects out of its origin is refused as `redirect`; the redirect is not followed.
 - Hidden iframes stay laid out at full size but are invisible and inert.
 - A read or probe that finishes after a focus change is discarded.
-- Each iframe has `sandbox="allow-scripts allow-same-origin"`, `referrerpolicy="no-referrer"` and an empty `allow` list, so there are no popups, no top navigation and no extra features.
-- Each iframe is also `credentialless`. Every `127.0.0.1` port is same-site with the DSH page and shares its host-only cookies, so without this the DSH session cookie would be sent to whatever listens on the port `viewer.json` names.
+- Each Viewer iframe sits inside its own destination boundary (next section). Both the boundary iframe and the Viewer iframe have `sandbox="allow-scripts allow-same-origin"`, `referrerpolicy="no-referrer"` and an empty `allow` list, so there are no popups, no top navigation and no extra features.
+- Both are also `credentialless`. Every `127.0.0.1` port is same-site with the DSH page and shares its host-only cookies, so without this the DSH session cookie would be sent to whatever listens on the port `viewer.json` names.
 - No server-side code is added. The descriptor is read through the runtime's existing `workspace-files` Remote, which resolves paths from the Session's workspace.
+
+**Destination boundary.** The browser keeps the embedded Viewer and the liveness probe on the approved Viewer origin. Verified on DSH Web 0.2.2-rc.5 in Playwright Chromium (`boundary.spec.ts`); not run on DSH Desktop.
+
+- **Frame.** Each pooled entry is a `srcdoc` boundary iframe. It has the DSH page's origin, which the Viewer, being cross-origin, cannot script. Its Content-Security-Policy is `default-src 'none'; frame-src <Viewer origin>; script-src 'nonce-…'`. The workbench attaches a `securitypolicyviolation` listener and a message listener to it, then adds the Viewer iframe inside it.
+  - Chromium checks `frame-src` on every navigation of the Viewer iframe: the initial load, each server redirect hop, and navigations the Viewer starts itself (location, meta refresh, links, `data:` URLs).
+  - A destination outside the exact origin (scheme, host and port) is blocked before its request is sent. The iframe gets the browser's error page.
+  - The workbench shows **refused** `navigation-blocked` and does not reload that entry for the same descriptor. A newer descriptor (a Viewer restart) reloads it.
+- **Probe.** The probe fetches the URL (`no-cors`, `credentials: 'omit'`) from a hidden, script-less `srcdoc` document whose policy is `connect-src <Viewer origin>`.
+  - A redirect out of the origin is blocked before the next request and reported as `redirect`. The pool is untouched, so nothing is added, evicted or reloaded.
+  - A visible Viewer whose URL starts redirecting is hidden, without a reload, until the URL answers from its own origin again.
+- **Bridge.** The Viewer's parent is now the boundary document, so it still sees messages from `window.parent` at `location.ancestorOrigins[0]` (the DSH origin).
+  - Outbound messages are posted by a relay function, allowed by a nonce, in the boundary document's realm.
+  - Inbound messages are accepted only on the entry's boundary window, from the Viewer iframe's window and its exact origin. Anything posted to the DSH window is rejected (`wrong-source`, or `wrong-receiver` when it comes from a Viewer window).
+- **Own origin.** A descriptor naming the DSH page's own origin is refused as `host-origin`, because a frame on that origin could script the page and no boundary could contain it. Another loopback spelling is a different origin and is embedded as usual.
+- **Not covered.**
+  - A redirect or navigation within the approved origin is followed: CSP matching ignores paths after a redirect, so the boundary is the origin.
+  - Frames the Viewer itself nests, and the Viewer's own subresource requests, are governed by the Viewer's own policy.
+  - If the boundary cannot be set up (for example a host CSP that blocks its relay), the Viewer is not loaded and the state is `boundary-unavailable`.
+  - Form submission and popups are stopped by the sandbox, not by `frame-src`.
+- **IPv6.** Chromium's CSP host-source grammar cannot name an IPv6 literal, so the boundary cannot be enforced for `http://[::1]:<port>`. Such descriptors are refused as `ipv6-unsupported` before anything is requested.
 
 **Per-window state.** Focus, the visible Viewer and the presentation are local to each open browser tab. Presentation persists per tab in `sessionStorage`; `localStorage` only seeds a new tab. The focused Session after a *reload* is the host's choice: DSH restores the last Session focused in any tab.
 
@@ -50,7 +70,7 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 
 **Accepted URLs:**
 
-- Only `http://` with `127.0.0.1`, `localhost` or `[::1]`.
+- Only `http://` with `127.0.0.1`, `localhost` or `[::1]` (kit#143's forms). `[::1]` is then refused as `ipv6-unsupported` because the frame boundary cannot name it (see **Destination boundary**).
 - The port must be explicit.
 - No credentials.
 - The check runs on the raw text, so normalised disguises such as `127.1` or `0x7f000001` are refused.
@@ -78,7 +98,7 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
 
 **Bridge rules:**
 
-- Every inbound message must come from a pooled iframe's `contentWindow` and that entry's exact origin. It must also be a known type with valid fields, and at most 4 KiB.
+- Every inbound message must come from a pooled Viewer iframe's `contentWindow`, be delivered to that entry's boundary window, and carry that entry's exact origin. It must also be a known type with valid fields, and at most 4 KiB.
 - Inbound types: `os-optics.ready`, `os-optics.selection`.
   - `ready` from a hidden entry only updates that entry's liveness.
   - A `ready` naming a different `instance_id` than the descriptor is rejected, and the focused Session shows `wrong-instance` instead of that iframe.
@@ -87,7 +107,7 @@ The endpoint file is shaped after [kit#143](https://github.com/JunLin615/os-opti
   - A selection is accepted only from the visible Viewer once it has announced itself (`not-focused`, `not-ready` otherwise).
   - If a selection carries a `context_id`, it must be the context last sent to that Viewer for the current focus (`stale-context` otherwise).
   - A Viewer is **context-aware** once its `ready` lists `capabilities: ["context"]` or once it echoes a context. From then on, a selection without `context_id` is refused (`missing-context`), because it may have been produced for an earlier Session. A reload resets this until the next `ready`.
-- Outbound types: `os-optics.select`, `os-optics.insets`, `os-optics.theme` and `os-optics.context`. They go only to the visible, connected Viewer at its exact origin.
+- Outbound types: `os-optics.select`, `os-optics.insets`, `os-optics.theme` and `os-optics.context`. They go only to the visible, connected Viewer at its exact origin, through its boundary's relay.
 
 **Focus context (prototype).** On every focus change the visible Viewer receives one `os-optics.context` message, also when several Sessions share its URL:
 
@@ -146,7 +166,8 @@ Only local mock credentials are used.
 | `negative-control.spec.ts` | The audit flags each of these against the real runtime: a blocking question and an approval, even when every dialog is hidden by CSS; a question asked from code (PTC `run_code`); a question asked inside a workflow child Session, which a root-only scan misses; a `/permission` change during a run that still completes; a run that has not ended and then a cancelled one; a model failure (`error`) followed by a manual retry; a truncated answer (`max-tokens`). |
 | `capability-error.spec.ts` | A missing capability ends as an explicit `UNKNOWN_TOOL` tool error and a terminal answer. There is no approval and no escalation. |
 | `presentation.spec.ts` | Covers the manual controls, kept apart from the unattended run: the three modes, drag and resize, one composer node and its draft across changes and a reload, Session binding across a reload, and the `applyUiLayout` fixture (`test/fixtures/ui-layout/requests.json`). |
-| `viewer.spec.ts` | Iframe constraints; the bridge in both directions; forged messages from the Viewer origin rejected by source; no popup or top navigation; disconnected state and recovery on the same port; a new port for every host form; refused and missing endpoints. |
+| `viewer.spec.ts` | Boundary and Viewer iframe constraints, including the boundary's `frame-src`. The bridge in both directions. Forged messages from the Viewer origin rejected by source. A real Viewer posting to `top` instead of its parent rejected as `wrong-receiver`. No popup or top navigation. Disconnected state and recovery on the same port. A new port for `localhost` and `127.0.0.1`. An IPv6 Viewer refused with nothing requested, with a detector control. Refused and missing endpoints, including the DSH page's own origin (`host-origin`). |
+| `boundary.spec.ts` | Redirect refusal on both paths. Probe: a Viewer URL redirecting to another loopback port or to an external host is refused as `redirect`, and the probe received the 302. Frame: a redirect served only to the iframe navigation, which the probe never sees, is blocked. So are Viewer self-navigations (location, meta refresh, link) to another loopback port, an external host or a `data:` URL. Both show **refused** `navigation-blocked`, with no reload loop. A loopback trap server records every request. The external host name is mapped to that trap by Chromium's host resolver rules, so even a followed redirect hop stays local and is recorded, and no DNS query leaves the machine. Every direct non-loopback request is also intercepted and aborted. Each detector is checked with a control. No blocked destination is requested, no popup opens, no cookie reaches the Viewer and the page does not navigate. A same-origin redirect stays inside the boundary, and a direct Viewer reconnects after a restart. |
 | `multi-session.spec.ts` | Covers several Sessions, switched only through the host's session rows and **New session in** buttons. The scenarios are listed below the table. |
 
 The `multi-session.spec.ts` scenarios:
@@ -189,6 +210,10 @@ The multi-session test enables the bundle once at setup through the plugin manag
 
 **The pool is lost when the panel closes.** The pool lives in the workbench panel. If the user leaves the workbench for another main panel, its iframes are released, and re-opening the panel loads them again.
 
-**Chromium rejects `[::1]` in `frame-ancestors`.** The source expression `http://[::1]:*` is reported as unsupported. A Viewer embedded by a DSH page served from `[::1]` therefore needs another way to authorise that ancestor. This is a finding for kit#143. The test stub keeps the kit#143 list, and the DSH page here is served from `127.0.0.1`.
+**Chromium rejects `[::1]` in CSP sources.** The source expression `http://[::1]:*` is reported as unsupported in `frame-ancestors`. A Viewer embedded by a DSH page served from `[::1]` therefore needs another way to authorise that ancestor. This is a finding for kit#143. The test stub keeps the kit#143 list, and the DSH page here is served from `127.0.0.1`.
+
+The same grammar gap affects `frame-src`, so a Viewer at `http://[::1]:<port>` is refused (`ipv6-unsupported`) instead of being embedded without a destination boundary. A Viewer that should be embedded must advertise `127.0.0.1` or `localhost`.
+
+**The destination boundary is verified in Chromium only.** It is verified on DSH Web in Playwright Chromium. It has not been run on DSH Desktop, whose Electron renderer is Chromium-based but serves the app from `dsh-app://app/`; the boundary document would inherit that origin. It has not been run in other browsers either.
 
 **Product identity outside the workbench.** The browser title, the sidebar brand and the agent's system prompt still say DeepSeek Harness. Those belong to the launcher and composition work, not this plugin.

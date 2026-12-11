@@ -1,11 +1,13 @@
 /**
- * The same-page loopback Viewer: endpoint contract, iframe sandbox and
- * navigation limits, source/origin checks on the bridge, a visible
- * disconnected state with recovery, every allowed loopback host form, and
- * refusal of endpoints that must not be embedded.
+ * The same-page loopback Viewer: endpoint contract, the boundary and Viewer
+ * iframes' sandbox and navigation limits, source/origin checks on the bridge,
+ * a visible disconnected state with recovery, the loopback host forms (IPv6
+ * literals refused: the frame boundary cannot name them), and refusal of
+ * endpoints that must not be embedded. Redirects and Viewer navigations out
+ * of the approved origin are covered by boundary.spec.ts.
  */
 import { expect, test, type Page } from '@playwright/test'
-import { openWorkbench, startRuntime, workbenchProbe, type Runtime, type ViewerReport } from './support.ts'
+import { openWorkbench, startRuntime, viewerDocument, workbenchProbe, type Runtime, type ViewerReport } from './support.ts'
 
 let rt: Runtime
 test.beforeAll(async () => { rt = await startRuntime('viewer') })
@@ -32,7 +34,32 @@ test('the Viewer is a same-page sandboxed loopback iframe and the bridge works b
   await expect(frame).toHaveAttribute('allow', '')
   await expect(frame).toHaveAttribute('credentialless', '')
   expect(await frame.evaluate(el => (el as HTMLIFrameElement & { credentialless?: boolean }).credentialless)).toBe(true)
-  await expect(frame).toHaveAttribute('src', rt.viewer.url)
+  await expect(frame).toHaveAttribute('data-os-optics-viewer-url', rt.viewer.url)
+  // The boundary document is same-origin with DSH (the Viewer cannot script it),
+  // allows frames from exactly the Viewer origin, and holds the Viewer iframe
+  // with the same sandbox, credential and referrer limits.
+  const boundary = await frame.evaluate((el) => {
+    const doc = (el as HTMLIFrameElement).contentDocument!
+    const inner = doc.querySelector('iframe')!
+    return {
+      csp: doc.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content'),
+      frames: doc.querySelectorAll('iframe').length,
+      src: inner.getAttribute('src'),
+      sandbox: inner.getAttribute('sandbox'),
+      credentialless: (inner as HTMLIFrameElement & { credentialless?: boolean }).credentialless,
+      referrerpolicy: inner.getAttribute('referrerpolicy'),
+      allow: inner.getAttribute('allow'),
+    }
+  })
+  expect(boundary.frames).toBe(1)
+  expect(boundary.src).toBe(rt.viewer.url)
+  expect(boundary.sandbox).toBe('allow-scripts allow-same-origin')
+  expect(boundary.credentialless).toBe(true)
+  expect(boundary.referrerpolicy).toBe('no-referrer')
+  expect(boundary.allow).toBe('')
+  expect(boundary.csp?.split(';').map(d => d.trim())).toContain(`frame-src ${rt.viewer.origin}`)
+  const viewerDoc = await viewerDocument(page)
+  expect(new URL(viewerDoc.url()).origin).toBe(rt.viewer.origin)
   await expect(viewerBox(page)).toHaveAttribute('data-os-optics-viewer-origin', rt.viewer.origin)
   // The iframe lives in the dsh page itself, not a popup or another tab.
   expect(page.context().pages()).toHaveLength(1)
@@ -83,6 +110,10 @@ test('messages from any other window are rejected, even from the Viewer origin',
   await page.evaluate(() => { window.postMessage({ type: 'os-optics.selection', node_id: 'forged-self' }, '*') })
   await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['wrong-source'] ?? 0)
     .toBeGreaterThanOrEqual((before.viewer?.rejected['wrong-source'] ?? 0) + 3)
+  // The real Viewer posting a well-formed selection to `top` instead of its parent (the boundary).
+  expect(await (await viewerDocument(page)).evaluate(() => (window as any).__osViewerStub.postToTop('forged-top'))).toBe(true)
+  await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['wrong-receiver'] ?? 0)
+    .toBe((before.viewer?.rejected['wrong-receiver'] ?? 0) + 1)
   const after = await workbenchProbe(page)
   expect(after.viewer?.selection).toBe(before.viewer?.selection)
   expect(after.viewer?.accepted).toBe(before.viewer?.accepted)
@@ -98,7 +129,7 @@ test('the Viewer cannot open popups or navigate the workbench', async ({ page })
   const appUrl = page.url()
   const probeUrl = `${rt.viewer.url}?probe=escape`
   rt.writeViewerEndpoint({ url: probeUrl })
-  await expect(viewerFrame(page)).toHaveAttribute('src', probeUrl)
+  await expect(viewerFrame(page)).toHaveAttribute('data-os-optics-viewer-url', probeUrl)
   await viewerState(page, 'connected')
   await expect.poll(() => reportsOf('escape-attempt', since).length, { timeout: 15_000 }).toBe(4)
   await page.waitForTimeout(2000) // give any escaped navigation or popup time to report
@@ -132,23 +163,46 @@ test('a stopped Viewer shows disconnected and recovers on the same port', async 
   expect(rt.viewer.instanceId).toBe(instanceId)
 })
 
-for (const host of ['localhost', '::1', '127.0.0.1'] as const) {
+for (const host of ['localhost', '127.0.0.1'] as const) {
   test(`a restarted Viewer on a new port is followed (${host})`, async ({ page }) => {
     await openWorkbench(page, rt)
     const oldOrigin = rt.viewer.origin
     await rt.restartViewer({ host })
     rt.writeViewerEndpoint()
-    const expectedOrigin = host === '::1' ? `http://[::1]:${rt.viewer.port}` : `http://${host}:${rt.viewer.port}`
+    const expectedOrigin = `http://${host}:${rt.viewer.port}`
     expect(rt.viewer.origin).toBe(expectedOrigin)
     expect(rt.viewer.origin).not.toBe(oldOrigin)
     await expect(viewerBox(page)).toHaveAttribute('data-os-optics-viewer-origin', expectedOrigin, { timeout: 20_000 })
     await viewerState(page, 'connected')
-    await expect(viewerFrame(page)).toHaveAttribute('src', rt.viewer.url)
+    await expect(viewerFrame(page)).toHaveAttribute('data-os-optics-viewer-url', rt.viewer.url)
+    expect(new URL((await viewerDocument(page)).url()).origin).toBe(expectedOrigin)
     expect((await workbenchProbe(page)).viewer?.endpoint?.origin).toBe(expectedOrigin)
     expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('surface/S2'))).toBe(true)
     await expect(page.locator('[data-os-optics-selection]')).toContainText('surface/S2')
   })
 }
+
+test('an IPv6 literal Viewer is refused before anything is requested from it (host limitation)', async ({ page }) => {
+  await openWorkbench(page, rt)
+  const requested: string[] = []
+  page.on('request', r => { if (new URL(r.url()).hostname === '[::1]') requested.push(r.url()) })
+  await rt.restartViewer({ host: '::1' })
+  rt.writeViewerEndpoint()
+  expect(rt.viewer.origin).toBe(`http://[::1]:${rt.viewer.port}`)
+  await viewerState(page, 'refused')
+  await expect.poll(async () => (await workbenchProbe(page)).viewer?.refusal?.reason).toBe('ipv6-unsupported')
+  await expect(viewerFrame(page)).toHaveCount(0)
+  await page.waitForTimeout(2500) // several poll cycles
+  expect(requested).toEqual([])
+  // The report file is shared across stub restarts: only this IPv6 listener's reports count.
+  expect(rt.viewer.reports().filter(r => r.serverOrigin === rt.viewer.origin)).toEqual([])
+  // Control: the request detector does see a request to that listener.
+  await page.evaluate(url => fetch(url, { mode: 'no-cors' }).catch(() => {}), rt.viewer.url)
+  await expect.poll(() => requested).toContain(rt.viewer.url)
+  await rt.restartViewer({ host: '127.0.0.1' })
+  rt.writeViewerEndpoint()
+  await viewerState(page, 'connected')
+})
 
 test('endpoints that must not be embedded are refused, and a missing endpoint is shown', async ({ page }) => {
   await openWorkbench(page, rt)
@@ -159,6 +213,8 @@ test('endpoints that must not be embedded are refused, and a missing endpoint is
     { doc: { url: 'http://127.1:8080/' }, reason: 'not-loopback' },
     { doc: { url: 'http://user:pw@127.0.0.1:8080/' }, reason: 'credentials-in-url' },
     { doc: { embed: false }, reason: 'not-embeddable' },
+    // The DSH page's own origin: a frame there could script the workbench, so no boundary could contain it.
+    { doc: { url: `${rt.origin}/` }, reason: 'host-origin' },
     { doc: '{ not json', reason: 'not-json' },
   ]
   for (const c of cases) {
@@ -172,5 +228,5 @@ test('endpoints that must not be embedded are refused, and a missing endpoint is
   await expect(viewerFrame(page)).toHaveCount(0)
   rt.writeViewerEndpoint()
   await viewerState(page, 'connected')
-  await expect(viewerFrame(page)).toHaveAttribute('src', rt.viewer.url)
+  await expect(viewerFrame(page)).toHaveAttribute('data-os-optics-viewer-url', rt.viewer.url)
 })
