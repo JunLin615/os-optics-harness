@@ -54,6 +54,8 @@ export interface WorkbenchControls {
   setMode(mode: ChatMode): void
   /** Unpin and follow the agent's newest fresh layout event. */
   followAgent(): void
+  /** Back to the default docked layout (pins the presentation, like a manual mode change). */
+  resetLayout(): void
   setDockWidth(width: number): void
   setFloat(rect: FloatRect): void
   /** Called by the session child whenever the focused Session, its context or its status changes. */
@@ -307,6 +309,15 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
             </button>
           ))}
         </div>
+        <button
+          type="button"
+          className="osw-reset"
+          data-os-optics-reset-layout=""
+          title={t('layout.resetHint')}
+          onClick={() => { controls.resetLayout() }}
+        >
+          {t('layout.reset')}
+        </button>
       </header>
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
         <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')}>

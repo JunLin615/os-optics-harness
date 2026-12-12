@@ -48,9 +48,9 @@ export const WORKBENCH_CSS = `
 [data-os-optics-run-status="needs-input"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #d98a00); }
 .osw-context { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
 .osw-layout-reason { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
-.osw-follow { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; white-space: nowrap; }
+.osw-follow, .osw-reset { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; white-space: nowrap; }
 .osw-follow[data-held="true"] { border-color: var(--dsw-alias-interactive-fg, #3b6fd8); }
-.osw-follow:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
+.osw-follow:hover, .osw-reset:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
 .osw-selection { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
 .osw-modes { display: inline-flex; border: 1px solid var(--osw-border); border-radius: 8px; overflow: hidden; flex: none; }
 .osw-modes button, .osw-iconbtn, .osw-pill button {

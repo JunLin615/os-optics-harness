@@ -62,6 +62,8 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 | `floating` | A card positioned inside the panel. Drag the header to move it and the corner to resize it; it is clamped to the panel. The Viewer gets the whole stage. |
 | `minimized` | A compact pill showing OS Optics run status (ready, running, needs input, finished, failed). **Restore** returns to the previous presentation. |
 
+**Reset layout** in the header returns to the default: the docked column at its default width, and the floating card's default position and size for the next time it is used. Like the mode buttons, it is a manual choice, so it pins the presentation (see **Manual pin** below).
+
 The presentation and geometry persist in `localStorage` (`osOptics.workbench.layout`). The draft persists through DSH's own per-Session draft storage.
 
 ## Viewer endpoint (`.os-optics/run/viewer.json`)

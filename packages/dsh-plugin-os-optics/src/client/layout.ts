@@ -112,6 +112,28 @@ export function withMode(state: WorkbenchLayoutState, mode: ChatMode, source: Pr
 }
 
 /**
+ * The "Reset layout" action: back to the default docked column, with the
+ * default dock width and floating-card geometry. A manual change.
+ * @param state - current state.
+ * @returns the default presentation (same object when it already is).
+ */
+export function resetLayout(state: WorkbenchLayoutState): WorkbenchLayoutState {
+  const f = state.float
+  const d = INITIAL_LAYOUT.float
+  const isDefault = state.mode === INITIAL_LAYOUT.mode && state.expandedMode === INITIAL_LAYOUT.expandedMode
+    && state.dockWidth === INITIAL_LAYOUT.dockWidth && f.x === d.x && f.y === d.y && f.width === d.width && f.height === d.height
+  if (isDefault) return state
+  return {
+    mode: INITIAL_LAYOUT.mode,
+    expandedMode: INITIAL_LAYOUT.expandedMode,
+    dockWidth: INITIAL_LAYOUT.dockWidth,
+    float: INITIAL_LAYOUT.float,
+    source: 'manual',
+    revision: state.revision + 1,
+  }
+}
+
+/**
  * Clamp a dock width so both the chat column and the Viewer stay usable.
  * @param width - requested width.
  * @param stageWidth - available width, or undefined before layout.

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
-  INITIAL_LAYOUT, clampDockWidth, clampFloat, parseUiLayout, persistedLayout, restoreLayout, withMode,
+  INITIAL_LAYOUT, clampDockWidth, clampFloat, parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
 } from '../../src/client/layout.ts'
 
 test('applyUiLayout accepts only the chat_mode enum (fixture)', () => {
@@ -46,4 +46,19 @@ test('restores persisted state defensively', () => {
   assert.deepEqual(restoreLayout('{"mode":"fullscreen","dockWidth":"wide"}').mode, 'docked')
   assert.equal(restoreLayout('not json'), INITIAL_LAYOUT)
   assert.equal(restoreLayout(null), INITIAL_LAYOUT)
+})
+
+test('reset layout returns to the default docked column and geometry as a manual change', () => {
+  const moved = { ...withMode(INITIAL_LAYOUT, 'floating', 'layout'), dockWidth: 700, float: { x: 300, y: 200, width: 500, height: 400 } }
+  const minimized = withMode(moved, 'minimized', 'manual')
+  const reset = resetLayout(minimized)
+  assert.equal(reset.mode, 'docked')
+  assert.equal(reset.expandedMode, 'docked')
+  assert.equal(reset.dockWidth, INITIAL_LAYOUT.dockWidth)
+  assert.deepEqual(reset.float, INITIAL_LAYOUT.float)
+  assert.equal(reset.source, 'manual')
+  assert.equal(reset.revision, minimized.revision + 1)
+  assert.equal(restoreLayout(persistedLayout(reset)).mode, 'docked', 'the reset presentation is what persists')
+  assert.equal(resetLayout(reset), reset, 'already default: nothing changes')
+  assert.equal(resetLayout(INITIAL_LAYOUT), INITIAL_LAYOUT)
 })

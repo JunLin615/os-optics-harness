@@ -22,7 +22,7 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
 import {
-  parseUiLayout, persistedLayout, restoreLayout, withMode,
+  parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
 } from './layout.ts'
 import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.ts'
@@ -269,6 +269,8 @@ export function apply(ctx: Context): void {
     t,
     setMode: (mode) => { follower.manual(); setMode(mode, 'manual') },
     followAgent: () => { follower.followAgent() },
+    // A manual choice like the mode buttons: it pins the presentation.
+    resetLayout: () => { follower.manual(); layout.update(resetLayout) },
     setDockWidth: (width) => { layout.update(s => (s.dockWidth === width ? s : { ...s, dockWidth: width, source: 'manual', revision: s.revision + 1 })) },
     setFloat: (rect: FloatRect) => {
       layout.update(s => (s.float.x === rect.x && s.float.y === rect.y && s.float.width === rect.width && s.float.height === rect.height
