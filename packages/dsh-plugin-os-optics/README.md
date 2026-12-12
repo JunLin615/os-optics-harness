@@ -2,13 +2,11 @@
 
 `@os-optics/dsh-plugin-os-optics` is the browser-side OS Optics workbench. It puts the loopback OS Optics Viewer beside the real DSH conversation and offers three chat presentations: docked, floating and minimized.
 
-This is Part 1 of [harness#1](https://github.com/JunLin615/os-optics-harness/issues/1), a prototype. The following are separate follow-up work:
+This is Part 1 of [harness#1](https://github.com/JunLin615/os-optics-harness/issues/1), a prototype. It now embeds the Kit Viewer through its authenticated bridge and follows the agent's `ui.layout` events by tailing the events file (both described below). The following are separate follow-up work:
 
 - the production release and installer;
-- the real Kit Viewer;
-- the design tree;
-- event tailing and writing;
-- following `ui.layout` events.
+- the design tree (the tree page's selection is not yet reflected; see Known limits);
+- writing events (the workbench only reads `.os-optics/events.jsonl`).
 
 The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.dsh`. The runtime refuses to install it on any other version.
 
@@ -64,7 +62,7 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 
 **Reset layout** in the header returns to the default: the docked column at its default width, and the floating card's default position and size for the next time it is used. Like the mode buttons, it is a manual choice, so it pins the presentation (see **Manual pin** below).
 
-The presentation and geometry persist in `localStorage` (`osOptics.workbench.layout`). The draft persists through DSH's own per-Session draft storage.
+The presentation and geometry persist per tab in `sessionStorage` (`osOptics.workbench.layout`); the same key in `localStorage` keeps the last one used, to seed a new tab. The draft persists through DSH's own per-Session draft storage.
 
 ## Viewer endpoint (`.os-optics/run/viewer.json`)
 
@@ -201,7 +199,7 @@ cd packages/dsh-plugin-os-optics
 npm ci
 npm run build          # lib/index.js (Host stub) + lib/client.js (browser bundle)
 npm run typecheck
-npm run test:unit      # node --test: endpoint, protocol, layout, Viewer pool, unattended audit
+npm run test:unit      # node --test: endpoint, protocol, layout, locales, diagnostics, Viewer pool, unattended audit
 npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on
 npm run test:integration  # the real Kit Viewer and layout writer; skips without a Kit
 npx playwright install chromium

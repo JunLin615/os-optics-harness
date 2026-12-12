@@ -3,10 +3,11 @@
  * floating-card geometry, plus the small `applyUiLayout({ chat_mode })` entry
  * point. Framework-free (no React, no Cordis) so it is unit-testable.
  *
- * Manual controls and `applyUiLayout` write the same presentation field but
- * are otherwise independent: nothing here reads events, files or the agent.
- * Precedence, pinning, staleness and debounce belong to the ui.layout
- * follow-up in os-optics-harness#1.
+ * Manual controls (the mode buttons, Reset layout, drag and keyboard
+ * resizing) and `applyUiLayout` write the same presentation field; nothing
+ * here reads events, files or the agent. Following the agent's `ui.layout`
+ * events (precedence, the manual pin, staleness and pacing) is the
+ * `LayoutFollower` in layout-events.ts; `applyUiLayout` bypasses it.
  */
 import type { ChatMode } from './viewer-protocol.ts'
 
