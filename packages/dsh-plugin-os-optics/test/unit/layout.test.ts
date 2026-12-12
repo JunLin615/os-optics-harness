@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
-  INITIAL_LAYOUT, clampDockWidth, clampFloat, parseUiLayout, persistedLayout, resetLayout, resizeFloatByKey, restoreLayout, withMode,
+  INITIAL_LAYOUT, clampDockWidth, clampFloat, floatMaxWidth, parseUiLayout, persistedLayout, resetLayout, resizeFloatByKey, restoreLayout, withMode,
 } from '../../src/client/layout.ts'
 
 test('applyUiLayout accepts only the chat_mode enum (fixture)', () => {
@@ -38,6 +38,15 @@ test('geometry stays inside the stage', () => {
   assert.equal(clampDockWidth(100, 1200), 300)
   assert.equal(clampDockWidth(5000, 1200), 954) // 1200 - 6 separator - 240 Viewer
   assert.deepEqual(clampFloat({ x: -50, y: 900, width: 2000, height: 100 }, { width: 1000, height: 800 }), { x: 0, y: 540, width: 1000, height: 260 })
+})
+
+test('the corner handle reports the maximum width clampFloat uses', () => {
+  const stage = { width: 999.6, height: 700 }
+  const max = floatMaxWidth(stage)
+  assert.equal(max, 1000)
+  assert.equal(clampFloat({ x: 0, y: 0, width: 5000, height: 300 }, stage).width, max)
+  assert.equal(floatMaxWidth(undefined), undefined)
+  assert.equal(floatMaxWidth({ width: 0, height: 700 }), undefined, 'clampFloat does not clamp before layout')
 })
 
 test('restores persisted state defensively', () => {

@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
+import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
@@ -165,6 +165,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   }, [])
   const dockWidth = clampDockWidth(layout.dockWidth, stage?.width)
   const float = clampFloat(layout.float, stage)
+  const floatMax = floatMaxWidth(stage)
 
   const style = {
     '--osw-dock-width': `${dockWidth}px`,
@@ -401,9 +402,9 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
                 role: 'separator',
                 tabIndex: 0,
                 'aria-label': t('mode.resizeCard'),
-                'aria-orientation': 'vertical' as const,
-                'aria-valuemin': FLOAT_MIN_WIDTH,
-                ...(stage === undefined ? {} : { 'aria-valuemax': Math.round(stage.width) }),
+                // No aria-orientation: the corner resizes both ways. The value is the width.
+                'aria-valuemin': floatMax === undefined ? FLOAT_MIN_WIDTH : Math.min(FLOAT_MIN_WIDTH, floatMax),
+                ...(floatMax === undefined ? {} : { 'aria-valuemax': floatMax }),
                 'aria-valuenow': float.width,
                 'aria-valuetext': `${float.width} × ${float.height}`,
               }

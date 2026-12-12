@@ -50,11 +50,54 @@ test('the home directory becomes ~ on Linux, macOS and Windows', () => {
   assert.equal(redactHome('/opt/optics'), '/opt/optics')
 })
 
+test('a WSL home under /mnt/<drive>/Users becomes ~', () => {
+  assert.equal(redactHome('/mnt/c/Users/li/optics'), '~/optics')
+  assert.equal(redactHome('/mnt/d/Users/li'), '~')
+  assert.equal(redactHome('cwd /mnt/c/Users/li/repo'), 'cwd ~/repo')
+  assert.equal(redactHome('/mnt/c/data/Users/li'), '/mnt/c/data/Users/li', 'only a home directory at the start of a path')
+  assert.equal(redactHome('/srv/mnt/c/Users/li'), '/srv/mnt/c/Users/li')
+})
+
+test('URL userinfo, query values and fragments are redacted', () => {
+  assert.equal(redactDiagnostics('http://alice:hunter2@127.0.0.1:8080/'), `http://${REDACTED}@127.0.0.1:8080/`)
+  assert.equal(redactDiagnostics('http://alice@127.0.0.1:8080/'), `http://${REDACTED}@127.0.0.1:8080/`)
+  assert.equal(redactDiagnostics('url http://a:b@evil.example'), `url http://${REDACTED}@evil.example`)
+  assert.equal(redactDiagnostics('https://x.example/cb?code=abc&state=xyz#frag'), `https://x.example/cb?code=${REDACTED}&state=${REDACTED}#${REDACTED}`)
+  assert.equal(redactDiagnostics('https://x.example/#access_token=abc'), `https://x.example/#${REDACTED}`)
+  assert.equal(redactDiagnostics('https://x.example/p?justavalue'), `https://x.example/p?${REDACTED}`)
+  // Truncated before its `@`: the password must not survive.
+  assert.equal(redactDiagnostics('http://alice:hunter2'), `http://${REDACTED}`)
+  // Ordinary origins, ports and paths stay.
+  assert.equal(redactDiagnostics('http://127.0.0.1:43123'), 'http://127.0.0.1:43123')
+  assert.equal(redactDiagnostics('http://[::1]:8080/live'), 'http://[::1]:8080/live')
+  assert.equal(redactDiagnostics('http://127.0.0.1:1/ navigated toward https://evil.example/path'), 'http://127.0.0.1:1/ navigated toward https://evil.example/path')
+  const text = diagnosticsText(input({ refusal: 'credentials-in-url', refusalDetail: 'http://alice:hunter2@127.0.0.1:8080/' }))
+  assert.match(text, /^Refusal detail: http:\/\/\[redacted\]@127\.0\.0\.1:8080\/$/m)
+  assert.ok(!text.includes('hunter2') && !text.includes('alice'))
+  const blocked = diagnosticsText(input({ refusal: 'navigation-blocked', refusalDetail: 'http://127.0.0.1:1/ navigated toward https://bob:pw@evil.example/x?sid=s3cr3t#t' }))
+  assert.ok(!blocked.includes('bob') && !blocked.includes(':pw') && !blocked.includes('s3cr3t'))
+})
+
+test('a secret word at the end of a longer key is redacted too', () => {
+  assert.equal(redactDiagnostics('access_token=ab'), `access_token=${REDACTED}`)
+  assert.equal(redactDiagnostics('id_token: x1'), `id_token: ${REDACTED}`)
+  assert.equal(redactDiagnostics('refresh_token=r'), `refresh_token=${REDACTED}`)
+  assert.equal(redactDiagnostics('client_secret=s'), `client_secret=${REDACTED}`)
+  assert.equal(redactDiagnostics('{"client_secret":"s"}'), `{"client_secret":"${REDACTED}"}`)
+  assert.equal(redactDiagnostics('X-Auth-Token: abc'), `X-Auth-Token: ${REDACTED}`)
+  assert.equal(redactDiagnostics('x-api-key=k'), `x-api-key=${REDACTED}`)
+  assert.equal(redactDiagnostics('csrf-token=12345678'), `csrf-token=${REDACTED}`, 'a long number is not a count')
+  // Codes and counts stay, and a word inside another word is not a key.
+  assert.equal(redactDiagnostics('Refusal: bad-proof'), 'Refusal: bad-proof')
+  assert.equal(redactDiagnostics('Rejected messages: bad-proof=2, bad-nonce=10'), 'Rejected messages: bad-proof=2, bad-nonce=10')
+  assert.equal(redactDiagnostics('notoken=1 mysecrets'), 'notoken=1 mysecrets')
+})
+
 test('secrets, nonces, tokens and proofs are redacted wherever they appear', () => {
   assert.equal(redactDiagnostics(`secret=${secret}`), `secret=${REDACTED}`)
   assert.equal(redactDiagnostics(`{"nonce": "${nonce}", "proof":"abc"}`), `{"nonce": "${REDACTED}", "proof":"${REDACTED}"}`)
   assert.equal(redactDiagnostics('token: abc123 next'), `token: ${REDACTED} next`)
-  assert.equal(redactDiagnostics('http://127.0.0.1:1/api/embed/proof?nonce=short&instance_id=i'), `http://127.0.0.1:1/api/embed/proof?nonce=${REDACTED}&instance_id=i`)
+  assert.equal(redactDiagnostics('http://127.0.0.1:1/api/embed/proof?nonce=short&instance_id=i'), `http://127.0.0.1:1/api/embed/proof?nonce=${REDACTED}&instance_id=${REDACTED}`)
   assert.equal(redactDiagnostics('Authorization: Bearer abc.def'), `Authorization: ${REDACTED} ${REDACTED}`)
   assert.equal(redactDiagnostics('sent Bearer abc.def'), `sent Bearer ${REDACTED}`)
   assert.equal(redactDiagnostics(`a bare ${secret} value`), `a bare ${REDACTED} value`)

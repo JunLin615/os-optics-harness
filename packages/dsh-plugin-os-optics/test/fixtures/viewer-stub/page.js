@@ -48,6 +48,9 @@
         return ['left', 'top', 'right', 'bottom'].every(k => isFiniteNumber(data[k])) ? { ok: true } : { ok: false, reason: 'invalid-insets' }
       case 'os-optics.theme':
         return data.theme === 'light' || data.theme === 'dark' ? { ok: true } : { ok: false, reason: 'invalid-theme' }
+      case 'os-optics.locale':
+        // os-optics-kit#163: the Viewer UI language.
+        return data.locale === 'en' || data.locale === 'zh-CN' ? { ok: true } : { ok: false, reason: 'invalid-locale' }
       case 'os-optics.context': {
         // Prototype focus payload (shape still to be agreed under kit#143).
         const optional = ['workspace_id', 'workspace_path', 'workspace_name', 'working_directory', 'branch']
@@ -94,6 +97,9 @@
     } else if (data.type === 'os-optics.theme') {
       $('theme').textContent = data.theme
       document.body.dataset.theme = data.theme
+    } else if (data.type === 'os-optics.locale') {
+      $('locale').textContent = data.locale
+      document.body.dataset.locale = data.locale
     }
     report({ kind: 'received', origin: event.origin, message: safeClone(data) })
   })

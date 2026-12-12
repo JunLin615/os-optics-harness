@@ -146,14 +146,25 @@ export function clampDockWidth(width: number, stageWidth: number | undefined): n
 }
 
 /**
+ * The widest the floating card may be: the width `clampFloat` clamps to.
+ * @param stage - stage size, or undefined before layout.
+ * @returns the maximum width in px, or undefined while `clampFloat` does not clamp.
+ */
+export function floatMaxWidth(stage: { width: number; height: number } | undefined): number | undefined {
+  if (stage === undefined || stage.width <= 0 || stage.height <= 0) return undefined
+  return Math.round(stage.width)
+}
+
+/**
  * Keep the floating card inside the stage.
  * @param rect - requested card geometry.
  * @param stage - stage size, or undefined before layout.
  * @returns geometry fully inside the stage (as far as the stage allows).
  */
 export function clampFloat(rect: FloatRect, stage: { width: number; height: number } | undefined): FloatRect {
-  if (stage === undefined || stage.width <= 0 || stage.height <= 0) return rect
-  const width = Math.round(Math.min(stage.width, Math.max(FLOAT_MIN_WIDTH, rect.width)))
+  const maxWidth = floatMaxWidth(stage)
+  if (stage === undefined || maxWidth === undefined) return rect
+  const width = Math.min(maxWidth, Math.round(Math.max(FLOAT_MIN_WIDTH, rect.width)))
   const height = Math.round(Math.min(stage.height, Math.max(FLOAT_MIN_HEIGHT, rect.height)))
   const x = Math.round(Math.min(stage.width - width, Math.max(0, rect.x)))
   const y = Math.round(Math.min(stage.height - height, Math.max(0, rect.y)))
