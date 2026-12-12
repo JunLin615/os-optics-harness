@@ -186,6 +186,11 @@ The workbench follows the agent's presentation hints from the focused Session's 
 | `followAgent()` | Same as the **Follow agent** button. |
 | `observedInteractions()` | Evidence only: every pending approval or question seen in any Session. The workbench never answers one. |
 | `runStatusHistory()` | Evidence only: the run statuses the workbench displayed. |
+| `diagnostics()` | The About panel's **Copy diagnostics** text (see below). |
+
+## About and diagnostics
+
+**About** in the header opens a small panel with the plugin version, the Viewer's status, the visible Viewer's instance and the Kit version from its descriptor (or "Not known"). Escape or **Close** dismisses it. **Copy diagnostics** copies a plain-text summary for a support request: the same facts plus locale, theme, presentation, run status, the focused workspace and branch, any refusal and its detail, the pool size, the last endpoint read and the counts of rejected bridge messages. It is built from public fields only (never the endpoint's secret) and then redacted again: values of `secret`, `nonce`, `token`, `proof` and similar fields, bearer tokens and any run of 43 or more base64url characters become `[redacted]`, and the user's home directory (`/home/<user>`, `/Users/<user>`, `/root`, `C:\Users\<user>`) becomes `~`. Where the clipboard is unavailable, the text is shown for manual copying.
 
 ## Develop and test
 

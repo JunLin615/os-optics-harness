@@ -117,6 +117,22 @@ export const WORKBENCH_CSS = `
 .osw-corner { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; display: none; z-index: 10;
   background: linear-gradient(135deg, transparent 50%, var(--osw-border) 50%); }
 [data-presentation="floating"] .osw-corner { display: block; }
+.osw-about {
+  position: absolute; top: calc(var(--dsh-frame-top-clearance, 0px) + 50px); right: 12px; z-index: 20;
+  width: min(360px, calc(100% - 24px)); padding: 14px 16px; border-radius: 10px;
+  border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label);
+  box-shadow: 0 12px 32px rgba(0,0,0,.18); font-size: 12px;
+}
+.osw-about-title { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+.osw-about-facts { margin: 0; display: grid; gap: 4px; }
+.osw-about-facts > div { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; }
+.osw-about-facts dt { color: var(--osw-label-3); }
+.osw-about-facts dd { margin: 0; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.osw-about-hint { margin: 10px 0 0; color: var(--osw-label-2); }
+.osw-about-actions { display: flex; gap: 8px; margin-top: 10px; }
+.osw-about-status { margin: 8px 0 0; min-height: 1em; color: var(--osw-label-2); }
+.osw-about-status:empty { display: none; }
+.osw-about-text { width: 100%; height: 120px; margin-top: 6px; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
 /* A mode change the agent asked for fades in; with reduced motion it simply happens. */
 @keyframes osw-layout-in { from { opacity: .4; } to { opacity: 1; } }
 @media (prefers-reduced-motion: no-preference) {

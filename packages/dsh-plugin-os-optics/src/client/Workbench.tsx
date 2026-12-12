@@ -63,6 +63,10 @@ export interface WorkbenchControls {
   createPool(): ViewerPool
   publishPool(pool: ViewerPool | undefined): void
   readonly t: WorkbenchT
+  /** Plugin package version. */
+  readonly version: string
+  /** The redacted plain-text diagnostics summary (About panel). */
+  diagnostics(): string
 }
 
 /** Owner props the panel passes to its session child. */
@@ -136,6 +140,10 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   useEffect(() => { pool.focus(focus.target) }, [pool, focus.target])
   const viewer = useObservable(pool.snapshot)
   const visible = viewer.entries.find(e => e.url === viewer.visibleUrl)
+
+  // ---- About / diagnostics panel ----
+  const [aboutOpen, setAboutOpen] = useState(false)
+  const aboutButtonRef = useRef<HTMLButtonElement | null>(null)
 
   // ---- Geometry ----
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -318,7 +326,30 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
         >
           {t('layout.reset')}
         </button>
+        <button
+          type="button"
+          className="osw-reset"
+          ref={aboutButtonRef}
+          data-os-optics-about=""
+          aria-expanded={aboutOpen}
+          aria-controls={aboutOpen ? 'os-optics-about' : undefined}
+          onClick={() => { setAboutOpen(open => !open) }}
+        >
+          {t('about.open')}
+        </button>
       </header>
+      {aboutOpen
+        ? (
+          <AboutPanel
+            t={t}
+            version={controls.version}
+            snapshot={viewer}
+            visible={visible}
+            diagnostics={controls.diagnostics}
+            onClose={() => { setAboutOpen(false); aboutButtonRef.current?.focus() }}
+          />
+        )
+        : null}
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
         <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')}>
           <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={layout.mode === 'floating' ? t('mode.move') : undefined}>
@@ -423,6 +454,76 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
   if (workingDirectory !== undefined && workingDirectory !== '' && workingDirectory !== cwd) base.workingDirectory = workingDirectory
   if (branch !== undefined) base.branch = branch
   return base
+}
+
+/**
+ * About the workbench: plugin version, the visible Viewer's status, instance
+ * and Kit version, and a button that copies the redacted diagnostics summary.
+ * Escape or Close dismisses it and returns focus to the About button.
+ */
+function AboutPanel({ t, version, snapshot, visible, diagnostics, onClose }: {
+  t: WorkbenchT
+  version: string
+  snapshot: PoolSnapshot
+  visible: PoolEntry | undefined
+  diagnostics: () => string
+  onClose: () => void
+}): ReactNode {
+  const [copy, setCopy] = useState<{ readonly state: 'idle' | 'copied' } | { readonly state: 'failed'; readonly text: string }>({ state: 'idle' })
+  const copyRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => { copyRef.current?.focus() }, [])
+  const onCopy = (): void => {
+    const text = diagnostics()
+    const clipboard = globalThis.navigator?.clipboard
+    if (clipboard === undefined) {
+      setCopy({ state: 'failed', text })
+      return
+    }
+    clipboard.writeText(text).then(() => { setCopy({ state: 'copied' }) }, () => { setCopy({ state: 'failed', text }) })
+  }
+  const unknown = t('about.unknown')
+  const rows: [keyof WorkbenchDict, string, string][] = [
+    ['about.pluginVersion', version, 'plugin-version'],
+    ['about.viewerStatus', t(`viewer.state.${snapshot.state}` as keyof WorkbenchDict), 'viewer-status'],
+    ['about.viewerInstance', visible?.endpoint.instanceId ?? unknown, 'viewer-instance'],
+    ['about.kitVersion', visible?.endpoint.kitVersion ?? unknown, 'kit-version'],
+  ]
+  return (
+    <section
+      className="osw-about"
+      id="os-optics-about"
+      aria-labelledby="os-optics-about-title"
+      data-os-optics-about-panel=""
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          onClose()
+        }
+      }}
+    >
+      <h2 className="osw-about-title" id="os-optics-about-title">{t('about.title')}</h2>
+      <dl className="osw-about-facts">
+        {rows.map(([label, value, key]) => (
+          <div key={key}>
+            <dt>{t(label)}</dt>
+            <dd data-os-optics-about-fact={key}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="osw-about-hint">{t('about.copyHint')}</p>
+      <div className="osw-about-actions">
+        <button type="button" className="osw-reset" ref={copyRef} data-os-optics-copy-diagnostics="" onClick={onCopy}>{t('about.copy')}</button>
+        <button type="button" className="osw-reset" data-os-optics-about-close="" onClick={onClose}>{t('about.close')}</button>
+      </div>
+      <p className="osw-about-status" role="status" aria-live="polite" data-os-optics-copy-state={copy.state}>
+        {copy.state === 'copied' ? t('about.copied') : copy.state === 'failed' ? t('about.copyFailed') : ''}
+      </p>
+      {copy.state === 'failed'
+        ? <textarea className="osw-about-text" readOnly value={copy.text} aria-label={t('about.copy')} onFocus={e => { e.currentTarget.select() }} />
+        : null}
+    </section>
+  )
 }
 
 const OVERLAY_TEXT: Record<ViewerState, keyof WorkbenchDict> = {

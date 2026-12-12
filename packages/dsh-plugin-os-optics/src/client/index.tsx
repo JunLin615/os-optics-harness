@@ -32,6 +32,7 @@ import { probeViewer } from './viewer-frame.ts'
 import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
+import { diagnosticsText } from './diagnostics.ts'
 import {
   SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
@@ -104,6 +105,8 @@ export interface OsOpticsWorkbenchApi {
   observedInteractions(): readonly ObservedInteraction[]
   /** Run-status transitions the workbench displayed since page load. */
   runStatusHistory(): readonly { readonly sessionId: string | undefined; readonly status: RunStatus; readonly at: number }[]
+  /** The About panel's "Copy diagnostics" text (redacted: no secret, nonce, token or proof; the home directory as `~`). */
+  diagnostics(): string
 }
 
 declare global {
@@ -287,8 +290,46 @@ export function apply(ctx: Context): void {
       runHistory.push({ sessionId, status: report.status, at: Date.now() })
       if (runHistory.length > 200) runHistory.shift()
     },
+    version,
+    diagnostics: () => diagnostics(),
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
     publishPool: (next) => { pool = next },
+  }
+
+  const diagnostics = (): string => {
+    const s = pool?.snapshot.getSnapshot()
+    const visible = s?.entries.find(e => e.url === s.visibleUrl)
+    const { target, status } = focus.getSnapshot()
+    return diagnosticsText({
+      pluginVersion: version,
+      generatedAt: new Date().toISOString(),
+      hostLocale: hostLocale(),
+      viewerLocale: locale.getSnapshot(),
+      theme: scheme.getSnapshot(),
+      presentation: layout.getSnapshot().mode,
+      layoutPinned: follower.state.getSnapshot().pinned,
+      runStatus: status,
+      workspacePath: target?.workspacePath,
+      workingDirectory: target?.workingDirectory,
+      branch: target?.branch,
+      viewer: {
+        state: s?.state ?? 'not-mounted',
+        refusal: s?.refusal?.reason,
+        refusalDetail: s?.refusal?.detail,
+        origin: visible?.origin,
+        instanceId: visible?.endpoint.instanceId,
+        verifiedInstanceId: visible?.verifiedInstanceId,
+        authenticated: visible?.authed ?? false,
+        kitVersion: visible?.endpoint.kitVersion,
+        page: visible?.page,
+        startedAt: visible?.endpoint.startedAt,
+        poolSize: s?.entries.length ?? 0,
+        capacity: s?.capacity ?? 0,
+        lastRead: s?.lastRead,
+        rejected: s?.rejected ?? {},
+      },
+      userAgent: globalThis.navigator?.userAgent,
+    })
   }
 
   const viewerView = (p: ViewerPool): WorkbenchViewerView => {
@@ -330,6 +371,7 @@ export function apply(ctx: Context): void {
     followAgent: () => { follower.followAgent() },
     observedInteractions: () => [...interactions],
     runStatusHistory: () => [...runHistory],
+    diagnostics,
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)
