@@ -25,6 +25,33 @@ function reportsOf(kind: string, since = 0): ViewerReport[] {
   return rt.viewer.reports().filter(r => r.kind === kind && Date.parse(String(r.time)) >= since)
 }
 
+type BridgeMessage = { type?: string; locale?: string }
+const localeOf = (r: ViewerReport | undefined): string | undefined => (r?.message as BridgeMessage | undefined)?.locale
+
+/** Viewer-stub reports about `os-optics.locale` messages. */
+function localeReports(kind: string, since = 0): ViewerReport[] {
+  return reportsOf(kind, since).filter(r => (r.message as BridgeMessage | undefined)?.type === 'os-optics.locale')
+}
+
+/**
+ * Every `os-optics.locale` the Viewer saw since `since` arrived after that page load
+ * had answered its challenge (never refused as unauthenticated), from the DSH origin
+ * into the Viewer origin, and the latest one names `expected`.
+ */
+function expectLocaleAfterAuth(expected: string, since = 0): void {
+  expect(localeReports('rejected', since)).toEqual([])
+  const received = localeReports('received', since)
+  expect(received.length).toBeGreaterThan(0)
+  for (const r of received) {
+    expect(r.origin).toBe(rt.origin)
+    expect(r.pageOrigin).toBe(rt.viewer.origin)
+    const ready = rt.viewer.reports().find(x => x.kind === 'ready-posted' && x.pageLoadId === r.pageLoadId)
+    expect(ready, 'the locale follows the proof and ready of the same page load').toBeDefined()
+    expect(Number(r.pageSeq)).toBeGreaterThan(Number(ready!.pageSeq))
+  }
+  expect(localeOf(received.at(-1))).toBe(expected)
+}
+
 test('the Viewer is a same-page sandboxed loopback iframe and the bridge works both ways', async ({ page }) => {
   await openWorkbench(page, rt)
   const frame = viewerFrame(page)
@@ -71,6 +98,9 @@ test('the Viewer is a same-page sandboxed loopback iframe and the bridge works b
 
   // Host -> Viewer: theme and selection, delivered only to the Viewer's origin.
   await expect.poll(() => reportsOf('received').some(r => (r.message as { type: string }).type === 'os-optics.theme')).toBe(true)
+  // The UI language goes the same way, only once the Viewer has authenticated (Playwright's default locale is en-US).
+  await expect.poll(() => localeReports('received').length).toBeGreaterThan(0)
+  expectLocaleAfterAuth('en')
   expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('lens-group/L1'))).toBe(true)
   // Viewer -> host: the stub answers with os-optics.selection.
   await expect(page.locator('[data-os-optics-selection]')).toContainText('lens-group/L1')
@@ -91,6 +121,22 @@ test('the Viewer is a same-page sandboxed loopback iframe and the bridge works b
   await page.evaluate(() => document.querySelector('[data-cookie-control]')?.remove())
   // Invalid node ids are never sent.
   expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('../../etc'))).toBe(false)
+})
+
+test.describe('with the host in Chinese', () => {
+  test.use({ locale: 'zh-CN' })
+
+  // The harness has no hook to change the host's locale while the page runs (that is the
+  // DSH settings Language row), so this loads the host in Chinese instead: any zh host
+  // locale reaches the Viewer as zh-CN, after authentication, like the theme.
+  test('the Viewer is told zh-CN', async ({ page }) => {
+    const since = Date.now()
+    await openWorkbench(page, rt)
+    expect(await page.evaluate(() => navigator.language)).toBe('zh-CN')
+    await expect.poll(() => localeOf(localeReports('received', since).at(-1))).toBe('zh-CN')
+    expectLocaleAfterAuth('zh-CN', since)
+    await expect((await viewerDocument(page)).locator('#locale')).toHaveText('zh-CN')
+  })
 })
 
 test('messages from any other window are rejected, even from the Viewer origin', async ({ page }) => {

@@ -1269,3 +1269,67 @@ test('neither the pool snapshot nor a credential shows the secret when inspected
   assert.ok(!inspect(h.snap(), { depth: Infinity, showHidden: true }).includes(secret))
   assert.ok(!JSON.stringify(h.snap()).includes(secret))
 })
+
+test('theme and locale go out at the same moments: after each proof (first, focus change, reconnect) and on a change', async () => {
+  const h = harness()
+  const a = 'http://127.0.0.1:60100/'
+  const b = 'http://127.0.0.1:60101/'
+  h.files.set('A', { kind: 'ok', text: endpointText(60100, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(60101, 'b') })
+  // Mirrors the Workbench effects: each preference is posted when the visible
+  // entry is connected and authenticated, keyed by its url, frameKey and
+  // readySeq plus the preference's own value.
+  let theme: 'light' | 'dark' = 'light'
+  let locale: 'en' | 'zh-CN' = 'en'
+  const last = { theme: '', locale: '' }
+  const sync = () => {
+    const s = h.snap()
+    const v = s.entries.find(e => e.url === s.visibleUrl)
+    if (v === undefined || v.state !== 'connected' || !v.authed) { last.theme = ''; last.locale = ''; return }
+    const key = `${v.url} ${v.frameKey} ${v.readySeq}`
+    if (last.theme !== `${key} ${theme}`) { last.theme = `${key} ${theme}`; h.pool.post({ type: 'os-optics.theme', v: 1, theme }) }
+    if (last.locale !== `${key} ${locale}`) { last.locale = `${key} ${locale}`; h.pool.post({ type: 'os-optics.locale', v: 1, locale }) }
+  }
+  h.pool.snapshot.subscribe(sync)
+  const sent = (type: string, url: string) => h.posted.filter(p => p.url === url && p.data.type === type).map(p => p.data)
+
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  assert.deepEqual(sent('os-optics.locale', a), [], 'nothing before the proof')
+  await h.mountAndReady(a, 'a')
+  assert.deepEqual(sent('os-optics.locale', a), [{ type: 'os-optics.locale', v: 1, locale: 'en' }])
+  assert.equal(sent('os-optics.theme', a).length, 1)
+  assert.equal(h.posted.find(p => p.data.type === 'os-optics.locale')!.target, 'http://127.0.0.1:60100', 'exact Viewer origin')
+
+  // The locale changes: only the locale goes out again.
+  locale = 'zh-CN'
+  sync()
+  assert.deepEqual(sent('os-optics.locale', a).at(-1), { type: 'os-optics.locale', v: 1, locale: 'zh-CN' })
+  assert.equal(sent('os-optics.theme', a).length, 1)
+
+  // Another pooled Viewer becomes the focused one, then the first again.
+  h.pool.focus({ sessionId: 'B' })
+  await h.poll()
+  await h.mountAndReady(b, 'b')
+  assert.deepEqual(sent('os-optics.locale', b), [{ type: 'os-optics.locale', v: 1, locale: 'zh-CN' }])
+  const beforeReturn = sent('os-optics.locale', a).length
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  assert.equal(sent('os-optics.locale', a).length, beforeReturn + 1, 'sent again after the focus challenge is answered')
+  assert.equal(sent('os-optics.theme', a).length, 2)
+
+  // A lost Viewer gets nothing; after it reconnects (reload and proof) it gets both again.
+  h.alive.set(a, false)
+  await h.poll()
+  await h.poll()
+  assert.equal(h.snap().state, 'disconnected')
+  const lost = sent('os-optics.locale', a).length
+  locale = 'en'
+  sync()
+  assert.equal(sent('os-optics.locale', a).length, lost, 'nothing is sent while disconnected')
+  h.alive.set(a, true)
+  await h.poll()
+  await h.mountAndReady(a, 'a')
+  assert.deepEqual(sent('os-optics.locale', a).at(-1), { type: 'os-optics.locale', v: 1, locale: 'en' })
+  assert.equal(sent('os-optics.theme', a).length, 3)
+})

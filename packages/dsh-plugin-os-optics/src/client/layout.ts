@@ -3,10 +3,11 @@
  * floating-card geometry, plus the small `applyUiLayout({ chat_mode })` entry
  * point. Framework-free (no React, no Cordis) so it is unit-testable.
  *
- * Manual controls and `applyUiLayout` write the same presentation field but
- * are otherwise independent: nothing here reads events, files or the agent.
- * Precedence, pinning, staleness and debounce belong to the ui.layout
- * follow-up in os-optics-harness#1.
+ * Manual controls (the mode buttons, Reset layout, drag and keyboard
+ * resizing) and `applyUiLayout` write the same presentation field; nothing
+ * here reads events, files or the agent. Following the agent's `ui.layout`
+ * events (precedence, the manual pin, staleness and pacing) is the
+ * `LayoutFollower` in layout-events.ts; `applyUiLayout` bypasses it.
  */
 import type { ChatMode } from './viewer-protocol.ts'
 
@@ -112,6 +113,28 @@ export function withMode(state: WorkbenchLayoutState, mode: ChatMode, source: Pr
 }
 
 /**
+ * The "Reset layout" action: back to the default docked column, with the
+ * default dock width and floating-card geometry. A manual change.
+ * @param state - current state.
+ * @returns the default presentation (same object when it already is).
+ */
+export function resetLayout(state: WorkbenchLayoutState): WorkbenchLayoutState {
+  const f = state.float
+  const d = INITIAL_LAYOUT.float
+  const isDefault = state.mode === INITIAL_LAYOUT.mode && state.expandedMode === INITIAL_LAYOUT.expandedMode
+    && state.dockWidth === INITIAL_LAYOUT.dockWidth && f.x === d.x && f.y === d.y && f.width === d.width && f.height === d.height
+  if (isDefault) return state
+  return {
+    mode: INITIAL_LAYOUT.mode,
+    expandedMode: INITIAL_LAYOUT.expandedMode,
+    dockWidth: INITIAL_LAYOUT.dockWidth,
+    float: INITIAL_LAYOUT.float,
+    source: 'manual',
+    revision: state.revision + 1,
+  }
+}
+
+/**
  * Clamp a dock width so both the chat column and the Viewer stay usable.
  * @param width - requested width.
  * @param stageWidth - available width, or undefined before layout.
@@ -123,18 +146,46 @@ export function clampDockWidth(width: number, stageWidth: number | undefined): n
 }
 
 /**
+ * The widest the floating card may be: the width `clampFloat` clamps to.
+ * @param stage - stage size, or undefined before layout.
+ * @returns the maximum width in px, or undefined while `clampFloat` does not clamp.
+ */
+export function floatMaxWidth(stage: { width: number; height: number } | undefined): number | undefined {
+  if (stage === undefined || stage.width <= 0 || stage.height <= 0) return undefined
+  return Math.round(stage.width)
+}
+
+/**
  * Keep the floating card inside the stage.
  * @param rect - requested card geometry.
  * @param stage - stage size, or undefined before layout.
  * @returns geometry fully inside the stage (as far as the stage allows).
  */
 export function clampFloat(rect: FloatRect, stage: { width: number; height: number } | undefined): FloatRect {
-  if (stage === undefined || stage.width <= 0 || stage.height <= 0) return rect
-  const width = Math.round(Math.min(stage.width, Math.max(FLOAT_MIN_WIDTH, rect.width)))
+  const maxWidth = floatMaxWidth(stage)
+  if (stage === undefined || maxWidth === undefined) return rect
+  const width = Math.min(maxWidth, Math.round(Math.max(FLOAT_MIN_WIDTH, rect.width)))
   const height = Math.round(Math.min(stage.height, Math.max(FLOAT_MIN_HEIGHT, rect.height)))
   const x = Math.round(Math.min(stage.width - width, Math.max(0, rect.x)))
   const y = Math.round(Math.min(stage.height - height, Math.max(0, rect.y)))
   return { x, y, width, height }
+}
+
+/**
+ * Keyboard resize of the floating card from its corner handle: the arrow keys
+ * change its width (left/right) or height (up/down) by 16 px, 64 px with Shift.
+ * @param rect - current card geometry.
+ * @param key - `KeyboardEvent.key`.
+ * @param large - whether Shift is held.
+ * @param stage - stage size, or undefined before layout.
+ * @returns the clamped geometry, or undefined for any other key.
+ */
+export function resizeFloatByKey(rect: FloatRect, key: string, large: boolean, stage: { width: number; height: number } | undefined): FloatRect | undefined {
+  const step = large ? 64 : 16
+  const delta: Partial<Record<string, readonly [number, number]>> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }
+  const d = Object.hasOwn(delta, key) ? delta[key] : undefined
+  if (d === undefined) return undefined
+  return clampFloat({ ...rect, width: rect.width + d[0], height: rect.height + d[1] }, stage)
 }
 
 /**

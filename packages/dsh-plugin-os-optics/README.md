@@ -2,13 +2,11 @@
 
 `@os-optics/dsh-plugin-os-optics` is the browser-side OS Optics workbench. It puts the loopback OS Optics Viewer beside the real DSH conversation and offers three chat presentations: docked, floating and minimized.
 
-This is Part 1 of [harness#1](https://github.com/JunLin615/os-optics-harness/issues/1), a prototype. The following are separate follow-up work:
+This is Part 1 of [harness#1](https://github.com/JunLin615/os-optics-harness/issues/1), a prototype. It now embeds the Kit Viewer through its authenticated bridge and follows the agent's `ui.layout` events by tailing the events file (both described below). The following are separate follow-up work:
 
 - the production release and installer;
-- the real Kit Viewer;
-- the design tree;
-- event tailing and writing;
-- following `ui.layout` events.
+- the design tree (the tree page's selection is not yet reflected; see Known limits);
+- writing events (the workbench only reads `.os-optics/events.jsonl`).
 
 The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.dsh`. The runtime refuses to install it on any other version.
 
@@ -59,10 +57,12 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 | Mode | Behaviour |
 | --- | --- |
 | `docked` | A resizable left column, adjusted by pointer drag or arrow keys. The Viewer always keeps at least 240 px and resizes with the column. |
-| `floating` | A card positioned inside the panel. Drag the header to move it and the corner to resize it; it is clamped to the panel. The Viewer gets the whole stage. |
+| `floating` | A card positioned inside the panel. Drag the header to move it and the corner to resize it; it is clamped to the panel. The corner is also a focusable separator: the arrow keys resize the card (Shift for larger steps). Escape on the card's own header or resize handle minimizes it; inside the conversation, Escape stays with the host. The Viewer gets the whole stage. |
 | `minimized` | A compact pill showing OS Optics run status (ready, running, needs input, finished, failed). **Restore** returns to the previous presentation. |
 
-The presentation and geometry persist in `localStorage` (`osOptics.workbench.layout`). The draft persists through DSH's own per-Session draft storage.
+**Reset layout** in the header returns to the default: the docked column at its default width, and the floating card's default position and size for the next time it is used. Like the mode buttons, it is a manual choice, so it pins the presentation (see **Manual pin** below).
+
+The presentation and geometry persist per tab in `sessionStorage` (`osOptics.workbench.layout`); the same key in `localStorage` keeps the last one used, to seed a new tab. The draft persists through DSH's own per-Session draft storage.
 
 ## Viewer endpoint (`.os-optics/run/viewer.json`)
 
@@ -91,7 +91,7 @@ Both forms must carry `instance_id` (`missing-instance`) and the per-instance `s
 2. The page asks its own server, same-origin, for `/api/embed/proof?nonce&instance_id` and posts `{type: "os-optics.auth.proof", v: 1, nonce, instance_id, proof}`.
 3. The workbench verifies `proof` = HMAC-SHA-256(secret, UTF-8 of the JSON array `["os-optics.viewer-auth.v1", nonce, instance_id, origin]`) with `crypto.subtle.verify`. The secret never leaves the workbench: it is not in a URL, a message, a log or the DOM.
 
-Until a proof verifies, the frame stays hidden and gets no application message: no `select`, context, insets or theme. Anything it posts other than a proof is refused as `unauthenticated`. A frame whose current document never proved itself is not displayed in any state, also not dimmed under the **disconnected** overlay; a lost Viewer stays visible there only when that same document (same iframe and load) had proved itself. The proof is accepted once:
+Until a proof verifies, the frame stays hidden and gets no application message: no `select`, context, insets, theme or locale. Anything it posts other than a proof is refused as `unauthenticated`. A frame whose current document never proved itself is not displayed in any state, also not dimmed under the **disconnected** overlay; a lost Viewer stays visible there only when that same document (same iframe and load) had proved itself. The proof is accepted once:
 
 - only for an outstanding nonce (`unknown-challenge`; a replayed or foreign nonce is refused), issued to the same document load of the same frame, in the entry's current challenge epoch. Every challenge (a load, a focus change, a refresh) starts a new epoch, so a proof still being verified when a newer challenge goes out authenticates nothing: the entry waits for the answer to the newer one;
 - only for the instance its descriptor names (`bad-proof`, and `auth-failed` for the entry);
@@ -99,7 +99,7 @@ Until a proof verifies, the frame stays hidden and gets no application message: 
 
 A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authentication is cleared, and a new challenge issued, on every load event of the Viewer iframe (any navigation), on replacing the iframe, on a descriptor or instance change, on a reload, and when the Viewer is lost (a failed probe or a blocked navigation). So a process that takes over the port after a restart cannot inherit the earlier Viewer's standing, and a same-instance descriptor with a different secret is refused. Messages that arrive while a proof is being verified wait for the verdict (at most 16; more are refused as `verify-queue-full`).
 
-**Proof freshness.** A navigation inside the Viewer origin is seen only at the new document's `load` event. Until then the pool still holds the earlier document's authentication. To bound that window, an outbound message is sent only while the last verified proof answers a challenge issued at most 10 s earlier (`PROOF_TTL_MS`). The visible Viewer is challenged again after 5 s, keeping its iframe displayed. While that challenge is open, or once the proof is older than 10 s, nothing is sent; the message is dropped and theme and insets are re-sent after the next proof, together with any focus context not yet delivered. A challenge left unanswered for 5 s refuses the entry as `auth-timeout`. The window this leaves is described under Known limits.
+**Proof freshness.** A navigation inside the Viewer origin is seen only at the new document's `load` event. Until then the pool still holds the earlier document's authentication. To bound that window, an outbound message is sent only while the last verified proof answers a challenge issued at most 10 s earlier (`PROOF_TTL_MS`). The visible Viewer is challenged again after 5 s, keeping its iframe displayed. While that challenge is open, or once the proof is older than 10 s, nothing is sent; the message is dropped and theme, locale and insets are re-sent after the next proof, together with any focus context not yet delivered. A challenge left unanswered for 5 s refuses the entry as `auth-timeout`. The window this leaves is described under Known limits.
 
 **Every message is checked** for the entry's boundary window as receiver, the Viewer iframe's window as source, the exact origin (an opaque `"null"` origin is refused as `opaque-origin`), `v: 1` (`bad-version`), and, once authenticated, the verified `instance_id` (`wrong-instance`). The Kit bridge ignores, without losing its authentication, a challenge naming another instance; it answers only the newest challenge for its own.
 
@@ -111,6 +111,7 @@ A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authenticati
 
 **States** for the focused Session: `no-session`, `no-endpoint`, `refused`, `connecting`, `connected`, `disconnected`.
 
+- A **refused** Viewer is explained by a plain sentence in the UI language, with the raw refusal code (for example `stale-descriptor`) shown beneath it for support.
 - Only the visible Viewer is probed.
 - A failed probe while connected shows **disconnected**, and the iframe reloads once the Viewer answers again.
 - A new URL switches to that URL's pool entry.
@@ -135,7 +136,8 @@ A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authenticati
   - A selection is accepted only from the visible Viewer once it has announced itself (`not-focused`, `not-ready` otherwise).
   - If a selection carries a `context_id`, it must be the context last sent to that Viewer for the current focus (`stale-context` otherwise).
   - A Viewer is **context-aware** once its `ready` lists `capabilities: ["context"]` or once it echoes a context. From then on, a selection without `context_id` is refused (`missing-context`), because it may have been produced for an earlier Session. A reload resets this until the next `ready`.
-- Outbound types, all with `v: 1`: `os-optics.auth.challenge`; then, only to the visible, authenticated Viewer: `os-optics.select`, `os-optics.insets`, `os-optics.theme` (`{theme: "light" | "dark"}`) and `os-optics.context`. They go to its exact origin, through its boundary's relay.
+- Outbound types, all with `v: 1`: `os-optics.auth.challenge`; then, only to the visible, authenticated Viewer: `os-optics.select`, `os-optics.insets`, `os-optics.theme` (`{theme: "light" | "dark"}`), `os-optics.locale` (`{locale: "en" | "zh-CN"}`) and `os-optics.context`. They go to its exact origin, through its boundary's relay.
+- Theme and locale follow the host. Each is sent after every verified proof (the first one, a focus change that reveals a pooled Viewer, a reload or reconnect) and whenever it changes. The locale is the host's active locale mapped for the Kit ([kit#163](https://github.com/JunLin615/os-optics-kit/pull/163)): any `zh…` id becomes `zh-CN`, anything else `en`. The Viewer applies it without storing it.
 
 **Focus context.** On every focus change the visible Viewer is challenged again (a new epoch: whatever it posts before the new proof is refused) and, once it proves itself, receives one Kit `os-optics.select` naming the focused Session's workspace or branch, also when several Sessions share its URL:
 
@@ -182,6 +184,11 @@ The workbench follows the agent's presentation hints from the focused Session's 
 | `followAgent()` | Same as the **Follow agent** button. |
 | `observedInteractions()` | Evidence only: every pending approval or question seen in any Session. The workbench never answers one. |
 | `runStatusHistory()` | Evidence only: the run statuses the workbench displayed. |
+| `diagnostics()` | The About panel's **Copy diagnostics** text (see below). |
+
+## About and diagnostics
+
+**About** in the header opens a small panel with the plugin version, the Viewer's status, the visible Viewer's instance and the Kit version from its descriptor (or "Not known"). Escape or **Close** dismisses it. **Copy diagnostics** copies a plain-text summary for a support request: the same facts plus locale, theme, presentation, run status, the focused workspace and branch, any refusal and its detail, the pool size, the last endpoint read and the counts of rejected bridge messages. It is built from public fields only (never the endpoint's secret) and then redacted again: values of `secret`, `nonce`, `token`, `proof` and similar fields (also as the end of a longer key such as `access_token` or `client_secret`), bearer tokens and any run of 43 or more base64url characters become `[redacted]`; in URLs the userinfo (`user:pass@`), every query value and the fragment become `[redacted]`; and the user's home directory (`/home/<user>`, `/Users/<user>`, WSL's `/mnt/<drive>/Users/<user>`, `/root`, `C:\Users\<user>`) becomes `~`. Where the clipboard is unavailable, the text is shown for manual copying.
 
 ## Develop and test
 
@@ -192,7 +199,7 @@ cd packages/dsh-plugin-os-optics
 npm ci
 npm run build          # lib/index.js (Host stub) + lib/client.js (browser bundle)
 npm run typecheck
-npm run test:unit      # node --test: endpoint, protocol, layout, Viewer pool, unattended audit
+npm run test:unit      # node --test: endpoint, protocol, layout, locales, diagnostics, Viewer pool, unattended audit
 npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on
 npm run test:integration  # the real Kit Viewer and layout writer; skips without a Kit
 npx playwright install chromium
@@ -274,7 +281,7 @@ The multi-session test enables the bundle once at setup through the plugin manag
 
 **IPv6 DSH parents are unsupported** (#15). Chromium rejects `http://[::1]:*` in `frame-ancestors` ("does not support the source expression"), so a Viewer cannot authorise a DSH page served from `[::1]`. Serve DSH from `127.0.0.1`, `localhost` or `dsh-app:`; the OS Optics launcher binds `127.0.0.1`. The Kit's `--parent-origin` and the test stub's `frame-ancestors` list therefore name IPv4 and `localhost` parents only.
 
-**A same-origin navigation can receive up to 10 s of messages.** The pool learns of a navigation inside the Viewer origin only from the new document's `load` event. A new document from the Viewer's own server could receive `select`, context, theme or insets posted after it committed and before that event, but only within 10 s of the last verified proof (see Proof freshness). That document is served by the same Viewer process that proved the secret; a frame navigating outside the origin is stopped by the boundary.
+**A same-origin navigation can receive up to 10 s of messages.** The pool learns of a navigation inside the Viewer origin only from the new document's `load` event. A new document from the Viewer's own server could receive `select`, context, theme, locale or insets posted after it committed and before that event, but only within 10 s of the last verified proof (see Proof freshness). That document is served by the same Viewer process that proved the secret; a frame navigating outside the origin is stopped by the boundary.
 
 **The handshake trusts the descriptor file.** The secret is as private as `.os-optics/run/viewer.json` (mode 0600 in a 0700 directory, on the same account). A process of the same user that can read it can impersonate the Viewer; that is outside this boundary. The proof is bound to the origin, so it cannot be replayed to another port.
 

@@ -22,16 +22,17 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
 import {
-  parseUiLayout, persistedLayout, restoreLayout, withMode,
+  parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
 } from './layout.ts'
 import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.ts'
 import { publicEndpoint, VIEWER_ENDPOINT_PATH, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
-import { selectMessage } from './viewer-protocol.ts'
+import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
+import { diagnosticsText } from './diagnostics.ts'
 import {
   SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
@@ -104,6 +105,8 @@ export interface OsOpticsWorkbenchApi {
   observedInteractions(): readonly ObservedInteraction[]
   /** Run-status transitions the workbench displayed since page load. */
   runStatusHistory(): readonly { readonly sessionId: string | undefined; readonly status: RunStatus; readonly at: number }[]
+  /** The About panel's "Copy diagnostics" text (redacted: no secret, nonce, token or proof; the home directory as `~`). */
+  diagnostics(): string
 }
 
 declare global {
@@ -171,6 +174,11 @@ export function apply(ctx: Context): void {
   // ---- Theme for the Viewer bridge ----
   const scheme = cell<'light' | 'dark'>(ctx.theme.getTheme().active.colorScheme)
   ctx.on('theme/change', (snapshot) => { scheme.set(snapshot.active.colorScheme) })
+
+  // ---- Locale for the Viewer bridge (os-optics.locale), sent like the theme ----
+  const hostLocale = (): string => ctx.locale.getLocale().active
+  const locale = cell<ViewerLocale>(viewerLocale(hostLocale()))
+  ctx.on('locale/change', (snapshot) => { locale.set(viewerLocale(snapshot.active)) })
 
   // ---- Interaction observation (evidence only; never answers anything) ----
   const interactions: ObservedInteraction[] = []
@@ -258,11 +266,14 @@ export function apply(ctx: Context): void {
   const controls: WorkbenchControls = {
     layout,
     scheme,
+    locale,
     focus,
     layoutFollow: follower.state,
     t,
     setMode: (mode) => { follower.manual(); setMode(mode, 'manual') },
     followAgent: () => { follower.followAgent() },
+    // A manual choice like the mode buttons: it pins the presentation.
+    resetLayout: () => { follower.manual(); layout.update(resetLayout) },
     setDockWidth: (width) => { layout.update(s => (s.dockWidth === width ? s : { ...s, dockWidth: width, source: 'manual', revision: s.revision + 1 })) },
     setFloat: (rect: FloatRect) => {
       layout.update(s => (s.float.x === rect.x && s.float.y === rect.y && s.float.width === rect.width && s.float.height === rect.height
@@ -279,8 +290,46 @@ export function apply(ctx: Context): void {
       runHistory.push({ sessionId, status: report.status, at: Date.now() })
       if (runHistory.length > 200) runHistory.shift()
     },
+    version,
+    diagnostics: () => diagnostics(),
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
     publishPool: (next) => { pool = next },
+  }
+
+  const diagnostics = (): string => {
+    const s = pool?.snapshot.getSnapshot()
+    const visible = s?.entries.find(e => e.url === s.visibleUrl)
+    const { target, status } = focus.getSnapshot()
+    return diagnosticsText({
+      pluginVersion: version,
+      generatedAt: new Date().toISOString(),
+      hostLocale: hostLocale(),
+      viewerLocale: locale.getSnapshot(),
+      theme: scheme.getSnapshot(),
+      presentation: layout.getSnapshot().mode,
+      layoutPinned: follower.state.getSnapshot().pinned,
+      runStatus: status,
+      workspacePath: target?.workspacePath,
+      workingDirectory: target?.workingDirectory,
+      branch: target?.branch,
+      viewer: {
+        state: s?.state ?? 'not-mounted',
+        refusal: s?.refusal?.reason,
+        refusalDetail: s?.refusal?.detail,
+        origin: visible?.origin,
+        instanceId: visible?.endpoint.instanceId,
+        verifiedInstanceId: visible?.verifiedInstanceId,
+        authenticated: visible?.authed ?? false,
+        kitVersion: visible?.endpoint.kitVersion,
+        page: visible?.page,
+        startedAt: visible?.endpoint.startedAt,
+        poolSize: s?.entries.length ?? 0,
+        capacity: s?.capacity ?? 0,
+        lastRead: s?.lastRead,
+        rejected: s?.rejected ?? {},
+      },
+      userAgent: globalThis.navigator?.userAgent,
+    })
   }
 
   const viewerView = (p: ViewerPool): WorkbenchViewerView => {
@@ -322,6 +371,7 @@ export function apply(ctx: Context): void {
     followAgent: () => { follower.followAgent() },
     observedInteractions: () => [...interactions],
     runStatusHistory: () => [...runHistory],
+    diagnostics,
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)

@@ -17,14 +17,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
+import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
-import { computeInsets, selectionLabel, type Box } from './viewer-protocol.ts'
+import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
-import type { WorkbenchDict } from './locales.ts'
+import { refusalTextKey, type WorkbenchDict } from './locales.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -45,6 +45,8 @@ export interface FocusReport {
 export interface WorkbenchControls {
   readonly layout: Observable<WorkbenchLayoutState>
   readonly scheme: Observable<'light' | 'dark'>
+  /** The host locale, mapped to the Viewer's (`os-optics.locale`). */
+  readonly locale: Observable<ViewerLocale>
   readonly focus: Observable<FocusReport>
   /** `ui.layout` follower state: pin, the followed event and its reason. */
   readonly layoutFollow: Observable<LayoutFollowState>
@@ -52,6 +54,8 @@ export interface WorkbenchControls {
   setMode(mode: ChatMode): void
   /** Unpin and follow the agent's newest fresh layout event. */
   followAgent(): void
+  /** Back to the default docked layout (pins the presentation, like a manual mode change). */
+  resetLayout(): void
   setDockWidth(width: number): void
   setFloat(rect: FloatRect): void
   /** Called by the session child whenever the focused Session, its context or its status changes. */
@@ -59,6 +63,10 @@ export interface WorkbenchControls {
   createPool(): ViewerPool
   publishPool(pool: ViewerPool | undefined): void
   readonly t: WorkbenchT
+  /** Plugin package version. */
+  readonly version: string
+  /** The redacted plain-text diagnostics summary (About panel). */
+  diagnostics(): string
 }
 
 /** Owner props the panel passes to its session child. */
@@ -108,6 +116,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const { t } = controls
   const layout = useObservable(controls.layout)
   const scheme = useObservable(controls.scheme)
+  const locale = useObservable(controls.locale)
   const focus = useObservable(controls.focus)
   const follow = useObservable(controls.layoutFollow)
   const sessionId = focus.target?.sessionId
@@ -132,6 +141,11 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const viewer = useObservable(pool.snapshot)
   const visible = viewer.entries.find(e => e.url === viewer.visibleUrl)
 
+  // ---- About / diagnostics panel ----
+  const [aboutOpen, setAboutOpen] = useState(false)
+  const aboutButtonRef = useRef<HTMLButtonElement | null>(null)
+  const restoreRef = useRef<HTMLButtonElement | null>(null)
+
   // ---- Geometry ----
   const stageRef = useRef<HTMLDivElement | null>(null)
   const chatRef = useRef<HTMLElement | null>(null)
@@ -151,6 +165,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   }, [])
   const dockWidth = clampDockWidth(layout.dockWidth, stage?.width)
   const float = clampFloat(layout.float, stage)
+  const floatMax = floatMaxWidth(stage)
 
   const style = {
     '--osw-dock-width': `${dockWidth}px`,
@@ -213,11 +228,38 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
     event.preventDefault()
   }, [controls, float, layout.mode])
 
-  // ---- Viewer bridge: theme and insets for the visible, authenticated Viewer ----
+  // ---- Floating card keyboard: resize from the corner handle, Escape minimizes ----
+  const onCornerKey = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (layout.mode !== 'floating') return
+    const next = resizeFloatByKey(float, event.key, event.shiftKey, stage)
+    if (next === undefined) return
+    controls.setFloat(next)
+    event.preventDefault()
+  }, [controls, float, layout.mode, stage])
+  // Escape on the card's own chrome (its header or resize handle) minimizes it,
+  // like the Minimized button; inside the conversation, Escape stays the host's.
+  const onChatKey = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || layout.mode !== 'floating') return
+    const target = event.target as Element
+    // Only the card's own DOM: not the conversation, nor a host popover portalled out of it.
+    if (!event.currentTarget.contains(target) || target.closest('[data-os-optics-chat-body]') !== null) return
+    controls.setMode('minimized')
+    event.preventDefault()
+    // The focused handle is hidden now: keep the keyboard on the pill's Restore button.
+    requestAnimationFrame(() => { restoreRef.current?.focus() })
+  }, [controls, layout.mode])
+  const dockMax = stage === undefined ? undefined : clampDockWidth(Number.POSITIVE_INFINITY, stage.width)
+
+  // ---- Viewer bridge: theme, locale and insets for the visible, authenticated Viewer ----
+  // Each is sent again on every verified proof (`readySeq`: first proof, focus
+  // change, reload or reconnect) and whenever its own value changes.
   const connected = visible?.state === 'connected' && visible.authed
   useEffect(() => {
     if (connected) pool.post({ type: 'os-optics.theme', v: BRIDGE_VERSION, theme: scheme })
   }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
+  useEffect(() => {
+    if (connected) pool.post({ type: 'os-optics.locale', v: BRIDGE_VERSION, locale })
+  }, [connected, pool, locale, visible?.url, visible?.frameKey, visible?.readySeq])
   // Keyed by the Viewer document too, so a reloaded or re-announced Viewer gets its insets again.
   const lastInsets = useRef('')
   useLayoutEffect(() => {
@@ -299,9 +341,41 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
             </button>
           ))}
         </div>
+        <button
+          type="button"
+          className="osw-reset"
+          data-os-optics-reset-layout=""
+          title={t('layout.resetHint')}
+          onClick={() => { controls.resetLayout() }}
+        >
+          {t('layout.reset')}
+        </button>
+        <button
+          type="button"
+          className="osw-reset"
+          ref={aboutButtonRef}
+          data-os-optics-about=""
+          aria-expanded={aboutOpen}
+          aria-controls={aboutOpen ? 'os-optics-about' : undefined}
+          onClick={() => { setAboutOpen(open => !open) }}
+        >
+          {t('about.open')}
+        </button>
       </header>
+      {aboutOpen
+        ? (
+          <AboutPanel
+            t={t}
+            version={controls.version}
+            snapshot={viewer}
+            visible={visible}
+            diagnostics={controls.diagnostics}
+            onClose={() => { setAboutOpen(false); aboutButtonRef.current?.focus() }}
+          />
+        )
+        : null}
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
-        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')}>
+        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
           <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={layout.mode === 'floating' ? t('mode.move') : undefined}>
             <span className="osw-chat-title">{t('chat.title')}</span>
             <span className="osw-spacer" />
@@ -314,12 +388,30 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
             <OsOpticsMark size={16} />
             <span className="osw-dot" />
             <span>{`${t('product.name')} · ${t(`status.${status}`)}`}</span>
-            <button type="button" data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
+            <button type="button" ref={restoreRef} data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
           </div>
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
           </div>
-          <div className="osw-corner" data-os-optics-resize="corner" title={t('mode.resizeCard')} onPointerDown={e => { startFloatGesture(e, 'resize') }} />
+          <div
+            className="osw-corner"
+            data-os-optics-resize="corner"
+            title={t('mode.resizeCard')}
+            {...(layout.mode === 'floating'
+              ? {
+                role: 'separator',
+                tabIndex: 0,
+                'aria-label': t('mode.resizeCard'),
+                // No aria-orientation: the corner resizes both ways. The value is the width.
+                'aria-valuemin': floatMax === undefined ? FLOAT_MIN_WIDTH : Math.min(FLOAT_MIN_WIDTH, floatMax),
+                ...(floatMax === undefined ? {} : { 'aria-valuemax': floatMax }),
+                'aria-valuenow': float.width,
+                'aria-valuetext': `${float.width} × ${float.height}`,
+              }
+              : { 'aria-hidden': true })}
+            onPointerDown={e => { startFloatGesture(e, 'resize') }}
+            onKeyDown={onCornerKey}
+          />
         </aside>
         <div
           className="osw-separator"
@@ -327,6 +419,8 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
           tabIndex={0}
           aria-orientation="vertical"
           aria-label={t('mode.resize')}
+          aria-valuemin={DOCK_MIN_WIDTH}
+          {...(dockMax === undefined ? {} : { 'aria-valuemax': dockMax })}
           aria-valuenow={dockWidth}
           data-os-optics-resize="dock"
           onPointerDown={onSeparatorPointerDown}
@@ -406,6 +500,76 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
   return base
 }
 
+/**
+ * About the workbench: plugin version, the visible Viewer's status, instance
+ * and Kit version, and a button that copies the redacted diagnostics summary.
+ * Escape or Close dismisses it and returns focus to the About button.
+ */
+function AboutPanel({ t, version, snapshot, visible, diagnostics, onClose }: {
+  t: WorkbenchT
+  version: string
+  snapshot: PoolSnapshot
+  visible: PoolEntry | undefined
+  diagnostics: () => string
+  onClose: () => void
+}): ReactNode {
+  const [copy, setCopy] = useState<{ readonly state: 'idle' | 'copied' } | { readonly state: 'failed'; readonly text: string }>({ state: 'idle' })
+  const copyRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => { copyRef.current?.focus() }, [])
+  const onCopy = (): void => {
+    const text = diagnostics()
+    const clipboard = globalThis.navigator?.clipboard
+    if (clipboard === undefined) {
+      setCopy({ state: 'failed', text })
+      return
+    }
+    clipboard.writeText(text).then(() => { setCopy({ state: 'copied' }) }, () => { setCopy({ state: 'failed', text }) })
+  }
+  const unknown = t('about.unknown')
+  const rows: [keyof WorkbenchDict, string, string][] = [
+    ['about.pluginVersion', version, 'plugin-version'],
+    ['about.viewerStatus', t(`viewer.state.${snapshot.state}` as keyof WorkbenchDict), 'viewer-status'],
+    ['about.viewerInstance', visible?.endpoint.instanceId ?? unknown, 'viewer-instance'],
+    ['about.kitVersion', visible?.endpoint.kitVersion ?? unknown, 'kit-version'],
+  ]
+  return (
+    <section
+      className="osw-about"
+      id="os-optics-about"
+      aria-labelledby="os-optics-about-title"
+      data-os-optics-about-panel=""
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          onClose()
+        }
+      }}
+    >
+      <h2 className="osw-about-title" id="os-optics-about-title">{t('about.title')}</h2>
+      <dl className="osw-about-facts">
+        {rows.map(([label, value, key]) => (
+          <div key={key}>
+            <dt>{t(label)}</dt>
+            <dd data-os-optics-about-fact={key}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="osw-about-hint">{t('about.copyHint')}</p>
+      <div className="osw-about-actions">
+        <button type="button" className="osw-reset" ref={copyRef} data-os-optics-copy-diagnostics="" onClick={onCopy}>{t('about.copy')}</button>
+        <button type="button" className="osw-reset" data-os-optics-about-close="" onClick={onClose}>{t('about.close')}</button>
+      </div>
+      <p className="osw-about-status" role="status" aria-live="polite" data-os-optics-copy-state={copy.state}>
+        {copy.state === 'copied' ? t('about.copied') : copy.state === 'failed' ? t('about.copyFailed') : ''}
+      </p>
+      {copy.state === 'failed'
+        ? <textarea className="osw-about-text" readOnly value={copy.text} aria-label={t('about.copy')} onFocus={e => { e.currentTarget.select() }} />
+        : null}
+    </section>
+  )
+}
+
 const OVERLAY_TEXT: Record<ViewerState, keyof WorkbenchDict> = {
   'no-session': 'viewer.no-session',
   'no-endpoint': 'viewer.no-endpoint',
@@ -428,10 +592,12 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
   viewerRef: { current: HTMLDivElement | null }
 }): ReactNode {
   const { state } = snapshot
+  const refusal = state === 'refused' ? snapshot.refusal?.reason : undefined
+  // A refusal reads as a plain sentence; its raw code stays visible, smaller, for support.
   const overlay = state === 'connected'
     ? undefined
     : state === 'refused'
-      ? `${t('viewer.refused')}: ${snapshot.refusal?.reason ?? ''}`
+      ? t(refusalTextKey(refusal))
       : t(OVERLAY_TEXT[state])
   return (
     <div
@@ -447,7 +613,10 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
         <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
       ))}
       <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
-        {overlay}
+        <span className="osw-overlay-text">{overlay}</span>
+        {refusal !== undefined
+          ? <code className="osw-overlay-code" data-os-optics-refusal-code={refusal}>{`${t('viewer.refusalCode')}: ${refusal}`}</code>
+          : null}
       </div>
     </div>
   )
