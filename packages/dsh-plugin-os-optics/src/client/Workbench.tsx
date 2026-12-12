@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
+import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
@@ -226,6 +226,26 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
     event.preventDefault()
   }, [controls, float, layout.mode])
 
+  // ---- Floating card keyboard: resize from the corner handle, Escape minimizes ----
+  const onCornerKey = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (layout.mode !== 'floating') return
+    const next = resizeFloatByKey(float, event.key, event.shiftKey, stage)
+    if (next === undefined) return
+    controls.setFloat(next)
+    event.preventDefault()
+  }, [controls, float, layout.mode, stage])
+  // Escape on the card's own chrome (its header or resize handle) minimizes it,
+  // like the Minimized button; inside the conversation, Escape stays the host's.
+  const onChatKey = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || layout.mode !== 'floating') return
+    const target = event.target as Element
+    // Only the card's own DOM: not the conversation, nor a host popover portalled out of it.
+    if (!event.currentTarget.contains(target) || target.closest('[data-os-optics-chat-body]') !== null) return
+    controls.setMode('minimized')
+    event.preventDefault()
+  }, [controls, layout.mode])
+  const dockMax = stage === undefined ? undefined : clampDockWidth(Number.POSITIVE_INFINITY, stage.width)
+
   // ---- Viewer bridge: theme, locale and insets for the visible, authenticated Viewer ----
   // Each is sent again on every verified proof (`readySeq`: first proof, focus
   // change, reload or reconnect) and whenever its own value changes.
@@ -351,7 +371,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
         )
         : null}
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
-        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')}>
+        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
           <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={layout.mode === 'floating' ? t('mode.move') : undefined}>
             <span className="osw-chat-title">{t('chat.title')}</span>
             <span className="osw-spacer" />
@@ -369,7 +389,25 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
           </div>
-          <div className="osw-corner" data-os-optics-resize="corner" title={t('mode.resizeCard')} onPointerDown={e => { startFloatGesture(e, 'resize') }} />
+          <div
+            className="osw-corner"
+            data-os-optics-resize="corner"
+            title={t('mode.resizeCard')}
+            {...(layout.mode === 'floating'
+              ? {
+                role: 'separator',
+                tabIndex: 0,
+                'aria-label': t('mode.resizeCard'),
+                'aria-orientation': 'vertical' as const,
+                'aria-valuemin': FLOAT_MIN_WIDTH,
+                ...(stage === undefined ? {} : { 'aria-valuemax': Math.round(stage.width) }),
+                'aria-valuenow': float.width,
+                'aria-valuetext': `${float.width} × ${float.height}`,
+              }
+              : { 'aria-hidden': true })}
+            onPointerDown={e => { startFloatGesture(e, 'resize') }}
+            onKeyDown={onCornerKey}
+          />
         </aside>
         <div
           className="osw-separator"
@@ -377,6 +415,8 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
           tabIndex={0}
           aria-orientation="vertical"
           aria-label={t('mode.resize')}
+          aria-valuemin={DOCK_MIN_WIDTH}
+          {...(dockMax === undefined ? {} : { 'aria-valuemax': dockMax })}
           aria-valuenow={dockWidth}
           data-os-optics-resize="dock"
           onPointerDown={onSeparatorPointerDown}

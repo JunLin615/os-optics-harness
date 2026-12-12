@@ -117,6 +117,7 @@ export const WORKBENCH_CSS = `
 .osw-corner { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; display: none; z-index: 10;
   background: linear-gradient(135deg, transparent 50%, var(--osw-border) 50%); }
 [data-presentation="floating"] .osw-corner { display: block; }
+.osw-corner:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: -2px; }
 .osw-about {
   position: absolute; top: calc(var(--dsh-frame-top-clearance, 0px) + 50px); right: 12px; z-index: 20;
   width: min(360px, calc(100% - 24px)); padding: 14px 16px; border-radius: 10px;

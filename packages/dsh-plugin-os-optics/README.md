@@ -59,7 +59,7 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 | Mode | Behaviour |
 | --- | --- |
 | `docked` | A resizable left column, adjusted by pointer drag or arrow keys. The Viewer always keeps at least 240 px and resizes with the column. |
-| `floating` | A card positioned inside the panel. Drag the header to move it and the corner to resize it; it is clamped to the panel. The Viewer gets the whole stage. |
+| `floating` | A card positioned inside the panel. Drag the header to move it and the corner to resize it; it is clamped to the panel. The corner is also a focusable separator: the arrow keys resize the card (Shift for larger steps). Escape on the card's own header or resize handle minimizes it; inside the conversation, Escape stays with the host. The Viewer gets the whole stage. |
 | `minimized` | A compact pill showing OS Optics run status (ready, running, needs input, finished, failed). **Restore** returns to the previous presentation. |
 
 **Reset layout** in the header returns to the default: the docked column at its default width, and the floating card's default position and size for the next time it is used. Like the mode buttons, it is a manual choice, so it pins the presentation (see **Manual pin** below).

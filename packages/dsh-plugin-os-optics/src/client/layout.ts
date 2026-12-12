@@ -160,6 +160,23 @@ export function clampFloat(rect: FloatRect, stage: { width: number; height: numb
 }
 
 /**
+ * Keyboard resize of the floating card from its corner handle: the arrow keys
+ * change its width (left/right) or height (up/down) by 16 px, 64 px with Shift.
+ * @param rect - current card geometry.
+ * @param key - `KeyboardEvent.key`.
+ * @param large - whether Shift is held.
+ * @param stage - stage size, or undefined before layout.
+ * @returns the clamped geometry, or undefined for any other key.
+ */
+export function resizeFloatByKey(rect: FloatRect, key: string, large: boolean, stage: { width: number; height: number } | undefined): FloatRect | undefined {
+  const step = large ? 64 : 16
+  const delta: Partial<Record<string, readonly [number, number]>> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }
+  const d = Object.hasOwn(delta, key) ? delta[key] : undefined
+  if (d === undefined) return undefined
+  return clampFloat({ ...rect, width: rect.width + d[0], height: rect.height + d[1] }, stage)
+}
+
+/**
  * Restore persisted state defensively.
  * @param raw - JSON text from storage, or null.
  * @returns a valid state.

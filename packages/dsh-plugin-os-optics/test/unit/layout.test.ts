@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
-  INITIAL_LAYOUT, clampDockWidth, clampFloat, parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
+  INITIAL_LAYOUT, clampDockWidth, clampFloat, parseUiLayout, persistedLayout, resetLayout, resizeFloatByKey, restoreLayout, withMode,
 } from '../../src/client/layout.ts'
 
 test('applyUiLayout accepts only the chat_mode enum (fixture)', () => {
@@ -61,4 +61,17 @@ test('reset layout returns to the default docked column and geometry as a manual
   assert.equal(restoreLayout(persistedLayout(reset)).mode, 'docked', 'the reset presentation is what persists')
   assert.equal(resetLayout(reset), reset, 'already default: nothing changes')
   assert.equal(resetLayout(INITIAL_LAYOUT), INITIAL_LAYOUT)
+})
+
+test('the floating card resizes from the keyboard within the stage', () => {
+  const rect = { x: 24, y: 24, width: 420, height: 560 }
+  const stage = { width: 1000, height: 800 }
+  assert.deepEqual(resizeFloatByKey(rect, 'ArrowRight', false, stage), { ...rect, width: 436 })
+  assert.deepEqual(resizeFloatByKey(rect, 'ArrowLeft', true, stage), { ...rect, width: 356 })
+  assert.deepEqual(resizeFloatByKey(rect, 'ArrowDown', false, stage), { ...rect, height: 576 })
+  assert.deepEqual(resizeFloatByKey(rect, 'ArrowUp', true, stage), { ...rect, height: 496 })
+  assert.deepEqual(resizeFloatByKey({ ...rect, width: 300 }, 'ArrowLeft', false, stage), { ...rect, width: 300 }, 'not below the minimum')
+  assert.deepEqual(resizeFloatByKey({ ...rect, height: 790 }, 'ArrowDown', true, stage), { ...rect, y: 0, height: 800 }, 'not beyond the stage')
+  assert.equal(resizeFloatByKey(rect, 'Enter', false, stage), undefined)
+  assert.equal(resizeFloatByKey(rect, 'toString', false, stage), undefined)
 })
