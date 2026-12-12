@@ -144,6 +144,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   // ---- About / diagnostics panel ----
   const [aboutOpen, setAboutOpen] = useState(false)
   const aboutButtonRef = useRef<HTMLButtonElement | null>(null)
+  const restoreRef = useRef<HTMLButtonElement | null>(null)
 
   // ---- Geometry ----
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -243,6 +244,8 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
     if (!event.currentTarget.contains(target) || target.closest('[data-os-optics-chat-body]') !== null) return
     controls.setMode('minimized')
     event.preventDefault()
+    // The focused handle is hidden now: keep the keyboard on the pill's Restore button.
+    requestAnimationFrame(() => { restoreRef.current?.focus() })
   }, [controls, layout.mode])
   const dockMax = stage === undefined ? undefined : clampDockWidth(Number.POSITIVE_INFINITY, stage.width)
 
@@ -384,7 +387,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
             <OsOpticsMark size={16} />
             <span className="osw-dot" />
             <span>{`${t('product.name')} · ${t(`status.${status}`)}`}</span>
-            <button type="button" data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
+            <button type="button" ref={restoreRef} data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
           </div>
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
