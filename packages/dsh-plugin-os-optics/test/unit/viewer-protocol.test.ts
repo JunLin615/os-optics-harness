@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { acceptViewerMessage, computeInsets, selectionLabel, selectMessage } from '../../src/client/viewer-protocol.ts'
+import { acceptViewerMessage, computeInsets, selectionLabel, selectMessage, viewerLocale } from '../../src/client/viewer-protocol.ts'
 
 const frame = { name: 'viewer-window' }
 const origin = 'http://127.0.0.1:43123'
@@ -78,4 +78,14 @@ test('insets describe the covered part of the viewer frame', () => {
   assert.deepEqual(computeInsets('floating', f, { left: 600, top: 20, right: 980, bottom: 600 }), { left: 0, top: 0, right: 400, bottom: 0 })
   assert.deepEqual(computeInsets('minimized', f, { left: 12, top: 750, right: 260, bottom: 788 }), { left: 0, top: 0, right: 0, bottom: 50 })
   assert.deepEqual(computeInsets('floating', f, { left: 1100, top: 0, right: 1300, bottom: 100 }), { left: 0, top: 0, right: 0, bottom: 0 })
+})
+
+test('the host locale maps to the Viewer locale: any zh variant is zh-CN, everything else en', () => {
+  for (const zh of ['zh', 'zh-CN', 'zh-TW', 'zh-Hans', 'ZH', ' zh-hk']) assert.equal(viewerLocale(zh), 'zh-CN', zh)
+  for (const other of ['en', 'en-US', 'fr', 'ja', 'de', '', 'x-zh', undefined]) assert.equal(viewerLocale(other), 'en', String(other))
+})
+
+test('os-optics.locale is outbound only: a Viewer posting it is refused as an unknown type', () => {
+  const r = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.locale', v: 1, instance_id: 'i', locale: 'zh-CN' } }, expected)
+  assert.deepEqual(r, { ok: false, reason: 'unknown-type' })
 })

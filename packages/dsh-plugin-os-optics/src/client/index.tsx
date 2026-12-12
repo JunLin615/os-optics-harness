@@ -29,7 +29,7 @@ import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.
 import { publicEndpoint, VIEWER_ENDPOINT_PATH, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
-import { selectMessage } from './viewer-protocol.ts'
+import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
 import {
@@ -172,6 +172,11 @@ export function apply(ctx: Context): void {
   const scheme = cell<'light' | 'dark'>(ctx.theme.getTheme().active.colorScheme)
   ctx.on('theme/change', (snapshot) => { scheme.set(snapshot.active.colorScheme) })
 
+  // ---- Locale for the Viewer bridge (os-optics.locale), sent like the theme ----
+  const hostLocale = (): string => ctx.locale.getLocale().active
+  const locale = cell<ViewerLocale>(viewerLocale(hostLocale()))
+  ctx.on('locale/change', (snapshot) => { locale.set(viewerLocale(snapshot.active)) })
+
   // ---- Interaction observation (evidence only; never answers anything) ----
   const interactions: ObservedInteraction[] = []
   const seenKeys = new Set<string>()
@@ -258,6 +263,7 @@ export function apply(ctx: Context): void {
   const controls: WorkbenchControls = {
     layout,
     scheme,
+    locale,
     focus,
     layoutFollow: follower.state,
     t,

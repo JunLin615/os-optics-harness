@@ -20,7 +20,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
-import { computeInsets, selectionLabel, type Box } from './viewer-protocol.ts'
+import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
@@ -45,6 +45,8 @@ export interface FocusReport {
 export interface WorkbenchControls {
   readonly layout: Observable<WorkbenchLayoutState>
   readonly scheme: Observable<'light' | 'dark'>
+  /** The host locale, mapped to the Viewer's (`os-optics.locale`). */
+  readonly locale: Observable<ViewerLocale>
   readonly focus: Observable<FocusReport>
   /** `ui.layout` follower state: pin, the followed event and its reason. */
   readonly layoutFollow: Observable<LayoutFollowState>
@@ -108,6 +110,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const { t } = controls
   const layout = useObservable(controls.layout)
   const scheme = useObservable(controls.scheme)
+  const locale = useObservable(controls.locale)
   const focus = useObservable(controls.focus)
   const follow = useObservable(controls.layoutFollow)
   const sessionId = focus.target?.sessionId
@@ -213,11 +216,16 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
     event.preventDefault()
   }, [controls, float, layout.mode])
 
-  // ---- Viewer bridge: theme and insets for the visible, authenticated Viewer ----
+  // ---- Viewer bridge: theme, locale and insets for the visible, authenticated Viewer ----
+  // Each is sent again on every verified proof (`readySeq`: first proof, focus
+  // change, reload or reconnect) and whenever its own value changes.
   const connected = visible?.state === 'connected' && visible.authed
   useEffect(() => {
     if (connected) pool.post({ type: 'os-optics.theme', v: BRIDGE_VERSION, theme: scheme })
   }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
+  useEffect(() => {
+    if (connected) pool.post({ type: 'os-optics.locale', v: BRIDGE_VERSION, locale })
+  }, [connected, pool, locale, visible?.url, visible?.frameKey, visible?.readySeq])
   // Keyed by the Viewer document too, so a reloaded or re-announced Viewer gets its insets again.
   const lastInsets = useRef('')
   useLayoutEffect(() => {

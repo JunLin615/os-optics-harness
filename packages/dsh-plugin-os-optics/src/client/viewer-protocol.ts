@@ -9,6 +9,7 @@
  *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?}
  *   workbench -> Viewer  os-optics.insets         {top, right, bottom, left}
  *   workbench -> Viewer  os-optics.theme          {theme: 'light' | 'dark'}
+ *   workbench -> Viewer  os-optics.locale         {locale: 'en' | 'zh-CN'}   (os-optics-kit#163)
  *   Viewer -> workbench  os-optics.selection      {instance_id, page, node_id?, case?, attempt?, stream?, auto?}
  *
  * Inbound messages are accepted only from the framed window at the exact
@@ -56,7 +57,24 @@ export type ViewerOutbound =
   | ViewerSelectMessage
   | { readonly type: 'os-optics.insets'; readonly v: 1; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
   | { readonly type: 'os-optics.theme'; readonly v: 1; readonly theme: 'light' | 'dark' }
+  | { readonly type: 'os-optics.locale'; readonly v: 1; readonly locale: ViewerLocale }
   | ViewerContextMessage
+
+/**
+ * UI languages the Kit Viewer understands in `os-optics.locale`; it ignores
+ * any other value and applies the host's without storing it.
+ */
+export type ViewerLocale = 'en' | 'zh-CN'
+
+/**
+ * Map the host's active locale id to the Viewer's: any Chinese variant
+ * (`zh`, `zh-CN`, `zh-TW`, ...) is `zh-CN`, everything else `en`.
+ * @param hostLocale - the host's active locale id, if known.
+ * @returns the locale to send to the Viewer.
+ */
+export function viewerLocale(hostLocale: string | undefined): ViewerLocale {
+  return typeof hostLocale === 'string' && hostLocale.trim().toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
+}
 
 /** `os-optics.select`: a node, and/or the focused Session's branch and working context. */
 export interface ViewerSelectMessage {
