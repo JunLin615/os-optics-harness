@@ -111,6 +111,7 @@ A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authenticati
 
 **States** for the focused Session: `no-session`, `no-endpoint`, `refused`, `connecting`, `connected`, `disconnected`.
 
+- A **refused** Viewer is explained by a plain sentence in the UI language, with the raw refusal code (for example `stale-descriptor`) shown beneath it for support.
 - Only the visible Viewer is probed.
 - A failed probe while connected shows **disconnected**, and the iframe reloads once the Viewer answers again.
 - A new URL switches to that URL's pool entry.

@@ -80,6 +80,9 @@ export const WORKBENCH_CSS = `
 }
 [data-os-optics-viewer-state="disconnected"] .osw-viewer-overlay { background: color-mix(in srgb, var(--osw-base) 86%, transparent); }
 .osw-viewer-overlay[hidden] { display: none; }
+.osw-viewer-overlay { flex-direction: column; gap: 6px; }
+.osw-overlay-text { max-width: 520px; }
+.osw-overlay-code { font-size: 11px; color: var(--osw-label-3); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
 .osw-separator { grid-row: 1; grid-column: 2; cursor: col-resize; background: transparent; border-left: 1px solid var(--osw-border); touch-action: none; }
 .osw-separator:hover, .osw-separator:focus-visible { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); outline: none; }

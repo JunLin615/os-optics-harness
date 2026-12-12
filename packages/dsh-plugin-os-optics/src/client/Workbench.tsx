@@ -24,7 +24,7 @@ import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './vi
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
-import type { WorkbenchDict } from './locales.ts'
+import { refusalTextKey, type WorkbenchDict } from './locales.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -436,10 +436,12 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
   viewerRef: { current: HTMLDivElement | null }
 }): ReactNode {
   const { state } = snapshot
+  const refusal = state === 'refused' ? snapshot.refusal?.reason : undefined
+  // A refusal reads as a plain sentence; its raw code stays visible, smaller, for support.
   const overlay = state === 'connected'
     ? undefined
     : state === 'refused'
-      ? `${t('viewer.refused')}: ${snapshot.refusal?.reason ?? ''}`
+      ? t(refusalTextKey(refusal))
       : t(OVERLAY_TEXT[state])
   return (
     <div
@@ -455,7 +457,10 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
         <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
       ))}
       <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
-        {overlay}
+        <span className="osw-overlay-text">{overlay}</span>
+        {refusal !== undefined
+          ? <code className="osw-overlay-code" data-os-optics-refusal-code={refusal}>{`${t('viewer.refusalCode')}: ${refusal}`}</code>
+          : null}
       </div>
     </div>
   )

@@ -1,4 +1,5 @@
 /** Runtime UI strings for the OS Optics workbench (en and zh are the runtime's required baselines). */
+import type { PoolRefusal } from './viewer-pool.ts'
 
 export const NS = 'osOptics.workbench'
 
@@ -29,6 +30,32 @@ export const en = {
   'viewer.connected': 'Viewer connected',
   'viewer.disconnected': 'Viewer disconnected. Waiting for it to restart…',
   'viewer.selection': 'Selected node',
+  'viewer.refusalCode': 'Code',
+  'refusal.too-large': 'The Viewer endpoint file is too large to be a valid descriptor.',
+  'refusal.not-json': 'The Viewer endpoint file is not valid JSON.',
+  'refusal.not-object': 'The Viewer endpoint file does not describe a Viewer.',
+  'refusal.missing-url': 'The Viewer endpoint file has no URL.',
+  'refusal.not-embeddable': 'This Viewer was not started for embedding. Start it with os-optics-kit view --embed.',
+  'refusal.not-http': 'The Viewer address must use plain http on this computer.',
+  'refusal.not-loopback': 'The Viewer address is not on this computer, so it is not embedded.',
+  'refusal.unsupported-host': 'The Viewer must use the address 127.0.0.1; localhost and [::1] are not embedded.',
+  'refusal.no-explicit-port': 'The Viewer address has no port number.',
+  'refusal.bad-port': 'The Viewer address uses a port that cannot be embedded safely.',
+  'refusal.credentials-in-url': 'The Viewer address contains a user name or password, so it is not embedded.',
+  'refusal.bad-url': 'The Viewer address is not a valid URL.',
+  'refusal.unsupported-schema': 'This Viewer endpoint format is not supported. Update the OS Optics kit or this plugin.',
+  'refusal.not-canonical': 'The Viewer endpoint file is inconsistent, so it is not trusted.',
+  'refusal.missing-instance': 'The Viewer endpoint file does not identify the Viewer instance.',
+  'refusal.no-secret': 'The Viewer endpoint file has no key, so the Viewer cannot be verified.',
+  'refusal.bad-secret': 'The Viewer endpoint file has an invalid key, so the Viewer cannot be verified.',
+  'refusal.stale-descriptor': 'This endpoint file is older than the Viewer already running at its address. Restart the Viewer for this workspace.',
+  'refusal.wrong-instance': 'A different Viewer is answering at this address. Restart the Viewer for this workspace.',
+  'refusal.redirect': 'The Viewer address redirected elsewhere, so it was not followed.',
+  'refusal.navigation-blocked': 'The Viewer tried to open a page outside its own address and was stopped.',
+  'refusal.boundary-unavailable': 'The Viewer could not be isolated safely in this window, so it was not loaded.',
+  'refusal.host-origin': 'The Viewer address is the same as this app, so it cannot be embedded safely.',
+  'refusal.auth-timeout': 'The Viewer did not confirm its identity in time. Retrying…',
+  'refusal.auth-failed': 'The Viewer could not prove it is the one this workspace started.',
   'layout.follow': 'Follow agent',
   'layout.followHint': 'You chose the chat presentation, so layout requests from the agent are paused. Click to follow them again.',
   'layout.reason': 'Why the agent changed the layout',
@@ -69,6 +96,32 @@ export const zh: WorkbenchDict = {
   'viewer.connected': '查看器已连接',
   'viewer.disconnected': '查看器已断开，正在等待其重新启动…',
   'viewer.selection': '已选节点',
+  'viewer.refusalCode': '代码',
+  'refusal.too-large': '查看器端点文件过大，不是有效的描述文件。',
+  'refusal.not-json': '查看器端点文件不是有效的 JSON。',
+  'refusal.not-object': '查看器端点文件没有描述查看器。',
+  'refusal.missing-url': '查看器端点文件中没有地址。',
+  'refusal.not-embeddable': '此查看器不是以嵌入方式启动的。请使用 os-optics-kit view --embed 启动。',
+  'refusal.not-http': '查看器地址必须是本机的 http 地址。',
+  'refusal.not-loopback': '查看器地址不在本机，因此未嵌入。',
+  'refusal.unsupported-host': '查看器必须使用 127.0.0.1 地址；localhost 和 [::1] 不会被嵌入。',
+  'refusal.no-explicit-port': '查看器地址缺少端口号。',
+  'refusal.bad-port': '查看器地址使用的端口无法安全嵌入。',
+  'refusal.credentials-in-url': '查看器地址包含用户名或密码，因此未嵌入。',
+  'refusal.bad-url': '查看器地址不是有效的 URL。',
+  'refusal.unsupported-schema': '不支持此查看器端点格式。请更新 OS Optics 工具包或本插件。',
+  'refusal.not-canonical': '查看器端点文件内容不一致，因此不被信任。',
+  'refusal.missing-instance': '查看器端点文件未标明查看器实例。',
+  'refusal.no-secret': '查看器端点文件缺少密钥，无法验证查看器。',
+  'refusal.bad-secret': '查看器端点文件中的密钥无效，无法验证查看器。',
+  'refusal.stale-descriptor': '此端点文件比该地址上正在运行的查看器更旧。请为此工作区重新启动查看器。',
+  'refusal.wrong-instance': '该地址上响应的是另一个查看器。请为此工作区重新启动查看器。',
+  'refusal.redirect': '查看器地址重定向到了其他位置，未跟随。',
+  'refusal.navigation-blocked': '查看器试图打开其地址以外的页面，已被阻止。',
+  'refusal.boundary-unavailable': '无法在此窗口中安全隔离查看器，因此未加载。',
+  'refusal.host-origin': '查看器地址与本应用相同，无法安全嵌入。',
+  'refusal.auth-timeout': '查看器未能及时确认身份，正在重试…',
+  'refusal.auth-failed': '查看器无法证明它就是此工作区启动的查看器。',
   'layout.follow': '跟随助手',
   'layout.followHint': '你已手动选择对话呈现方式，助手的布局请求已暂停。点击后重新跟随。',
   'layout.reason': '助手调整布局的原因',
@@ -78,4 +131,43 @@ export const zh: WorkbenchDict = {
   'viewer.state.connecting': '连接中',
   'viewer.state.connected': '已连接',
   'viewer.state.disconnected': '已断开',
+}
+
+/** Every refusal code the pool reports, with its user-facing sentence. */
+export const REFUSAL_TEXT: Readonly<Record<PoolRefusal, keyof WorkbenchDict>> = {
+  'too-large': 'refusal.too-large',
+  'not-json': 'refusal.not-json',
+  'not-object': 'refusal.not-object',
+  'missing-url': 'refusal.missing-url',
+  'not-embeddable': 'refusal.not-embeddable',
+  'not-http': 'refusal.not-http',
+  'not-loopback': 'refusal.not-loopback',
+  'unsupported-host': 'refusal.unsupported-host',
+  'no-explicit-port': 'refusal.no-explicit-port',
+  'bad-port': 'refusal.bad-port',
+  'credentials-in-url': 'refusal.credentials-in-url',
+  'bad-url': 'refusal.bad-url',
+  'unsupported-schema': 'refusal.unsupported-schema',
+  'not-canonical': 'refusal.not-canonical',
+  'missing-instance': 'refusal.missing-instance',
+  'no-secret': 'refusal.no-secret',
+  'bad-secret': 'refusal.bad-secret',
+  'stale-descriptor': 'refusal.stale-descriptor',
+  'wrong-instance': 'refusal.wrong-instance',
+  'redirect': 'refusal.redirect',
+  'navigation-blocked': 'refusal.navigation-blocked',
+  'boundary-unavailable': 'refusal.boundary-unavailable',
+  'host-origin': 'refusal.host-origin',
+  'auth-timeout': 'refusal.auth-timeout',
+  'auth-failed': 'refusal.auth-failed',
+}
+
+/**
+ * The dictionary key of the sentence shown for a refusal. The raw code stays
+ * visible beside it for support; an unknown code gets the generic sentence.
+ * @param reason - the pool's refusal code, if any.
+ * @returns a key of the workbench dictionary.
+ */
+export function refusalTextKey(reason: string | undefined): keyof WorkbenchDict {
+  return reason !== undefined && Object.hasOwn(REFUSAL_TEXT, reason) ? REFUSAL_TEXT[reason as PoolRefusal] : 'viewer.refused'
 }
