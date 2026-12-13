@@ -47,7 +47,7 @@ jobs:
         # No install scripts: the headless runtime needs none of them.
         run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: Check the generated LAN-only GUI layer
+      - name: Check the generated GUI layers (design team, LAN-only)
         run: npm run check:generated
 
       - name: Provide a loopback-only network namespace

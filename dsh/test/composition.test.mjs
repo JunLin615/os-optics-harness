@@ -32,10 +32,32 @@ test('the pinned runtime is exactly @deepseek-ai/dsh 0.2.2-rc.5', async () => {
   }
 })
 
-test('the generated LAN-only GUI layer matches the pinned presets', () => {
-  const out = execFileSync(process.execPath, [path.join(PACKAGE_DIR, 'scripts', 'generate-lan-only-gui.mjs'), '--check'], { encoding: 'utf8' })
-  assert.match(out, /matches the pinned runtime/)
-})
+for (const script of ['generate-team-gui.mjs', 'generate-lan-only-gui.mjs']) {
+  test(`the layer from ${script} matches the pinned presets`, () => {
+    const out = execFileSync(process.execPath, [path.join(PACKAGE_DIR, 'scripts', script), '--check'], { encoding: 'utf8' })
+    assert.match(out, /matches the pinned runtime/)
+  })
+}
+
+const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
+const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
+// Staff keep only these standard-preset children (scripts/lib/team.mjs).
+const STAFF_CHILDREN = ['persona', 'agent-instructions', 'time-context', 'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search',
+  'skill-filesystem', 'tool-skill', 'compaction', 'tool-todo', 'tool-web', 'present']
+
+function children(plugins, out = []) {
+  for (const entry of plugins) {
+    out.push(entry)
+    if (entry.group === true && Array.isArray(entry.config)) children(entry.config, out)
+  }
+  return out
+}
+
+function spawnPresets(preset) {
+  const spawn = children(preset.config.plugins)
+    .find((entry) => entry.name === '@deepseek-ai/dsh-tool-subagent' && entry.config?.provider === 'spawn')
+  return spawn?.config.allowedAgentPresets
+}
 
 const CASES = [
   { profile: 'headless', groups: ['common'] },
@@ -103,19 +125,57 @@ for (const { profile, groups } of CASES) {
     }
     assert.equal(isDisabled(row(rows, 'llm-deepseek')), lan, 'DeepSeek API-key route mounted unless LAN-only')
 
+    // The Host subagent row (Settings -> Subagent: helper cap, default depth) is the user's.
+    assert.deepEqual(row(rows, 'subagent'), row(baseRows, 'subagent'), 'the Host subagent row is untouched')
+
     if (profile === 'web') {
       const presets = rows.filter((r) => r.name === '@deepseek-ai/dsh-agent-preset')
-      assert.ok(presets.length >= 3)
+      assert.ok(presets.length >= 3 + TEAM_PRESETS.length)
+      const standardBefore = row(baseRows, 'preset-standard')
       for (const preset of presets) {
-        const before = row(baseRows, preset.id)
-        const webChildren = preset.config.plugins.filter((child) => child.name === '@deepseek-ai/dsh-tool-web')
-        if (lan) {
-          assert.equal(webChildren.length, 0, `${preset.id} composes no web tools in LAN-only`)
-          const expected = before.config.plugins.filter((child) => child.name !== '@deepseek-ai/dsh-tool-web')
-          assert.deepEqual(preset.config.plugins, expected, `${preset.id} is otherwise unchanged`)
-        } else {
-          assert.deepEqual(preset, before, `${preset.id} is unchanged outside LAN-only`)
+        const webChildren = children(preset.config.plugins).filter((entry) => entry.name === '@deepseek-ai/dsh-tool-web')
+        if (lan) assert.equal(webChildren.length, 0, `${preset.id} composes no web tools in LAN-only`)
+        const team = TEAM_PRESETS.includes(preset.config.id)
+        if (team) {
+          assert.ok(!baseRows.some((r) => r.id === preset.id), `${preset.id} is added by OS Optics`)
+          continue
         }
+        // Every runtime preset, standard included, is unchanged apart from LAN-only's
+        // tool-web removal, so Web preset-editor edits to them keep applying.
+        const before = structuredClone(row(baseRows, preset.id))
+        if (lan) before.config.plugins = before.config.plugins.filter((entry) => entry.name !== '@deepseek-ai/dsh-tool-web')
+        const after = structuredClone(preset)
+        assert.deepEqual(after, before, `${preset.id} is otherwise unchanged`)
+      }
+
+      // The team roles derive from standard: same children, own persona, and the
+      // differences each role needs.
+      const standardIds = children(standardBefore.config.plugins).map((entry) => entry.id)
+      const staff = row(rows, 'preset-os-optics-staff')
+      const fsTool = children(staff.config.plugins).find((entry) => entry.id === 'tool-fs')
+      assert.equal(fsTool.config.write, false)
+      assert.equal(fsTool.config.edit, false)
+      assert.equal(fsTool.config.applyPatch, false)
+      const staffIds = staff.config.plugins.map((entry) => entry.id)
+      assert.ok(staffIds.every((entry) => STAFF_CHILDREN.includes(entry)), `staff top-level children ${staffIds} stay within the allowlist`)
+      assert.ok(!children(staff.config.plugins).some((entry) => entry.name === '@deepseek-ai/dsh-tool-subagent'), 'staff cannot delegate')
+      assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-lead')), TEAM_ROLES)
+      // The team's delegation tools nest three levels; standard keeps the Host default.
+      for (const id of ['os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
+        const tools = children(row(rows, `preset-${id}`).config.plugins).filter((e) => e.name === '@deepseek-ai/dsh-tool-subagent')
+        assert.ok(tools.length > 0 && tools.every((e) => e.config.maxDepth === 3), `${id} delegation tools nest three levels`)
+      }
+      assert.ok(children(row(rows, 'preset-standard').config.plugins).every((e) => e.config?.maxDepth === undefined),
+        'standard keeps the Host default depth')
+      assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['os-optics-staff', 'os-optics-commander'])
+      assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-secretary')), TEAM_ROLES)
+      for (const id of TEAM_PRESETS) {
+        const preset = row(rows, `preset-${id}`)
+        const ids = children(preset.config.plugins).map((entry) => entry.id)
+        assert.ok(ids.every((entry) => standardIds.includes(entry)), `${id} adds no child the standard preset lacks`)
+        const persona = children(preset.config.plugins).find((entry) => entry.id === 'persona')
+        assert.match(persona.config.prefix, /OS Optics optical design team/)
+        assert.ok(preset.config.name && preset.config.description, `${id} has a roster name and description`)
       }
       assert.equal(isDisabled(row(rows, 'ui-settings-web-search')), lan)
     }

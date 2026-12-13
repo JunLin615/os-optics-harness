@@ -10,8 +10,8 @@
   "scripts": {
     "test": "node --test --test-concurrency=1 'test/*.test.mjs'",
     "test:netns": "OSO_EXPECT_NETNS=1 bwrap --unshare-net --dev-bind / / --die-with-parent -- node --test --test-concurrency=1 'test/*.test.mjs'",
-    "generate": "node scripts/generate-lan-only-gui.mjs",
-    "check:generated": "node scripts/generate-lan-only-gui.mjs --check"
+    "generate": "node scripts/generate-team-gui.mjs && node scripts/generate-lan-only-gui.mjs",
+    "check:generated": "node scripts/generate-team-gui.mjs --check && node scripts/generate-lan-only-gui.mjs --check"
   },
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.5"
