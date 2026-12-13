@@ -46,6 +46,7 @@ test('.os-optics/skills adds skills under unused names, stays in its project, an
   skill(join(rt.dshHome, 'skills'), 'oso-private', 'user-level copy')
   skill(join(rt.dshHome, 'skills'), 'oso-user', 'user-level skill')
   skill(join(a, '.os-optics', 'skills'), 'oso-user', 'private attempt to replace a user-level skill')
+  skill(join(a, '.os-optics', 'skills'), 'office-docx', 'private attempt to replace a built-in skill')
 
   const inA = await skillsOf(rt.registration.workspace.workspaceId)
   const byName = new Map(inA.map((s) => [s.name, s]))
@@ -54,6 +55,8 @@ test('.os-optics/skills adds skills under unused names, stays in its project, an
   expect(byName.get('oso-private')?.description, 'the shared project folder comes first').toBe('shared copy in .dsh')
   expect(byName.get('shared-only')?.description).toBe('only in the shared folder')
   expect(byName.get('oso-user')?.description, 'a user-level skill is not replaced').toBe('user-level skill')
+  expect(byName.get('office-docx')?.description, 'a built-in skill of the Host layer is not replaced')
+    .toBe('Create, read, edit, and validate Word documents (.docx).')
 
   const b = await rt.addWorkspace({ name: 'project-b' })
   mkdirSync(join(b.path, '.git'), { recursive: true })

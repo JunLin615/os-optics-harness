@@ -7,12 +7,15 @@
  *
  * Lookup order inside OS Optics (the pinned runtime, @deepseek-ai/dsh 0.2.2-rc.5): the runtime's local provider is
  * mounted in every agent preset, and a preset's own layer wins a duplicate name outright over this Host-level
- * provider. A name therefore resolves, first match wins, to
+ * provider. Inside the Host (global) layer, this provider's rank comes after the runtime's bundled rank, so the
+ * runtime's own bundled skills (Office and the like) win too, and so would a Host-level local provider in another
+ * composition. A name therefore resolves, first match wins, to
  *
  *   1. the shared project folders `.dsh/skills`, then `.agents/skills`;
  *   2. the OS Optics user folders `$DSH_HOME/skills`, then `$DSH_AGENTS_HOME/skills` (inside the OS Optics data
  *      folder, never the user's own `~/.dsh` or `~/.agents`);
- *   3. the official skills shipped with OS Optics (`$DSH_BUNDLED_SKILL_DIR`);
+ *   3. the official skills shipped with OS Optics (`$DSH_BUNDLED_SKILL_DIR`), the preset's own skills and the
+ *      runtime's bundled skills;
  *   4. this project's private `.os-optics/skills`.
  *
  * So a private project skill never replaces a shared, user-maintained or official one: it is used under its own,
@@ -21,16 +24,21 @@
  *
  * Discovery follows the local provider's rules: a directory bundle `<name>/SKILL.md` or a flat `<name>.md`, YAML
  * frontmatter with `name` and `description`, kebab-case names, and the `disable-model-invocation` and
- * `user-invocable` keys. The project root is the nearest ancestor of the lookup cwd that holds a `.os-optics`
- * folder or a `.git` entry; without either it is the cwd itself.
+ * `user-invocable` keys. The project root is the runtime's own: the nearest ancestor of the lookup cwd that holds
+ * a `.git` entry, else the cwd itself; a `.git` at the user's home folder does not count, so a home-folder
+ * repository never makes every project share one folder. A skill file whose real path leaves the folder (through a
+ * symbolic link) is skipped, so nothing outside the project's skill folder reaches the model through it.
  */
 import { readFile, readdir, realpath, stat } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
 
 export const PROVIDER_NAME = 'os-optics-project'
 export const PROJECT_SKILL_SOURCE = 'project-os-optics'
-export const PROJECT_SKILL_RANK = 50
+/** After the runtime's bundled rank (600), so every built-in skill of the same layer wins a duplicate name. */
+export const PROJECT_SKILL_RANK = 700
 export const PROJECT_SKILL_DIR = join('.os-optics', 'skills')
 /** Most project roots whose skill folder is checked for changes at one time. */
 export const MAX_WATCHED_ROOTS = 32
@@ -47,6 +55,8 @@ export interface InvocationPolicy {
 export interface Locator {
   readonly path: string
   readonly directory: string
+  /** The skill folder the file must stay inside. */
+  readonly root: string
 }
 
 export interface Candidate {
@@ -91,16 +101,9 @@ interface Parsed {
   content: string
 }
 
-/** The project root of a lookup: nearest ancestor holding `.os-optics/` or `.git`, else the cwd itself. */
+/** The project root of a lookup: the nearest ancestor holding `.git` (not the home folder), else the cwd itself. */
 export async function findProjectRoot(cwd: string): Promise<string> {
-  const start = resolve(cwd)
-  let current = start
-  while (true) {
-    if (await isDirectory(join(current, '.os-optics')) || await exists(join(current, '.git'))) return current
-    const parent = dirname(current)
-    if (parent === current) return start
-    current = parent
-  }
+  return await gitRoot(resolve(cwd))
 }
 
 /** The private skill folder of the project that holds `cwd`. */
@@ -129,10 +132,12 @@ export class ProjectSkillProvider {
     if (options.cwd === undefined) return []
     const root = await projectSkillRoot(options.cwd)
     options.signal?.throwIfAborted()
+    // Take the signature first, so a change that lands during discovery is seen by the next poll.
+    const signature = await folderSignature(root)
     const candidates = await discover(root, this.logger)
     options.signal?.throwIfAborted()
     await this.warnShadowed(candidates, options.cwd)
-    await this.watch(root)
+    this.watch(root, signature)
     return candidates
   }
 
@@ -140,9 +145,11 @@ export class ProjectSkillProvider {
   private async warnShadowed(candidates: Candidate[], cwd: string): Promise<void> {
     if (candidates.length === 0) return
     const roots = await shadowingRoots(cwd, process.env)
+    const names = new Map<string, Set<string>>()
+    for (const root of roots) names.set(root, await skillNames(root))
     for (const candidate of candidates) {
       for (const root of roots) {
-        if (!await skillExists(root, candidate.name)) continue
+        if (names.get(root)?.has(candidate.name) !== true) continue
         const key = `${candidate.path}\0${root}`
         if (!this.warned.has(key)) {
           this.warned.add(key)
@@ -156,7 +163,7 @@ export class ProjectSkillProvider {
 
   async get(candidate: Candidate, options: LookupOptions): Promise<Definition | undefined> {
     options.signal?.throwIfAborted()
-    const parsed = await parseSkillFile(candidate.locator.path, this.logger)
+    const parsed = await parseSkillFile(candidate.locator.path, this.logger, candidate.locator.root)
     if (parsed === undefined) return undefined
     return {
       name: parsed.name,
@@ -181,7 +188,6 @@ export class ProjectSkillProvider {
         return
       }
     }
-    if (normalized.split(sep).join('/').includes('/.os-optics/skills/')) this.control.invalidate()
   }
 
   dispose(): void {
@@ -191,16 +197,19 @@ export class ProjectSkillProvider {
   }
 
   /** Watch a skill folder (existing or not) by polling a cheap signature, so files added outside the model count. */
-  private async watch(root: string): Promise<void> {
+  private watch(root: string, signature: string): void {
     if (this.control.signal.aborted) return
-    const signature = await folderSignature(root)
     this.watched.delete(root)
     this.watched.set(root, signature)
+    let evicted = false
     while (this.watched.size > MAX_WATCHED_ROOTS) {
       const oldest = this.watched.keys().next().value
       if (oldest === undefined) break
       this.watched.delete(oldest)
+      evicted = true
     }
+    // A folder no longer polled must not keep a cached catalog: drop it, and the next lookup lists it again.
+    if (evicted) this.control.invalidate()
     if (this.timer === undefined) {
       this.timer = setInterval(() => { void this.poll() }, this.pollIntervalMs)
       this.timer.unref?.()
@@ -241,10 +250,10 @@ export async function discover(root: string, logger: Logger, provider = PROVIDER
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const full = join(root, entry.name)
     const kind = await entryKind(full, entry, logger)
-    const locator: Locator | undefined = kind === 'directory' ? { path: join(full, 'SKILL.md'), directory: full }
-      : kind === 'file' && entry.name.endsWith('.md') ? { path: full, directory: root } : undefined
+    const locator: Locator | undefined = kind === 'directory' ? { path: join(full, 'SKILL.md'), directory: full, root }
+      : kind === 'file' && entry.name.endsWith('.md') ? { path: full, directory: root, root } : undefined
     if (locator === undefined) continue
-    const parsed = await parseSkillFile(locator.path, logger)
+    const parsed = await parseSkillFile(locator.path, logger, root)
     if (parsed === undefined) continue
     out.push({
       name: parsed.name,
@@ -277,15 +286,27 @@ async function entryKind(full: string, entry: { isDirectory(): boolean; isFile()
   }
 }
 
-export async function parseSkillFile(path: string, logger: Logger): Promise<Parsed | undefined> {
+/**
+ * Parse one skill file. With `within`, a file whose real path is not inside the real path of that folder is skipped.
+ * An unreadable entry is skipped with a warning, so one bad entry never hides the rest of the folder.
+ */
+export async function parseSkillFile(path: string, logger: Logger, within?: string): Promise<Parsed | undefined> {
   let resolved: string
   let raw: string
   try {
     resolved = await realpath(path)
+    if (within !== undefined) {
+      const base = await realpath(within)
+      if (!resolved.startsWith(base + sep)) {
+        logger.warn(`skill file ${path} ignored: it resolves outside ${within}`)
+        return undefined
+      }
+    }
     raw = await readFile(resolved, 'utf8')
   } catch (error) {
     if (isAbsent(error)) return undefined
-    throw error
+    logger.warn(`skill file ${path} ignored: ${String(error)}`)
+    return undefined
   }
   let front: { data: Record<string, unknown>; body: string } | undefined
   try {
@@ -388,9 +409,10 @@ export async function folderSignature(root: string): Promise<string> {
   const parts: string[] = []
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const full = join(root, entry.name)
-    const target = entry.isDirectory() || entry.isSymbolicLink() ? join(full, 'SKILL.md') : full
     try {
-      const info = await stat(target)
+      const followed = entry.isSymbolicLink() ? await stat(full) : undefined
+      const isDirectory = entry.isDirectory() || followed?.isDirectory() === true
+      const info = await stat(isDirectory ? join(full, 'SKILL.md') : full)
       parts.push(`${entry.name}:${info.size}:${info.mtimeMs}`)
     } catch {
       parts.push(`${entry.name}:-`)
@@ -399,32 +421,66 @@ export async function folderSignature(root: string): Promise<string> {
   return parts.join('|')
 }
 
-/** Folders whose skills come before `.os-optics/skills`, in lookup order (see the module comment). */
+/**
+ * Folders whose skills come before `.os-optics/skills`, in lookup order (see the module comment). Homes resolve as
+ * the runtime resolves them (blank means unset, `~` expands, relative paths resolve against the process cwd). The
+ * preset's own skill folder is added when the runtime's preset package can be found; the runtime's in-memory bundled
+ * skills (Office and the like) are not folders, and the runtime itself logs when one of them wins.
+ */
 export async function shadowingRoots(cwd: string, env: Record<string, string | undefined>): Promise<string[]> {
   const project = await gitRoot(resolve(cwd))
-  const home = env.HOME ?? env.USERPROFILE ?? ''
-  const dshHome = nonBlank(env.DSH_HOME) ?? join(home, '.dsh')
-  const agentsHome = nonBlank(env.DSH_AGENTS_HOME) ?? join(home, '.agents')
+  const dshHome = homeRoot(env.DSH_HOME, '.dsh')
+  const agentsHome = homeRoot(env.DSH_AGENTS_HOME, '.agents')
   const roots = [join(project, '.dsh', 'skills'), join(project, '.agents', 'skills'), join(dshHome, 'skills'),
     join(agentsHome, 'skills')]
   const bundled = nonBlank(env.DSH_BUNDLED_SKILL_DIR)
-  if (bundled !== undefined) roots.push(resolve(bundled))
+  if (bundled !== undefined) roots.push(resolve(expandHome(bundled)))
+  const preset = presetSkillDir()
+  if (preset !== undefined) roots.push(preset)
   return roots
 }
 
-/** The runtime's own project root: the nearest ancestor holding `.git`, else the cwd. */
+function homeRoot(configured: string | undefined, fallback: string): string {
+  return resolve(expandHome(nonBlank(configured) ?? join(homedir(), fallback)))
+}
+
+function expandHome(path: string): string {
+  if (path === '~') return homedir()
+  if (path.startsWith('~/') || path.startsWith('~\\')) return join(homedir(), path.slice(2))
+  return path
+}
+
+/** The preset package's `skills` folder (the runtime's custom skill dir), when it can be resolved; else undefined. */
+function presetSkillDir(): string | undefined {
+  for (const from of [import.meta.url, process.argv[1]]) {
+    if (from === undefined || from === '') continue
+    try {
+      return join(dirname(createRequire(from).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+    } catch {
+      // Not resolvable from here; try the next anchor.
+    }
+  }
+  return undefined
+}
+
+/** The runtime's own project root: the nearest ancestor holding `.git`, else the cwd; the home folder never counts. */
 async function gitRoot(start: string): Promise<string> {
+  const home = resolve(homedir())
   let current = start
   while (true) {
-    if (await exists(join(current, '.git'))) return current
+    if (current !== home && await exists(join(current, '.git'))) return current
     const parent = dirname(current)
     if (parent === current) return start
     current = parent
   }
 }
 
-async function skillExists(root: string, name: string): Promise<boolean> {
-  return await exists(join(root, name, 'SKILL.md')) || await exists(join(root, `${name}.md`))
+const quiet: Logger = { warn: () => {} }
+
+/** Names of the valid skills in one folder (the runtime's `.system` entry aside). */
+async function skillNames(root: string): Promise<Set<string>> {
+  const skills = await discover(root, quiet)
+  return new Set(skills.filter((skill) => !skill.locator.directory.endsWith(`${sep}.system`)).map((skill) => skill.name))
 }
 
 function nonBlank(value: string | undefined): string | undefined {
@@ -435,14 +491,6 @@ async function exists(path: string): Promise<boolean> {
   try {
     await stat(path)
     return true
-  } catch {
-    return false
-  }
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory()
   } catch {
     return false
   }

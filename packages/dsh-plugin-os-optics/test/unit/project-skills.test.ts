@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
+import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -29,26 +30,34 @@ function control() {
   return { abort, get invalidations() { return invalidations }, signal: abort.signal, invalidate: () => { invalidations++ } }
 }
 
-test('the project root is the nearest ancestor holding .os-optics or .git, else the cwd', async () => {
+test('the project root is the nearest ancestor holding .git (never the home folder), else the cwd', async () => {
   const root = tempDir()
+  const savedHome = process.env.HOME
   try {
-    const project = join(root, 'repo', 'designs', 'lens')
+    const project = join(root, 'home', 'repo', 'designs', 'lens')
     mkdirSync(join(project, 'deep'), { recursive: true })
     assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(project, 'deep')), 'no marker: cwd')
-    mkdirSync(join(root, 'repo', '.git'))
-    assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(root, 'repo')))
-    mkdirSync(join(project, '.os-optics'))
-    assert.equal(await findProjectRoot(join(project, 'deep')), resolve(project), 'the nearer .os-optics wins')
-    writeFileSync(join(root, 'repo', 'designs', '.os-optics'), 'not a folder')
-    assert.equal(await findProjectRoot(join(root, 'repo', 'designs')), resolve(join(root, 'repo')),
-      'a .os-optics file is not a marker')
-    assert.equal(await projectSkillRoot(project), join(resolve(project), '.os-optics', 'skills'))
+    mkdirSync(join(project, '.os-optics', 'run'), { recursive: true })
+    assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(project, 'deep')),
+      'a .os-optics folder (for example the Viewer descriptor) is not a project marker')
+    mkdirSync(join(root, 'home', '.git'))
+    process.env.HOME = join(root, 'home')
+    assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(project, 'deep')),
+      'a repository at the home folder does not make every project under it share one folder')
+    mkdirSync(join(root, 'home', 'repo', '.git'))
+    assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(root, 'home', 'repo')))
+    assert.equal(await projectSkillRoot(project), join(resolve(root, 'home', 'repo'), '.os-optics', 'skills'))
   } finally {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('discovery reads bundles and flat files at rank 50 and skips what the local provider skips', async () => {
+test('the project rank comes after every built-in rank of the runtime', () => {
+  assert.ok(PROJECT_SKILL_RANK > BUNDLED_SKILL_RANK, `${PROJECT_SKILL_RANK} must exceed ${BUNDLED_SKILL_RANK}`)
+})
+
+test('discovery reads bundles and flat files at the project rank and skips what the local provider skips', async () => {
   const root = tempDir()
   const log = logger()
   try {
@@ -90,7 +99,7 @@ test('the provider lists the private skills of the project of the cwd and loads 
   try {
     const a = join(root, 'project-a')
     const b = join(root, 'project-b')
-    mkdirSync(join(a, '.os-optics'), { recursive: true })
+    mkdirSync(join(a, '.git'), { recursive: true })
     mkdirSync(join(b, '.git'), { recursive: true })
     skill(join(a, '.os-optics', 'skills'), 'only-in-a')
     skill(join(a, '.agents', 'skills'), 'shared-folder-skill')
@@ -115,7 +124,6 @@ test('changes made outside the model invalidate the catalog once; model writes i
   const root = tempDir()
   const ctl = control()
   try {
-    mkdirSync(join(root, '.os-optics'))
     const provider = new ProjectSkillProvider(logger(), ctl, 60_000)
     await provider.list({ cwd: root })
     assert.equal(await provider.poll(), false, 'nothing changed yet')
@@ -133,7 +141,7 @@ test('changes made outside the model invalidate the catalog once; model writes i
     provider.observeMutation(join(root, 'results', 'x.json'))
     assert.equal(ctl.invalidations, 3, 'a write elsewhere in the project changes nothing')
     provider.observeMutation(join(root, 'other', '.os-optics', 'skills', 'x', 'SKILL.md'))
-    assert.equal(ctl.invalidations, 4, 'a write into a project skill folder not yet listed counts too')
+    assert.equal(ctl.invalidations, 3, 'a write into a folder that is not watched changes nothing')
 
     ctl.abort.abort()
     assert.equal(await provider.poll(), false, 'a disposed provider stops checking')
@@ -142,22 +150,30 @@ test('changes made outside the model invalidate the catalog once; model writes i
   }
 })
 
-test('folder signatures follow symlinked bundles and tolerate a missing folder', async (t) => {
+test('symbolic links: followed inside the folder, refused when they leave it; signatures track both kinds', async (t) => {
   const root = tempDir()
+  const log = logger()
   try {
     assert.equal(await folderSignature(join(root, 'nope')), 'absent')
     const dir = join(root, 'skills')
-    skill(join(root, 'elsewhere'), 'linked')
-    mkdirSync(dir)
+    skill(join(dir, '.store'), 'linked')
+    writeFileSync(join(dir, '.store', 'flat-target.md'), '---\nname: flat-linked\ndescription: x\n---\nFlat\n')
+    skill(join(root, 'elsewhere'), 'outside')
     try {
-      symlinkSync(join(root, 'elsewhere', 'linked'), join(dir, 'linked'), 'dir')
+      symlinkSync(join(dir, '.store', 'linked'), join(dir, 'linked'), 'dir')
+      symlinkSync(join(dir, '.store', 'flat-target.md'), join(dir, 'flat-linked.md'), 'file')
+      symlinkSync(join(root, 'elsewhere', 'outside'), join(dir, 'outside'), 'dir')
     } catch {
       t.skip('symlinks are not available here')
       return
     }
-    const found = await discover(dir, logger())
-    assert.deepEqual(found.map((c) => c.name), ['linked'])
-    assert.match(await folderSignature(dir), /^linked:\d+:/)
+    const found = await discover(dir, log)
+    assert.deepEqual(found.map((c) => c.name), ['flat-linked', 'linked'])
+    assert.equal(log.warnings.length, 1, log.warnings.join('\n'))
+    assert.match(log.warnings[0]!, /outside.*resolves outside/)
+    const signature = await folderSignature(dir)
+    assert.match(signature, /flat-linked\.md:\d+:/, 'a symlinked flat file is tracked')
+    assert.match(signature, /\|linked:\d+:/, 'a symlinked bundle is tracked')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -218,7 +234,7 @@ test('a private skill whose name a folder that comes first already uses is repor
     skill(join(project, '.os-optics', 'skills'), 'unique-one')
     skill(join(root, 'app', 'skills'), 'optical-design')
     writeFileSync(join(mkdirAll(join(root, 'data', 'dsh', 'skills')), 'my-notes.md'), '---\nname: my-notes\ndescription: x\n---\n')
-    assert.deepEqual(await shadowingRoots(project, process.env), [join(resolve(project), '.dsh', 'skills'),
+    assert.deepEqual((await shadowingRoots(project, process.env)).slice(0, 5), [join(resolve(project), '.dsh', 'skills'),
       join(resolve(project), '.agents', 'skills'), join(root, 'data', 'dsh', 'skills'),
       join(root, 'data', 'agents', 'skills'), join(root, 'app', 'skills')])
     const provider = new ProjectSkillProvider(log, ctl, 60_000)
@@ -230,6 +246,29 @@ test('a private skill whose name a folder that comes first already uses is repor
     ctl.abort.abort()
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dropping the oldest watched folder clears the catalog, and an unreadable entry hides nothing else', async () => {
+  const root = tempDir()
+  const log = logger()
+  const ctl = control()
+  try {
+    const provider = new ProjectSkillProvider(log, ctl, 60_000)
+    for (let i = 0; i < 32; i++) await provider.list({ cwd: join(root, `p${i}`) })
+    assert.equal(ctl.invalidations, 0)
+    await provider.list({ cwd: join(root, 'p32') })
+    assert.equal(ctl.invalidations, 1, 'the evicted folder is no longer polled, so its cached catalog is dropped')
+
+    const dir = join(root, 'p0', '.os-optics', 'skills')
+    skill(dir, 'fine')
+    mkdirSync(join(dir, 'broken', 'SKILL.md'), { recursive: true })
+    const found = await provider.list({ cwd: join(root, 'p0') })
+    assert.deepEqual(found.map((c) => c.name), ['fine'])
+    assert.match(log.warnings.join('\n'), /broken.SKILL\.md ignored/)
+    ctl.abort.abort()
+  } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
