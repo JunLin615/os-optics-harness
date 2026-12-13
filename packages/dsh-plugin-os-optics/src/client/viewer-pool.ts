@@ -32,8 +32,11 @@
  * lost Viewer answers again, the document it still shows, if that same document
  * proved the same descriptor before, is challenged again instead of reloaded; it
  * is `connected` (and messaged) again only once a fresh proof verifies for its
- * current frame, load and epoch. A failed or late proof, a replaced document or
- * a changed descriptor reloads as before.
+ * current frame, load and epoch. A probe timeout leaves that challenge pending
+ * (`authTimeoutMs` decides); a refusal or a changed descriptor withdraws it. A
+ * challenge left unanswered past `authTimeoutMs` is asked again on a later
+ * answered probe, at most RECOVERY_RECHALLENGES times, before a reload. A bad
+ * proof, a replaced document or a changed descriptor reloads as before.
  *
  * Identity (viewer-auth.ts). Every document the Viewer iframe loads gets a
  * fresh `os-optics.auth.challenge` for the entry's descriptor. The entry is
@@ -268,8 +271,20 @@ export const REFUSALS_BEFORE_DISCONNECT = 2
 export const SLOW_MISSES_BEFORE_DISCONNECT = 3
 /** ...and only once its last answered probe is at least this old. */
 export const SLOW_GRACE_MS = 15_000
-/** Bound the probe timeout grows to (doubling from PROBE_TIMEOUT_MS) while probes keep timing out. */
-export const PROBE_TIMEOUT_MAX_MS = 10_000
+/**
+ * Bound the probe timeout grows to (doubling from PROBE_TIMEOUT_MS) while probes keep timing out.
+ * With a 2.5 s, 5 s, 5 s run of timeouts, a hung Viewer (port open, no answer) is shown
+ * disconnected about SLOW_GRACE_MS (15 s) after its last answer.
+ */
+export const PROBE_TIMEOUT_MAX_MS = 5000
+/**
+ * Recovery challenges a lost entry's kept document may get after the first one
+ * timed out (no valid proof within `authTimeoutMs`) before the entry reloads.
+ * Each is issued only on a probe that answered, with a fresh nonce and epoch,
+ * and is answered only by a proof the Viewer server signs; a bad proof reloads
+ * at once. On a CPU-starved machine signing can take longer than one timeout.
+ */
+export const RECOVERY_RECHALLENGES = 2
 
 /** What a document that has not (yet) answered a challenge holds: nothing proved, nothing sent. */
 const UNVERIFIED = {
@@ -330,6 +345,8 @@ export class ViewerPool {
   private readonly probeTimeouts = new Map<string, number>()
   /** When a probe of the URL last answered (or the entry was created or restarted after one did). */
   private readonly lastAnswered = new Map<string, number>()
+  /** Recovery challenges per URL that ended without a valid proof in time, since the entry was lost (RECOVERY_RECHALLENGES). */
+  private readonly recoveryTimeouts = new Map<string, number>()
   /** Outstanding challenges per entry URL (never in the snapshot). */
   private readonly challenges = new Map<string, Challenge[]>()
   /** Entries with a proof being verified, and the messages from their frame held meanwhile. */
@@ -795,7 +812,9 @@ export class ViewerPool {
     if (!sameCredentialed(entry.endpoint, challenge.endpoint)) return
     this.settleEpoch(url, challenge.epoch)
     if (challenge.purpose === 'recover') {
-      // The kept document could not prove itself again: load it afresh (the first load is challenged as usual).
+      // A late proof proves nothing; the next answered probe may ask again (RECOVERY_RECHALLENGES).
+      if (reason === 'auth-timeout' && this.rechallengeAllowed(url)) return
+      // A bad proof, or too many late ones: load the document afresh (the first load is challenged as usual).
       this.reload(url)
       return
     }
@@ -862,6 +881,8 @@ export class ViewerPool {
       return
     }
     if (!sameCredentialed(entry.endpoint, challenge.endpoint)) return
+    this.recoveryTimeouts.delete(url)
+    if (entry.state === 'disconnected') this.probeTimeouts.delete(url)
     this.updateEntry(url, {
       state: 'connected', verifiedInstanceId: instance, confirmed: entry.endpoint, authed: true, authFailure: undefined, proven,
       readySeq: entry.readySeq + 1, contextId: undefined, selectContextId: undefined,
@@ -922,6 +943,7 @@ export class ViewerPool {
     this.readyTimeouts.delete(endpoint.url)
     this.probeFailures.delete(endpoint.url)
     this.probeTimeouts.delete(endpoint.url)
+    this.recoveryTimeouts.delete(endpoint.url)
     this.lastAnswered.set(endpoint.url, now)
     this.setState('connecting')
   }
@@ -942,6 +964,7 @@ export class ViewerPool {
       this.probeFailures.delete(victim.url)
       this.probeTimeouts.delete(victim.url)
       this.lastAnswered.delete(victim.url)
+      this.recoveryTimeouts.delete(victim.url)
       this.invalidate(victim.url)
       this.epochs.delete(victim.url)
       evictions.push({ url: victim.url, at: now })
@@ -975,7 +998,7 @@ export class ViewerPool {
   /** The next probe's timeout: PROBE_TIMEOUT_MS, doubled per timed-out probe in a row, at most PROBE_TIMEOUT_MAX_MS. */
   private probeTimeoutFor(url: string): number {
     const misses = this.probeTimeouts.get(url) ?? 0
-    return Math.min(PROBE_TIMEOUT_MS * 2 ** misses, Math.max(PROBE_TIMEOUT_MS, PROBE_TIMEOUT_MAX_MS))
+    return Math.min(PROBE_TIMEOUT_MS * 2 ** misses, PROBE_TIMEOUT_MAX_MS)
   }
 
   private probe(url: string, signal: AbortSignal): Promise<ProbeResult> {
@@ -993,6 +1016,7 @@ export class ViewerPool {
     if (entry === undefined) return
     this.frames.delete(url)
     this.invalidate(url)
+    this.recoveryTimeouts.delete(url)
     this.updateEntry(url, { frameKey: entry.frameKey + 1, state: 'connecting', ...UNVERIFIED, proven: undefined, authFailure: undefined })
     if (url === this.cell.getSnapshot().visibleUrl) this.setState('connecting')
   }
@@ -1075,6 +1099,11 @@ export class ViewerPool {
       return
     }
     let existing = this.cell.getSnapshot().entries.find(e => e.url === endpoint.url)
+    if (existing !== undefined && !sameViewer(existing.endpoint, endpoint)) {
+      // A recovery challenge names the descriptor the kept document proved. Under a changed descriptor it is
+      // withdrawn (a verdict in flight lands in a past epoch), and the decision below restarts, adopts or refuses.
+      this.withdrawRecovery(existing.url)
+    }
     if (existing?.blocked !== undefined && sameViewer(existing.blocked.endpoint, endpoint)) {
       const block = existing.blocked
       // A blocked navigation or an unusable boundary holds until a newer descriptor restarts the entry.
@@ -1159,20 +1188,24 @@ export class ViewerPool {
       if (probed === 'timeout') this.probeTimeouts.set(entry.url, (this.probeTimeouts.get(entry.url) ?? 0) + 1)
       else this.probeTimeouts.delete(entry.url)
       if (entry.state === 'disconnected') {
-        // Still lost: a recovery challenge sent when it last answered is withdrawn (asked again on the next answer).
-        if (this.outstanding(entry.url) || this.verifying.has(entry.url)) this.invalidate(entry.url)
+        // Still lost. A refusal withdraws a pending recovery challenge (asked again on the next answer). A timeout
+        // leaves it alone: a busy Viewer may still be signing the proof, and `authTimeoutMs` decides whether it was late.
+        if (probed === 'dead') this.withdrawRecovery(entry.url)
         this.setState('disconnected')
         return
       }
       if (!this.lost(entry, probed, failures)) return
       // Viewer lost: whatever its document proved no longer holds, and nothing is sent to it until it proves itself again.
       this.invalidate(entry.url)
+      this.recoveryTimeouts.delete(entry.url)
       this.updateEntry(entry.url, { state: 'disconnected', ...UNVERIFIED })
       this.setState('disconnected')
       return
     }
     this.probeFailures.delete(entry.url)
-    this.probeTimeouts.delete(entry.url)
+    // While a lost Viewer is being recovered, the probe keeps its grown timeout: one answer on a busy
+    // machine does not make the next probe fast. It falls back once the entry is connected again.
+    if (entry.state !== 'disconnected') this.probeTimeouts.delete(entry.url)
     this.lastAnswered.set(entry.url, this.now())
     if (this.challengeExpired(entry)) {
       // The frame answered no challenge in time: not shown for this descriptor.
@@ -1216,17 +1249,25 @@ export class ViewerPool {
    * is challenged again rather than reloaded: the Viewer server signs the proof,
    * so a verified answer shows the same instance is back behind the same frame.
    * The entry stays `disconnected` (nothing sent, no selection taken) until that
-   * proof verifies for the current frame, load and epoch. A challenge that fails
-   * or stays unanswered past `authTimeoutMs`, or a frame that cannot be asked
-   * (never proven, replaced, unmounted, confirmed for another descriptor),
-   * reloads the entry.
+   * proof verifies for the current frame, load and epoch. A probe that times out
+   * meanwhile leaves the challenge alone (the proof may still be being signed); a
+   * refusal or a changed descriptor withdraws it. A challenge that stays unanswered
+   * (or is answered late) past `authTimeoutMs` is asked again, with a fresh nonce
+   * and epoch, on a later answered probe, at most RECOVERY_RECHALLENGES times; then
+   * the entry reloads. A bad proof, or a frame that cannot be asked (never proven,
+   * replaced, unmounted, confirmed for another descriptor), reloads it at once.
    */
   private recover(entry: PoolEntry): void {
     const url = entry.url
     if (this.verifying.has(url)) return
     if (this.outstanding(url)) {
-      if (this.unanswered(entry)) this.reload(url)
-      return
+      const late = this.unansweredChallenge(entry)
+      if (late === undefined) return
+      // An unanswered identify (a replaced document) reloads; an unanswered recovery challenge may be re-asked.
+      if (late.purpose !== 'recover' || !this.rechallengeAllowed(url)) {
+        this.reload(url)
+        return
+      }
     }
     const proven = entry.proven
     const askable = this.frames.has(url) && entry.loadSeq > 0 && entry.blocked === undefined && entry.authFailure === undefined
@@ -1238,11 +1279,37 @@ export class ViewerPool {
 
   /** A challenge of the current epoch to the entry's current document is past the timeout, whatever the entry's state. */
   private unanswered(entry: PoolEntry): boolean {
-    if (this.verifying.has(entry.url)) return false
+    return this.unansweredChallenge(entry) !== undefined
+  }
+
+  /** The challenge (not a witness) of the current epoch to the entry's current document that is past the timeout, if any. */
+  private unansweredChallenge(entry: PoolEntry): Challenge | undefined {
+    if (this.verifying.has(entry.url)) return undefined
     const now = this.now()
     const epoch = this.epochs.get(entry.url)
-    return (this.challenges.get(entry.url) ?? []).some(c => c.purpose !== 'witness' && c.epoch === epoch && c.frameKey === entry.frameKey
+    return (this.challenges.get(entry.url) ?? []).find(c => c.purpose !== 'witness' && c.epoch === epoch && c.frameKey === entry.frameKey
       && c.loadSeq === entry.loadSeq && now - c.issuedAt > this.authTimeoutMs)
+  }
+
+  /**
+   * A recovery challenge ended without a valid proof in time (unanswered, or answered late). Counts it, and
+   * says whether the kept document may be asked again (at most RECOVERY_RECHALLENGES more times since the
+   * entry was lost) rather than reloaded.
+   */
+  private rechallengeAllowed(url: string): boolean {
+    const count = (this.recoveryTimeouts.get(url) ?? 0) + 1
+    this.recoveryTimeouts.set(url, count)
+    return count <= RECOVERY_RECHALLENGES
+  }
+
+  /**
+   * Withdraw a lost entry's pending recovery (an outstanding challenge, or a proof being verified): its
+   * Viewer refused a connection, or its descriptor changed. A verdict still in flight lands in a past epoch.
+   */
+  private withdrawRecovery(url: string): void {
+    const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+    if (entry?.state !== 'disconnected') return
+    if (this.outstanding(url) || this.verifying.has(url)) this.invalidate(url)
   }
 
   /**

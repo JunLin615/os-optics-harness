@@ -151,9 +151,6 @@ function waitLoad(frame: HTMLIFrameElement, signal: AbortSignal): Promise<void> 
 export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS): Promise<ProbeResult> {
   const origin = new URL(url).origin
   if (boundarySource(origin) === undefined) return 'dead'
-  const timeout = AbortSignal.timeout(timeoutMs)
-  const bounded = AbortSignal.any([signal, timeout])
-  const timedOut = (): boolean => timeout.aborted && !signal.aborted
   const frame = document.createElement('iframe')
   frame.hidden = true
   frame.tabIndex = -1
@@ -163,6 +160,11 @@ export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = 
   frame.referrerPolicy = 'no-referrer'
   frame.dataset.osOpticsProbe = ''
   frame.srcdoc = probeDocument(origin)
+  // A timer of our own (not AbortSignal.timeout), so it is cleared as soon as the probe settles.
+  const timeout = new AbortController()
+  const timer = setTimeout(() => { timeout.abort(new DOMException('probe timed out', 'TimeoutError')) }, timeoutMs)
+  const bounded = AbortSignal.any([signal, timeout.signal])
+  const timedOut = (): boolean => timeout.signal.aborted && !signal.aborted
   const loaded = waitLoad(frame, bounded)
   document.body.append(frame)
   try {
@@ -196,6 +198,7 @@ export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = 
   } catch {
     return timedOut() ? 'timeout' : 'dead'
   } finally {
+    clearTimeout(timer)
     frame.remove()
   }
 }
