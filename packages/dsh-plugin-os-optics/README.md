@@ -113,7 +113,8 @@ A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authenticati
 
 - A **refused** Viewer is explained by a plain sentence in the UI language, with the raw refusal code (for example `stale-descriptor`) shown beneath it for support.
 - Only the visible Viewer is probed.
-- A failed probe while connected shows **disconnected**, and the iframe reloads once the Viewer answers again.
+- Slow is not dead. A probe that times out is only a miss: the Viewer shows **disconnected** after 3 timed-out probes in a row *and* 15 s since its last answer, while each further timeout doubles the probe's timeout (2.5 s up to 10 s). A refused connection still shows **disconnected** at the second refusal in a row.
+- When a lost Viewer answers again and the iframe still holds the same document that proved the same descriptor, that document is challenged again instead of reloaded (the Viewer server signs the proof, so only the same instance can answer). It stays **disconnected**, and gets nothing, until a fresh proof verifies; then the overlay clears, and the design, selection and camera are still there. A failed or unanswered challenge, a replaced document or a changed descriptor reloads the iframe.
 - A new URL switches to that URL's pool entry.
 
 **Several descriptors for one cached URL.** A cached iframe is shown only for a descriptor its Viewer has not contradicted:
@@ -132,7 +133,7 @@ A wrong secret is `bad-proof` / `auth-failed`, with no reload loop. Authenticati
   - `ready` records the page kind (`classic`, `live`, `tree`) and any `capabilities`.
   - A proof for an instance other than the descriptor's is refused, and the focused Session shows `wrong-instance` instead of that iframe.
   - A Viewer that never proves itself is reloaded with backoff (10 s, 20 s, 40 s, then 60 s).
-  - One missed liveness probe is tolerated before the state becomes **disconnected**.
+  - One refused liveness probe, or timed-out probes for up to 15 s, are tolerated before the state becomes **disconnected** (see **States**).
   - A selection is accepted only from the visible Viewer once it has announced itself (`not-focused`, `not-ready` otherwise).
   - If a selection carries a `context_id`, it must be the context last sent to that Viewer for the current focus (`stale-context` otherwise).
   - A Viewer is **context-aware** once its `ready` lists `capabilities: ["context"]` or once it echoes a context. From then on, a selection without `context_id` is refused (`missing-context`), because it may have been produced for an earlier Session. A reload resets this until the next `ready`.

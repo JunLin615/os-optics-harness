@@ -32,7 +32,10 @@
  * `connect-src <origin>`. A response from the origin means `alive`. A redirect
  * that leaves the origin is blocked by the browser before the next request is
  * sent (a `securitypolicyviolation` for `connect-src`), which means `redirect`.
- * A network failure without a violation means `dead`.
+ * No answer within the timeout (the probe document's load and the request
+ * together) means `timeout`: the Viewer may only be slow (a busy machine), and
+ * the pool weighs it differently from `dead`, a network failure (connection
+ * refused) without a violation that arrived before the timeout.
  *
  * Paths are not part of the boundary: CSP source matching ignores paths after
  * a redirect, so the enforced unit is scheme, host and port.
@@ -42,8 +45,11 @@
  * everything else before anything is requested.
  */
 
-/** Probe outcome for one Viewer URL. */
-export type ProbeResult = 'alive' | 'dead' | 'redirect'
+/** Probe outcome for one Viewer URL (`timeout`: no answer in time, which may only mean slow). */
+export type ProbeResult = 'alive' | 'dead' | 'redirect' | 'timeout'
+
+/** Default bound on one liveness probe (document load and request). */
+export const PROBE_TIMEOUT_MS = 2500
 
 /** Name of the relay function the boundary document defines. */
 export const RELAY_NAME = '__osOpticsRelay'
@@ -139,12 +145,15 @@ function waitLoad(frame: HTMLIFrameElement, signal: AbortSignal): Promise<void> 
  * Liveness probe that never follows a redirect out of the Viewer origin.
  * @param url - Viewer URL from a validated endpoint.
  * @param signal - aborts the probe (focus change, dispose).
- * @param timeoutMs - request timeout.
- * @returns `alive`, `dead` or `redirect`.
+ * @param timeoutMs - bound on the probe document's load and the request together.
+ * @returns `alive`, `dead`, `redirect`, or `timeout` when nothing answered within `timeoutMs`.
  */
-export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = 2500): Promise<ProbeResult> {
+export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = PROBE_TIMEOUT_MS): Promise<ProbeResult> {
   const origin = new URL(url).origin
   if (boundarySource(origin) === undefined) return 'dead'
+  const timeout = AbortSignal.timeout(timeoutMs)
+  const bounded = AbortSignal.any([signal, timeout])
+  const timedOut = (): boolean => timeout.aborted && !signal.aborted
   const frame = document.createElement('iframe')
   frame.hidden = true
   frame.tabIndex = -1
@@ -154,7 +163,7 @@ export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = 
   frame.referrerPolicy = 'no-referrer'
   frame.dataset.osOpticsProbe = ''
   frame.srcdoc = probeDocument(origin)
-  const loaded = waitLoad(frame, signal)
+  const loaded = waitLoad(frame, bounded)
   document.body.append(frame)
   try {
     await loaded
@@ -175,16 +184,17 @@ export async function probeViewer(url: string, signal: AbortSignal, timeoutMs = 
         credentials: 'omit',
         referrerPolicy: 'no-referrer',
         redirect: 'follow',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+        signal: bounded,
       })
       return 'alive'
     } catch {
       // The violation event is queued separately from the rejection; give it a moment.
       if (!violated && !signal.aborted) await Promise.race([violation, new Promise(r => setTimeout(r, 250))])
-      return violated ? 'redirect' : 'dead'
+      if (violated) return 'redirect'
+      return timedOut() ? 'timeout' : 'dead'
     }
   } catch {
-    return 'dead'
+    return timedOut() ? 'timeout' : 'dead'
   } finally {
     frame.remove()
   }

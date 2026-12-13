@@ -2,7 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { inspect } from 'node:util'
-import { frameDisplayable, PROOF_TTL_MS, ViewerPool, type EndpointRead } from '../../src/client/viewer-pool.ts'
+import {
+  frameDisplayable, PROBE_TIMEOUT_MAX_MS, PROOF_TTL_MS, REFUSALS_BEFORE_DISCONNECT, SLOW_GRACE_MS, SLOW_MISSES_BEFORE_DISCONNECT, ViewerPool, type EndpointRead,
+} from '../../src/client/viewer-pool.ts'
+import { PROBE_TIMEOUT_MS } from '../../src/client/viewer-frame.ts'
 
 /** The secret a fake Viewer instance holds (32 bytes, unpadded base64url, like the Kit's). */
 const secretFor = (instance: string): string => createHash('sha256').update(`secret:${instance}`).digest('base64url')
@@ -30,6 +33,12 @@ function harness(capacity?: number, hostOrigin?: string) {
   const alive = new Map<string, boolean>()
   /** URLs whose probe reports a redirect out of their origin. */
   const redirects = new Set<string>()
+  /** URLs whose probe times out (a busy machine: the Viewer may still be there). */
+  const slow = new Set<string>()
+  /** URLs whose server signs no proof (another process holds the port): their documents answer no challenge. */
+  const proofless = new Set<string>()
+  /** Timeout the pool passed to each probe. */
+  const probeTimeouts: number[] = []
   let clock = 0
   const posted: { url: string; data: any; target: string }[] = []
   /** Fake Viewer windows (the `event.source` of their messages), one per URL. */
@@ -54,10 +63,12 @@ function harness(capacity?: number, hostOrigin?: string) {
       if (gate !== undefined) await gate
       return files.get(sessionId) ?? { kind: 'missing' }
     },
-    probe: async (url) => {
+    probe: async (url, _signal, timeoutMs) => {
       counts.probes += 1
+      probeTimeouts.push(timeoutMs)
       if (probeGate !== undefined) await probeGate
       if (redirects.has(url)) return 'redirect'
+      if (slow.has(url)) return 'timeout'
       return (alive.get(url) ?? true) ? 'alive' : 'dead'
     },
     now: () => clock,
@@ -85,7 +96,7 @@ function harness(capacity?: number, hostOrigin?: string) {
   /** The Viewer document at `url` answers a challenge (Kit bridge behaviour). */
   const answer = (url: string, challenge: { nonce: string; instance_id: string }, seq: number) => {
     const doc = documents.get(url)
-    if (doc === undefined || doc.seq !== seq || challenge.instance_id !== doc.instance) return
+    if (doc === undefined || doc.seq !== seq || challenge.instance_id !== doc.instance || proofless.has(url)) return
     const secret = secrets.get(doc.instance) ?? secretFor(doc.instance)
     const proof = { type: 'os-optics.auth.proof', v: 1, nonce: challenge.nonce, instance_id: doc.instance, proof: proofFor(secret, challenge.nonce, doc.instance, originOf(url)) }
     proofs.push({ url, data: proof })
@@ -142,7 +153,7 @@ function harness(capacity?: number, hostOrigin?: string) {
   const selects = (url?: string) => posted.filter(p => p.data.type === 'os-optics.select' && (url === undefined || p.url === url)).map(p => p.data)
   const challenges = (url?: string) => posted.filter(p => p.data.type === 'os-optics.auth.challenge' && (url === undefined || p.url === url)).map(p => p.data)
   return {
-    pool, files, alive, redirects, posted, proofs, serving, secrets, documents, frame, handle, receive, frameKeyOf, entryOf, TOP, counts,
+    pool, files, alive, redirects, slow, proofless, probeTimeouts, posted, proofs, serving, secrets, documents, frame, handle, receive, frameKeyOf, entryOf, TOP, counts,
     load, mountAndReady, select, selection, contexts, selects, challenges, settle, answer,
     manual: () => { auto = false },
     snap: () => pool.snapshot.getSnapshot(),
@@ -154,7 +165,7 @@ function harness(capacity?: number, hostOrigin?: string) {
   }
 }
 
-test('walks no-session → no-endpoint → connecting → connected → disconnected → connecting → connected', async () => {
+test('walks no-session → no-endpoint → connecting → connected → disconnected → connected', async () => {
   const h = harness()
   assert.equal(h.snap().state, 'no-session')
   h.pool.focus({ sessionId: 'A' })
@@ -184,11 +195,10 @@ test('walks no-session → no-endpoint → connecting → connected → disconne
   const key = h.snap().entries[0]!.frameKey
   h.alive.set('http://127.0.0.1:43123/', true)
   await h.poll()
-  assert.equal(h.snap().state, 'connecting')
-  assert.equal(h.snap().entries[0]!.frameKey, key + 1, 'recovery reloads the frame')
-  await h.mountAndReady('http://127.0.0.1:43123/')
-  assert.equal(h.snap().state, 'connected')
-  assert.deepEqual(h.snap().history.map(x => x.state), ['no-session', 'no-endpoint', 'connecting', 'connected', 'disconnected', 'connecting', 'connected'])
+  assert.equal(h.snap().state, 'connected', 'the same document proved itself again')
+  assert.equal(h.snap().entries[0]!.frameKey, key, 'recovery re-challenges the kept frame instead of reloading it')
+  assert.deepEqual(h.snap().history.map(x => x.state), ['no-session', 'no-endpoint', 'connecting', 'connected', 'disconnected', 'connected'])
+  assert.equal(h.pool.post({ type: 'os-optics.theme', v: 1, theme: 'dark' }), true)
 })
 
 test('a focus change reuses a cached entry without a remount and evicts the least recently used hidden one at capacity', async () => {
@@ -682,10 +692,8 @@ test('a disconnected cached Viewer recovers when its Session is focused again', 
   h.alive.set(a, true)
   h.pool.focus({ sessionId: 'A' })
   await h.poll()
-  assert.equal(h.snap().state, 'connecting')
-  assert.equal(h.snap().entries.find(e => e.url === a)!.frameKey, 2, 'reloaded once it answers')
-  await h.mountAndReady(a, 'a')
   assert.equal(h.snap().state, 'connected')
+  assert.equal(h.snap().entries.find(e => e.url === a)!.frameKey, 1, 'the kept frame proved itself again: no reload')
 })
 
 test('after dispose nothing is read, probed, accepted or posted', async () => {
@@ -1076,9 +1084,17 @@ test('a restart that reuses the port: a new instance with a new secret is verifi
   await h.poll()
   assert.equal(h.snap().state, 'disconnected')
   assert.equal(h.entryOf(url)!.authed, false, 'a lost Viewer is no longer authenticated')
+  // The port answers again, but the kept document's proof requests now reach the intruder, which cannot sign.
+  h.proofless.add(url)
   h.alive.set(url, true)
   await h.poll()
-  assert.equal(h.snap().entries[0]!.frameKey, 2)
+  assert.equal(h.snap().entries[0]!.frameKey, 1, 'the kept document is challenged first')
+  assert.equal(h.snap().state, 'disconnected', 'and stays lost until a proof verifies')
+  assert.equal(h.contexts().filter(c => c.session_id === 'A').length, 1)
+  h.advance(3001)
+  await h.poll()
+  assert.equal(h.snap().entries[0]!.frameKey, 2, 'an unanswered recovery challenge reloads the frame')
+  h.proofless.delete(url)
   assert.equal(await h.mountAndReady(url, 'intruder'), false)
   h.advance(3001)
   await h.poll()
@@ -1318,7 +1334,7 @@ test('theme and locale go out at the same moments: after each proof (first, focu
   assert.equal(sent('os-optics.locale', a).length, beforeReturn + 1, 'sent again after the focus challenge is answered')
   assert.equal(sent('os-optics.theme', a).length, 2)
 
-  // A lost Viewer gets nothing; after it reconnects (reload and proof) it gets both again.
+  // A lost Viewer gets nothing; after it reconnects (a fresh proof) it gets both again.
   h.alive.set(a, false)
   await h.poll()
   await h.poll()
@@ -1329,7 +1345,190 @@ test('theme and locale go out at the same moments: after each proof (first, focu
   assert.equal(sent('os-optics.locale', a).length, lost, 'nothing is sent while disconnected')
   h.alive.set(a, true)
   await h.poll()
-  await h.mountAndReady(a, 'a')
+  assert.equal(h.snap().state, 'connected', 'reconnected by a fresh proof of the kept document')
   assert.deepEqual(sent('os-optics.locale', a).at(-1), { type: 'os-optics.locale', v: 1, locale: 'en' })
   assert.equal(sent('os-optics.theme', a).length, 3)
+})
+
+// ---- slow is not dead: liveness misses and recovery without a reload ----
+
+/** A connected, focused Viewer for Session A at `port`, instance `a`. */
+async function connectedViewer(port: number) {
+  const h = harness()
+  const url = `http://127.0.0.1:${port}/`
+  h.files.set('A', { kind: 'ok', text: endpointText(port, 'a') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a'), true)
+  return { h, url }
+}
+
+/** Poll once with every probe timing out, then let `ms` pass (the probe's own wait). */
+async function missSlowly(h: ReturnType<typeof harness>, ms: number) {
+  await h.poll()
+  h.advance(ms)
+}
+
+test('probes that time out for about 10 s and then answer leave the Viewer connected: no overlay, no reload, no new challenge round', async () => {
+  const { h, url } = await connectedViewer(61000)
+  const key = h.frameKeyOf(url)
+  const loads = h.entryOf(url)!.loadSeq
+  const contexts = h.contexts(url).length
+  h.slow.add(url)
+  for (let i = 0; i < 4; i++) {
+    await missSlowly(h, 2500)
+    assert.equal(h.snap().state, 'connected', `timeout ${i + 1} at ${(i + 1) * 2.5} s is only a miss`)
+  }
+  assert.equal(h.entryOf(url)!.state, 'connected')
+  assert.ok(4 > SLOW_MISSES_BEFORE_DISCONNECT && 10_000 < SLOW_GRACE_MS, 'more misses than the threshold, but within the grace')
+  // The probe timeout grows while probes keep timing out, and falls back once one answers.
+  assert.deepEqual(h.probeTimeouts.slice(-4), [PROBE_TIMEOUT_MS, PROBE_TIMEOUT_MS * 2, PROBE_TIMEOUT_MAX_MS, PROBE_TIMEOUT_MAX_MS])
+  h.slow.delete(url)
+  await h.poll()
+  await h.poll()
+  assert.equal(h.probeTimeouts.at(-1), PROBE_TIMEOUT_MS)
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(h.frameKeyOf(url), key, 'no reload')
+  assert.equal(h.entryOf(url)!.loadSeq, loads, 'the same document')
+  assert.equal(h.contexts(url).length, contexts, 'the focus context was not re-sent: nothing was lost')
+  assert.ok(!h.snap().history.some(x => x.state === 'disconnected'))
+  assert.equal(h.post('os-optics.theme'), true)
+})
+
+test('a Viewer silent for more than 15 s over 3+ misses shows disconnected; when it answers, the same frame is challenged again and connected only after a valid proof', async () => {
+  const { h, url } = await connectedViewer(61010)
+  const key = h.frameKeyOf(url)
+  const loads = h.entryOf(url)!.loadSeq
+  const contexts = h.contexts(url).length
+  h.slow.add(url)
+  await missSlowly(h, 5000)
+  await missSlowly(h, 5000)
+  await missSlowly(h, 5000)
+  assert.equal(h.snap().state, 'connected', 'three misses, but the last was probed 10 s after the last answer, inside the grace')
+  await missSlowly(h, 5000)
+  assert.equal(h.snap().state, 'disconnected', 'sustained silence: shown disconnected (overlay)')
+  const lost = h.entryOf(url)!
+  assert.equal(lost.state, 'disconnected')
+  assert.equal(lost.authed, false, 'the earlier proof no longer holds')
+  assert.equal(frameDisplayable(lost), true, 'the proven document stays displayed (dimmed) under the overlay')
+  assert.equal(h.post('os-optics.theme'), false, 'nothing is sent to a lost Viewer')
+  assert.equal(h.frameKeyOf(url), key)
+
+  // It answers again. The proof is held back for now, to look at the state in between.
+  h.manual()
+  const challenges = h.challenges(url).length
+  h.slow.delete(url)
+  await h.poll()
+  assert.equal(h.challenges(url).length, challenges + 1, 'one recovery challenge')
+  const challenge = h.challenges(url).at(-1)!
+  assert.equal(challenge.instance_id, 'a')
+  assert.equal(h.frameKeyOf(url), key, 'on the same frame, no reload')
+  assert.equal(h.snap().state, 'disconnected', 'still lost until a proof verifies')
+  assert.equal(h.post('os-optics.theme'), false, 'nothing is sent before the proof')
+  // A proof for another nonce, or made with another secret, does not reconnect it.
+  const origin = 'http://127.0.0.1:61010'
+  assert.equal(h.receive({ source: h.frame(url), origin, data: { type: 'os-optics.auth.proof', v: 1, nonce: 'B'.repeat(43), instance_id: 'a', proof: proofFor(secretFor('a'), 'B'.repeat(43), 'a', origin) } }), false)
+  await h.settle()
+  assert.equal(h.snap().state, 'disconnected')
+  // Another poll while the challenge is outstanding neither re-asks nor reloads.
+  await h.poll()
+  assert.equal(h.challenges(url).length, challenges + 1)
+  assert.equal(h.frameKeyOf(url), key)
+  h.answer(url, challenge, h.documents.get(url)!.seq)
+  await h.settle()
+  assert.equal(h.snap().state, 'connected', 'the overlay clears as soon as the proof verifies')
+  assert.equal(h.entryOf(url)!.authed, true)
+  assert.equal(h.frameKeyOf(url), key, 'same frame')
+  assert.equal(h.entryOf(url)!.loadSeq, loads, 'same document: design, selection and camera survive')
+  assert.equal(h.contexts(url).length, contexts + 1, 'the focus context goes out again after the proof')
+  assert.deepEqual(h.snap().history.map(x => x.state).slice(-2), ['disconnected', 'connected'])
+  assert.equal(h.post('os-optics.theme'), true)
+})
+
+test('a recovery challenge answered with a bad proof, or not at all, reloads the frame', async () => {
+  for (const failure of ['bad-proof', 'no-proof'] as const) {
+    const port = failure === 'bad-proof' ? 61020 : 61021
+    const { h, url } = await connectedViewer(port)
+    const key = h.frameKeyOf(url)
+    h.alive.set(url, false)
+    for (let i = 0; i < REFUSALS_BEFORE_DISCONNECT; i++) await h.poll()
+    assert.equal(h.snap().state, 'disconnected')
+    if (failure === 'bad-proof') h.secrets.set('a', secretFor('someone-else'))
+    else h.proofless.add(url)
+    h.alive.set(url, true)
+    await h.poll()
+    if (failure === 'no-proof') {
+      assert.equal(h.frameKeyOf(url), key, `${failure}: waits for the proof first`)
+      assert.equal(h.snap().state, 'disconnected')
+      h.advance(3001)
+      await h.poll()
+    }
+    assert.equal(h.frameKeyOf(url), key + 1, `${failure}: reloaded`)
+    assert.equal(h.snap().state, 'connecting', failure)
+    assert.equal(h.entryOf(url)!.authed, false, failure)
+    assert.equal(h.post('os-optics.theme'), false, failure)
+    // The reloaded document is challenged as usual and connects only once it proves the descriptor.
+    h.secrets.delete('a')
+    h.proofless.delete(url)
+    assert.equal(await h.mountAndReady(url, 'a'), true, failure)
+    assert.equal(h.frameKeyOf(url), key + 1, `${failure}: one reload, no loop`)
+  }
+})
+
+test('a refused connection still shows disconnected promptly, without waiting for the slow-Viewer grace', async () => {
+  const { h, url } = await connectedViewer(61030)
+  h.alive.set(url, false)
+  for (let i = 1; i < REFUSALS_BEFORE_DISCONNECT; i++) {
+    await h.poll()
+    assert.equal(h.snap().state, 'connected', 'a single refusal is tolerated')
+  }
+  await h.poll()
+  assert.equal(h.snap().state, 'disconnected', 'no time passed: refusals do not wait for SLOW_GRACE_MS')
+  assert.equal(h.post('os-optics.theme'), false)
+  // A refusal after a run of timeouts counts as well.
+  const second = await connectedViewer(61031)
+  second.h.slow.add(second.url)
+  await missSlowly(second.h, 2500)
+  second.h.slow.delete(second.url)
+  second.h.alive.set(second.url, false)
+  await second.h.poll()
+  assert.equal(second.h.snap().state, 'disconnected')
+})
+
+test('a changed descriptor (a new instance) after a loss reloads the frame instead of re-challenging the old document', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:61040/'
+  h.files.set('A', { kind: 'ok', text: endpointText(61040, 'a', '127.0.0.1', '2026-12-13T10:00:00Z') })
+  h.pool.focus({ sessionId: 'A' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a'), true)
+  h.alive.set(url, false)
+  await h.poll()
+  await h.poll()
+  assert.equal(h.snap().state, 'disconnected')
+  const challenges = h.challenges(url).length
+  // The Viewer comes back as a new instance with a new secret on the same port, and rewrites the descriptor.
+  h.files.set('A', { kind: 'ok', text: endpointText(61040, 'a2', '127.0.0.1', '2026-12-13T10:05:00Z') })
+  h.alive.set(url, true)
+  await h.poll()
+  assert.equal(h.frameKeyOf(url), 2, 'reloaded')
+  assert.equal(h.snap().state, 'connecting')
+  assert.equal(h.challenges(url).length, challenges, 'the old document was asked nothing')
+  assert.equal(await h.mountAndReady(url, 'a2'), true)
+  assert.equal(h.entryOf(url)!.verifiedInstanceId, 'a2')
+  assert.equal(h.pool.snapshot.getSnapshot().entries.length, 1, 'no duplicate instance')
+
+  // A lost entry whose document was replaced meanwhile (a navigation) has nothing proven to ask: reload.
+  h.alive.set(url, false)
+  await h.poll()
+  await h.poll()
+  assert.equal(h.snap().state, 'disconnected')
+  h.manual()
+  h.pool.frameLoaded(url, h.frameKeyOf(url))
+  h.alive.set(url, true)
+  await h.poll()
+  assert.equal(h.frameKeyOf(url), 2, 'the new document gets its identify challenge first')
+  h.advance(3001)
+  await h.poll()
+  assert.equal(h.frameKeyOf(url), 3, 'unanswered: reloaded')
 })

@@ -310,7 +310,8 @@ test('a same-origin redirect stays inside the boundary; a direct Viewer reconnec
   expect(reportsOf('redirect-served', since).some(r => r.secFetchDest === 'iframe')).toBe(true)
   expect(new URL((await viewerDocument(page)).url()).search).toBe('?via=same-origin-redirect')
 
-  // Direct endpoint, stopped and restarted on the same port: disconnected, then reconnected by a reload.
+  // Direct endpoint, stopped and restarted on the same port (same instance): disconnected, then reconnected by a
+  // fresh proof from the kept document, without a reload.
   rt.writeViewerEndpoint()
   await connectedTo(page, rt.viewer.url)
   const { port } = rt.viewer
@@ -319,7 +320,7 @@ test('a same-origin redirect stays inside the boundary; a direct Viewer reconnec
   await expect.poll(() => refusal(page)).toMatchObject({ state: 'disconnected' })
   await rt.restartViewer({ port, sameInstance: true })
   await expect.poll(() => refusal(page), { timeout: 20_000 }).toMatchObject({ state: 'connected' })
-  expect((await workbenchProbe(page)).viewer!.frameKey).toBeGreaterThan(frameKey)
+  expect((await workbenchProbe(page)).viewer!.frameKey).toBe(frameKey)
   expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('boundary/reconnected'))).toBe(true)
   await expect(page.locator('[data-os-optics-selection]')).toContainText('boundary/reconnected')
 
