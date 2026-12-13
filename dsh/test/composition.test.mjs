@@ -40,6 +40,10 @@ for (const script of ['generate-team-gui.mjs', 'generate-lan-only-gui.mjs']) {
 }
 
 const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
+const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
+// Staff keep only these standard-preset children (scripts/lib/team.mjs).
+const STAFF_CHILDREN = ['persona', 'agent-instructions', 'time-context', 'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search',
+  'skill-filesystem', 'tool-skill', 'compaction', 'tool-todo', 'tool-web', 'present']
 
 function children(plugins, out = []) {
   for (const entry of plugins) {
@@ -126,25 +130,21 @@ for (const { profile, groups } of CASES) {
 
     if (profile === 'web') {
       const presets = rows.filter((r) => r.name === '@deepseek-ai/dsh-agent-preset')
-      assert.ok(presets.length >= 3 + TEAM_ROLES.length)
+      assert.ok(presets.length >= 3 + TEAM_PRESETS.length)
       const standardBefore = row(baseRows, 'preset-standard')
       for (const preset of presets) {
         const webChildren = children(preset.config.plugins).filter((entry) => entry.name === '@deepseek-ai/dsh-tool-web')
         if (lan) assert.equal(webChildren.length, 0, `${preset.id} composes no web tools in LAN-only`)
-        const team = TEAM_ROLES.includes(preset.config.id)
+        const team = TEAM_PRESETS.includes(preset.config.id)
         if (team) {
           assert.ok(!baseRows.some((r) => r.id === preset.id), `${preset.id} is added by OS Optics`)
           continue
         }
-        // Every runtime preset is unchanged apart from LAN-only's tool-web removal and,
-        // for standard, the lead's choice of team roles.
+        // Every runtime preset, standard included, is unchanged apart from LAN-only's
+        // tool-web removal, so Web preset-editor edits to them keep applying.
         const before = structuredClone(row(baseRows, preset.id))
         if (lan) before.config.plugins = before.config.plugins.filter((entry) => entry.name !== '@deepseek-ai/dsh-tool-web')
         const after = structuredClone(preset)
-        if (preset.id === 'preset-standard') {
-          assert.deepEqual(spawnPresets(after), ['standard', ...TEAM_ROLES], 'the lead may start each team role')
-          delete children(after.config.plugins).find((e) => e.config?.allowedAgentPresets)?.config.allowedAgentPresets
-        }
         assert.deepEqual(after, before, `${preset.id} is otherwise unchanged`)
       }
 
@@ -156,13 +156,13 @@ for (const { profile, groups } of CASES) {
       assert.equal(fsTool.config.write, false)
       assert.equal(fsTool.config.edit, false)
       assert.equal(fsTool.config.applyPatch, false)
-      const staffIds = children(staff.config.plugins).map((entry) => entry.id)
-      for (const dropped of ['delegation', 'tool-subagent', 'tool-schedule', 'tool-ask-user', 'tool-office']) {
-        assert.ok(!staffIds.includes(dropped), `staff has no ${dropped}`)
-      }
-      assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['standard', 'os-optics-staff'])
+      const staffIds = staff.config.plugins.map((entry) => entry.id)
+      assert.ok(staffIds.every((entry) => STAFF_CHILDREN.includes(entry)), `staff top-level children ${staffIds} stay within the allowlist`)
+      assert.ok(!children(staff.config.plugins).some((entry) => entry.name === '@deepseek-ai/dsh-tool-subagent'), 'staff cannot delegate')
+      assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-lead')), TEAM_ROLES)
+      assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['os-optics-staff', 'os-optics-commander'])
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-secretary')), TEAM_ROLES)
-      for (const id of TEAM_ROLES) {
+      for (const id of TEAM_PRESETS) {
         const preset = row(rows, `preset-${id}`)
         const ids = children(preset.config.plugins).map((entry) => entry.id)
         assert.ok(ids.every((entry) => standardIds.includes(entry)), `${id} adds no child the standard preset lacks`)

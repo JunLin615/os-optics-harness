@@ -11,7 +11,7 @@ OS Optics reuses the runtime's own model settings, credential store, catalog and
 | `composition/launcher-environment.json` | Launcher contract: runtime home paths, telemetry settings, variables to unset, overlay groups and their order |
 | `composition/os-optics.patch.yml` | Common overlay: approval policy `never`, DeepSeek account sign-in omitted, design-team delegation depth 3 |
 | `composition/os-optics-gui.patch.yml` | Web and desktop overlay: account UI omitted |
-| `composition/os-optics-team-gui.patch.yml` | Web and desktop overlay, generated: design-team presets (staff, commander, secretary) and the lead's choice of them; do not edit |
+| `composition/os-optics-team-gui.patch.yml` | Web and desktop overlay, generated: design-team presets (lead, staff, commander, secretary); do not edit |
 | `composition/lan-only.patch.yml` | Optional LAN-only overlay: web search/fetch and the cloud DeepSeek route removed |
 | `composition/lan-only-gui.patch.yml` | Optional LAN-only web and desktop overlay, generated; do not edit |
 | `composition/optional/deepseek-account*.patch.yml` | Opt-in overlays that restore DeepSeek account sign-in as an explicitly optional provider feature |
@@ -75,8 +75,8 @@ To check a composition by hand, run it with `--dump-config` and the same overlay
 
 The web-app agent presets compose their tools as child rows, and a child row cannot be patched by id. An overlay that changes a preset therefore restates it whole. Two layers do this, and both are generated from the installed, lockfile-pinned `@deepseek-ai/dsh-web-app` presets:
 
-- `os-optics-team-gui.patch.yml` restates `preset-standard` with the `subagent` tool's `allowedAgentPresets` (the lead may start each team role), and inserts the `os-optics-staff`, `os-optics-commander` and `os-optics-secretary` presets, derived from `standard` (see `scripts/lib/team.mjs`).
-- `lan-only-gui.patch.yml` restates every preset that contains `tool-web`, as the earlier layers leave it (so the team changes stay), without that child.
+- `os-optics-team-gui.patch.yml` inserts the `os-optics-lead`, `os-optics-staff`, `os-optics-commander` and `os-optics-secretary` presets, derived from `standard` (see `scripts/lib/team.mjs`). It leaves `standard` and every other runtime preset untouched, so edits made in the Web preset editor keep applying.
+- `lan-only-gui.patch.yml` restates every preset that contains `tool-web` without that child, the four team presets included. It therefore depends on the team layer and must be applied after it.
 
 After changing the pinned runtime version:
 
@@ -92,6 +92,6 @@ CI runs `npm run check:generated`. It fails when a committed file no longer matc
 
 The design team itself is the OS Optics Kit's `os-optics-kit team`: the shared record, role briefs, independent reviews and private skills, usable on any host. The harness adds what only the runtime can give it:
 
-- Delegation depth. The runtime lets a session start direct children only. `os-optics.patch.yml` sets the Host default (`subagent` `maxDepth: 3`), so a lead's commanders and secretary can start staff. Plugins → Subagent can still change it. `test/team.test.mjs` checks the second level works with the overlay and is refused without it.
-- Role presets (web and desktop). Staff cannot write, edit, patch or delegate, and do not ask the user; commanders and secretaries keep full tools and may start the roles below them. Each role keeps the standard preset's other children. Presets are not a security sandbox: staff keep the shell, to run read-only Kit commands.
+- Delegation depth. The runtime lets a session start direct children only. `os-optics.patch.yml` sets the Host default (`subagent` `maxDepth: 3`) in every profile and for every preset, so a lead's commanders and secretary can start staff. Being a command-line overlay row, it cannot be changed from Settings. The runtime's cap of 8 active helpers per session tree still applies, and a parent waiting on its helpers keeps its own slot. `test/team.test.mjs` checks the second level works with the overlay and is refused without it.
+- Role presets (web and desktop). Start a session with the **OS Optics lead** preset; its `subagent` tool may name `os-optics-staff`, `os-optics-commander` or `os-optics-secretary` as `agent_preset`. Commanders may start staff, secretaries any role. Omitting `agent_preset` starts a helper with the caller's own preset, so only staff are truly limited. Staff keep an allowlist of the standard preset's children (`STAFF_CHILDREN`) with file writing, editing and patching off: no delegation, planning, scheduling, office or plugin tools and no question to the user. Host-level tools that are not preset children (the team task board, goals, `present`) stay. Presets are not a security sandbox: staff keep the shell, to run read-only Kit commands.
 - Private skills. The project skill provider reads `<project>/.os-optics/skills`, and the runtime reads `$DSH_HOME/skills` inside the OS Optics data folder, where the Agent launcher points the Kit's user-scope private skills.

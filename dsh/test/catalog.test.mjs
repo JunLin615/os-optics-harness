@@ -118,16 +118,18 @@ test('headless + LAN-only: a configured LAN route reports its declared capacity'
 })
 
 // The design-team presets (os-optics-team-gui.patch.yml) mount with their own tools:
-// staff read and run commands but cannot write, edit or delegate; the lead
-// (standard), commanders and secretaries keep delegation.
+// staff read and run commands but cannot write, edit, delegate, schedule, plan or
+// ask the user; the lead, commanders and secretaries keep delegation. Standard is
+// left as the runtime ships it.
 function assertTeamPresets(presets) {
   const staff = presets['os-optics-staff']?.tools
   assert.ok(staff, 'the staff preset is offered')
   for (const tool of ['read', 'bash']) assert.ok(staff.includes(tool) || (tool === 'bash' && staff.includes('pwsh')), `staff can ${tool}`)
-  for (const tool of ['write', 'edit', 'apply_patch', 'subagent', 'ask_user_question']) {
+  for (const tool of ['write', 'edit', 'apply_patch', 'subagent', 'subagent_fork', 'workflow', 'send_message',
+    'ask_user_question', 'schedule_create', 'office_convert', 'plugin_manager']) {
     assert.ok(!staff.includes(tool), `staff must not have ${tool}`)
   }
-  for (const id of ['standard', 'os-optics-commander', 'os-optics-secretary']) {
+  for (const id of ['standard', 'os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
     const tools = presets[id]?.tools
     assert.ok(tools, `the ${id} preset is offered`)
     for (const tool of ['write', 'edit', 'subagent']) assert.ok(tools.includes(tool), `${id} keeps ${tool}`)

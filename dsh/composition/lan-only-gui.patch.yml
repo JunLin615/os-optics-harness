@@ -12,7 +12,7 @@
 # row cannot be patched by id, and a preset whose `tool-web` child cannot find the
 # `web` service (disabled by lan-only.patch.yml) fails to mount. Each preset that
 # composes `tool-web` is therefore restated unchanged except that its `tool-web`
-# child is removed: preset-standard (./presets/standard.patch.yml), preset-ptc (./presets/ptc.patch.yml), preset-cordis (./presets/cordis.patch.yml), preset-os-optics-staff (os-optics-team-gui.patch.yml), preset-os-optics-commander (os-optics-team-gui.patch.yml), preset-os-optics-secretary (os-optics-team-gui.patch.yml).
+# child is removed: preset-standard (./presets/standard.patch.yml), preset-ptc (./presets/ptc.patch.yml), preset-cordis (./presets/cordis.patch.yml), preset-os-optics-lead (os-optics-team-gui.patch.yml), preset-os-optics-staff (os-optics-team-gui.patch.yml), preset-os-optics-commander (os-optics-team-gui.patch.yml), preset-os-optics-secretary (os-optics-team-gui.patch.yml).
 # While this overlay is applied, preset edits saved from the Web preset editor do
 # not apply to these presets, because a command-line overlay wins over the profile layer.
 
@@ -121,11 +121,6 @@
               toolName: subagent
               modelSelection: true
               modelDiscovery: true
-              allowedAgentPresets:
-                - standard
-                - os-optics-staff
-                - os-optics-commander
-                - os-optics-secretary
           - id: tool-subagent-fork
             name: '@deepseek-ai/dsh-tool-subagent'
             config:
@@ -408,18 +403,18 @@
       - id: tool-plugin-market
         name: '@deepseek-ai/dsh-plugin-market/tools'
         disabled: !!js '!ctx.get(''profileContext'')'
-- id: preset-os-optics-staff
+- id: preset-os-optics-lead
   name: '@deepseek-ai/dsh-agent-preset'
   config:
-    id: os-optics-staff
-    order: 21
-    name: OS Optics staff
-    description: 'A temporary design-team member for one judgement: reads, runs read-only commands, reports. Cannot edit files or delegate. Started by an OS Optics lead.'
+    id: os-optics-lead
+    order: 20
+    name: OS Optics lead
+    description: 'For a long or hard optical design: the standard tools, plus helpers started as OS Optics staff, commanders or secretaries (os-optics-kit team).'
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
         config:
-          prefix: You are temporary staff on an OS Optics optical design team, powered by the {{model}} model. Your brief says your role and question; you judge and report, and you do not change the design or its files.
+          prefix: You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user's goal; staff, commanders and secretaries you start do the rest.
       - id: agent-instructions
         name: '@deepseek-ai/dsh-agent-instructions'
         config:
@@ -436,14 +431,14 @@
         name: '@deepseek-ai/dsh-tool-fs'
         config:
           applyPatch: false
-          write: false
-          edit: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
           sampleOverCapGlobResults: false
       - id: tool-jobs
         name: '@deepseek-ai/dsh-tool-jobs'
+      - id: tool-schedule
+        name: '@deepseek-ai/dsh-tool-schedule'
       - id: skill-filesystem
         name: '@deepseek-ai/dsh-skill-filesystem'
         config:
@@ -493,6 +488,112 @@
               thresholdChars: 8192
               headChars: 4096
               tailChars: 1024
+      - id: delegation
+        name: cordis:group
+        group: true
+        isolate:
+          workflowEngine: true
+        config:
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              modelSelection: true
+              modelDiscovery: true
+              allowedAgentPresets:
+                - os-optics-staff
+                - os-optics-commander
+                - os-optics-secretary
+          - id: tool-subagent-fork
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: fork
+              toolName: subagent_fork
+          - id: workflow-ptc
+            name: '@deepseek-ai/dsh-workflow-ptc'
+            config:
+              provider: spawn
+          - id: tool-workflow
+            name: '@deepseek-ai/dsh-tool-workflow'
+      - id: tool-ask-user
+        name: '@deepseek-ai/dsh-tool-ask-user'
+      - id: tool-todo
+        name: '@deepseek-ai/dsh-tool-todo'
+        config:
+          allowParallelInProgress: true
+      - id: present
+        name: '@deepseek-ai/dsh-tool-present'
+      - id: tool-office
+        name: '@deepseek-ai/dsh-tool-office'
+      - id: tool-plugin-manager
+        name: '@deepseek-ai/dsh-plugin-manager/tools'
+        disabled: !!js '!ctx.get(''profileContext'')'
+      - id: tool-plugin-market
+        name: '@deepseek-ai/dsh-plugin-market/tools'
+        disabled: true
+- id: preset-os-optics-staff
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: os-optics-staff
+    order: 21
+    name: OS Optics staff
+    description: 'A temporary design-team member for one judgement: reads, runs read-only commands, reports. Cannot edit files or delegate. Started by an OS Optics lead.'
+    plugins:
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: You are temporary staff on an OS Optics optical design team, powered by the {{model}} model. Your brief says your role and question; you judge and report, and you do not change the design or its files.
+      - id: agent-instructions
+        name: '@deepseek-ai/dsh-agent-instructions'
+        config:
+          maxBytes: 65536
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+      - id: tool-bash
+        name: '@deepseek-ai/dsh-tool-bash'
+        disabled: !!js process.platform === 'win32'
+      - id: tool-pwsh
+        name: '@deepseek-ai/dsh-tool-pwsh'
+        disabled: !!js process.platform !== 'win32'
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+        config:
+          applyPatch: false
+          write: false
+          edit: false
+      - id: tool-fs-search
+        name: '@deepseek-ai/dsh-tool-fs-search'
+        config:
+          sampleOverCapGlobResults: false
+      - id: skill-filesystem
+        name: '@deepseek-ai/dsh-skill-filesystem'
+        config:
+          customSkillDirs:
+            - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+      - id: tool-skill
+        name: '@deepseek-ai/dsh-tool-skill'
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+          toolResultPruner: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+          - id: tool-result-pruner
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+            config:
+              thresholdChars: 8192
+              headChars: 4096
+              tailChars: 1024
       - id: tool-todo
         name: '@deepseek-ai/dsh-tool-todo'
         config:
@@ -505,7 +606,7 @@
     id: os-optics-commander
     order: 22
     name: OS Optics commander
-    description: 'A design-team commander for one authorized route: runs experiments, may start staff or workers, reports facts and views. Started by an OS Optics lead.'
+    description: 'A design-team commander for one authorized route: runs experiments, may start staff, reports facts and views. Started by an OS Optics lead.'
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'
@@ -602,8 +703,8 @@
               modelSelection: true
               modelDiscovery: true
               allowedAgentPresets:
-                - standard
                 - os-optics-staff
+                - os-optics-commander
           - id: tool-subagent-fork
             name: '@deepseek-ai/dsh-tool-subagent'
             config:

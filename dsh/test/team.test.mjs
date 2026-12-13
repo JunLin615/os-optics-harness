@@ -16,11 +16,11 @@ const GRANDCHILD = 'GRANDCHILD-TASK: judge the relay result.'
 const text = (message) => typeof message.content === 'string' ? message.content : JSON.stringify(message.content)
 
 function teamScript(seen) {
-  return (request) => {
+  return (request, index) => {
     const messages = request.body.messages
     const task = text(messages.find((m) => m.role === 'user') ?? { content: '' })
     const calls = messages.filter((m) => m.role === 'assistant' && (m.tool_calls ?? []).length > 0).length
-    const id = (suffix) => `call_${suffix}_${request.step}`
+    const id = (suffix) => `call_${suffix}_${index}`
     if (task.includes(GRANDCHILD)) {
       seen.grandchild = true
       return { text: 'GRANDCHILD DONE: the relay result holds.' }
@@ -37,10 +37,6 @@ function teamScript(seen) {
     }
     if (calls === 0) return { toolCall: { id: id('lead_spawn'), name: 'subagent', arguments: { description: 'Relay commander', prompt: CHILD } } }
     if (calls === 1) return { toolCall: { id: id('lead_wait'), name: 'wait_agent', arguments: { timeout_ms: 60000 } } }
-    if (calls === 2 && seen.childSpawnResult && /started subagent/.test(seen.childSpawnResult) && !seen.childDone) {
-      seen.childDone = true
-      return { toolCall: { id: id('lead_wait2'), name: 'wait_agent', arguments: { timeout_ms: 60000 } } }
-    }
     return { text: 'TERMINAL: the team reported.' }
   }
 }

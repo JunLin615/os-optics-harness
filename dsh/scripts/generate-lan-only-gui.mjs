@@ -9,16 +9,15 @@
 // the `tool-web` child is removed. Restating is a whole-config replacement, so the
 // file is generated from the installed, lockfile-pinned presets rather than
 // hand-copied, and `--check` fails when the committed file no longer matches.
-// The presets are read as the earlier layers leave them, so the design-team
-// presets of os-optics-team-gui.patch.yml (scripts/lib/team.mjs) keep their
-// changes and lose only `tool-web`.
+// The design-team presets that os-optics-team-gui.patch.yml inserts
+// (scripts/lib/team.mjs) are restated too, so this layer needs that one before it.
 //
 // Usage: node scripts/generate-lan-only-gui.mjs [--check]
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TOOL_WEB, clone, dshVersion, dumpRows, pinnedPresets, removeChildren, webAppVersion, writeOrCheck } from './lib/presets.mjs'
-import { STANDARD_ROW, teamLayer } from './lib/team.mjs'
+import { teamPresets } from './lib/team.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const target = path.resolve(here, '..', 'composition', 'lan-only-gui.patch.yml')
@@ -26,10 +25,9 @@ const target = path.resolve(here, '..', 'composition', 'lan-only-gui.patch.yml')
 // The presets as the layers before this one leave them: the pinned rows, with the
 // design-team layer (os-optics-team-gui.patch.yml) applied.
 const pinned = pinnedPresets()
-const team = teamLayer(pinned)
 const effective = [
-  ...pinned.map(({ row, file }) => ({ row: row.id === STANDARD_ROW ? team.standard : row, file })),
-  ...team.roles.map((row) => ({ row, file: 'os-optics-team-gui.patch.yml' })),
+  ...pinned,
+  ...teamPresets(pinned).map((row) => ({ row, file: 'os-optics-team-gui.patch.yml' })),
 ]
 
 const rows = []

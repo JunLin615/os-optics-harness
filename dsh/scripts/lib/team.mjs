@@ -1,61 +1,70 @@
 // The OS Optics design-team presets (os-optics-agent issue 12), derived from the
-// pinned `standard` preset.
+// pinned `standard` preset, which is left untouched (so Web preset-editor edits
+// to it keep working).
 //
 // The roles, their briefs and the team record live in the OS Optics Kit
 // (`os-optics-kit team`), which works on any host. What this layer adds is what
 // only the runtime can give a role:
 //
-// - os-optics-staff: pure cognitive staff. No write, edit or patch tools, no
-//   delegation, no scheduling or plugin tools, no question to the user. It reads,
-//   runs commands and reports. The shell stays, because staff run read-only kit
-//   commands; presets are not a security sandbox (see the runtime's preset notes).
-// - os-optics-commander: a composite tactical commander. Full tools; it may start
-//   staff or plain `standard` workers for its experiments.
+// - os-optics-lead: the resident lead. The standard preset's tools, and its
+//   `subagent` tool may name a team role as `agent_preset`.
+// - os-optics-staff: temporary staff for one judgement. Only the children listed
+//   in STAFF_CHILDREN, with file writing, editing and patching off: no
+//   delegation, planning, goal, scheduling, office or plugin tools, no question
+//   to the user. The shell stays, because staff run read-only kit commands, and
+//   Host-level tools (the team task board, goals) are not preset children: a
+//   preset is not a security sandbox.
+// - os-optics-commander: a tactical commander. Full tools; may start staff, and
+//   (by omitting `agent_preset`) helpers like itself.
 // - os-optics-secretary: an intelligent secretary. Full tools, so it can keep the
-//   team record; it may start staff, commanders and a successor secretary.
-// - standard (restated): the resident lead's preset gains the choice of these roles
-//   through the `subagent` tool's `agent_preset` field. Omitting the field keeps the
-//   runtime's default (the parent's own preset).
+//   team record; may start staff, commanders and a successor secretary.
 //
-// Every role keeps the standard preset's other children, so the team inherits the
-// runtime's compaction, planning, skills and instructions unchanged.
+// Omitting `agent_preset` always starts a helper with the caller's own preset, so
+// only staff are truly limited; the allowlists name the roles a caller may pick.
 
-import { PRESET_PLUGIN, TOOL_SUBAGENT, child, clone, eachChild, removeChildren } from './presets.mjs'
+import { PRESET_PLUGIN, TOOL_SUBAGENT, child, clone, eachChild } from './presets.mjs'
 
 export const STANDARD_ROW = 'preset-standard'
 export const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
+export const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
 
 const ROLES = {
+  'os-optics-lead': {
+    order: 20,
+    name: 'OS Optics lead',
+    description: 'For a long or hard optical design: the standard tools, plus helpers started as OS Optics staff, commanders or secretaries (os-optics-kit team).',
+    persona: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user\'s goal; staff, commanders and secretaries you start do the rest.',
+    delegates: TEAM_ROLES,
+  },
   'os-optics-staff': {
     order: 21,
     name: 'OS Optics staff',
     description: 'A temporary design-team member for one judgement: reads, runs read-only commands, reports. Cannot edit files or delegate. Started by an OS Optics lead.',
     persona: 'You are temporary staff on an OS Optics optical design team, powered by the {{model}} model. Your brief says your role and question; you judge and report, and you do not change the design or its files.',
     readOnly: true,
-    delegates: null,
   },
   'os-optics-commander': {
     order: 22,
     name: 'OS Optics commander',
-    description: 'A design-team commander for one authorized route: runs experiments, may start staff or workers, reports facts and views. Started by an OS Optics lead.',
+    description: 'A design-team commander for one authorized route: runs experiments, may start staff, reports facts and views. Started by an OS Optics lead.',
     persona: 'You are a tactical commander on an OS Optics optical design team, powered by the {{model}} model. Your brief says your mandate; within it you decide how to work and report what you found.',
-    readOnly: false,
-    delegates: ['standard', 'os-optics-staff'],
+    delegates: ['os-optics-staff', 'os-optics-commander'],
   },
   'os-optics-secretary': {
     order: 23,
     name: 'OS Optics secretary',
     description: 'A design-team secretary: keeps the team record and instances within the lead\'s authorization; organizes, never sets strategy. Started by an OS Optics lead.',
     persona: 'You are the secretary of an OS Optics optical design team, powered by the {{model}} model. Your brief says what to organize; you keep records and instances, and leave strategy to the lead.',
-    readOnly: false,
-    delegates: ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary'],
+    delegates: TEAM_ROLES,
   },
 }
 
-// Children a pure cognitive staff member never needs.
-const STAFF_DROPPED = new Set([
-  'delegation', 'tool-schedule', 'tool-ask-user', 'tool-office', 'tool-plugin-manager', 'tool-plugin-market',
-])
+// The standard preset's top-level children that staff keep (an allowlist, so a new
+// child in a future runtime never reaches staff unreviewed). Every one must exist.
+export const STAFF_CHILDREN = [
+  'persona', 'agent-instructions', 'time-context', 'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search',
+  'skill-filesystem', 'tool-skill', 'compaction', 'tool-todo', 'tool-web', 'present',
+]
 
 function spawnTool(plugins) {
   let found
@@ -66,40 +75,32 @@ function spawnTool(plugins) {
   return found
 }
 
-function allowPresets(plugins, ids) {
-  const tool = spawnTool(plugins)
-  tool.config = { ...tool.config, allowedAgentPresets: [...ids] }
-}
-
 /**
- * From the pinned rows, the team layer: the restated `standard` row and the inserted role rows.
+ * From the pinned rows, the team presets to insert, derived from `standard`.
  * Throws when the pinned standard preset no longer has the children this design relies on.
  */
-export function teamLayer(pinned) {
+export function teamPresets(pinned) {
   const base = pinned.find(({ row }) => row.id === STANDARD_ROW)?.row
   if (base === undefined) throw new Error(`the pinned runtime has no ${STANDARD_ROW}; regenerate the design`)
-
-  const standard = clone(base)
-  allowPresets(standard.config.plugins, [standard.config.id, ...TEAM_ROLES])
-
-  const roles = []
-  for (const id of TEAM_ROLES) {
+  const rows = []
+  for (const id of TEAM_PRESETS) {
     const role = ROLES[id]
-    const plugins = clone(base.config.plugins)
+    let plugins = clone(base.config.plugins)
     child(plugins, 'persona').config = { ...child(plugins, 'persona').config, prefix: role.persona }
     if (role.readOnly) {
+      for (const kept of STAFF_CHILDREN) child(plugins, kept)
+      plugins = plugins.filter((entry) => STAFF_CHILDREN.includes(entry.id))
       const fs = child(plugins, 'tool-fs')
       fs.config = { ...fs.config, write: false, edit: false, applyPatch: false }
-      for (const dropped of STAFF_DROPPED) child(plugins, dropped)
-      removeChildren(plugins, (entry) => STAFF_DROPPED.has(entry.id))
     } else {
-      allowPresets(plugins, role.delegates)
+      const tool = spawnTool(plugins)
+      tool.config = { ...tool.config, allowedAgentPresets: [...role.delegates] }
     }
-    roles.push({
+    rows.push({
       id: `preset-${id}`,
       name: PRESET_PLUGIN,
       config: { id, order: role.order, name: role.name, description: role.description, plugins },
     })
   }
-  return { standard, roles }
+  return rows
 }

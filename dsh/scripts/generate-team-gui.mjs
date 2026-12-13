@@ -7,11 +7,11 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dshVersion, dumpRows, pinnedPresets, webAppVersion, writeOrCheck } from './lib/presets.mjs'
-import { TEAM_ROLES, teamLayer } from './lib/team.mjs'
+import { TEAM_PRESETS, teamPresets } from './lib/team.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const target = path.resolve(here, '..', 'composition', 'os-optics-team-gui.patch.yml')
-const { standard, roles } = teamLayer(pinnedPresets())
+const roles = teamPresets(pinnedPresets())
 
 const header = `# OS Optics design-team presets, GUI layer (web and desktop profiles only).
 #
@@ -25,15 +25,12 @@ const header = `# OS Optics design-team presets, GUI layer (web and desktop prof
 #
 # The design team itself (roles, briefs, the shared record, independent reviews,
 # private skills) is the OS Optics Kit's \`os-optics-kit team\`, which works on any
-# host. This layer adds what only the runtime can give a role: ${TEAM_ROLES.join(', ')}
-# presets with their own tools (staff cannot write, edit or delegate), and the
-# lead's \`subagent\` tool may name one of them as \`agent_preset\`. The standard
-# preset is restated for that one change; nested delegation depth is set on the
-# Host in os-optics.patch.yml. While this overlay is applied, preset edits saved
-# from the Web preset editor do not apply to these presets, because a command-line
-# overlay wins over the profile layer.
+# host. This layer adds what only the runtime can give a role: the presets
+# ${TEAM_PRESETS.join(', ')}, derived from the pinned \`standard\` preset
+# (left untouched). Staff cannot write, edit or delegate; the lead, commanders and
+# secretaries may name roles as the \`subagent\` tool's \`agent_preset\`. Nested
+# delegation depth is set on the Host in os-optics.patch.yml. The LAN-only GUI
+# layer restates these presets and therefore needs this layer applied before it.
 
 `
-const output = header + dumpRows([{ id: standard.id, name: standard.name, config: standard.config }])
-  + '\n' + dumpRows([{ insert: roles }])
-writeOrCheck(target, output, `standard restated, ${roles.length} role presets`)
+writeOrCheck(target, header + dumpRows([{ insert: roles }]), `${roles.length} team presets`)
