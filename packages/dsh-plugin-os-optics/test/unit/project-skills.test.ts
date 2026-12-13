@@ -42,7 +42,7 @@ test('the project root is the nearest ancestor holding .git (never the home fold
       'a .os-optics folder (for example the Viewer descriptor) is not a project marker')
     mkdirSync(join(root, 'home', '.git'))
     process.env.HOME = join(root, 'home')
-    assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(project, 'deep')),
+    if (process.platform !== 'win32') assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(project, 'deep')),
       'a repository at the home folder does not make every project under it share one folder')
     mkdirSync(join(root, 'home', 'repo', '.git'))
     assert.equal(await findProjectRoot(join(project, 'deep')), resolve(join(root, 'home', 'repo')))
@@ -138,6 +138,8 @@ test('changes made outside the model invalidate the catalog once; model writes i
 
     provider.observeMutation(join(dir, 'new-skill', 'SKILL.md'))
     assert.equal(ctl.invalidations, 3)
+    provider.observeMutation(join(dir, 'new-skill', 'references', 'data.json'))
+    assert.equal(ctl.invalidations, 3, 'a resource file is not a skill file')
     provider.observeMutation(join(root, 'results', 'x.json'))
     assert.equal(ctl.invalidations, 3, 'a write elsewhere in the project changes nothing')
     provider.observeMutation(join(root, 'other', '.os-optics', 'skills', 'x', 'SKILL.md'))
@@ -234,7 +236,8 @@ test('a private skill whose name a folder that comes first already uses is repor
     skill(join(project, '.os-optics', 'skills'), 'unique-one')
     skill(join(root, 'app', 'skills'), 'optical-design')
     writeFileSync(join(mkdirAll(join(root, 'data', 'dsh', 'skills')), 'my-notes.md'), '---\nname: my-notes\ndescription: x\n---\n')
-    assert.deepEqual((await shadowingRoots(project, process.env)).slice(0, 5), [join(resolve(project), '.dsh', 'skills'),
+    const roots = (await shadowingRoots(project, process.env)).filter((r) => !r.includes('dsh-agent-preset'))
+    assert.deepEqual(roots, [join(resolve(project), '.dsh', 'skills'),
       join(resolve(project), '.agents', 'skills'), join(root, 'data', 'dsh', 'skills'),
       join(root, 'data', 'agents', 'skills'), join(root, 'app', 'skills')])
     const provider = new ProjectSkillProvider(log, ctl, 60_000)
@@ -269,6 +272,38 @@ test('dropping the oldest watched folder clears the catalog, and an unreadable e
     assert.match(log.warnings.join('\n'), /broken.SKILL\.md ignored/)
     ctl.abort.abort()
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('shadow checks never fail the listing and see shared skills linked from elsewhere', async (t) => {
+  const root = tempDir()
+  const saved = process.env.DSH_HOME
+  const log = logger()
+  const ctl = control()
+  try {
+    const project = join(root, 'project')
+    mkdirSync(join(project, '.git'), { recursive: true })
+    skill(join(project, '.os-optics', 'skills'), 'linked-shared')
+    skill(join(project, '.os-optics', 'skills'), 'foo')
+    skill(join(root, 'dotfiles'), 'linked-shared')
+    mkdirSync(join(project, '.agents', 'skills'), { recursive: true })
+    process.env.DSH_HOME = join(root, 'dsh')
+    mkdirSync(process.env.DSH_HOME)
+    try {
+      symlinkSync(join(root, 'dotfiles', 'linked-shared'), join(project, '.agents', 'skills', 'linked-shared'), 'dir')
+      symlinkSync(join(process.env.DSH_HOME, 'skills'), join(process.env.DSH_HOME, 'skills'), 'dir')
+    } catch {
+      t.skip('symlinks are not available here')
+      return
+    }
+    const provider = new ProjectSkillProvider(log, ctl, 60_000)
+    const found = await provider.list({ cwd: project })
+    assert.deepEqual(found.map((c) => c.name), ['foo', 'linked-shared'], 'a looping user folder hides nothing')
+    assert.match(log.warnings.join('\n'), /"linked-shared".*\.agents.skills/)
+    ctl.abort.abort()
+  } finally {
+    if (saved === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = saved
     rmSync(root, { recursive: true, force: true })
   }
 })

@@ -12,11 +12,12 @@
  * composition. A name therefore resolves, first match wins, to
  *
  *   1. the shared project folders `.dsh/skills`, then `.agents/skills`;
- *   2. the OS Optics user folders `$DSH_HOME/skills`, then `$DSH_AGENTS_HOME/skills` (inside the OS Optics data
+ *   2. the agent preset's own skills (its custom skill folder);
+ *   3. the OS Optics user folders `$DSH_HOME/skills`, then `$DSH_AGENTS_HOME/skills` (inside the OS Optics data
  *      folder, never the user's own `~/.dsh` or `~/.agents`);
- *   3. the official skills shipped with OS Optics (`$DSH_BUNDLED_SKILL_DIR`), the preset's own skills and the
- *      runtime's bundled skills;
- *   4. this project's private `.os-optics/skills`.
+ *   4. the official skills shipped with OS Optics (`$DSH_BUNDLED_SKILL_DIR`);
+ *   5. the runtime's own bundled skills (Office and the like);
+ *   6. this project's private `.os-optics/skills`.
  *
  * So a private project skill never replaces a shared, user-maintained or official one: it is used under its own,
  * unused name. When a private skill's name is already taken, the provider logs a warning naming the folder that
@@ -24,15 +25,15 @@
  *
  * Discovery follows the local provider's rules: a directory bundle `<name>/SKILL.md` or a flat `<name>.md`, YAML
  * frontmatter with `name` and `description`, kebab-case names, and the `disable-model-invocation` and
- * `user-invocable` keys. The project root is the runtime's own: the nearest ancestor of the lookup cwd that holds
- * a `.git` entry, else the cwd itself; a `.git` at the user's home folder does not count, so a home-folder
- * repository never makes every project share one folder. A skill file whose real path leaves the folder (through a
+ * `user-invocable` keys. The project root follows the runtime's rule (the nearest ancestor of the lookup cwd that
+ * holds a `.git` entry, else the cwd itself) with one OS Optics addition: a `.git` at the user's home folder does
+ * not count, so a home-folder repository never makes every project share one private folder. A skill file whose real path leaves the folder (through a
  * symbolic link) is skipped, so nothing outside the project's skill folder reaches the model through it.
  */
 import { readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
 
 export const PROVIDER_NAME = 'os-optics-project'
@@ -103,7 +104,7 @@ interface Parsed {
 
 /** The project root of a lookup: the nearest ancestor holding `.git` (not the home folder), else the cwd itself. */
 export async function findProjectRoot(cwd: string): Promise<string> {
-  return await gitRoot(resolve(cwd))
+  return await gitRoot(resolve(cwd), true)
 }
 
 /** The private skill folder of the project that holds `cwd`. */
@@ -181,9 +182,11 @@ export class ProjectSkillProvider {
 
   /** A model-facing write or edit landed on `path`: refresh the catalog when it is inside a project skill folder. */
   observeMutation(path: string): void {
+    // Only skill files change the catalog; resources such as `references/` do not.
+    if (!path.toLowerCase().endsWith('.md')) return
     const normalized = resolve(path)
     for (const root of this.watched.keys()) {
-      if (normalized === root || normalized.startsWith(root + sep)) {
+      if (normalized === root || isInside(root, normalized)) {
         this.control.invalidate()
         return
       }
@@ -238,7 +241,7 @@ export class ProjectSkillProvider {
 }
 
 /** Candidates of one skill folder, sorted by entry name; a missing folder has none. */
-export async function discover(root: string, logger: Logger, provider = PROVIDER_NAME): Promise<Candidate[]> {
+export async function discover(root: string, logger: Logger, provider = PROVIDER_NAME, contain = true): Promise<Candidate[]> {
   let entries
   try {
     entries = await readdir(root, { withFileTypes: true })
@@ -253,7 +256,7 @@ export async function discover(root: string, logger: Logger, provider = PROVIDER
     const locator: Locator | undefined = kind === 'directory' ? { path: join(full, 'SKILL.md'), directory: full, root }
       : kind === 'file' && entry.name.endsWith('.md') ? { path: full, directory: root, root } : undefined
     if (locator === undefined) continue
-    const parsed = await parseSkillFile(locator.path, logger, root)
+    const parsed = await parseSkillFile(locator.path, logger, contain ? root : undefined)
     if (parsed === undefined) continue
     out.push({
       name: parsed.name,
@@ -297,7 +300,7 @@ export async function parseSkillFile(path: string, logger: Logger, within?: stri
     resolved = await realpath(path)
     if (within !== undefined) {
       const base = await realpath(within)
-      if (!resolved.startsWith(base + sep)) {
+      if (!isInside(base, resolved)) {
         logger.warn(`skill file ${path} ignored: it resolves outside ${within}`)
         return undefined
       }
@@ -428,15 +431,16 @@ export async function folderSignature(root: string): Promise<string> {
  * skills (Office and the like) are not folders, and the runtime itself logs when one of them wins.
  */
 export async function shadowingRoots(cwd: string, env: Record<string, string | undefined>): Promise<string[]> {
-  const project = await gitRoot(resolve(cwd))
+  // The runtime's own walk (the home folder counts there), since these are the runtime's folders.
+  const project = await gitRoot(resolve(cwd), false)
   const dshHome = homeRoot(env.DSH_HOME, '.dsh')
   const agentsHome = homeRoot(env.DSH_AGENTS_HOME, '.agents')
-  const roots = [join(project, '.dsh', 'skills'), join(project, '.agents', 'skills'), join(dshHome, 'skills'),
-    join(agentsHome, 'skills')]
-  const bundled = nonBlank(env.DSH_BUNDLED_SKILL_DIR)
-  if (bundled !== undefined) roots.push(resolve(expandHome(bundled)))
+  const roots = [join(project, '.dsh', 'skills'), join(project, '.agents', 'skills')]
   const preset = presetSkillDir()
   if (preset !== undefined) roots.push(preset)
+  roots.push(join(dshHome, 'skills'), join(agentsHome, 'skills'))
+  const bundled = nonBlank(env.DSH_BUNDLED_SKILL_DIR)
+  if (bundled !== undefined) roots.push(resolve(expandHome(bundled)))
   return roots
 }
 
@@ -463,12 +467,12 @@ function presetSkillDir(): string | undefined {
   return undefined
 }
 
-/** The runtime's own project root: the nearest ancestor holding `.git`, else the cwd; the home folder never counts. */
-async function gitRoot(start: string): Promise<string> {
+/** The nearest ancestor holding `.git`, else `start`; with `skipHome`, a `.git` at the home folder does not count. */
+async function gitRoot(start: string, skipHome: boolean): Promise<string> {
   const home = resolve(homedir())
   let current = start
   while (true) {
-    if (current !== home && await exists(join(current, '.git'))) return current
+    if (!(skipHome && samePath(current, home)) && await exists(join(current, '.git'))) return current
     const parent = dirname(current)
     if (parent === current) return start
     current = parent
@@ -479,8 +483,24 @@ const quiet: Logger = { warn: () => {} }
 
 /** Names of the valid skills in one folder (the runtime's `.system` entry aside). */
 async function skillNames(root: string): Promise<Set<string>> {
-  const skills = await discover(root, quiet)
-  return new Set(skills.filter((skill) => !skill.locator.directory.endsWith(`${sep}.system`)).map((skill) => skill.name))
+  // The runtime follows links out of its folders, so no containment here; and a folder that cannot be read only
+  // loses its warnings, never the listing.
+  try {
+    const skills = await discover(root, quiet, PROVIDER_NAME, false)
+    return new Set(skills.filter((skill) => !skill.locator.directory.endsWith(`${sep}.system`)).map((skill) => skill.name))
+  } catch {
+    return new Set()
+  }
+}
+
+/** `path` lies strictly inside `base` (case-insensitively on Windows, as `path.relative` compares there). */
+function isInside(base: string, path: string): boolean {
+  const rel = relative(base, path)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
 function nonBlank(value: string | undefined): string | undefined {

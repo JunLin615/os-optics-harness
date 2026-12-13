@@ -56,16 +56,18 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 
 The plugin's Host module registers one skill provider, `os-optics-project`. It lists the skills in `<project>/.os-optics/skills/` for the Session's workspace, so skills an agent writes for one OS Optics project stay with that project. Another project does not see them, and an ordinary DSH install never loads this plugin, so it never sees them either.
 
-- **Project root.** The runtime's own rule: the nearest ancestor of the workspace that has a `.git` entry, otherwise the workspace itself. A `.git` at the user's home folder does not count, so a home-folder repository never makes every project share one folder.
+- **Project root.** The runtime's rule, with one OS Optics addition: the nearest ancestor of the workspace that has a `.git` entry, otherwise the workspace itself. A `.git` at the user's home folder does not count, so a home-folder repository never makes every project share one folder.
 - **Layout.** The same as DSH skill folders: `<name>/SKILL.md` bundles or flat `<name>.md` files, with `name` and `description` in the front matter. Invalid or unreadable entries are skipped with a warning. A symbolic link may point to another place inside the folder; one that leads outside it is skipped, so nothing outside the folder reaches the model through it.
-- **Updates.** A `write` or `edit` tool call under the folder refreshes the list at once. Other changes are picked up by a light poll (every 2 s, at most 32 watched projects).
+- **Updates.** A `write` or `edit` tool call on a `.md` file under the folder refreshes the list at once. Other changes are picked up by a light poll (every 2 s, at most 32 watched projects).
 
 **Lookup order.** DSH mounts its own skill filesystem inside every agent preset, so those sources always come before a plugin's provider. In the Host layer, this provider uses rank 700, after DSH's bundled rank (600), so DSH's own bundled skills, such as the Office skills, also win. A skill name is resolved in this order, and the first match wins:
 
 1. shared project skills: `.dsh/skills`, `.agents/skills`;
-2. OS Optics user skills: `$DSH_HOME/skills`, `$DSH_AGENTS_HOME/skills`;
-3. official skills: those shipped with OS Optics (`$DSH_BUNDLED_SKILL_DIR`), the agent preset's own skills and DSH's bundled skills;
-4. private project skills: `.os-optics/skills`.
+2. the agent preset's own skills (its custom skill folder);
+3. OS Optics user skills: `$DSH_HOME/skills`, `$DSH_AGENTS_HOME/skills`;
+4. official OS Optics skills (`$DSH_BUNDLED_SKILL_DIR`);
+5. DSH's own bundled skills, such as the Office skills;
+6. private project skills: `.os-optics/skills`.
 
 A private project skill therefore never replaces a shared, user or official skill. When one has the same name as a skill earlier in the list, it is not used. The provider logs a warning once, naming both paths, when the earlier skill is in one of those folders; when it is one of DSH's in-memory bundled skills, DSH logs that it ignored the project skill. Give it a new name.
 

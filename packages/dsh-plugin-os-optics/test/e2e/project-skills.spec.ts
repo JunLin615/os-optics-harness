@@ -64,6 +64,7 @@ test('.os-optics/skills adds skills under unused names, stays in its project, an
   const inB = await skillsOf(b.workspaceId)
   const names = inB.map((s) => s.name)
   expect(names).not.toContain('shared-only')
+  expect(names, 'project A private skills stay out of project B').not.toContain('oso-only')
   expect(names).toContain('oso-user')
   expect(inB.find((s) => s.name === 'oso-private')?.description).toBe('user-level copy')
 
