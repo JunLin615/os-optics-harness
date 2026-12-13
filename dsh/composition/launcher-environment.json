@@ -24,7 +24,8 @@
       "os-optics.patch.yml"
     ],
     "gui": [
-      "os-optics-gui.patch.yml"
+      "os-optics-gui.patch.yml",
+      "os-optics-team-gui.patch.yml"
     ],
     "lanOnly": [
       "lan-only.patch.yml"

@@ -11,6 +11,8 @@
 //   { status, error }                       answer with an HTTP error and a JSON error body
 // A step may carry `expect(request)`, which runs before answering and records any
 // thrown assertion as a script violation, so the test can fail with its message.
+// `script` may also be a function `(request, index)` returning the step, for runs
+// whose agents (a lead and its subagents) send requests in no fixed order.
 
 import http from 'node:http'
 
@@ -42,7 +44,7 @@ export async function startStub({ script } = {}) {
       record.kind = isAgentRequest ? 'agent' : 'auxiliary'
       if (!isAgentRequest) return streamText(res, body, TITLE_TEXT)
 
-      const current = script?.[step]
+      const current = typeof script === 'function' ? script(record, step) : script?.[step]
       record.step = step
       step += 1
       if (!current) {

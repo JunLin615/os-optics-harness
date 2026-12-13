@@ -45,3 +45,13 @@
 - id: llm-deepseek-account
   name: '@deepseek-ai/dsh-llm-deepseek-account'
   disabled: true
+
+# Design-team delegation depth (os-optics-agent issue 12). The runtime's default
+# lets a session start direct children only. An OS Optics lead starts commanders
+# and a secretary, which start staff of their own, so the Host default allows
+# three levels below the lead. Delegation tools that set their own depth keep it,
+# and Plugins -> Subagent can still change this per user.
+- id: subagent
+  name: '@deepseek-ai/dsh-subagent'
+  config:
+    maxDepth: 3

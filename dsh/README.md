@@ -9,14 +9,15 @@ OS Optics reuses the runtime's own model settings, credential store, catalog and
 | Path | Contents |
 | --- | --- |
 | `composition/launcher-environment.json` | Launcher contract: runtime home paths, telemetry settings, variables to unset, overlay groups and their order |
-| `composition/os-optics.patch.yml` | Common overlay: approval policy `never`, DeepSeek account sign-in omitted |
+| `composition/os-optics.patch.yml` | Common overlay: approval policy `never`, DeepSeek account sign-in omitted, design-team delegation depth 3 |
 | `composition/os-optics-gui.patch.yml` | Web and desktop overlay: account UI omitted |
+| `composition/os-optics-team-gui.patch.yml` | Web and desktop overlay, generated: design-team presets (staff, commander, secretary) and the lead's choice of them; do not edit |
 | `composition/lan-only.patch.yml` | Optional LAN-only overlay: web search/fetch and the cloud DeepSeek route removed |
 | `composition/lan-only-gui.patch.yml` | Optional LAN-only web and desktop overlay, generated; do not edit |
 | `composition/optional/deepseek-account*.patch.yml` | Opt-in overlays that restore DeepSeek account sign-in as an explicitly optional provider feature |
 | `examples/providers/` | vLLM, Ollama and SGLang routes for the profile layer |
 | `examples/magpie/` | External Magpie gateway route and the per-conversation `X-Magpie-Session` header plugin (documentation only) |
-| `scripts/generate-lan-only-gui.mjs` | Generator for `lan-only-gui.patch.yml` |
+| `scripts/generate-team-gui.mjs`, `scripts/generate-lan-only-gui.mjs` | Generators for the two generated GUI layers; shared code in `scripts/lib/` |
 | `test/` | `node:test` suite; `test/support/` holds the loopback stub, test-home harness, network log preload, catalog probe and interaction audit |
 
 ## Running the tests
@@ -52,9 +53,9 @@ The OS Optics launcher (owned by [os-optics-agent#1](https://github.com/JunLin61
 | Profile | Overlays |
 | --- | --- |
 | headless | `os-optics.patch.yml` |
-| web, desktop | `os-optics.patch.yml`, `os-optics-gui.patch.yml` |
+| web, desktop | `os-optics.patch.yml`, `os-optics-gui.patch.yml`, `os-optics-team-gui.patch.yml` |
 | headless, LAN-only | `os-optics.patch.yml`, `lan-only.patch.yml` |
-| web, desktop, LAN-only | `os-optics.patch.yml`, `os-optics-gui.patch.yml`, `lan-only.patch.yml`, `lan-only-gui.patch.yml` |
+| web, desktop, LAN-only | `os-optics.patch.yml`, `os-optics-gui.patch.yml`, `os-optics-team-gui.patch.yml`, `lan-only.patch.yml`, `lan-only-gui.patch.yml` |
 | any, with optional account sign-in | the rows above, then `optional/deepseek-account.patch.yml` (and `optional/deepseek-account-gui.patch.yml` for web and desktop) |
 
 For example:
@@ -62,23 +63,35 @@ For example:
 ```sh
 dsh --profile web \
   --patch composition/os-optics.patch.yml \
-  --patch composition/os-optics-gui.patch.yml
+  --patch composition/os-optics-gui.patch.yml \
+  --patch composition/os-optics-team-gui.patch.yml
 ```
 
 Overlays apply above the profile layer `$DSH_HOME/profiles/<profile>/cordis.patch.yml`, which is where the Models page writes customer configuration. A row set by an overlay cannot be changed from Settings. The overlays therefore never touch `llm-pi-ai` or `agent-default-model`.
 
 To check a composition by hand, run it with `--dump-config` and the same overlays. A skipped row is reported only there, on stderr, and the exit code is still 0, so treat any stderr output as a failure.
 
-## Regenerating `lan-only-gui.patch.yml`
+## Regenerating the generated GUI layers
 
-The web-app agent presets compose `tool-web` as a child row, and a child row cannot be patched by id. `lan-only-gui.patch.yml` therefore restates every preset that contains `tool-web`, unchanged apart from that child. The generator reads the presets from the installed, lockfile-pinned `@deepseek-ai/dsh-web-app`.
+The web-app agent presets compose their tools as child rows, and a child row cannot be patched by id. An overlay that changes a preset therefore restates it whole. Two layers do this, and both are generated from the installed, lockfile-pinned `@deepseek-ai/dsh-web-app` presets:
+
+- `os-optics-team-gui.patch.yml` restates `preset-standard` with the `subagent` tool's `allowedAgentPresets` (the lead may start each team role), and inserts the `os-optics-staff`, `os-optics-commander` and `os-optics-secretary` presets, derived from `standard` (see `scripts/lib/team.mjs`).
+- `lan-only-gui.patch.yml` restates every preset that contains `tool-web`, as the earlier layers leave it (so the team changes stay), without that child.
 
 After changing the pinned runtime version:
 
 ```sh
 cd dsh
 npm ci --ignore-scripts
-node scripts/generate-lan-only-gui.mjs
+npm run generate
 ```
 
-CI runs `node scripts/generate-lan-only-gui.mjs --check`. It fails when the committed file no longer matches the pinned presets.
+CI runs `npm run check:generated`. It fails when a committed file no longer matches the pinned presets.
+
+## Design team (os-optics-agent issue 12)
+
+The design team itself is the OS Optics Kit's `os-optics-kit team`: the shared record, role briefs, independent reviews and private skills, usable on any host. The harness adds what only the runtime can give it:
+
+- Delegation depth. The runtime lets a session start direct children only. `os-optics.patch.yml` sets the Host default (`subagent` `maxDepth: 3`), so a lead's commanders and secretary can start staff. Plugins → Subagent can still change it. `test/team.test.mjs` checks the second level works with the overlay and is refused without it.
+- Role presets (web and desktop). Staff cannot write, edit, patch or delegate, and do not ask the user; commanders and secretaries keep full tools and may start the roles below them. Each role keeps the standard preset's other children. Presets are not a security sandbox: staff keep the shell, to run read-only Kit commands.
+- Private skills. The project skill provider reads `<project>/.os-optics/skills`, and the runtime reads `$DSH_HOME/skills` inside the OS Optics data folder, where the Agent launcher points the Kit's user-scope private skills.
