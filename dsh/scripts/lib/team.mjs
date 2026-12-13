@@ -12,8 +12,8 @@
 //   in STAFF_CHILDREN, with file writing, editing and patching off: no
 //   delegation, planning, goal, scheduling, office or plugin tools, no question
 //   to the user. The shell stays, because staff run read-only kit commands, and
-//   Host-level tools (the team task board, goals) are not preset children: a
-//   preset is not a security sandbox.
+//   Host-level tools (the team task board, working_directory) are not preset
+//   children: a preset is not a security sandbox.
 // - os-optics-commander: a tactical commander. Full tools; may start staff, and
 //   (by omitting `agent_preset`) helpers like itself.
 // - os-optics-secretary: an intelligent secretary. Full tools, so it can keep the
@@ -21,10 +21,17 @@
 //
 // Omitting `agent_preset` always starts a helper with the caller's own preset, so
 // only staff are truly limited; the allowlists name the roles a caller may pick.
+//
+// Delegation depth: the lead's, commanders' and secretaries' delegation tools set
+// `maxDepth: TEAM_DEPTH`, so a team tree may nest three levels (lead, commander,
+// staff, with room for a successor). The Host `subagent` row is left alone, so the
+// user's Settings -> Subagent values (helper cap, depth for other presets) keep
+// applying, and every other preset keeps the runtime's direct-children default.
 
 import { PRESET_PLUGIN, TOOL_SUBAGENT, child, clone, eachChild } from './presets.mjs'
 
 export const STANDARD_ROW = 'preset-standard'
+export const TEAM_DEPTH = 3
 export const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
 export const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
 
@@ -95,6 +102,9 @@ export function teamPresets(pinned) {
     } else {
       const tool = spawnTool(plugins)
       tool.config = { ...tool.config, allowedAgentPresets: [...role.delegates] }
+      eachChild(plugins, (entry) => {
+        if (entry.name === TOOL_SUBAGENT) entry.config = { ...entry.config, maxDepth: TEAM_DEPTH }
+      })
     }
     rows.push({
       id: `preset-${id}`,

@@ -1,13 +1,19 @@
 // Design-team delegation (os-optics-agent issue 12) on the pinned runtime. The
-// lead starts a commander-like child, which starts staff of its own: the OS Optics
-// common layer must allow that second level, and the runtime's default must not,
-// so the test cannot pass vacuously. The model is the loopback stub, answering
-// each agent by the task it was given.
+// team presets of os-optics-team-gui.patch.yml set `maxDepth: 3` on their own
+// delegation tools and leave the Host default alone. This test checks that
+// mechanism end to end in the headless profile: with the delegation tool's
+// maxDepth taken from the team layer, a lead's child starts staff of its own; with
+// the runtime default it is refused, so the test cannot pass vacuously. The model
+// is the loopback stub, answering each agent by the task it was given.
 
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createTestHome, nonLoopbackNetwork, overlays, runBrief } from './support/harness.mjs'
 import { startStub } from './support/stub-server.mjs'
+import { TEAM_DEPTH } from '../scripts/lib/team.mjs'
 
 const BRIEF = 'LEAD-TASK: start a commander for the relay route.'
 const CHILD = 'CHILD-TASK: run the relay experiment; ask staff for a judgement.'
@@ -69,14 +75,30 @@ async function runTeam(label, patches) {
   }
 }
 
-test('headless + common: a lead\'s child can start staff of its own (depth 2 of 3)', async () => {
-  const { seen } = await runTeam('team-depth', overlays('common'))
+// The headless delegation tool, restated with the team presets' depth.
+function teamDepthLayer(dir) {
+  const file = path.join(dir, 'team-depth.patch.yml')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(file, `- id: tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: subagent
+    maxDepth: ${TEAM_DEPTH}
+`)
+  return file
+}
+
+test('headless: with the team depth on the delegation tool, a lead\'s child starts staff (depth 2 of 3)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oso-team-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const { seen } = await runTeam('team-depth', [...overlays('common'), teamDepthLayer(dir)])
   assert.match(seen.childSpawnResult ?? '', /started subagent/, 'the child started its own staff')
   assert.equal(seen.grandchild, true, 'the staff member ran')
 })
 
-test('control: without the OS Optics layer the runtime allows direct children only', async () => {
-  const { seen } = await runTeam('team-depth-control', [])
+test('control: with the common layer alone the runtime allows direct children only', async () => {
+  const { seen } = await runTeam('team-depth-control', overlays('common'))
   assert.ok(seen.childSpawnResult, 'the child tried to start staff')
   assert.doesNotMatch(seen.childSpawnResult, /started subagent/, 'the runtime default refuses the second level')
   assert.match(seen.childSpawnResult, /depth/i, `refused for depth: ${seen.childSpawnResult}`)

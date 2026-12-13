@@ -125,8 +125,8 @@ for (const { profile, groups } of CASES) {
     }
     assert.equal(isDisabled(row(rows, 'llm-deepseek')), lan, 'DeepSeek API-key route mounted unless LAN-only')
 
-    // Design-team delegation depth is a Host default in every profile.
-    assert.equal(row(rows, 'subagent').config.maxDepth, 3)
+    // The Host subagent row (Settings -> Subagent: helper cap, default depth) is the user's.
+    assert.deepEqual(row(rows, 'subagent'), row(baseRows, 'subagent'), 'the Host subagent row is untouched')
 
     if (profile === 'web') {
       const presets = rows.filter((r) => r.name === '@deepseek-ai/dsh-agent-preset')
@@ -160,6 +160,13 @@ for (const { profile, groups } of CASES) {
       assert.ok(staffIds.every((entry) => STAFF_CHILDREN.includes(entry)), `staff top-level children ${staffIds} stay within the allowlist`)
       assert.ok(!children(staff.config.plugins).some((entry) => entry.name === '@deepseek-ai/dsh-tool-subagent'), 'staff cannot delegate')
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-lead')), TEAM_ROLES)
+      // The team's delegation tools nest three levels; standard keeps the Host default.
+      for (const id of ['os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
+        const tools = children(row(rows, `preset-${id}`).config.plugins).filter((e) => e.name === '@deepseek-ai/dsh-tool-subagent')
+        assert.ok(tools.length > 0 && tools.every((e) => e.config.maxDepth === 3), `${id} delegation tools nest three levels`)
+      }
+      assert.ok(children(row(rows, 'preset-standard').config.plugins).every((e) => e.config?.maxDepth === undefined),
+        'standard keeps the Host default depth')
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['os-optics-staff', 'os-optics-commander'])
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-secretary')), TEAM_ROLES)
       for (const id of TEAM_PRESETS) {

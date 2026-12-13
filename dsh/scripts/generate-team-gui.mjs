@@ -26,11 +26,11 @@ const header = `# OS Optics design-team presets, GUI layer (web and desktop prof
 # The design team itself (roles, briefs, the shared record, independent reviews,
 # private skills) is the OS Optics Kit's \`os-optics-kit team\`, which works on any
 # host. This layer adds what only the runtime can give a role: the presets
-# ${TEAM_PRESETS.join(', ')}, derived from the pinned \`standard\` preset
-# (left untouched). Staff cannot write, edit or delegate; the lead, commanders and
-# secretaries may name roles as the \`subagent\` tool's \`agent_preset\`. Nested
-# delegation depth is set on the Host in os-optics.patch.yml. The LAN-only GUI
-# layer restates these presets and therefore needs this layer applied before it.
-
+# ${TEAM_PRESETS.join(', ')},
+# derived from the pinned \`standard\` preset (left untouched). Staff cannot write,
+# edit or delegate. The lead, commanders and secretaries may name roles as the
+# \`subagent\` tool's \`agent_preset\`, and their delegation tools nest up to three
+# levels; the Host default and the user's Settings stay as they are. The LAN-only
+# GUI layer restates these presets and therefore needs this layer applied before it.
 `
 writeOrCheck(target, header + dumpRows([{ insert: roles }]), `${roles.length} team presets`)

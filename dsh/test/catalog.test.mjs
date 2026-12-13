@@ -118,17 +118,18 @@ test('headless + LAN-only: a configured LAN route reports its declared capacity'
 })
 
 // The design-team presets (os-optics-team-gui.patch.yml) mount with their own tools:
-// staff read and run commands but cannot write, edit, delegate, schedule, plan or
-// ask the user; the lead, commanders and secretaries keep delegation. Standard is
-// left as the runtime ships it.
+// staff get only the tools below (read, search, the shell, skills, todo, web and the
+// Host's team board), so nothing that writes, delegates, plans, schedules or asks the
+// user comes back unnoticed; the lead, commanders and secretaries keep delegation.
+// Standard is left as the runtime ships it.
+const STAFF_TOOLS = new Set(['bash', 'pwsh', 'glob', 'grep', 'present', 'read', 'read_image', 'skill', 'todo_write',
+  'web_fetch', 'web_search', 'working_directory', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'])
 function assertTeamPresets(presets) {
   const staff = presets['os-optics-staff']?.tools
   assert.ok(staff, 'the staff preset is offered')
   for (const tool of ['read', 'bash']) assert.ok(staff.includes(tool) || (tool === 'bash' && staff.includes('pwsh')), `staff can ${tool}`)
-  for (const tool of ['write', 'edit', 'apply_patch', 'subagent', 'subagent_fork', 'workflow', 'send_message',
-    'ask_user_question', 'schedule_create', 'office_convert', 'plugin_manager']) {
-    assert.ok(!staff.includes(tool), `staff must not have ${tool}`)
-  }
+  const extra = staff.filter((tool) => !STAFF_TOOLS.has(tool))
+  assert.deepEqual(extra, [], `staff tools beyond the reviewed set: ${extra}`)
   for (const id of ['standard', 'os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
     const tools = presets[id]?.tools
     assert.ok(tools, `the ${id} preset is offered`)

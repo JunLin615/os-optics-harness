@@ -509,11 +509,13 @@
                 - os-optics-staff
                 - os-optics-commander
                 - os-optics-secretary
+              maxDepth: 3
           - id: tool-subagent-fork
             name: '@deepseek-ai/dsh-tool-subagent'
             config:
               provider: fork
               toolName: subagent_fork
+              maxDepth: 3
           - id: workflow-ptc
             name: '@deepseek-ai/dsh-workflow-ptc'
             config:
@@ -705,11 +707,13 @@
               allowedAgentPresets:
                 - os-optics-staff
                 - os-optics-commander
+              maxDepth: 3
           - id: tool-subagent-fork
             name: '@deepseek-ai/dsh-tool-subagent'
             config:
               provider: fork
               toolName: subagent_fork
+              maxDepth: 3
           - id: workflow-ptc
             name: '@deepseek-ai/dsh-workflow-ptc'
             config:
@@ -838,11 +842,13 @@
                 - os-optics-staff
                 - os-optics-commander
                 - os-optics-secretary
+              maxDepth: 3
           - id: tool-subagent-fork
             name: '@deepseek-ai/dsh-tool-subagent'
             config:
               provider: fork
               toolName: subagent_fork
+              maxDepth: 3
           - id: workflow-ptc
             name: '@deepseek-ai/dsh-workflow-ptc'
             config:
