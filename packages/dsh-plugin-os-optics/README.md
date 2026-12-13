@@ -28,7 +28,7 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 - A read or probe that finishes after a focus change is discarded.
 - Each Viewer iframe sits inside its own destination boundary (next section). Both the boundary iframe and the Viewer iframe have `sandbox="allow-scripts allow-same-origin"`, `referrerpolicy="no-referrer"` and an empty `allow` list, so there are no popups, no top navigation and no extra features.
 - Both are also `credentialless`. Every `127.0.0.1` port is same-site with the DSH page and shares its host-only cookies, so without this the DSH session cookie would be sent to whatever listens on the port `viewer.json` names.
-- No server-side code is added. The descriptor is read through the runtime's existing `workspace-files` Remote, which resolves paths from the Session's workspace.
+- The browser side adds no server-side code for the Viewer. The descriptor is read through the runtime's existing `workspace-files` Remote, which resolves paths from the Session's workspace. The only Host-side code is the project skill provider (next section).
 
 **Destination boundary.** The browser keeps the embedded Viewer and the liveness probe on the approved Viewer origin. Verified on DSH Web 0.2.2-rc.5 in Playwright Chromium (`boundary.spec.ts`); not run on DSH Desktop.
 
@@ -51,6 +51,25 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 - **Host.** The boundary is set up only for the v1 endpoint form `http://127.0.0.1:<port>` (next section). `localhost`, `[::1]` and non-loopback descriptors never reach the probe or the frame.
 
 **Per-window state.** Focus, the visible Viewer and the presentation are local to each open browser tab. Presentation persists per tab in `sessionStorage`; `localStorage` only seeds a new tab. The focused Session after a *reload* is the host's choice: DSH restores the last Session focused in any tab.
+
+## Project skills (`.os-optics/skills`)
+
+The plugin's Host module registers one skill provider, `os-optics-project`. It lists the skills in `<project>/.os-optics/skills/` for the Session's workspace, so skills an agent writes for one OS Optics project stay with that project. Another project does not see them, and an ordinary DSH install never loads this plugin, so it never sees them either.
+
+- **Project root.** The runtime's rule, with one OS Optics addition: the nearest ancestor of the workspace that has a `.git` entry, otherwise the workspace itself. A `.git` at the user's home folder does not count, so a home-folder repository never makes every project share one folder.
+- **Layout.** The same as DSH skill folders: `<name>/SKILL.md` bundles or flat `<name>.md` files, with `name` and `description` in the front matter. Invalid or unreadable entries are skipped with a warning. A symbolic link may point to another place inside the folder; one that leads outside it is skipped, so nothing outside the folder reaches the model through it.
+- **Updates.** A `write` or `edit` tool call on a `.md` file under the folder refreshes the list at once. Other changes are picked up by a light poll (every 2 s, at most 32 watched projects).
+
+**Lookup order.** DSH mounts its own skill filesystem inside every agent preset, so those sources always come before a plugin's provider. In the Host layer, this provider uses rank 700, after DSH's bundled rank (600), so DSH's own bundled skills, such as the Office skills, also win. A skill name is resolved in this order, and the first match wins:
+
+1. shared project skills: `.dsh/skills`, `.agents/skills`;
+2. the agent preset's own skills (its custom skill folder);
+3. OS Optics user skills: `$DSH_HOME/skills`, `$DSH_AGENTS_HOME/skills`;
+4. official OS Optics skills (`$DSH_BUNDLED_SKILL_DIR`);
+5. DSH's own bundled skills, such as the Office skills;
+6. private project skills: `.os-optics/skills`.
+
+A private project skill therefore never replaces a shared, user or official skill. When one has the same name as a skill earlier in the list, it is not used. The provider logs a warning once, naming both paths, when the earlier skill is in one of those folders; when it is one of DSH's in-memory bundled skills, DSH logs that it ignored the project skill. Give it a new name.
 
 ## Presentations
 
@@ -201,7 +220,7 @@ The tools are Node 24 and npm. The package lockfile is self-contained.
 ```sh
 cd packages/dsh-plugin-os-optics
 npm ci
-npm run build          # lib/index.js (Host stub) + lib/client.js (browser bundle)
+npm run build          # lib/index.js (Host: project skill provider) + lib/client.js (browser bundle)
 npm run typecheck
 npm run test:unit      # node --test: endpoint, protocol, layout, locales, diagnostics, Viewer pool, unattended audit
 npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on
@@ -240,6 +259,7 @@ Only local mock credentials are used.
 | `viewer.spec.ts` | Boundary and Viewer iframe constraints, including the boundary's `frame-src`. The bridge in both directions. Forged messages from the Viewer origin rejected by source. A real Viewer posting to `top` instead of its parent rejected as `wrong-receiver`. No popup or top navigation. Disconnected state and recovery on the same port. A restarted Viewer on a new OS-assigned port followed. Refused and missing endpoints, including `localhost` and `[::1]` (`unsupported-host`) and the DSH page's own origin (`host-origin`). |
 | `boundary.spec.ts` | Endpoint refusal: `localhost` (on the live Viewer's port and on a trap's), `[::1]` (two spellings) and non-loopback descriptors are refused, and nothing is requested from them; the same URLs fetched by the page reach each detector (controls). Redirect refusal on both paths, each to another `127.0.0.1` port, `localhost`, `[::1]` and an external name. Probe: such a Viewer URL is refused as `redirect`, and the probe received the 302. Frame: a redirect served only to the iframe navigation, which the probe never sees, is blocked. So are Viewer self-navigations (location, meta refresh, link) to those targets or a `data:` URL. Both show **refused** `navigation-blocked`, with no reload loop. Trap servers on `127.0.0.1` and `::1`, sharing one OS-assigned port, record every request, so `localhost:<trap port>` reaches a trap (with that Host header) whichever address Chromium uses. The external name is mapped to the trap by Chromium's host resolver rules, so even a followed redirect hop stays local and is recorded, and no DNS query leaves the machine. Every direct non-loopback request is also intercepted and aborted. Each detector is checked with a control. No blocked destination is requested, no popup opens, no cookie reaches the Viewer and the page does not navigate. A same-origin redirect stays inside the boundary. A direct Viewer reconnects after a same-port restart and after a restart on a new OS-assigned port, with the boundary's `frame-src` re-pinned to the new origin. |
 | `multi-session.spec.ts` | Covers several Sessions, switched only through the host's session rows and **New session in** buttons. The scenarios are listed below the table. |
+| `project-skills.spec.ts` | The plugin's Host module activates in the real runtime. Skills in `.os-optics/skills` show up in that project's Session only; shared project, user-level and `.os-optics` copies of one name resolve in the documented order; a skill added later appears without a restart and stays out of the other project. |
 
 The `multi-session.spec.ts` scenarios:
 

@@ -1,4 +1,4 @@
-// Build the Host stub (Node ESM) and the browser bundle (a lazy-CJS factory
+// Build the Host module (Node ESM: the project skill provider) and the browser bundle (a lazy-CJS factory
 // registered through window.__ModuleLoader__, the format DSH client modules use).
 import { build } from 'esbuild'
 import { readFileSync, rmSync, mkdirSync } from 'node:fs'
@@ -29,6 +29,8 @@ await build({
   platform: 'node',
   target: 'node22',
   legalComments: 'none',
+  // The bundled CommonJS dependency (yaml) requires Node built-ins; an ESM bundle needs a real `require` for them.
+  banner: { js: "import { createRequire as __osoCreateRequire } from 'node:module';const require=__osoCreateRequire(import.meta.url);" },
 })
 
 await build({
