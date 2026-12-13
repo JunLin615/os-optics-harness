@@ -191,7 +191,7 @@ test('the Viewer cannot open popups or navigate the workbench', async ({ page })
   await viewerState(page, 'connected')
 })
 
-test('a stopped Viewer shows disconnected and recovers on the same port', async ({ page }) => {
+test('a stopped Viewer shows disconnected and recovers on the same port without a reload', async ({ page }) => {
   await openWorkbench(page, rt)
   const { port, instanceId } = rt.viewer
   const frameKey = (await workbenchProbe(page)).viewer!.frameKey
@@ -204,8 +204,9 @@ test('a stopped Viewer shows disconnected and recovers on the same port', async 
   await viewerState(page, 'connected')
   await expect(page.locator('[data-os-optics-viewer-overlay]')).toBeHidden()
   const snapshot = (await workbenchProbe(page)).viewer!
-  expect(snapshot.frameKey).toBeGreaterThan(frameKey)
-  expect(snapshot.history.map(h => h.state).slice(-3)).toEqual(['disconnected', 'connecting', 'connected'])
+  // Same instance and secret behind the same port: the kept document proves itself again instead of being reloaded.
+  expect(snapshot.frameKey).toBe(frameKey)
+  expect(snapshot.history.map(h => h.state).slice(-2)).toEqual(['disconnected', 'connected'])
   expect(rt.viewer.instanceId).toBe(instanceId)
 })
 
