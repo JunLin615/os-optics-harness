@@ -131,7 +131,7 @@ type PresetPlan = { mode: DesignMode; switched: boolean; since: number }
 /** What a sync knows, handed to the next one when the Host services restart (so that is not a first start). */
 export type SyncState = { mode: DesignMode | undefined; lastVolatile: DesignMode | undefined;
                           lastFile: FileKey | undefined; pending: PresetPlan | undefined;
-                          owed: DesignMode | undefined }
+                          owed: DesignMode | undefined; staleVolatile: DesignMode | undefined }
 /** How long a preset change waits for the registry and the lead preset before it is dropped. */
 const PRESET_WAIT_MS = 60_000
 /** How long one check of the lead preset may take before the step counts it as not ready. */
@@ -186,7 +186,7 @@ export class DesignModeSync {
     this.ports = ports
     if (carried !== undefined) {
       ({ mode: this.mode, lastVolatile: this.lastVolatile, lastFile: this.lastFile, pending: this.pending,
-         owed: this.owed } = carried)
+         owed: this.owed, staleVolatile: this.staleVolatile } = carried)
     }
   }
 
@@ -196,7 +196,7 @@ export class DesignModeSync {
   /** What this sync knows, to hand to the next one after `dispose()`. */
   get state(): SyncState {
     return { mode: this.mode, lastVolatile: this.lastVolatile, lastFile: this.lastFile, pending: this.pending,
-             owed: this.owed }
+             owed: this.owed, staleVolatile: this.staleVolatile }
   }
 
   sync(): Promise<void> {
@@ -240,6 +240,7 @@ export class DesignModeSync {
       this.pending = { mode, switched: saved !== undefined && saved !== mode, since: Date.now() }
     } else if (saved !== undefined && saved !== this.lastVolatile && saved !== this.mode && saved !== this.staleVolatile) {
       // The workbench (or Settings) changed it.
+      this.lastFileWarning = undefined
       const written = fromFile === saved || await this.saveToFile(saved, file)
       this.lastVolatile = saved
       this.lastFile = written ? saved : fileKey
@@ -258,6 +259,7 @@ export class DesignModeSync {
       }
       this.lastFile = fileKey
       this.owed = undefined
+      this.lastFileWarning = undefined
     } else {
       if (saved !== undefined) this.lastVolatile = saved
       // A header choice the file could not take yet: try again until it can.
@@ -291,7 +293,8 @@ export class DesignModeSync {
         reason = `could not be written (${error instanceof Error ? error.message : String(error)})`
       }
     }
-    if (reason !== this.lastFileWarning) {
+    // Once per header choice: a failed write's message names a fresh temporary file every time.
+    if (this.lastFileWarning === undefined) {
       this.ports.warn('os-optics design mode: the OS Optics settings file %s; the design mode is not saved there yet',
                       reason)
     }

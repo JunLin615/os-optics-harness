@@ -305,7 +305,8 @@ test('a failed file write is reported, the header choice stands, and the next sw
     const w = world(file)
     const real = w.ports.writeFile
     let fail = true
-    w.ports.writeFile = async (mode) => { if (fail) throw new Error('EACCES'); return real(mode) }
+    let n = 0
+    w.ports.writeFile = async (mode) => { if (fail) throw new Error(`EACCES ${n++}`); return real(mode) }
     const sync = new DesignModeSync(w.ports)
     await sync.sync()
     w.state.saved = w.state.committed = 'user-directed'
