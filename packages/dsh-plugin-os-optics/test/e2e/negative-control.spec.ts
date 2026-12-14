@@ -1,6 +1,9 @@
 /**
  * Negative controls for the unattended check. The mock model asks the user a
  * question or asks for a sandbox escalation; both block the real runtime.
+ * They run in User-Directed mode: in Autonomous mode (the default) the
+ * plugin's guard denies the question (`autonomy-guard.spec.ts`), so only
+ * User-Directed can still show what a blocked run looks like.
  * The same `unattendedViolations` check used by the acceptance test must
  * flag them even when every dialog in the page is hidden, which shows the
  * acceptance verdict cannot pass by hiding a blocked interaction.
@@ -20,7 +23,7 @@ const CASES = [
 for (const c of CASES) {
   test.describe(`negative control: ${c.scenario}`, () => {
     let rt: Runtime
-    test.beforeAll(async () => { rt = await startRuntime(`neg-${c.scenario}`) })
+    test.beforeAll(async () => { rt = await startRuntime(`neg-${c.scenario}`, { designMode: 'user-directed' }) })
     test.afterAll(async () => { await rt?.stop() })
 
     test(`an unanswered ${c.pending} that blocks the run is flagged even when the UI hides it`, async ({ page }, testInfo) => {
@@ -71,7 +74,7 @@ test.describe('audit controls', () => {
   let rt: Runtime
   test.describe.configure({ mode: 'serial' })
   test.setTimeout(120_000)
-  test.beforeAll(async () => { rt = await startRuntime('neg-audit') })
+  test.beforeAll(async () => { rt = await startRuntime('neg-audit', { designMode: 'user-directed' }) })
   test.afterAll(async () => { await rt?.stop() })
 
   async function start(page: Page, brief: string, options: { agentPreset?: string } = {}): Promise<string> {

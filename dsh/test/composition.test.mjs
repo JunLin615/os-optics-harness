@@ -169,6 +169,21 @@ for (const { profile, groups } of CASES) {
         'standard keeps the Host default depth')
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['os-optics-staff', 'os-optics-commander'])
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-secretary')), TEAM_ROLES)
+      // Nobody answers a helper: no question tool, and plan mode hands the plan back instead of
+      // asking the user to switch modes. The lead keeps the tool for User-Directed mode.
+      const planSection = (id) => children(row(rows, `preset-${id}`).config.plugins).find((e) => e.id === 'plan-mode')?.config.section
+      for (const id of ['os-optics-commander', 'os-optics-secretary', 'os-optics-staff']) {
+        const names = children(row(rows, `preset-${id}`).config.plugins).map((e) => e.name)
+        assert.ok(!names.includes('@deepseek-ai/dsh-tool-ask-user'), `${id} has no question tool`)
+        const section = planSection(id)
+        if (section !== undefined) {
+          assert.doesNotMatch(section, /ask the user to switch modes/, `${id} plan mode never waits for the user`)
+          assert.match(section, /return the complete plan as your final answer/)
+        }
+      }
+      assert.ok(children(row(rows, 'preset-os-optics-lead').config.plugins).some((e) => e.name === '@deepseek-ai/dsh-tool-ask-user'),
+        'the lead keeps ask_user_question for User-Directed mode (the plugin guard denies it while Autonomous)')
+      assert.equal(planSection('os-optics-lead'), planSection('standard'), 'the lead keeps the standard plan-mode rules')
       for (const id of TEAM_PRESETS) {
         const preset = row(rows, `preset-${id}`)
         const ids = children(preset.config.plugins).map((entry) => entry.id)
