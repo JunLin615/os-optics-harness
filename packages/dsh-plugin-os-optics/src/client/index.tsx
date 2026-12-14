@@ -18,6 +18,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
@@ -37,6 +38,7 @@ import {
   SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
 } from './Workbench.tsx'
+import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -213,6 +215,19 @@ export function apply(ctx: Context): void {
     return { kind: 'error', message: `${code ?? 'error'}` }
   }
 
+  // ---- The user's design mode: the Host plugin's volatile `designMode`, through the settings forms ----
+  const designMode = cell<DesignModeView>({ state: 'unavailable' })
+  let setDesignMode: (mode: DesignMode) => void = () => undefined
+  ctx.inject(['configForms'], (child) => {
+    const bound = bindDesignMode(child.configForms, designMode)
+    setDesignMode = bound.set
+    child.effect(() => () => {
+      bound.dispose()
+      designMode.set({ state: 'unavailable' })
+      setDesignMode = () => undefined
+    }, 'os-optics: design mode')
+  })
+
   let pool: ViewerPool | undefined
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
@@ -290,6 +305,8 @@ export function apply(ctx: Context): void {
       runHistory.push({ sessionId, status: report.status, at: Date.now() })
       if (runHistory.length > 200) runHistory.shift()
     },
+    designMode,
+    setDesignMode: (mode) => { setDesignMode(mode) },
     version,
     diagnostics: () => diagnostics(),
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),

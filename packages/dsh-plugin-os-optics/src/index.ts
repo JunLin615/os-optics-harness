@@ -2,27 +2,84 @@
  * Host half of the OS Optics workbench plugin.
  *
  * Its Loader row makes the client-modules registry publish the browser bundle at `./client`. On the Host it adds
- * one thing: the OS Optics project skill provider (`project-skills.ts`), which lists the skills a project keeps
- * private to OS Optics in `<project>/.os-optics/skills`.
+ * the OS Optics project skill provider (`project-skills.ts`), which lists the skills a project keeps private to
+ * OS Optics in `<project>/.os-optics/skills`, and the user's design mode (`design-mode.ts`): the volatile
+ * `designMode` field the workbench header edits, kept in step with `os-optics-kit mode` and the default preset.
  */
+import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
+import {
+  DesignModeSync, type SyncState, MODES, normalizeMode, readSettings, settingsPath, writeSettings, LEAD_PRESET,
+  type DesignMode,
+} from './design-mode.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
+
+/** The setting the workbench header edits; saved in the profile without a remount. */
+export const Config = z.object({
+  designMode: z.union(MODES.map(mode => z.const(mode))).volatile()
+    .description('Design mode: autonomous (default) or user-directed.'),
+})
+
+/** Registry row whose volatile `selectedDefault` is the user's default preset for new sessions. */
+const REGISTRY_ENTRY = 'agent-preset-registry'
+/** How often the Kit settings file is checked for changes made by `os-optics-kit mode`. */
+const FILE_POLL_MS = 1000
+
+interface Volatile<T> { get(): T }
+
+export interface HostConfig {
+  readonly designMode: Volatile<DesignMode | undefined>
+}
 
 interface SkillsService {
   registerProvider(factory: (control: Control) => ProjectSkillProvider): unknown
 }
 
-interface HostContext {
-  readonly skills: SkillsService
-  readonly logger: Logger
-  on(event: 'fs/observed', listener: (target: { displayPath?: string }, observation: unknown,
-                                      actor: { name?: unknown } | undefined) => void): unknown
+interface SettingsDescriptor {
+  ns: string
+  schema: unknown
+  value: unknown
 }
 
-export function apply(ctx: HostContext): void {
+interface SettingsService {
+  configure(presentation: { auto?: boolean }, owner?: unknown): () => void
+  describe(): SettingsDescriptor[]
+  update(ns: string, patch: object): Promise<void>
+  mutate(ns: string, ops: readonly ({ op: 'set'; path: readonly string[]; value: unknown }
+                                   | { op: 'unset'; path: readonly string[] })[]): Promise<void>
+}
+
+interface AgentPresetsService {
+  list(): Promise<{ id: string; broken?: unknown }[]>
+}
+
+interface HostContext {
+  readonly skills: SkillsService
+  readonly logger: Logger & { warn(message: string, ...args: unknown[]): void }
+  on(event: 'fs/observed', listener: (target: { displayPath?: string }, observation: unknown,
+                                      actor: { name?: unknown } | undefined) => void): unknown
+  on(event: 'loader/volatile-update', listener: () => void): unknown
+  readonly fiber: unknown
+  inject(names: string[], callback: (ctx: HostContext & { settings: SettingsService;
+                                                          agentPresets: AgentPresetsService }) => void): unknown
+  effect(execute: () => () => void): unknown
+}
+
+/** Whether a settings descriptor is this plugin's (its form has `designMode`). */
+function ownsDesignMode(descriptor: SettingsDescriptor): boolean {
+  const dict = (descriptor.schema as { dict?: Record<string, unknown> } | undefined)?.dict
+  return dict !== undefined && Object.hasOwn(dict, 'designMode')
+}
+
+export function apply(ctx: HostContext, config: HostConfig): void {
   let provider: ProjectSkillProvider | undefined
+  let designMode: DesignModeSync | undefined
+  // What a stopped sync knew (the services restarted): the next sync carries on from it.
+  let carried: SyncState | undefined
+  // Volatile commits are dispatched to this plugin's own fiber.
+  ctx.on('loader/volatile-update', () => { void designMode?.sync() })
   ctx.skills.registerProvider((control) => {
     provider = new ProjectSkillProvider(ctx.logger, control)
     return provider
@@ -32,5 +89,50 @@ export function apply(ctx: HostContext): void {
     if ((tool === 'write' || tool === 'edit') && typeof target?.displayPath === 'string') {
       provider?.observeMutation(target.displayPath)
     }
+  })
+
+  ctx.inject(['settings', 'agentPresets'], (child) => {
+    // The header is the place to change it; keep the generated Settings page from showing a bare field.
+    child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
+    const path = settingsPath()
+    // This plugin's own settings row: its Loader entry id, else (older loaders) the row whose form has designMode.
+    const entryId = (ctx.fiber as { entry?: { options?: { id?: unknown } } } | undefined)?.entry?.options?.id
+    const own = (): string | undefined => typeof entryId === 'string'
+      ? entryId
+      : child.settings.describe().find(ownsDesignMode)?.ns
+    const sync = new DesignModeSync({
+      readVolatile: () => normalizeMode(config.designMode.get()),
+      writeVolatile: async (mode) => {
+        const ns = own()
+        if (ns !== undefined) await child.settings.update(ns, { designMode: mode })
+      },
+      readFile: () => readSettings(path),
+      writeFile: mode => writeSettings(path, mode),
+      selectedDefault: () => {
+        const registry = child.settings.describe().find(row => row.ns === REGISTRY_ENTRY)
+        if (registry === undefined) return null
+        const value = (registry.value as { selectedDefault?: unknown } | undefined)?.selectedDefault
+        return typeof value === 'string' ? value : undefined
+      },
+      setDefault: change => child.settings.mutate(REGISTRY_ENTRY, 'set' in change
+        ? [{ op: 'set', path: ['selectedDefault'], value: change.set }]
+        : [{ op: 'unset', path: ['selectedDefault'] }]),
+      leadAvailable: async () => (await child.agentPresets.list())
+        .some(preset => preset.id === LEAD_PRESET && preset.broken === undefined),
+      warn: (message, ...args) => ctx.logger.warn(message, ...args),
+    }, carried)
+    carried = undefined
+    designMode = sync
+    void sync.sync()
+    child.effect(() => {
+      const timer = setInterval(() => { void sync.poll() }, FILE_POLL_MS)
+      timer.unref?.()
+      return () => {
+        clearInterval(timer)
+        sync.dispose()
+        carried = sync.state
+        if (designMode === sync) designMode = undefined
+      }
+    })
   })
 }

@@ -52,6 +52,9 @@ export const WORKBENCH_CSS = `
 .osw-follow[data-held="true"] { border-color: var(--dsw-alias-interactive-fg, #3b6fd8); }
 .osw-follow:hover, .osw-reset:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
 .osw-selection { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+.osw-design { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--osw-label); flex: none; white-space: nowrap; }
+.osw-design select { font: inherit; font-size: 12px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; }
+.osw-design select:disabled { cursor: default; opacity: .7; }
 .osw-modes { display: inline-flex; border: 1px solid var(--osw-border); border-radius: 8px; overflow: hidden; flex: none; }
 .osw-modes button, .osw-iconbtn, .osw-pill button {
   font: inherit; font-size: 12px; color: var(--osw-label-2); background: transparent; border: 0;
