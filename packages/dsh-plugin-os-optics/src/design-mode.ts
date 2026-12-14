@@ -42,12 +42,12 @@ export function normalizeMode(value: unknown): DesignMode | undefined {
 /** The Kit's user settings file. */
 export function settingsPath(env: NodeJS.ProcessEnv = process.env): string {
   const value = env.OS_OPTICS_USER_SETTINGS?.trim()
-  if (value) return value.startsWith('~') ? join(homedir(), value.slice(1)) : value
+  if (value) return value === '~' || value.startsWith('~/') ? join(homedir(), value.slice(1)) : value
   return join(homedir(), '.os-optics', 'settings.json')
 }
 
 /** What the settings file says: `unreadable` when it exists but is not a JSON object (never overwritten). */
-export type FileRead = { state: 'ok'; mode: DesignMode | undefined; document: Record<string, unknown> }
+export type FileRead = { state: 'ok'; mode: DesignMode | undefined; hasKey: boolean; document: Record<string, unknown> }
   | { state: 'missing' } | { state: 'unreadable' }
 
 export async function readSettings(path: string): Promise<FileRead> {
@@ -65,7 +65,8 @@ export async function readSettings(path: string): Promise<FileRead> {
   }
   if (document === null || typeof document !== 'object' || Array.isArray(document)) return { state: 'unreadable' }
   const record = document as Record<string, unknown>
-  return { state: 'ok', mode: normalizeMode(record[SETTINGS_KEY]), document: record }
+  return { state: 'ok', mode: normalizeMode(record[SETTINGS_KEY]), hasKey: Object.hasOwn(record, SETTINGS_KEY),
+           document: record }
 }
 
 /** Save `mode` in the settings file, keeping every other key; refused (false) when the file is unreadable. */
@@ -116,15 +117,36 @@ export interface DesignModePorts {
   warn(message: string, ...args: unknown[]): void
 }
 
+type FileKey = DesignMode | 'missing' | 'other'
+type PresetPlan = { mode: DesignMode; switched: boolean; tries: number }
+/** How many steps a preset change waits for the registry and the lead preset before it is dropped. */
+const PRESET_TRIES = 60
+
+/** The file's state as a change detector: the mode it names, `missing`, or `other` (cleared or not a mode). */
+function keyOf(file: FileRead, previous: FileKey | undefined): FileKey | undefined {
+  if (file.state === 'unreadable') return previous
+  if (file.state === 'missing') return 'missing'
+  return file.mode ?? 'other'
+}
+
 /**
- * Keeps the two copies of the mode in step and moves the default preset on a switch. Call `sync()` at start, on
- * every volatile update and periodically (the settings file has no change event); calls are serialised.
+ * Keeps the two copies of the mode in step and moves the default preset on a switch. Call `sync()` at start and on
+ * every volatile update, and `poll()` periodically (the settings file has no change event). Steps are serialised;
+ * a poll is skipped while a step is queued or running. Each step remembers exactly what it saw or wrote, so a change
+ * that lands while a step runs is picked up by the next one.
  */
 export class DesignModeSync {
   private mode: DesignMode | undefined
   private lastVolatile: DesignMode | undefined
-  private lastFile: DesignMode | undefined | 'missing'
+  private lastFile: FileKey | undefined
+  /** A preset change that could not be applied yet (registry or lead preset not ready): retried on each step. */
+  private pending: PresetPlan | undefined
   private chain: Promise<void> = Promise.resolve()
+  private queued = 0
+  private disposed = false
+  private lastWarning: string | undefined
+  /** The volatile value from before a write of ours that has not shown up yet (a lagging commit), if any. */
+  private staleVolatile: DesignMode | undefined
   private readonly ports: DesignModePorts
 
   constructor(ports: DesignModePorts) {
@@ -135,52 +157,105 @@ export class DesignModeSync {
   get current(): DesignMode | undefined { return this.mode }
 
   sync(): Promise<void> {
-    this.chain = this.chain.then(() => this.step()).catch((error: unknown) => {
-      this.ports.warn('os-optics design mode: sync failed: %s', error instanceof Error ? error.message : String(error))
-    })
+    if (this.disposed) return this.chain
+    this.queued += 1
+    this.chain = this.chain.then(() => this.step()).then(() => { this.lastWarning = undefined }, (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      // Warn once per distinct failure, so a lasting refusal does not log every poll.
+      if (message !== this.lastWarning) this.ports.warn('os-optics design mode: sync failed: %s', message)
+      this.lastWarning = message
+    }).finally(() => { this.queued -= 1 })
     return this.chain
   }
 
+  /** A periodic check of the settings file; skipped while another step is queued or running. */
+  poll(): Promise<void> {
+    return this.queued > 0 ? this.chain : this.sync()
+  }
+
+  /** Stop: queued steps end without writing. */
+  dispose(): void {
+    this.disposed = true
+  }
+
   private async step(): Promise<void> {
+    if (this.disposed) return
     const saved = this.ports.readVolatile()
+    if (saved !== this.staleVolatile) this.staleVolatile = undefined
     const file = await this.ports.readFile()
+    if (this.disposed) return
     const fromFile = file.state === 'ok' ? file.mode : undefined
-    const fileKey = file.state === 'unreadable' ? this.lastFile : file.state === 'missing' ? 'missing' : file.mode
+    const fileKey = keyOf(file, this.lastFile)
     if (this.mode === undefined) {
       // First sync: the file (shared with every agent) wins, then the saved setting, then the default.
       const mode = fromFile ?? saved ?? DEFAULT_MODE
-      if (saved !== mode) await this.ports.writeVolatile(mode)
-      if (fromFile === undefined && file.state !== 'unreadable') await this.ports.writeFile(mode)
-      await this.applyPreset(mode, saved !== undefined && saved !== mode)
+      if (saved !== mode) await this.writeVolatile(mode, saved)
+      this.lastVolatile = mode
+      this.lastFile = fileKey
+      // Copy a non-default choice to a file that has none, so the Kit reads it; leave a value the Kit does not
+      // know (it warns about it) and leave the file absent while the mode is the default.
+      const fileHasNone = file.state === 'missing' || (file.state === 'ok' && !file.hasKey)
+      if (fileHasNone && mode !== DEFAULT_MODE && await this.ports.writeFile(mode)) this.lastFile = mode
       this.mode = mode
-    } else if (saved !== undefined && saved !== this.lastVolatile && saved !== this.mode) {
+      this.pending = { mode, switched: saved !== undefined && saved !== mode, tries: 0 }
+    } else if (saved !== undefined && saved !== this.lastVolatile && saved !== this.mode && saved !== this.staleVolatile) {
       // The workbench (or Settings) changed it.
-      if (fromFile !== saved && file.state !== 'unreadable' && !(await this.ports.writeFile(saved))) {
-        this.ports.warn('os-optics design mode: %s is not a JSON object; the design mode was not saved there',
-                        'the OS Optics settings file')
+      this.lastVolatile = saved
+      this.lastFile = fileKey
+      if (fromFile !== saved) {
+        if (file.state !== 'unreadable' && await this.ports.writeFile(saved)) this.lastFile = saved
+        else this.ports.warn('os-optics design mode: %s cannot be read; the design mode was not saved there',
+                             'the OS Optics settings file')
       }
-      await this.applyPreset(saved, true)
       this.mode = saved
-    } else if (fileKey !== this.lastFile && file.state !== 'unreadable') {
+      this.pending = { mode: saved, switched: true, tries: 0 }
+    } else if (fileKey !== this.lastFile) {
       // `os-optics-kit mode set|clear` changed the file: a cleared setting means the default.
+      this.lastFile = fileKey
       const mode = fromFile ?? DEFAULT_MODE
       if (mode !== this.mode) {
-        await this.ports.writeVolatile(mode)
-        await this.applyPreset(mode, true)
+        if (saved !== mode) await this.writeVolatile(mode, saved)
+        this.lastVolatile = mode
         this.mode = mode
+        this.pending = { mode, switched: true, tries: 0 }
+      }
+    } else if (saved !== undefined) {
+      this.lastVolatile = saved
+    }
+    const plan = this.pending
+    if (plan !== undefined && !this.disposed) {
+      plan.tries += 1
+      if (await this.applyPreset(plan) || plan.tries >= PRESET_TRIES) {
+        if (this.pending === plan) this.pending = undefined
       }
     }
-    this.lastVolatile = this.ports.readVolatile()
-    const after = await this.ports.readFile()
-    this.lastFile = after.state === 'unreadable' ? this.lastFile : after.state === 'missing' ? 'missing' : after.mode
   }
 
-  private async applyPreset(mode: DesignMode, switched: boolean): Promise<void> {
+  private async writeVolatile(mode: DesignMode, before: DesignMode | undefined): Promise<void> {
+    await this.ports.writeVolatile(mode)
+    // Until the commit shows, the old value is ours, not a header switch.
+    this.staleVolatile = this.ports.readVolatile() === mode ? undefined : before
+  }
+
+  /** Apply a plan; false when the registry or the lead preset is not ready yet (retry later). */
+  private async applyPreset(plan: PresetPlan): Promise<boolean> {
     const selected = this.ports.selectedDefault()
-    if (selected === null) return
-    const change = presetChange(mode, selected, switched)
-    if (change === undefined) return
-    if ('set' in change && !(await this.ports.leadAvailable())) return
+    if (selected === null) return false
+    const change = presetChange(plan.mode, selected, plan.switched)
+    if (change === undefined) return true
+    if ('set' in change) {
+      if (!(await this.ports.leadAvailable())) return false
+      // The user may have picked a preset while the presets were checked: decide again on what is there now.
+      const now = this.ports.selectedDefault()
+      if (now === null) return false
+      if (now !== selected) {
+        const again = presetChange(plan.mode, now, plan.switched)
+        if (again === undefined) return true
+        if (!('set' in again)) { await this.ports.setDefault(again); return true }
+      }
+    }
+    if (this.disposed) return true
     await this.ports.setDefault(change)
+    return true
   }
 }

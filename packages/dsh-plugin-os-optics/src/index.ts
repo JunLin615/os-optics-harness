@@ -93,7 +93,11 @@ export function apply(ctx: HostContext, config: HostConfig): void {
     // The header is the place to change it; keep the generated Settings page from showing a bare field.
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
     const path = settingsPath()
-    const own = (): string | undefined => child.settings.describe().find(ownsDesignMode)?.ns
+    // This plugin's own settings row: its Loader entry id, else (older loaders) the row whose form has designMode.
+    const entryId = (ctx.fiber as { entry?: { options?: { id?: unknown } } } | undefined)?.entry?.options?.id
+    const own = (): string | undefined => typeof entryId === 'string'
+      ? entryId
+      : child.settings.describe().find(ownsDesignMode)?.ns
     const sync = new DesignModeSync({
       readVolatile: () => normalizeMode(config.designMode.get()),
       writeVolatile: async (mode) => {
@@ -118,10 +122,11 @@ export function apply(ctx: HostContext, config: HostConfig): void {
     designMode = sync
     void sync.sync()
     child.effect(() => {
-      const timer = setInterval(() => { void sync.sync() }, FILE_POLL_MS)
+      const timer = setInterval(() => { void sync.poll() }, FILE_POLL_MS)
       timer.unref?.()
       return () => {
         clearInterval(timer)
+        sync.dispose()
         if (designMode === sync) designMode = undefined
       }
     })

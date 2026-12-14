@@ -335,7 +335,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
         </span>
         {design.state === 'ready'
           ? (
-            <label className="osw-design" data-os-optics-design-mode={design.mode} title={t(`design.${design.mode}Hint`)}>
+            <label className="osw-design" data-os-optics-design-mode={design.mode} title={design.saving ? t('design.saving') : t(`design.${design.mode}Hint`)}>
               <span>{t('design.label')}</span>
               <select
                 value={design.mode}

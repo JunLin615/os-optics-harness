@@ -13,7 +13,8 @@ function tempDir(): string {
 }
 
 /** A runtime double: the volatile field, the settings file on disk and the registry's selected default. */
-function world(file: string, options: { saved?: DesignMode; selected?: string; lead?: boolean; lag?: boolean } = {}) {
+function world(file: string, options: { saved?: DesignMode; selected?: string; lead?: boolean; lag?: boolean;
+                                        onRead?: () => void; onLead?: () => void } = {}) {
   const state = { saved: options.saved, committed: options.saved, selected: options.selected as string | undefined,
                   warnings: [] as string[], defaults: [] as string[] }
   const ports: DesignModePorts = {
@@ -22,14 +23,21 @@ function world(file: string, options: { saved?: DesignMode; selected?: string; l
       state.saved = mode
       if (!options.lag) state.committed = mode
     },
-    readFile: () => readSettings(file),
+    readFile: async () => {
+      const read = await readSettings(file)
+      options.onRead?.()
+      return read
+    },
     writeFile: mode => writeSettings(file, mode),
     selectedDefault: () => state.selected,
     setDefault: async (change) => {
       state.selected = 'set' in change ? change.set : undefined
       state.defaults.push('set' in change ? change.set : '(unset)')
     },
-    leadAvailable: async () => options.lead ?? true,
+    leadAvailable: async () => {
+      options.onLead?.()
+      return options.lead ?? true
+    },
     warn: message => { state.warnings.push(message) },
   }
   return { state, ports, commit: () => { state.committed = state.saved } }
@@ -79,7 +87,7 @@ test('writeSettings keeps other keys and never overwrites an unreadable file', a
   }
 })
 
-test('first start: default autonomous, saved both ways, lead preset becomes the default', async () => {
+test('first start: default autonomous, the lead preset becomes the default, the Kit file is not created', async () => {
   const dir = tempDir()
   try {
     const file = join(dir, 'settings.json')
@@ -88,19 +96,30 @@ test('first start: default autonomous, saved both ways, lead preset becomes the 
     await sync.sync()
     assert.equal(sync.current, 'autonomous')
     assert.equal(w.state.saved, 'autonomous')
-    assert.equal(fileMode(file), 'autonomous')
+    assert.equal(existsSync(file), false, 'the Kit keeps reporting the default as the default')
     assert.equal(w.state.selected, 'os-optics-lead')
+    // A saved non-default choice is copied to a file that has none, so the Kit reads it.
+    const w2 = world(file, { saved: 'user-directed' })
+    await new DesignModeSync(w2.ports).sync()
+    assert.equal(fileMode(file), 'user-directed')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('first start without the lead preset leaves the default alone', async () => {
+test('without the lead preset the default is left alone, and the lead is adopted once it loads', async () => {
   const dir = tempDir()
   try {
+    const lead = { ready: false }
     const w = world(join(dir, 'settings.json'), { lead: false })
-    await new DesignModeSync(w.ports).sync()
+    w.ports.leadAvailable = async () => lead.ready
+    const sync = new DesignModeSync(w.ports)
+    await sync.sync()
+    await sync.poll()
     assert.equal(w.state.selected, undefined)
+    lead.ready = true
+    await sync.poll()
+    assert.equal(w.state.selected, 'os-optics-lead')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -190,4 +209,83 @@ test('an unreadable file is left alone and the saved setting stays in force', as
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a header switch made while a step runs is not lost', async () => {
+  const dir = tempDir()
+  try {
+    const file = join(dir, 'settings.json')
+    writeFileSync(file, JSON.stringify({ design_mode: 'autonomous' }))
+    let switchDuringRead = false
+    const w = world(file, { saved: 'autonomous', selected: 'os-optics-lead', onRead: () => {
+      if (switchDuringRead) { switchDuringRead = false; w.state.saved = w.state.committed = 'user-directed' }
+    } })
+    const sync = new DesignModeSync(w.ports)
+    await sync.sync()
+    switchDuringRead = true
+    await sync.poll()
+    await sync.sync()
+    assert.equal(fileMode(file), 'user-directed')
+    assert.equal(w.state.selected, undefined)
+    assert.equal(sync.current, 'user-directed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a default the user picks while the presets are checked is kept', async () => {
+  const dir = tempDir()
+  try {
+    const w = world(join(dir, 'settings.json'), { onLead: () => { w.state.selected = 'my-preset' } })
+    await new DesignModeSync(w.ports).sync()
+    assert.equal(w.state.selected, 'my-preset')
+    assert.deepEqual(w.state.defaults, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a value the Kit does not know is left in the file; a disposed sync writes nothing', async () => {
+  const dir = tempDir()
+  try {
+    const file = join(dir, 'settings.json')
+    writeFileSync(file, JSON.stringify({ design_mode: 'turbo' }))
+    const w = world(file, { saved: 'user-directed' })
+    const sync = new DesignModeSync(w.ports)
+    await sync.sync()
+    assert.equal(fileMode(file), 'turbo')
+    assert.equal(sync.current, 'user-directed')
+    sync.dispose()
+    w.state.saved = w.state.committed = 'autonomous'
+    await sync.sync()
+    assert.equal(fileMode(file), 'turbo')
+    assert.equal(sync.current, 'user-directed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a lasting failure is logged once', async () => {
+  const dir = tempDir()
+  try {
+    const w = world(join(dir, 'settings.json'))
+    w.ports.writeVolatile = async () => { throw new Error('overridden by a home patch') }
+    const sync = new DesignModeSync(w.ports)
+    await sync.sync()
+    await sync.poll()
+    await sync.poll()
+    assert.equal(w.state.warnings.length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the header finds the workbench form by its own designMode field', async () => {
+  const { designModeEntry } = await import('../../src/client/design-mode.ts')
+  const form = { type: 'object', dict: { designMode: { type: 'union' } } }
+  assert.equal(designModeEntry([{ ns: 'other', schema: { type: 'object', dict: { note: { description: 'designMode' } } } },
+                                { ns: 'mine', schema: form }]), 'mine')
+  assert.equal(designModeEntry([{ ns: 'mine', schema: form }, { ns: 'os-optics-workbench', schema: form }]),
+               'os-optics-workbench')
+  assert.equal(designModeEntry([{ ns: 'x', schema: null }]), undefined)
 })

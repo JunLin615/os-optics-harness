@@ -32,7 +32,7 @@ test('the header design mode is the Kit setting, persists, and picks the default
   const select = page.locator('[data-os-optics-design-mode-select]')
   await expect(control).toHaveAttribute('data-os-optics-design-mode', 'autonomous', { timeout: 30_000 })
   await expect(select).toHaveValue('autonomous')
-  await expect.poll(savedMode, { message: 'the default is written for the Kit to read' }).toBe('autonomous')
+  expect(existsSync(settingsFile()), 'the default needs no file: the Kit reads a missing setting as autonomous').toBe(false)
   await expect.poll(selectedPreset, { message: 'Autonomous starts new sessions with the lead' }).toBe('os-optics-lead')
   expect(rt.dshLog()).not.toMatch(/os-optics design mode/)
 
@@ -51,8 +51,12 @@ test('the header design mode is the Kit setting, persists, and picks the default
   mkdirSync(join(rt.root, 'userhome', '.os-optics'), { recursive: true })
   writeFileSync(settingsFile(), JSON.stringify({ ...settings, design_mode: 'autonomous', other: 1 }, null, 2) + '\n')
   await expect(page.locator('[data-os-optics-design-mode]')).toHaveAttribute('data-os-optics-design-mode', 'autonomous', { timeout: 15_000 })
-  expect(JSON.parse(readFileSync(settingsFile(), 'utf8')).other, 'other keys are kept').toBe(1)
   await expect.poll(selectedPreset).toBe('os-optics-lead')
+
+  // A header switch rewrites only design_mode: the Kit's other settings are kept.
+  await page.locator('[data-os-optics-design-mode-select]').selectOption('user-directed')
+  await expect.poll(savedMode).toBe('user-directed')
+  expect(JSON.parse(readFileSync(settingsFile(), 'utf8')).other, 'other keys are kept').toBe(1)
   expect(rt.dshLog()).not.toMatch(/os-optics design mode/)
 })
 
