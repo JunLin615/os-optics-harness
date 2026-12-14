@@ -11,6 +11,14 @@ Start both tracks in the [OS Optics v1 development brief](docs/v1-development-br
 
 [os-optics](https://github.com/JunLin615/os-optics) supplies optical modeling and evaluation, [os-optics-kit](https://github.com/JunLin615/os-optics-kit) supplies design tools, the Viewer and the optical-design skill, and [os-optics-lens](https://github.com/JunLin615/os-optics-lens) supplies starting prescriptions.
 
+## License
+
+MIT ([LICENSE](LICENSE)) for the code of this repository. The workbench plugin's built module bundles
+[`yaml`](https://github.com/eemeli/yaml) (ISC); the composition patches apply to the
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) runtime (`@deepseek-ai/dsh`, MIT), which is
+installed from npm and keeps its own license. The revision tagged `v1.0.0` is the one bundled in OS Optics 1.0
+([os-optics-agent v1.0.0](https://github.com/JunLin615/os-optics-agent/releases/tag/v1.0.0)).
+
 ---
 
 这里维护 OS Optics 光学智能体内部的模型接入与工作台。面向客户的独立安装包由 [os-optics-agent](https://github.com/JunLin615/os-optics-agent) 负责。
