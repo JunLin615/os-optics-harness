@@ -154,10 +154,12 @@ function baseEnv(root, dshHome) {
 /**
  * Start an isolated `dsh web` runtime with the mock model, the Viewer stub and the plugin tarball installed.
  * Every Viewer stub binds 127.0.0.1 on an OS-assigned port (port 0) and is advertised at that actual port.
- * @param {{ label?: string, pluginTarball: string, profileRows?: string }} options - `profileRows`: extra rows
- *   appended to the profile patch (YAML list items), for a spec that needs more of the runtime composed.
+ * @param {{ label?: string, pluginTarball: string, profileRows?: string, designMode?: string }} options -
+ *   `profileRows`: extra rows appended to the profile patch (YAML list items), for a spec that needs more of the
+ *   runtime composed. `designMode`: the user's saved design mode (`autonomous` or `user-directed`), written to the
+ *   isolated home's Kit settings file before the runtime starts; omitted, none is saved and autonomous applies.
  */
-export async function startWorkbenchRuntime({ label = 'run', pluginTarball, profileRows = '' } = {}) {
+export async function startWorkbenchRuntime({ label = 'run', pluginTarball, profileRows = '', designMode } = {}) {
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
   const expectedDsh = pkg.engines?.dsh
@@ -169,6 +171,10 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, prof
   const workspace = join(root, 'workspace')
   const logs = join(root, 'logs')
   for (const d of [dshHome, workspace, logs, join(root, 'agents'), join(root, 'userhome'), join(root, 'tmp')]) mkdirSync(d, { recursive: true })
+  if (designMode !== undefined) {
+    writeAtomic(join(root, 'userhome', '.os-optics', 'settings.json'),
+      JSON.stringify({ schema: 'os-optics-kit.settings', schema_version: 1, design_mode: designMode }) + '\n')
+  }
   const stdoutFile = join(logs, 'dsh-web.stdout.log')
   const stderrFile = join(logs, 'dsh-web.stderr.log')
   const reportFile = join(logs, 'viewer-reports.jsonl')

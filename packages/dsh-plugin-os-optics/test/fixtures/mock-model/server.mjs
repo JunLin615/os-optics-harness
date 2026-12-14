@@ -9,7 +9,7 @@
 //   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap;
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
 //   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
-//   `finish_reason` (`noTool`, `finish`).
+//   `finish_reason` (`noTool`, `finish`); a `once` scenario calls its tool only until the first tool result.
 // GET /v1/models answers an OpenAI model list.
 //
 // Library:  const mock = await startMockModel({ logFile })   // { origin, port, baseURL, stop(), requests() }
@@ -84,6 +84,16 @@ export const SCENARIOS = Object.freeze({
     },
     final: 'MOCK-FINAL: workflow finished',
   },
+  // A delegated helper asks a question: the child runs the ask-user scenario (`subagent`, spawn provider).
+  'subagent-ask': {
+    tool: 'subagent',
+    args: {
+      description: 'Helper asks a question',
+      prompt: '[os-optics-mock:ask-user] Helper of the subagent control: judge the relay route.',
+    },
+    final: 'MOCK-FINAL: the helper reported and the run is complete.',
+    once: true,
+  },
   // NEGATIVE CONTROL: the model endpoint fails (HTTP 500), so the turn ends `error`.
   'server-error': { http: 500, final: 'unused' },
   // NEGATIVE CONTROL: the answer is cut off (`finish_reason: length`), so the turn ends `max-tokens`.
@@ -131,7 +141,9 @@ export function classify(body) {
   }
   const s = SCENARIOS[scenario]
   if (s.http !== undefined) return { classification: 'http-error', scenario, status: s.http, lastRole, toolResult }
-  if (lastRole === 'tool' || s.noTool === true) {
+  // `once`: after its first tool result the scenario only answers, so a later turn (a helper's completion notice)
+  // does not start the tool again.
+  if (lastRole === 'tool' || s.noTool === true || (s.once === true && messages.some(m => m?.role === 'tool'))) {
     let delayMs = 0
     let tag = null
     for (const m of messages) {

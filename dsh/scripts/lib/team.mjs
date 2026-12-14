@@ -22,18 +22,31 @@
 // Omitting `agent_preset` always starts a helper with the caller's own preset, so
 // only staff are truly limited; the allowlists name the roles a caller may pick.
 //
+// Nobody to ask (os-optics-agent, "remove human-input dependencies from Autonomous
+// mode"): a commander or secretary is always started by another agent, and the
+// runtime refuses a question to the user from a subagent, so their presets drop
+// the `tool-ask-user` child, and their plan-mode rules return the plan to the
+// agent that started them instead of asking the user to switch modes. The lead
+// keeps `ask_user_question` for User-Directed mode; while the design mode is
+// Autonomous the plugin's runtime guard denies it to every agent.
+//
 // Delegation depth: the lead's, commanders' and secretaries' delegation tools set
 // `maxDepth: TEAM_DEPTH`, so a team tree may nest three levels (lead, commander,
 // staff, with room for a successor). The Host `subagent` row is left alone, so the
 // user's Settings -> Subagent values (helper cap, depth for other presets) keep
 // applying, and every other preset keeps the runtime's direct-children default.
 
-import { PRESET_PLUGIN, TOOL_SUBAGENT, child, clone, eachChild } from './presets.mjs'
+import { PRESET_PLUGIN, TOOL_SUBAGENT, child, clone, eachChild, removeChildren } from './presets.mjs'
 
 export const STANDARD_ROW = 'preset-standard'
 export const TEAM_DEPTH = 3
 export const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
 export const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
+
+/** The pinned plan-mode fallback that would wait for the user, and what a helper does instead. */
+export const PLAN_FALLBACK = 'If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.'
+export const HELPER_PLAN_FALLBACK = 'You were started by another agent, so no one reviews your plan here: if exit_plan_mode is unavailable or refused, do not ask anyone to switch modes or wait for approval; return the complete plan as your final answer, without implementing it, and the agent that started you decides.'
+export const ASK_USER_CHILD = 'tool-ask-user'
 
 const ROLES = {
   'os-optics-lead': {
@@ -82,6 +95,19 @@ function spawnTool(plugins) {
   return found
 }
 
+/** A helper role: no question tool, and plan mode returns the plan instead of waiting for the user. */
+function helperCannotAsk(plugins) {
+  if (removeChildren(plugins, (entry) => entry.id === ASK_USER_CHILD) !== 1) {
+    throw new Error(`the pinned standard preset has no single ${ASK_USER_CHILD}; regenerate the design`)
+  }
+  const plan = child(plugins, 'plan-mode')
+  const section = plan.config?.section
+  if (typeof section !== 'string' || !section.includes(PLAN_FALLBACK)) {
+    throw new Error('the pinned plan-mode rules changed their review fallback; regenerate the design')
+  }
+  plan.config = { ...plan.config, section: section.replace(PLAN_FALLBACK, HELPER_PLAN_FALLBACK) }
+}
+
 /**
  * From the pinned rows, the team presets to insert, derived from `standard`.
  * Throws when the pinned standard preset no longer has the children this design relies on.
@@ -100,6 +126,7 @@ export function teamPresets(pinned) {
       const fs = child(plugins, 'tool-fs')
       fs.config = { ...fs.config, write: false, edit: false, applyPatch: false }
     } else {
+      if (id !== 'os-optics-lead') helperCannotAsk(plugins)
       const tool = spawnTool(plugins)
       tool.config = { ...tool.config, allowedAgentPresets: [...role.delegates] }
       eachChild(plugins, (entry) => {
