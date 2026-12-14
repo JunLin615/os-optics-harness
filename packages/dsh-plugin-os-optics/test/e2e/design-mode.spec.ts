@@ -9,8 +9,24 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { openWorkbench, startRuntime, type Runtime } from './support.ts'
 
+/** The test runtime composes no team presets; this adds a stand-in for the generated `os-optics-lead` row. */
+const LEAD_ROW = `- insert:
+    - id: preset-os-optics-lead
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: os-optics-lead
+        order: 20
+        name: OS Optics lead
+        description: Test stand-in for the design-team lead preset.
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are the lead.
+`
+
 let rt: Runtime
-test.beforeAll(async () => { rt = await startRuntime('design-mode') })
+test.beforeAll(async () => { rt = await startRuntime('design-mode', { profileRows: LEAD_ROW }) })
 test.afterAll(async () => { await rt?.stop() })
 
 const settingsFile = (): string => join(rt.root, 'userhome', '.os-optics', 'settings.json')

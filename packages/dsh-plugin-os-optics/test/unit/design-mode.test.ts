@@ -288,4 +288,10 @@ test('the header finds the workbench form by its own designMode field', async ()
   assert.equal(designModeEntry([{ ns: 'mine', schema: form }, { ns: 'os-optics-workbench', schema: form }]),
                'os-optics-workbench')
   assert.equal(designModeEntry([{ ns: 'x', schema: null }]), undefined)
+  // the wire form, serialised by reference, as settings/describe sends it
+  const wire = { uid: 3, refs: { 1: { type: 'const', value: 'autonomous' }, 2: { type: 'union', list: [1] },
+                                 3: { type: 'object', dict: { designMode: 2 } } } }
+  const other = { uid: 2, refs: { 1: { type: 'string', meta: { description: 'designMode' } },
+                                  2: { type: 'object', dict: { note: 1 } } } }
+  assert.equal(designModeEntry([{ ns: 'other', schema: other }, { ns: 'renamed', schema: wire }]), 'renamed')
 })

@@ -154,9 +154,10 @@ function baseEnv(root, dshHome) {
 /**
  * Start an isolated `dsh web` runtime with the mock model, the Viewer stub and the plugin tarball installed.
  * Every Viewer stub binds 127.0.0.1 on an OS-assigned port (port 0) and is advertised at that actual port.
- * @param {{ label?: string, pluginTarball: string }} options
+ * @param {{ label?: string, pluginTarball: string, profileRows?: string }} options - `profileRows`: extra rows
+ *   appended to the profile patch (YAML list items), for a spec that needs more of the runtime composed.
  */
-export async function startWorkbenchRuntime({ label = 'run', pluginTarball } = {}) {
+export async function startWorkbenchRuntime({ label = 'run', pluginTarball, profileRows = '' } = {}) {
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
   const expectedDsh = pkg.engines?.dsh
@@ -194,7 +195,7 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball } = {
     if (version !== expectedDsh) throw new Error(`dsh --version is ${version}, package.json engines.dsh is ${expectedDsh}`)
 
     // (3) profile patch, written before `dsh plugin add` initializes the rest of the profile (it never overwrites).
-    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL))
+    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL) + profileRows)
 
     // (4) install the plugin tarball into the web profile with the package's own pnpm, fully inside root.
     const pnpmEnv = {

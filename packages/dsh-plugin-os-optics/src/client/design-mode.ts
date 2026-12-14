@@ -40,8 +40,11 @@ interface Forms {
 /** The entry whose settings form has `designMode`, preferring the shipped id. */
 export function designModeEntry(namespaces: readonly { ns: string; schema: unknown }[]): string | undefined {
   // A form whose own top-level fields include designMode (as the Host side checks), not any schema that mentions it.
+  // The wire schema is serialised by reference (`{uid, refs}`); a plain schema object is accepted too.
   const owns = (schema: unknown): boolean => {
-    const dict = (schema as { dict?: unknown } | null | undefined)?.dict
+    const wire = schema as { uid?: unknown; refs?: Record<string, unknown>; dict?: unknown } | null | undefined
+    const root = wire?.refs !== undefined && wire.uid !== undefined ? wire.refs[String(wire.uid)] : wire
+    const dict = (root as { dict?: unknown } | null | undefined)?.dict
     return typeof dict === 'object' && dict !== null && Object.hasOwn(dict, 'designMode')
   }
   if (namespaces.some(view => view.ns === WORKBENCH_ENTRY && owns(view.schema))) return WORKBENCH_ENTRY

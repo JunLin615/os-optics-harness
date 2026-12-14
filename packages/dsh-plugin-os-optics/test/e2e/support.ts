@@ -56,8 +56,8 @@ export function pluginTarball(): string {
 }
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
-export async function startRuntime(label: string): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball() }) as Runtime
+export async function startRuntime(label: string, { profileRows }: { profileRows?: string } = {}): Promise<Runtime> {
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */
