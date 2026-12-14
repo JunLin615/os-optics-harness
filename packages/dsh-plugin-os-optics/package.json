@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "OS Optics workbench: the Viewer beside the real conversation, with docked, floating and minimized chat.",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
   "icon": "./icon.svg",
