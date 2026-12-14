@@ -198,8 +198,11 @@ test('apply registers the provider and routes model writes and edits to it', asy
     apply({
       skills: { registerProvider: (f: never) => { factory = f } },
       logger: logger(),
-      on: (_event: 'fs/observed', l: never) => { listener = l },
-    })
+      on: (event: string, l: never) => { if (event === 'fs/observed') listener = l },
+      inject: () => undefined,
+      fiber: undefined,
+      effect: () => undefined,
+    } as never, { designMode: { get: () => undefined } })
     assert.ok(factory && listener)
     const ctl = control()
     const provider = factory(ctl)

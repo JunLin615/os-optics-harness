@@ -25,6 +25,7 @@ import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
 import { refusalTextKey, type WorkbenchDict } from './locales.ts'
+import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mode.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -50,6 +51,9 @@ export interface WorkbenchControls {
   readonly focus: Observable<FocusReport>
   /** `ui.layout` follower state: pin, the followed event and its reason. */
   readonly layoutFollow: Observable<LayoutFollowState>
+  /** The user's design mode (autonomous or user-directed), saved on the Host. */
+  readonly designMode: Observable<DesignModeView>
+  setDesignMode(mode: DesignMode): void
   /** Manual mode change (pins the presentation). */
   setMode(mode: ChatMode): void
   /** Unpin and follow the agent's newest fresh layout event. */
@@ -119,6 +123,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const locale = useObservable(controls.locale)
   const focus = useObservable(controls.focus)
   const follow = useObservable(controls.layoutFollow)
+  const design = useObservable(controls.designMode)
   const sessionId = focus.target?.sessionId
   const status = focus.status
 
@@ -328,6 +333,22 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
           <span className="osw-dot" />
           {t(`viewer.state.${viewerState}` as keyof WorkbenchDict)}
         </span>
+        {design.state === 'ready'
+          ? (
+            <label className="osw-design" data-os-optics-design-mode={design.mode} title={t(`design.${design.mode}Hint`)}>
+              <span>{t('design.label')}</span>
+              <select
+                value={design.mode}
+                disabled={!design.writable}
+                aria-busy={design.saving}
+                data-os-optics-design-mode-select=""
+                onChange={(event) => { controls.setDesignMode(event.currentTarget.value as DesignMode) }}
+              >
+                {DESIGN_MODES.map(mode => <option key={mode} value={mode} title={t(`design.${mode}Hint`)}>{t(`design.${mode}`)}</option>)}
+              </select>
+            </label>
+          )
+          : null}
         <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="">
           {(['docked', 'floating', 'minimized'] as const).map(mode => (
             <button

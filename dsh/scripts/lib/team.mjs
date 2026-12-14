@@ -39,8 +39,8 @@ const ROLES = {
   'os-optics-lead': {
     order: 20,
     name: 'OS Optics lead',
-    description: 'For a long or hard optical design: the standard tools, plus helpers started as OS Optics staff, commanders or secretaries (os-optics-kit team).',
-    persona: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user\'s goal; staff, commanders and secretaries you start do the rest.',
+    description: 'For optical design: the standard tools, plus helpers started as OS Optics staff, commanders or secretaries (os-optics-kit team). The Autonomous design mode starts new sessions here.',
+    persona: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user\'s goal and decide per task how much organisation it needs: work alone on a simple task; for a long or hard one, start staff, commanders and secretaries to do the rest.',
     delegates: TEAM_ROLES,
   },
   'os-optics-staff': {

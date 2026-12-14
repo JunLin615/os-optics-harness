@@ -52,6 +52,20 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 
 **Per-window state.** Focus, the visible Viewer and the presentation are local to each open browser tab. Presentation persists per tab in `sessionStorage`; `localStorage` only seeds a new tab. The focused Session after a *reload* is the host's choice: DSH restores the last Session focused in any tab.
 
+## Design mode
+
+The workbench header has a **Design mode** select (**设计模式** in Chinese) with two choices. It is the same setting as the Kit's `os-optics-kit mode`, so any agent that uses the Kit alone reads the same choice.
+
+| Mode | Default preset for new sessions | Team |
+| --- | --- | --- |
+| **Autonomous** (自主设计), the default | `os-optics-lead` | The agent decides per task whether to work alone or adopt the design team (`os-optics-kit team`). |
+| **User-Directed** (用户主导) | given back to `standard`, or to the user's own pick | Not adopted automatically. Every tool, skill and team preset stays available to choose. |
+
+- **Where it is kept.** The Kit's settings file: `OS_OPTICS_USER_SETTINGS`, else `~/.os-optics/settings.json` (schema `os-optics-kit.settings`; other keys are kept). The plugin's own Config row `designMode` mirrors it, so the header updates live. A change made with `os-optics-kit mode set …` shows up in the header within about a second. If the file exists but cannot be read, the plugin leaves it alone and keeps the header value.
+- **Presets.** The Host row (`src/design-mode.ts`) changes the agent-preset registry's `selectedDefault` setting only when nothing is selected yet (Autonomous then picks the lead) or when the mode is switched (Autonomous replaces `standard`; User-Directed removes the lead pick). A user's own choice of another preset is left alone. If the lead preset is missing or broken, Autonomous changes no preset.
+- **Running sessions.** The mode applies to new sessions and to the agent's next `os-optics-kit mode` read. An `OS_OPTICS_DESIGN_MODE` value in the agent's environment overrides the file for that process; the header shows the saved setting.
+- Tests: `test/unit/design-mode.test.ts` (sync rules) and `test/e2e/design-mode.spec.ts` (header, file, reload, Kit change, Chinese labels).
+
 ## Project skills (`.os-optics/skills`)
 
 The plugin's Host module registers one skill provider, `os-optics-project`. It lists the skills in `<project>/.os-optics/skills/` for the Session's workspace, so skills an agent writes for one OS Optics project stay with that project. Another project does not see them, and an ordinary DSH install never loads this plugin, so it never sees them either.
