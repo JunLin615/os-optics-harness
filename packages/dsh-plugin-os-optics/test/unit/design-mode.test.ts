@@ -98,10 +98,19 @@ test('first start: default autonomous, the lead preset becomes the default, the 
     assert.equal(w.state.saved, 'autonomous')
     assert.equal(existsSync(file), false, 'the Kit keeps reporting the default as the default')
     assert.equal(w.state.selected, 'os-optics-lead')
-    // A saved non-default choice is copied to a file that has none, so the Kit reads it.
+    // No file means the default, as for the Kit: a `mode clear` made while the app was closed holds.
     const w2 = world(file, { saved: 'user-directed' })
-    await new DesignModeSync(w2.ports).sync()
-    assert.equal(fileMode(file), 'user-directed')
+    const second = new DesignModeSync(w2.ports)
+    await second.sync()
+    assert.equal(second.current, 'autonomous')
+    assert.equal(w2.state.saved, 'autonomous')
+    assert.equal(existsSync(file), false)
+    // Only an unreadable file falls back to the saved choice.
+    writeFileSync(file, '{oops')
+    const w3 = world(file, { saved: 'user-directed' })
+    const third = new DesignModeSync(w3.ports)
+    await third.sync()
+    assert.equal(third.current, 'user-directed')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -254,12 +263,84 @@ test('a value the Kit does not know is left in the file; a disposed sync writes 
     const sync = new DesignModeSync(w.ports)
     await sync.sync()
     assert.equal(fileMode(file), 'turbo')
-    assert.equal(sync.current, 'user-directed')
+    assert.equal(sync.current, 'autonomous', 'the Kit reads an unknown value as the default')
     sync.dispose()
-    w.state.saved = w.state.committed = 'autonomous'
+    w.state.saved = w.state.committed = 'user-directed'
     await sync.sync()
     assert.equal(fileMode(file), 'turbo')
+    assert.equal(sync.current, 'autonomous')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the file is read and refused as the Kit does: BOM, non-UTF-8, another schema or a newer version', async () => {
+  const dir = tempDir()
+  try {
+    const file = join(dir, 'settings.json')
+    writeFileSync(file, '\uFEFF' + JSON.stringify({ design_mode: 'user-directed' }))
+    assert.equal(((await readSettings(file)) as { mode?: string }).mode, 'user-directed')
+    assert.equal(await writeSettings(file, 'autonomous'), true)
+    assert.equal(fileMode(file), 'autonomous')
+    writeFileSync(file, Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xb2, 0xe2, 0x22, 0x7d]))
+    assert.deepEqual(await readSettings(file), { state: 'unreadable' })
+    assert.equal(await writeSettings(file, 'autonomous'), false)
+    for (const foreign of [{ schema: 'other.settings', design_mode: 'user-directed' },
+                           { schema: 'os-optics-kit.settings', schema_version: 2, design_mode: 'user-directed' }]) {
+      writeFileSync(file, JSON.stringify(foreign))
+      const read = await readSettings(file)
+      assert.equal(read.state === 'ok' && read.mode, 'user-directed', 'still read, like the Kit')
+      assert.equal(await writeSettings(file, 'autonomous'), false)
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), foreign, 'left unchanged')
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a failed file write is reported, the header choice stands, and the next switch is saved', async () => {
+  const dir = tempDir()
+  try {
+    const file = join(dir, 'settings.json')
+    const w = world(file)
+    const real = w.ports.writeFile
+    let fail = true
+    w.ports.writeFile = async (mode) => { if (fail) throw new Error('EACCES'); return real(mode) }
+    const sync = new DesignModeSync(w.ports)
+    await sync.sync()
+    w.state.saved = w.state.committed = 'user-directed'
+    await sync.sync()
     assert.equal(sync.current, 'user-directed')
+    assert.equal(w.state.selected, undefined, 'the lead is given back')
+    assert.match(w.state.warnings.join(' '), /not saved there/)
+    fail = false
+    w.state.saved = w.state.committed = 'autonomous'
+    await sync.sync()
+    w.state.saved = w.state.committed = 'user-directed'
+    await sync.sync()
+    assert.equal(fileMode(file), 'user-directed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a preset change not made before a restart is made by the next sync',
+     async () => {
+  const dir = tempDir()
+  try {
+    const file = join(dir, 'settings.json')
+    const w = world(file, { selected: 'os-optics-lead' })
+    const sync = new DesignModeSync(w.ports)
+    await sync.sync()
+    w.state.selected = null as unknown as undefined // the registry restarts
+    w.state.saved = w.state.committed = 'user-directed'
+    await sync.sync()
+    sync.dispose()
+    assert.deepEqual(sync.unfinished && { mode: sync.unfinished.mode, switched: sync.unfinished.switched },
+                     { mode: 'user-directed', switched: true })
+    w.state.selected = 'os-optics-lead'
+    await new DesignModeSync(w.ports, sync.unfinished).sync()
+    assert.equal(w.state.selected, undefined, 'the switch away from the lead is finished')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

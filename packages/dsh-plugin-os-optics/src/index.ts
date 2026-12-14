@@ -9,7 +9,7 @@
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
 import {
-  DesignModeSync, MODES, normalizeMode, readSettings, settingsPath, writeSettings, LEAD_PRESET,
+  DesignModeSync, type PresetPlan, MODES, normalizeMode, readSettings, settingsPath, writeSettings, LEAD_PRESET,
   type DesignMode,
 } from './design-mode.ts'
 
@@ -76,6 +76,8 @@ function ownsDesignMode(descriptor: SettingsDescriptor): boolean {
 export function apply(ctx: HostContext, config: HostConfig): void {
   let provider: ProjectSkillProvider | undefined
   let designMode: DesignModeSync | undefined
+  // A default-preset change a stopped sync had not made yet (the services restarted): the next sync makes it.
+  let carried: PresetPlan | undefined
   // Volatile commits are dispatched to this plugin's own fiber.
   ctx.on('loader/volatile-update', () => { void designMode?.sync() })
   ctx.skills.registerProvider((control) => {
@@ -118,7 +120,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
       leadAvailable: async () => (await child.agentPresets.list())
         .some(preset => preset.id === LEAD_PRESET && preset.broken === undefined),
       warn: (message, ...args) => ctx.logger.warn(message, ...args),
-    })
+    }, carried)
+    carried = undefined
     designMode = sync
     void sync.sync()
     child.effect(() => {
@@ -127,6 +130,7 @@ export function apply(ctx: HostContext, config: HostConfig): void {
       return () => {
         clearInterval(timer)
         sync.dispose()
+        carried = sync.unfinished
         if (designMode === sync) designMode = undefined
       }
     })

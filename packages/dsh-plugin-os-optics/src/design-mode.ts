@@ -46,14 +46,19 @@ export function settingsPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(homedir(), '.os-optics', 'settings.json')
 }
 
-/** What the settings file says: `unreadable` when it exists but is not a JSON object (never overwritten). */
-export type FileRead = { state: 'ok'; mode: DesignMode | undefined; hasKey: boolean; document: Record<string, unknown> }
+/**
+ * What the settings file says, read as the Kit reads it (UTF-8, a leading BOM allowed). `unreadable` when it exists
+ * but is not UTF-8 JSON object text; `writable` is false for another schema or a newer version, which the Kit reads
+ * but never rewrites.
+ */
+export type FileRead = { state: 'ok'; mode: DesignMode | undefined; hasKey: boolean; writable: boolean;
+                         document: Record<string, unknown> }
   | { state: 'missing' } | { state: 'unreadable' }
 
 export async function readSettings(path: string): Promise<FileRead> {
   let text: string
   try {
-    text = await readFile(path, 'utf8')
+    text = new TextDecoder('utf-8', { fatal: true }).decode(await readFile(path))
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'unreadable' }
   }
@@ -65,14 +70,18 @@ export async function readSettings(path: string): Promise<FileRead> {
   }
   if (document === null || typeof document !== 'object' || Array.isArray(document)) return { state: 'unreadable' }
   const record = document as Record<string, unknown>
+  const schema = record.schema
+  const version = record.schema_version
+  const writable = (schema === undefined || schema === null || schema === SETTINGS_SCHEMA)
+    && !(typeof version === 'number' && Number.isInteger(version) && version > 1)
   return { state: 'ok', mode: normalizeMode(record[SETTINGS_KEY]), hasKey: Object.hasOwn(record, SETTINGS_KEY),
-           document: record }
+           writable, document: record }
 }
 
-/** Save `mode` in the settings file, keeping every other key; refused (false) when the file is unreadable. */
+/** Save `mode` in the settings file, keeping every other key; refused (false) when the Kit would refuse it too. */
 export async function writeSettings(path: string, mode: DesignMode): Promise<boolean> {
   const current = await readSettings(path)
-  if (current.state === 'unreadable') return false
+  if (current.state === 'unreadable' || (current.state === 'ok' && !current.writable)) return false
   const document = { ...(current.state === 'ok' ? current.document : {}), [SETTINGS_KEY]: mode,
                      schema: SETTINGS_SCHEMA, schema_version: 1 }
   await mkdir(dirname(path), { recursive: true })
@@ -118,9 +127,12 @@ export interface DesignModePorts {
 }
 
 type FileKey = DesignMode | 'missing' | 'other'
-type PresetPlan = { mode: DesignMode; switched: boolean; tries: number }
+/** A default-preset change still to make: carried to a new sync when the Host services restart. */
+export type PresetPlan = { mode: DesignMode; switched: boolean; tries: number }
 /** How many steps a preset change waits for the registry and the lead preset before it is dropped. */
 const PRESET_TRIES = 60
+/** How long one check of the lead preset may take before the step counts it as not ready. */
+const LEAD_CHECK_MS = 5_000
 
 /** The file's state as a change detector: the mode it names, `missing`, or `other` (cleared or not a mode). */
 function keyOf(file: FileRead, previous: FileKey | undefined): FileKey | undefined {
@@ -129,11 +141,25 @@ function keyOf(file: FileRead, previous: FileKey | undefined): FileKey | undefin
   return file.mode ?? 'other'
 }
 
+/** `promise`, or `fallback` once `ms` have passed. */
+async function within<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms)
+    ;(timer as { unref?: () => void }).unref?.()
+  })
+  try {
+    return await Promise.race([promise, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Keeps the two copies of the mode in step and moves the default preset on a switch. Call `sync()` at start and on
  * every volatile update, and `poll()` periodically (the settings file has no change event). Steps are serialised;
- * a poll is skipped while a step is queued or running. Each step remembers exactly what it saw or wrote, so a change
- * that lands while a step runs is picked up by the next one.
+ * a poll is skipped while a step is queued or running. A step records what it saw only once its writes succeed, so a
+ * failed write is tried again by the next step, and a change that lands while a step runs is picked up by the next.
  */
 export class DesignModeSync {
   private mode: DesignMode | undefined
@@ -149,12 +175,17 @@ export class DesignModeSync {
   private staleVolatile: DesignMode | undefined
   private readonly ports: DesignModePorts
 
-  constructor(ports: DesignModePorts) {
+  /** @param carried - a preset change an earlier sync (before a Host service restart) had not made yet. */
+  constructor(ports: DesignModePorts, carried?: PresetPlan) {
     this.ports = ports
+    this.pending = carried
   }
 
   /** The mode in force after the last sync (undefined before the first). */
   get current(): DesignMode | undefined { return this.mode }
+
+  /** The preset change not made yet, to hand to the next sync after `dispose()`. */
+  get unfinished(): PresetPlan | undefined { return this.pending }
 
   sync(): Promise<void> {
     if (this.disposed) return this.chain
@@ -187,31 +218,26 @@ export class DesignModeSync {
     const fromFile = file.state === 'ok' ? file.mode : undefined
     const fileKey = keyOf(file, this.lastFile)
     if (this.mode === undefined) {
-      // First sync: the file (shared with every agent) wins, then the saved setting, then the default.
-      const mode = fromFile ?? saved ?? DEFAULT_MODE
+      // First sync: a readable file decides, as it does for the Kit (no setting means the default, so a
+      // `mode clear` made while the app was closed holds); the saved setting only stands in for an unreadable file.
+      const mode = file.state === 'unreadable' ? saved ?? DEFAULT_MODE : fromFile ?? DEFAULT_MODE
       if (saved !== mode) await this.writeVolatile(mode, saved)
       this.lastVolatile = mode
       this.lastFile = fileKey
-      // Copy a non-default choice to a file that has none, so the Kit reads it; leave a value the Kit does not
-      // know (it warns about it) and leave the file absent while the mode is the default.
-      const fileHasNone = file.state === 'missing' || (file.state === 'ok' && !file.hasKey)
-      if (fileHasNone && mode !== DEFAULT_MODE && await this.ports.writeFile(mode)) this.lastFile = mode
       this.mode = mode
-      this.pending = { mode, switched: saved !== undefined && saved !== mode, tries: 0 }
+      const switched = saved !== undefined && saved !== mode
+      const carried = this.pending
+      this.pending = { mode, switched: switched || (carried?.mode === mode && carried.switched), tries: 0 }
     } else if (saved !== undefined && saved !== this.lastVolatile && saved !== this.mode && saved !== this.staleVolatile) {
       // The workbench (or Settings) changed it.
+      let written = fromFile === saved
+      if (!written) written = await this.saveToFile(saved, file)
       this.lastVolatile = saved
-      this.lastFile = fileKey
-      if (fromFile !== saved) {
-        if (file.state !== 'unreadable' && await this.ports.writeFile(saved)) this.lastFile = saved
-        else this.ports.warn('os-optics design mode: %s cannot be read; the design mode was not saved there',
-                             'the OS Optics settings file')
-      }
+      this.lastFile = written ? saved : fileKey
       this.mode = saved
       this.pending = { mode: saved, switched: true, tries: 0 }
     } else if (fileKey !== this.lastFile) {
       // `os-optics-kit mode set|clear` changed the file: a cleared setting means the default.
-      this.lastFile = fileKey
       const mode = fromFile ?? DEFAULT_MODE
       if (mode !== this.mode) {
         if (saved !== mode) await this.writeVolatile(mode, saved)
@@ -219,6 +245,7 @@ export class DesignModeSync {
         this.mode = mode
         this.pending = { mode, switched: true, tries: 0 }
       }
+      this.lastFile = fileKey
     } else if (saved !== undefined) {
       this.lastVolatile = saved
     }
@@ -229,6 +256,21 @@ export class DesignModeSync {
         if (this.pending === plan) this.pending = undefined
       }
     }
+  }
+
+  /** Copy a header change to the file; a refusal or a failed write is reported, and the header choice stands. */
+  private async saveToFile(mode: DesignMode, file: FileRead): Promise<boolean> {
+    let reason = 'cannot be read or belongs to another schema'
+    if (file.state !== 'unreadable') {
+      try {
+        if (await this.ports.writeFile(mode)) return true
+      } catch (error) {
+        reason = `could not be written (${error instanceof Error ? error.message : String(error)})`
+      }
+    }
+    this.ports.warn('os-optics design mode: the OS Optics settings file %s; the design mode was not saved there',
+                    reason)
+    return false
   }
 
   private async writeVolatile(mode: DesignMode, before: DesignMode | undefined): Promise<void> {
@@ -244,7 +286,7 @@ export class DesignModeSync {
     const change = presetChange(plan.mode, selected, plan.switched)
     if (change === undefined) return true
     if ('set' in change) {
-      if (!(await this.ports.leadAvailable())) return false
+      if (!(await within(this.ports.leadAvailable(), LEAD_CHECK_MS, false))) return false
       // The user may have picked a preset while the presets were checked: decide again on what is there now.
       const now = this.ports.selectedDefault()
       if (now === null) return false

@@ -57,6 +57,7 @@ test('the header design mode is the Kit setting, persists, and picks the default
   await expect.poll(savedMode).toBe('user-directed')
   const settings = JSON.parse(readFileSync(settingsFile(), 'utf8'))
   expect(settings.schema).toBe('os-optics-kit.settings')
+  expect(settings.schema_version).toBe(1)
   await expect.poll(selectedPreset, { message: 'User-Directed gives the default preset back' }).toBeUndefined()
 
   await page.reload()
@@ -73,6 +74,13 @@ test('the header design mode is the Kit setting, persists, and picks the default
   await page.locator('[data-os-optics-design-mode-select]').selectOption('user-directed')
   await expect.poll(savedMode).toBe('user-directed')
   expect(JSON.parse(readFileSync(settingsFile(), 'utf8')).other, 'other keys are kept').toBe(1)
+  await expect.poll(selectedPreset).toBeUndefined()
+
+  // A default the user picks in Settings is theirs: the sync leaves it while the mode stays the same.
+  await rt.api('settings', 'mutate', undefined,
+    { args: { ns: 'agent-preset-registry', ops: [{ op: 'set', path: ['selectedDefault'], value: 'os-optics-lead' }] } })
+  await page.waitForTimeout(3_000)
+  expect(await selectedPreset(), 'a picked default survives the file polls').toBe('os-optics-lead')
   expect(rt.dshLog()).not.toMatch(/os-optics design mode/)
 })
 
