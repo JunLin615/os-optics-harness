@@ -9,8 +9,10 @@
  * Messages the user sends still reach the agent as usual. In User-Directed mode the guard does nothing.
  *
  * The mode in force follows the Kit's precedence: `OS_OPTICS_DESIGN_MODE` (a session override), else the mode the
- * plugin keeps in step with the workbench header and `os-optics-kit mode` (`DesignModeSync`), else the header's
- * saved value, else the Kit settings file, else autonomous.
+ * plugin keeps in step with the workbench header and `os-optics-kit mode` (`DesignModeSync`). Before that sync has
+ * run, it decides as the first sync will: a readable Kit settings file decides (no setting means autonomous), and the
+ * header's saved value stands in only for a file that cannot be read. The session override is not shown in the
+ * header; it applies to the guard as it does to the Kit.
  */
 import { DEFAULT_MODE, normalizeMode, readSettings, settingsPath, type DesignMode } from './design-mode.ts'
 
@@ -45,28 +47,32 @@ export interface ModeSources {
   synced(): DesignMode | undefined
   /** The header's saved value. */
   saved(): DesignMode | undefined
-  /** The Kit settings file's mode; undefined when unset or unreadable. */
-  file?(): Promise<DesignMode | undefined>
+  /** The Kit settings file (defaults to reading `settingsPath(env)`). */
+  file?(): Promise<SettingsRead>
 }
+
+export type SettingsRead = { state: 'ok'; mode: DesignMode | undefined } | { state: 'missing' } | { state: 'unreadable' }
 
 /** The design mode in force, by the Kit's precedence. */
 export async function modeInForce(sources: ModeSources): Promise<DesignMode> {
   const env = (sources.env ?? process.env)[ENV_MODE]
   const override = normalizeMode(env)
   if (override !== undefined) return override
-  const known = sources.synced() ?? sources.saved()
-  if (known !== undefined) return known
-  const fromFile = await (sources.file ?? defaultFile(sources.env))()
-  return fromFile ?? DEFAULT_MODE
+  const synced = sources.synced()
+  if (synced !== undefined) return synced
+  // Before the first sync: decide as it will (`DesignModeSync`).
+  const file = await (sources.file ?? defaultFile(sources.env))()
+  if (file.state === 'unreadable') return sources.saved() ?? DEFAULT_MODE
+  return file.state === 'ok' ? file.mode ?? DEFAULT_MODE : DEFAULT_MODE
 }
 
-function defaultFile(env?: NodeJS.ProcessEnv): () => Promise<DesignMode | undefined> {
+function defaultFile(env?: NodeJS.ProcessEnv): () => Promise<SettingsRead> {
   return async () => {
     try {
       const read = await readSettings(settingsPath(env ?? process.env))
-      return read.state === 'ok' ? read.mode : undefined
+      return read.state === 'ok' ? { state: 'ok', mode: read.mode } : read
     } catch {
-      return undefined
+      return { state: 'unreadable' }
     }
   }
 }

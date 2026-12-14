@@ -2,7 +2,7 @@
  * Negative controls for the unattended check. The mock model asks the user a
  * question or asks for a sandbox escalation; both block the real runtime.
  * They run in User-Directed mode: in Autonomous mode (the default) the
- * plugin's guard denies the question (`autonomy-guard.spec.ts`), so only
+ * plugin's guard denies the question (`test/integration/autonomy-guard.test.ts`), so only
  * User-Directed can still show what a blocked run looks like.
  * The same `unattendedViolations` check used by the acceptance test must
  * flag them even when every dialog in the page is hidden, which shows the

@@ -53,32 +53,33 @@ const turnEnds = (trace: Rec[]) => trace.filter(r => r.type === 'turn/end')
 const ended = (rt: Runtime, sessionId: string, count = 1) =>
   rt.waitForTrace(sessionId, r => turnEnds(r).length >= count, { timeoutMs: 90_000 })
 
-/** The results of every ask_user_question call in `trace`, top-level and nested. */
+/**
+ * The results of every ask_user_question call in `trace`: top-level calls (`tool/call` then `tool/result`, keyed on
+ * `callId`) and calls dispatched from code (`tool/ptc-dispatch`, which carries the result, keyed on `subCallId`).
+ */
 function askResults(trace: Rec[]): { isError: boolean; text: string; code?: string }[] {
   const ids = new Set<string>()
-  for (const r of trace) {
-    if (r.type === 'tool/call' && r.data?.name === 'ask_user_question') ids.add(r.data.callId)
-    if (r.type.startsWith('tool/ptc-dispatch') && r.data?.name === 'ask_user_question' && r.data?.callId) ids.add(r.data.callId)
-  }
+  for (const r of trace) if (r.type === 'tool/call' && r.data?.name === 'ask_user_question') ids.add(r.data.callId)
   const out = []
   for (const r of trace) {
-    const message = r.data?.message
-    const nestedId = r.type === 'tool/ptc-dispatch' ? r.data?.callId : undefined
-    const id = message?.toolCallId ?? nestedId
-    if (id === undefined || !ids.has(id) || (r.type !== 'tool/result' && r.type !== 'tool/ptc-dispatch')) continue
-    const body = message ?? r.data
-    out.push({ isError: body?.isError === true, text: JSON.stringify(body), code: body?.error?.info?.code })
+    if (r.type === 'tool/result' && ids.has(r.data?.message?.toolCallId)) {
+      out.push({ isError: r.data.message.isError === true, text: JSON.stringify(r.data.message), code: r.data.error?.code })
+    }
+    if (r.type === 'tool/ptc-dispatch' && r.data?.name === 'ask_user_question' && typeof r.data?.subCallId === 'string') {
+      out.push({ isError: r.data.isError === true, text: JSON.stringify(r.data), code: r.data.error?.code })
+    }
   }
   return out
 }
 
 function assertDenied(trace: Rec[], label: string) {
-  const asked = trace.filter(r => (r.type === 'tool/call' || r.type.startsWith('tool/ptc-dispatch')) && r.data?.name === 'ask_user_question')
+  const asked = trace.filter(r => (r.type === 'tool/call' || r.type === 'tool/ptc-dispatch-start') && r.data?.name === 'ask_user_question')
   assert.ok(asked.length > 0, `${label}: the model asked`)
   const results = askResults(trace)
-  assert.ok(results.length > 0, `${label}: the ask has a result: ${trace.map(r => r.type).join(',')}`)
+  assert.equal(results.length, asked.length, `${label}: every ask has a result: ${trace.map(r => r.type).join(',')}`)
   for (const result of results) {
     assert.equal(result.isError, true, `${label}: the ask was refused`)
+    assert.equal(result.code, DENIAL_INFO.code, `${label}: refused by the guard`)
     assert.ok(result.text.includes('Design mode is Autonomous'), `${label}: with the guard's reason: ${result.text.slice(0, 400)}`)
   }
 }
@@ -104,7 +105,6 @@ describe('Autonomous mode: a deliberate question never blocks the run', { timeou
     // The model read the guard's reason as the tool result before it answered.
     assert.ok(rt.mock.requests().some(r => r.lastRole === 'tool' && (r.toolResult ?? '').includes(DENIAL_REASON.slice(0, 60))),
       'the denial reached the model')
-    assert.equal(DENIAL_INFO.code, 'USER_INPUT_UNAVAILABLE')
 
     // The user can still step in: a later message runs another turn.
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: 'Also check the field of view.' }] })
@@ -115,9 +115,8 @@ describe('Autonomous mode: a deliberate question never blocks the run', { timeou
     const sessionId = await start(rt, 'Plan the relay. [os-optics-mock:nested-ask]', { agentPreset: 'ptc' })
     const trace = await ended(rt, sessionId)
     assertCompleted(trace, 'run_code')
-    const nested = trace.filter(r => r.type.startsWith('tool/ptc-dispatch') && r.data?.name === 'ask_user_question')
-    assert.ok(nested.length > 0, 'the code asked')
-    assert.ok(JSON.stringify(trace).includes('Design mode is Autonomous'), 'the nested call got the guard\'s reason')
+    assert.ok(trace.some(r => r.type === 'tool/ptc-dispatch-start' && r.data?.name === 'ask_user_question'), 'the code asked')
+    assertDenied(trace, 'run_code')
   })
 
   test('a workflow child that asks is denied, and the workflow completes', async () => {

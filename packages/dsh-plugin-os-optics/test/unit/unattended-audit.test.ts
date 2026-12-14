@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  terminalOutcome, unattendedViolations, type AuditEvidence, type ChildTrace, type TraceRecord,
+  GUARD_REFUSAL_CODE, terminalOutcome, unattendedViolations, type AuditEvidence, type ChildTrace, type TraceRecord,
 } from '../support/unattended-audit.ts'
 
 const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -94,6 +94,28 @@ test('a question asked from code (PTC sub-call) is caught, settled or not', () =
   const w = unattendedViolations(evidence({ trace: settled }))
   assert.equal(w.filter(x => /interactive nested call ask_user_question/.test(x)).length, 2)
   assert.ok(!w.some(x => /never settled/.test(x)))
+})
+
+test('a question the Autonomous-mode guard refused asked no one, so it is not an intervention', () => {
+  const guarded = { isError: true }
+  const refusal = { name: 'OsOpticsAutonomousMode', code: GUARD_REFUSAL_CODE }
+  const top = beforeEnd(cleanTrace(),
+    { type: 'tool/call', data: { callId: 'c2', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'c2', ...guarded }, error: refusal } })
+  assert.deepEqual(unattendedViolations(evidence({ trace: top })), [])
+  const nested = beforeEnd(cleanTrace(),
+    { type: 'tool/call', data: { callId: 'c3', name: 'run_code', arguments: '{}' } },
+    { type: 'tool/ptc-dispatch-start', data: { subCallId: 'c3:ptc:1', name: 'ask_user_question', arguments: {} } },
+    { type: 'tool/ptc-dispatch', data: { subCallId: 'c3:ptc:1', name: 'ask_user_question', ...guarded, error: refusal } },
+    { type: 'tool/result', data: { message: { toolCallId: 'c3', isError: false } } })
+  assert.deepEqual(unattendedViolations(evidence({ trace: nested })), [])
+  // Any other refusal, or a refusal of another call, still counts.
+  const other = beforeEnd(cleanTrace(),
+    { type: 'tool/call', data: { callId: 'c4', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'c4', isError: true }, error: { code: 'ASK_ABORTED' } } },
+    { type: 'tool/call', data: { callId: 'c5', name: 'exit_plan_mode', arguments: '{}' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'c5', isError: true }, error: refusal } })
+  assert.equal(unattendedViolations(evidence({ trace: other })).filter(x => /interactive tool\/call/.test(x)).length, 2)
 })
 
 test('a question asked inside a child Session (subagent or workflow) is caught by the recursive scan', () => {

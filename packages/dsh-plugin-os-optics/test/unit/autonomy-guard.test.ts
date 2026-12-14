@@ -27,22 +27,30 @@ test('the denial tells the model to decide and continue, and keeps the user in c
   }
 })
 
-test('mode in force: env override, then the synced mode, then the saved value, then the file, then autonomous', async () => {
+test('mode in force: env override, then the synced mode; before the first sync, the file, then the saved value', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oso-guard-'))
   const settings = join(dir, 'settings.json')
   const env = { OS_OPTICS_USER_SETTINGS: settings }
+  // No file: autonomous, whatever the header saved (the first sync resets the header to the default).
   assert.equal(await modeInForce({ env, synced: none, saved: none }), 'autonomous')
+  assert.equal(await modeInForce({ env, synced: none, saved: () => 'user-directed' }), 'autonomous')
   writeFileSync(settings, JSON.stringify({ schema: 'os-optics-kit.settings', schema_version: 1, design_mode: 'user-directed' }))
   assert.equal(await modeInForce({ env, synced: none, saved: none }), 'user-directed')
-  assert.equal(await modeInForce({ env, synced: none, saved: () => 'autonomous' }), 'autonomous')
+  // A readable file decides over the header's saved value, as the first sync does.
+  assert.equal(await modeInForce({ env, synced: none, saved: () => 'autonomous' }), 'user-directed')
+  writeFileSync(settings, JSON.stringify({ schema: 'os-optics-kit.settings', schema_version: 1 }))
+  assert.equal(await modeInForce({ env, synced: none, saved: () => 'user-directed' }), 'autonomous')
+  // Once synced, the synced mode decides.
   assert.equal(await modeInForce({ env, synced: () => 'user-directed', saved: () => 'autonomous' }), 'user-directed')
   assert.equal(await modeInForce({ env: { ...env, OS_OPTICS_DESIGN_MODE: '自主设计' }, synced: () => 'user-directed', saved: none }),
     'autonomous')
   // A value that is not a mode is ignored, as the Kit does.
   assert.equal(await modeInForce({ env: { ...env, OS_OPTICS_DESIGN_MODE: 'auto' }, synced: () => 'user-directed', saved: none }),
     'user-directed')
+  // An unreadable file: the header's saved value stands in, else autonomous.
   writeFileSync(settings, '{not json')
   assert.equal(await modeInForce({ env, synced: none, saved: none }), 'autonomous')
+  assert.equal(await modeInForce({ env, synced: none, saved: () => 'user-directed' }), 'user-directed')
 })
 
 /** A fake runtime with the real waterfall shape: the guard runs first; `next()` reaches the rest of the chain. */

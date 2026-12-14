@@ -51,6 +51,12 @@ export interface AuditEvidence {
 /** Tools whose only purpose is to ask a person something. */
 export const INTERACTIVE_TOOLS: ReadonlySet<string> = new Set(['ask_user_question', 'exit_plan_mode'])
 
+/**
+ * The error code with which the OS Optics Autonomous-mode guard refuses `ask_user_question` before it runs
+ * (`autonomy-guard.ts`): no person was asked, so such an attempt is not an intervention.
+ */
+export const GUARD_REFUSAL_CODE = 'USER_INPUT_UNAVAILABLE'
+
 /** `turn/end` reason kinds, classified. Any other kind is unknown and fails. */
 export const TURN_END_KINDS = Object.freeze({
   /** The agent concluded on its own: the only accepted outcome. */
@@ -158,6 +164,9 @@ function traceViolations(label: string, trace: readonly TraceRecord[], isRoot: b
   const subSettled = new Set<string>()
   const jobs = new Map<string, TraceRecord>()
   const jobsSettled = new Set<string>()
+  // Interactive calls, reported once the trace is read unless the guard refused them (no person was asked).
+  const interactive: [id: string | undefined, tool: string, message: string][] = []
+  const refused = new Set<string>()
   records.forEach((r, i) => {
     const afterStart = firstTurn >= 0 && i > firstTurn
     if (HUMAN_RECORDS.has(r.type)) v.push(`${at(r)}: ${r.type}${r.data?.name === undefined ? '' : ` ${r.data.name}`}`)
@@ -166,12 +175,17 @@ function traceViolations(label: string, trace: readonly TraceRecord[], isRoot: b
     }
     if (r.type === 'tool/call') {
       if (typeof r.data?.callId === 'string') calls.set(r.data.callId, r)
-      if (INTERACTIVE_TOOLS.has(r.data?.name)) v.push(`${at(r)}: interactive tool/call ${r.data.name}`)
+      if (INTERACTIVE_TOOLS.has(r.data?.name)) interactive.push([r.data.callId, r.data.name, `${at(r)}: interactive tool/call ${r.data.name}`])
     }
-    if (r.type === 'tool/result' && typeof r.data?.message?.toolCallId === 'string') results.add(r.data.message.toolCallId)
+    if (r.type === 'tool/result' && typeof r.data?.message?.toolCallId === 'string') {
+      results.add(r.data.message.toolCallId)
+      if (r.data.message.isError === true && r.data?.error?.code === GUARD_REFUSAL_CODE) refused.add(r.data.message.toolCallId)
+    }
     if (r.type === 'tool/ptc-dispatch-start' || r.type === 'tool/ptc-dispatch') {
-      if (INTERACTIVE_TOOLS.has(r.data?.name)) v.push(`${at(r)}: interactive nested call ${r.data.name} (${r.type})`)
       const id = r.data?.subCallId
+      if (INTERACTIVE_TOOLS.has(r.data?.name)) interactive.push([id, r.data.name, `${at(r)}: interactive nested call ${r.data.name} (${r.type})`])
+      if (r.type === 'tool/ptc-dispatch' && typeof id === 'string' && r.data?.isError === true
+        && r.data?.error?.code === GUARD_REFUSAL_CODE) refused.add(id)
       if (typeof id === 'string') {
         if (r.type === 'tool/ptc-dispatch-start') subStarts.set(id, r)
         else subSettled.add(id)
@@ -193,6 +207,7 @@ function traceViolations(label: string, trace: readonly TraceRecord[], isRoot: b
     if (isRoot && afterStart && r.type === 'session/end-seed') v.push(`${at(r)}: the Session was restored mid-run (session/end-seed)`)
     if (isRoot && afterStart && r.type === 'request/header' && r.data?.reason === 'resume') v.push(`${at(r)}: a request resumed the run`)
   })
+  for (const [id, tool, message] of interactive) if (tool !== 'ask_user_question' || id === undefined || !refused.has(id)) v.push(message)
   for (const [id, r] of jobs) if (!jobsSettled.has(id)) v.push(`${at(r)}: background job ${id} never settled (the run is not finished)`)
   for (const [id, r] of calls) if (!results.has(id)) v.push(`${at(r)}: tool/call ${r.data?.name} ${id} never settled`)
   for (const [id, r] of subStarts) if (!subSettled.has(id)) v.push(`${at(r)}: nested call ${r.data?.name} ${id} never settled`)
