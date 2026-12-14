@@ -8,11 +8,11 @@
  * the denial as the tool's error result and carries on, so the turn never waits on a question nobody will answer.
  * Messages the user sends still reach the agent as usual. In User-Directed mode the guard does nothing.
  *
- * The mode in force follows the Kit's precedence: `OS_OPTICS_DESIGN_MODE` (a session override), else the mode the
+ * The mode in force follows the Kit's precedence: `OS_OPTICS_DESIGN_MODE` in the Host process environment (wins for
+ * every session; the header does not show it), else the mode the
  * plugin keeps in step with the workbench header and `os-optics-kit mode` (`DesignModeSync`). Before that sync has
  * run, it decides as the first sync will: a readable Kit settings file decides (no setting means autonomous), and the
- * header's saved value stands in only for a file that cannot be read. The session override is not shown in the
- * header; it applies to the guard as it does to the Kit.
+ * header's saved value stands in only for a file that cannot be read.
  */
 import { DEFAULT_MODE, normalizeMode, readSettings, settingsPath, type DesignMode } from './design-mode.ts'
 
