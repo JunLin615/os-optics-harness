@@ -127,10 +127,13 @@ export interface DesignModePorts {
 }
 
 type FileKey = DesignMode | 'missing' | 'other'
-/** A default-preset change still to make: carried to a new sync when the Host services restart. */
-export type PresetPlan = { mode: DesignMode; switched: boolean; tries: number }
-/** How many steps a preset change waits for the registry and the lead preset before it is dropped. */
-const PRESET_TRIES = 60
+type PresetPlan = { mode: DesignMode; switched: boolean; since: number }
+/** What a sync knows, handed to the next one when the Host services restart (so that is not a first start). */
+export type SyncState = { mode: DesignMode | undefined; lastVolatile: DesignMode | undefined;
+                          lastFile: FileKey | undefined; pending: PresetPlan | undefined;
+                          owed: DesignMode | undefined }
+/** How long a preset change waits for the registry and the lead preset before it is dropped. */
+const PRESET_WAIT_MS = 60_000
 /** How long one check of the lead preset may take before the step counts it as not ready. */
 const LEAD_CHECK_MS = 5_000
 
@@ -167,6 +170,9 @@ export class DesignModeSync {
   private lastFile: FileKey | undefined
   /** A preset change that could not be applied yet (registry or lead preset not ready): retried on each step. */
   private pending: PresetPlan | undefined
+  /** A header choice the settings file does not hold yet (its write failed or was refused): retried on each step. */
+  private owed: DesignMode | undefined
+  private lastFileWarning: string | undefined
   private chain: Promise<void> = Promise.resolve()
   private queued = 0
   private disposed = false
@@ -175,17 +181,23 @@ export class DesignModeSync {
   private staleVolatile: DesignMode | undefined
   private readonly ports: DesignModePorts
 
-  /** @param carried - a preset change an earlier sync (before a Host service restart) had not made yet. */
-  constructor(ports: DesignModePorts, carried?: PresetPlan) {
+  /** @param carried - the state of an earlier sync, stopped when the Host services restarted. */
+  constructor(ports: DesignModePorts, carried?: SyncState) {
     this.ports = ports
-    this.pending = carried
+    if (carried !== undefined) {
+      ({ mode: this.mode, lastVolatile: this.lastVolatile, lastFile: this.lastFile, pending: this.pending,
+         owed: this.owed } = carried)
+    }
   }
 
   /** The mode in force after the last sync (undefined before the first). */
   get current(): DesignMode | undefined { return this.mode }
 
-  /** The preset change not made yet, to hand to the next sync after `dispose()`. */
-  get unfinished(): PresetPlan | undefined { return this.pending }
+  /** What this sync knows, to hand to the next one after `dispose()`. */
+  get state(): SyncState {
+    return { mode: this.mode, lastVolatile: this.lastVolatile, lastFile: this.lastFile, pending: this.pending,
+             owed: this.owed }
+  }
 
   sync(): Promise<void> {
     if (this.disposed) return this.chain
@@ -225,51 +237,65 @@ export class DesignModeSync {
       this.lastVolatile = mode
       this.lastFile = fileKey
       this.mode = mode
-      const switched = saved !== undefined && saved !== mode
-      const carried = this.pending
-      this.pending = { mode, switched: switched || (carried?.mode === mode && carried.switched), tries: 0 }
+      this.pending = { mode, switched: saved !== undefined && saved !== mode, since: Date.now() }
     } else if (saved !== undefined && saved !== this.lastVolatile && saved !== this.mode && saved !== this.staleVolatile) {
       // The workbench (or Settings) changed it.
-      let written = fromFile === saved
-      if (!written) written = await this.saveToFile(saved, file)
+      const written = fromFile === saved || await this.saveToFile(saved, file)
       this.lastVolatile = saved
       this.lastFile = written ? saved : fileKey
+      this.owed = written ? undefined : saved
       this.mode = saved
-      this.pending = { mode: saved, switched: true, tries: 0 }
+      this.pending = { mode: saved, switched: true, since: Date.now() }
     } else if (fileKey !== this.lastFile) {
-      // `os-optics-kit mode set|clear` changed the file: a cleared setting means the default.
+      // `os-optics-kit mode set|clear` changed the file: a cleared setting means the default. It replaces any
+      // header choice still owed to the file.
       const mode = fromFile ?? DEFAULT_MODE
       if (mode !== this.mode) {
         if (saved !== mode) await this.writeVolatile(mode, saved)
         this.lastVolatile = mode
         this.mode = mode
-        this.pending = { mode, switched: true, tries: 0 }
+        this.pending = { mode, switched: true, since: Date.now() }
       }
       this.lastFile = fileKey
-    } else if (saved !== undefined) {
-      this.lastVolatile = saved
+      this.owed = undefined
+    } else {
+      if (saved !== undefined) this.lastVolatile = saved
+      // A header choice the file could not take yet: try again until it can.
+      const owed = this.owed
+      if (owed !== undefined && (fromFile === owed || await this.saveToFile(owed, file))) {
+        this.lastFile = owed
+        this.owed = undefined
+      }
     }
     const plan = this.pending
     if (plan !== undefined && !this.disposed) {
-      plan.tries += 1
-      if (await this.applyPreset(plan) || plan.tries >= PRESET_TRIES) {
+      if (await this.applyPreset(plan) || Date.now() - plan.since >= PRESET_WAIT_MS) {
         if (this.pending === plan) this.pending = undefined
       }
     }
   }
 
-  /** Copy a header change to the file; a refusal or a failed write is reported, and the header choice stands. */
+  /**
+   * Copy a header choice to the file. A refusal or a failed write is reported once; the header choice stands and
+   * is tried again on every step until the file takes it or is changed by the Kit.
+   */
   private async saveToFile(mode: DesignMode, file: FileRead): Promise<boolean> {
     let reason = 'cannot be read or belongs to another schema'
     if (file.state !== 'unreadable') {
       try {
-        if (await this.ports.writeFile(mode)) return true
+        if (await this.ports.writeFile(mode)) {
+          this.lastFileWarning = undefined
+          return true
+        }
       } catch (error) {
         reason = `could not be written (${error instanceof Error ? error.message : String(error)})`
       }
     }
-    this.ports.warn('os-optics design mode: the OS Optics settings file %s; the design mode was not saved there',
-                    reason)
+    if (reason !== this.lastFileWarning) {
+      this.ports.warn('os-optics design mode: the OS Optics settings file %s; the design mode is not saved there yet',
+                      reason)
+    }
+    this.lastFileWarning = reason
     return false
   }
 

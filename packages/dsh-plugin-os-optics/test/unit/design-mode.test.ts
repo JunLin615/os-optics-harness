@@ -313,19 +313,18 @@ test('a failed file write is reported, the header choice stands, and the next sw
     assert.equal(sync.current, 'user-directed')
     assert.equal(w.state.selected, undefined, 'the lead is given back')
     assert.match(w.state.warnings.join(' '), /not saved there/)
+    await sync.poll()
+    assert.equal(w.state.warnings.length, 1, 'reported once')
     fail = false
-    w.state.saved = w.state.committed = 'autonomous'
-    await sync.sync()
-    w.state.saved = w.state.committed = 'user-directed'
-    await sync.sync()
-    assert.equal(fileMode(file), 'user-directed')
+    await sync.poll()
+    assert.equal(fileMode(file), 'user-directed', 'written once the file can take it')
+    assert.equal(sync.current, 'user-directed')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('a preset change not made before a restart is made by the next sync',
-     async () => {
+test('a service restart is not a first start: a pending preset change is still made', async () => {
   const dir = tempDir()
   try {
     const file = join(dir, 'settings.json')
@@ -336,10 +335,12 @@ test('a preset change not made before a restart is made by the next sync',
     w.state.saved = w.state.committed = 'user-directed'
     await sync.sync()
     sync.dispose()
-    assert.deepEqual(sync.unfinished && { mode: sync.unfinished.mode, switched: sync.unfinished.switched },
+    assert.deepEqual(sync.state.pending && { mode: sync.state.pending.mode, switched: sync.state.pending.switched },
                      { mode: 'user-directed', switched: true })
     w.state.selected = 'os-optics-lead'
-    await new DesignModeSync(w.ports, sync.unfinished).sync()
+    const next = new DesignModeSync(w.ports, sync.state)
+    await next.sync()
+    assert.equal(next.current, 'user-directed')
     assert.equal(w.state.selected, undefined, 'the switch away from the lead is finished')
   } finally {
     rmSync(dir, { recursive: true, force: true })

@@ -9,7 +9,7 @@
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
 import {
-  DesignModeSync, type PresetPlan, MODES, normalizeMode, readSettings, settingsPath, writeSettings, LEAD_PRESET,
+  DesignModeSync, type SyncState, MODES, normalizeMode, readSettings, settingsPath, writeSettings, LEAD_PRESET,
   type DesignMode,
 } from './design-mode.ts'
 
@@ -76,8 +76,8 @@ function ownsDesignMode(descriptor: SettingsDescriptor): boolean {
 export function apply(ctx: HostContext, config: HostConfig): void {
   let provider: ProjectSkillProvider | undefined
   let designMode: DesignModeSync | undefined
-  // A default-preset change a stopped sync had not made yet (the services restarted): the next sync makes it.
-  let carried: PresetPlan | undefined
+  // What a stopped sync knew (the services restarted): the next sync carries on from it.
+  let carried: SyncState | undefined
   // Volatile commits are dispatched to this plugin's own fiber.
   ctx.on('loader/volatile-update', () => { void designMode?.sync() })
   ctx.skills.registerProvider((control) => {
@@ -130,7 +130,7 @@ export function apply(ctx: HostContext, config: HostConfig): void {
       return () => {
         clearInterval(timer)
         sync.dispose()
-        carried = sync.unfinished
+        carried = sync.state
         if (designMode === sync) designMode = undefined
       }
     })
