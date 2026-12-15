@@ -6,7 +6,9 @@
  * OS Optics in `<project>/.os-optics/skills`, and the user's design mode (`design-mode.ts`): the volatile
  * `designMode` field the workbench header edits, kept in step with `os-optics-kit mode` and the default preset.
  * While that mode is autonomous, the runtime guard (`autonomy-guard.ts`) denies the blocking question tool to every
- * agent, so no design waits on a human answer; the user can still send instructions at any time.
+ * agent, so no design waits on a human answer; the user can still send instructions at any time. The workbench's
+ * "Test connection" runs on the Host (`connection-test.ts`), where the route's stored key lives, behind one exact
+ * route on the runtime's authenticated `/api` channel.
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
@@ -15,6 +17,7 @@ import {
   type DesignMode,
 } from './design-mode.ts'
 import { installAutonomyGuard, type GuardContext } from './autonomy-guard.ts'
+import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -87,6 +90,7 @@ export function apply(ctx: HostContext, config: HostConfig): void {
     provider = new ProjectSkillProvider(ctx.logger, control)
     return provider
   })
+  installConnectionTest(ctx as unknown as ConnectionHostContext)
   installAutonomyGuard(ctx as unknown as GuardContext, {
     synced: () => designMode?.current,
     saved: () => normalizeMode(config.designMode.get()),

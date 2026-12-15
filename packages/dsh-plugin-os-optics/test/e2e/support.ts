@@ -7,7 +7,10 @@ import { expect, type Frame, type Page, type TestInfo } from '@playwright/test'
 import { writeFileSync } from 'node:fs'
 import type { AuditEvidence, ChildTrace, TraceRecord } from '../support/unattended-audit.ts'
 // @ts-expect-error -- plain ESM harness without declarations
-import { startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { startWorkbenchRuntime, LATE_KEY_REF } from '../harness/runtime.mjs'
+
+/** Credential reference of the `modelRoute: 'keyless'` mock route (see the harness). */
+export const MOCK_LATE_KEY_REF: string = LATE_KEY_REF
 
 /** The subset of the harness runtime the specs use. */
 export interface Runtime {
@@ -22,7 +25,7 @@ export interface Runtime {
   readonly viewer: ViewerHandle
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   /** Restart the Viewer stub on 127.0.0.1: a new OS-assigned port by default, or `port` for a deliberate same-port restart. */
-  restartViewer(options?: { port?: number; sameInstance?: boolean }): Promise<ViewerHandle>
+  restartViewer(options?: { port?: number; sameInstance?: boolean; capabilities?: string[] }): Promise<ViewerHandle>
   writeViewerEndpoint(overrides?: Record<string, unknown> | string): string
   removeViewerEndpoint(): void
   sessionTrace(sessionId: string): TraceRecord[]
@@ -57,8 +60,15 @@ export function pluginTarball(): string {
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
 export async function startRuntime(label: string,
-  { profileRows, designMode }: { profileRows?: string; designMode?: 'autonomous' | 'user-directed' } = {}): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode }) as Runtime
+  { profileRows, designMode, modelRoute, probes, env }: {
+    profileRows?: string; designMode?: 'autonomous' | 'user-directed'
+    /** `false`: no model route at all (a first start before model setup); `'keyless'`: the mock route without its key. */
+    modelRoute?: boolean | 'keyless'
+    /** Extra mock routes `probe-<name>`, one per connection probe of the mock (`refused`: a closed loopback port). */
+    probes?: string[]
+    env?: Record<string, string>
+  } = {}): Promise<Runtime> {
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */

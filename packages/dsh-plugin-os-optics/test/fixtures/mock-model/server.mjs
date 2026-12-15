@@ -12,6 +12,9 @@
 //   `finish_reason` (`noTool`, `finish`); a `once` scenario calls its tool only until the first tool result.
 // GET /v1/models answers an OpenAI model list.
 //
+// Connection probes (the workbench's "Test connection"): a base URL `<origin>/probe/<name>/v1` answers every request
+// with one scripted behaviour, whatever the messages say (see PROBES). `slow-<ms>` delays every answer by <ms>.
+//
 // Library:  const mock = await startMockModel({ logFile })   // { origin, port, baseURL, stop(), requests() }
 // CLI:      node server.mjs --log <file> --port-file <file>
 import { createServer } from 'node:http'
@@ -163,6 +166,26 @@ export function classify(body) {
   return { classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult }
 }
 
+/**
+ * Scripted endpoint behaviours under `/probe/<name>/v1`, one per failure class the connection test explains.
+ * `models`: whether GET /models lists the mock model; `chat`: the chat-completions answer.
+ */
+export const PROBES = Object.freeze({
+  ok: { models: true, chat: 'tool' },
+  auth: { http: 401, body: { error: { message: 'Incorrect API key provided: os-opt************mock.', type: 'invalid_request_error', code: 'invalid_api_key' } } },
+  nomodel: { models: false, chat: 'model-404' },
+  notools: { models: true, chat: 'text' },
+  ratelimit: { models: true, chat: 'rate-limit' },
+  'server-error': { models: true, chat: 'server-error' },
+})
+const SLOW_PROBE = /^slow-(\d{1,6})$/
+
+/** `{ name, rest }` for a `/probe/<name>/...` path, else undefined. */
+export function probeOf(path) {
+  const m = /^\/probe\/([a-z0-9-]+)(\/.*)$/.exec(path)
+  return m === null ? undefined : { name: m[1], rest: m[2] }
+}
+
 const created = 1700000000
 function chunk(id, delta, finish = null) {
   return { id, object: 'chat.completion.chunk', created, model: MOCK_MODEL_ID, choices: [{ index: 0, delta, finish_reason: finish }] }
@@ -186,6 +209,50 @@ function writeSse(res, frames) {
   for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`)
   res.write('data: [DONE]\n\n')
   res.end()
+}
+
+function sendJson(res, status, body, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json', ...headers })
+  res.end(JSON.stringify(body))
+}
+
+/** Answer one `/probe/<name>/...` request (see PROBES). */
+async function answerProbe(probe, req, res, chunks, n, base, record) {
+  const slow = SLOW_PROBE.exec(probe.name)
+  const spec = slow !== null ? { models: true, chat: 'tool', delayMs: Math.min(MAX_DELAY_MS, Number(slow[1])) } : PROBES[probe.name]
+  let body
+  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
+  const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
+  record({ ...base, classification: 'probe', probe: probe.name, scenario: null, toolNames, lastRole: null, toolResult: null, model: body?.model ?? null })
+  if (spec === undefined) { sendJson(res, 404, { error: { message: `os-optics mock: no probe ${probe.name}`, type: 'not_found' } }); return }
+  if (spec.delayMs !== undefined) {
+    await new Promise(resolve => { setTimeout(resolve, spec.delayMs) })
+    if (res.destroyed || res.writableEnded) return
+  }
+  if (spec.http !== undefined) { sendJson(res, spec.http, spec.body); return }
+  if (req.method === 'GET' && /\/models$/.test(probe.rest)) {
+    const data = spec.models ? [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'os-optics-mock' }] : [{ id: 'some-other-model', object: 'model', owned_by: 'os-optics-mock' }]
+    sendJson(res, 200, { object: 'list', data })
+    return
+  }
+  if (req.method !== 'POST' || !/\/chat\/completions$/.test(probe.rest)) { sendJson(res, 404, { error: { message: 'os-optics mock: no route', type: 'not_found' } }); return }
+  const id = `chatcmpl-os-optics-probe-${n}`
+  switch (spec.chat) {
+    case 'model-404':
+      sendJson(res, 404, { error: { message: `The model \`${body?.model ?? ''}\` does not exist or you do not have access to it.`, type: 'invalid_request_error', code: 'model_not_found' } })
+      return
+    case 'rate-limit':
+      sendJson(res, 429, { error: { message: 'Rate limit reached for requests', type: 'requests', code: 'rate_limit_exceeded' } }, { 'retry-after': '1' })
+      return
+    case 'server-error':
+      sendJson(res, 500, { error: { message: 'os-optics mock: scripted HTTP 500', type: 'server_error' } })
+      return
+    case 'text':
+      writeSse(res, textFrames(id, 'MOCK-PROBE: I cannot call tools.'))
+      return
+    default:
+      writeSse(res, toolFrames(id, `call_os_optics_probe_${n}`, toolNames[0] ?? 'os_optics_connection_check', { ok: true }))
+  }
 }
 
 function redactAuthorization(value) {
@@ -214,6 +281,11 @@ export async function startMockModel({ logFile } = {}) {
       const n = ++seq
       const path = (req.url ?? '').replace(/\?.*$/, '')
       const base = { seq: n, time: new Date().toISOString(), method: req.method, path, authorization: redactAuthorization(req.headers.authorization) }
+      const probe = probeOf(path)
+      if (probe !== undefined) {
+        await answerProbe(probe, req, res, chunks, n, base, record)
+        return
+      }
       if (req.method === 'GET' && /\/models$/.test(path)) {
         record({ ...base, classification: 'models', scenario: null, toolNames: [], lastRole: null, toolResult: null })
         res.writeHead(200, { 'content-type': 'application/json' })

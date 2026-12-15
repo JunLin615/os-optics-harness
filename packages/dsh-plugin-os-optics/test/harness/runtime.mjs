@@ -1,6 +1,7 @@
 // Isolated real `dsh web` runtime for the OS Optics workbench tests, wired to the mock model and the Viewer stub.
 // See README.md beside this file for the API and the observed traces.
 import { spawn, execFileSync } from 'node:child_process'
+import { createServer } from 'node:net'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import {
@@ -18,6 +19,11 @@ const NODE_BIN_DIR = dirname(process.execPath)
 const MOCK_PROVIDER = 'os-optics-mock'
 const MOCK_MODEL = 'os-optics-mock-model'
 const MOCK_KEY_ENV = 'OS_OPTICS_MOCK_API_KEY'
+/**
+ * Credential reference of the `modelRoute: 'keyless'` mock route. Nothing sets it in the environment, so the route
+ * is not usable until a test stores a value under it (`credentials/set`), the way the Models page does.
+ */
+export const LATE_KEY_REF = 'OS_OPTICS_MOCK_LATE_API_KEY'
 const READY_TIMEOUT_MS = 60_000
 const STOP_GRACE_MS = 10_000
 // Ack value of the shipped Preview Notice (dsh-client-ui-settings-models onboarding-copy.ts) at the pinned runtime.
@@ -47,17 +53,22 @@ function writeAtomic(file, text) {
   renameSync(tmp, file)
 }
 
-function profilePatch(mockBaseURL) {
-  // A patch row replaces the whole `config` of its target row, so session-persistence-jsonl restates `root`.
-  return `# Preseeded by test/harness/runtime.mjs: route every model call to the deterministic mock.
-- id: llm-pi-ai
-  config:
-    providers:
-      ${MOCK_PROVIDER}:
-        displayName: OS Optics Mock
-        apiKeyEnv: ${MOCK_KEY_ENV}
+/** A loopback port nothing listens on (bound once by the OS, then released). */
+async function closedPort() {
+  const server = createServer()
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  const { port } = server.address()
+  await new Promise(resolve => { server.close(resolve) })
+  return port
+}
+
+/** One pi-ai route of the mock (the default route, or a connection probe). */
+function mockRoute(id, displayName, baseURL, keyRef = MOCK_KEY_ENV) {
+  return `      ${id}:
+        displayName: ${displayName}
+        apiKeyEnv: ${keyRef}
         api: openai-completions
-        baseURL: ${mockBaseURL}
+        baseURL: ${baseURL}
         compat:
           supportsDeveloperRole: false
           maxTokensField: max_tokens
@@ -72,11 +83,31 @@ function profilePatch(mockBaseURL) {
             maxTokens: 4096
             input: [text]
             reasoningEfforts: false
-- id: agent-default-model
+`
+}
+
+/**
+ * The profile patch. `modelRoute: false` configures no model route at all (a first start before model setup);
+ * `'keyless'` the mock route and default model with a credential reference nothing provides yet (LATE_KEY_REF);
+ * `probes` adds one route per connection probe of the mock (`probe-<name>`, see PROBES in the mock), and `refused`
+ * one at a loopback port nothing listens on.
+ */
+function profilePatch(mockBaseURL, { modelRoute = true, probes = [], refusedBaseURL } = {}) {
+  const routes = [
+    ...(modelRoute === false ? [] : [mockRoute(MOCK_PROVIDER, 'OS Optics Mock', mockBaseURL, modelRoute === 'keyless' ? LATE_KEY_REF : MOCK_KEY_ENV)]),
+    ...probes.map(name => mockRoute(`probe-${name}`, `Probe ${name}`,
+      name === 'refused' ? refusedBaseURL : mockBaseURL.replace(/\/v1$/, `/probe/${name}/v1`))),
+  ]
+  // A patch row replaces the whole `config` of its target row, so session-persistence-jsonl restates `root`.
+  return `# Preseeded by test/harness/runtime.mjs: route every model call to the deterministic mock.
+${routes.length === 0 ? '' : `- id: llm-pi-ai
+  config:
+    providers:
+${routes.join('')}`}${modelRoute !== false ? `- id: agent-default-model
   config:
     provider: ${MOCK_PROVIDER}
     model: ${MOCK_MODEL}
-- id: session-persistence-jsonl
+` : ''}- id: session-persistence-jsonl
   config:
     root: !!js dshHomePath('sessions')
     compression: none
@@ -154,12 +185,18 @@ function baseEnv(root, dshHome) {
 /**
  * Start an isolated `dsh web` runtime with the mock model, the Viewer stub and the plugin tarball installed.
  * Every Viewer stub binds 127.0.0.1 on an OS-assigned port (port 0) and is advertised at that actual port.
- * @param {{ label?: string, pluginTarball: string, profileRows?: string, designMode?: string }} options -
+ * @param {{ label?: string, pluginTarball: string, profileRows?: string, designMode?: string, modelRoute?: boolean | 'keyless',
+ *   probes?: string[], env?: Record<string, string> }} options -
  *   `profileRows`: extra rows appended to the profile patch (YAML list items), for a spec that needs more of the
  *   runtime composed. `designMode`: the user's saved design mode (`autonomous` or `user-directed`), written to the
  *   isolated home's Kit settings file before the runtime starts; omitted, none is saved and autonomous applies.
+ *   `modelRoute: false`: no model route is configured (a first start); `'keyless'`: the mock route without its key
+ *   (LATE_KEY_REF); `probes`: extra mock routes, one per
+ *   connection probe (`probe-<name>`); `env`: extra environment for `dsh web`.
  */
-export async function startWorkbenchRuntime({ label = 'run', pluginTarball, profileRows = '', designMode } = {}) {
+export async function startWorkbenchRuntime({
+  label = 'run', pluginTarball, profileRows = '', designMode, modelRoute = true, probes = [], env: extraEnv = {},
+} = {}) {
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
   const expectedDsh = pkg.engines?.dsh
@@ -201,7 +238,8 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, prof
     if (version !== expectedDsh) throw new Error(`dsh --version is ${version}, package.json engines.dsh is ${expectedDsh}`)
 
     // (3) profile patch, written before `dsh plugin add` initializes the rest of the profile (it never overwrites).
-    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL) + profileRows)
+    const refusedBaseURL = probes.includes('refused') ? `http://127.0.0.1:${await closedPort()}/v1` : undefined
+    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL, { modelRoute, probes, refusedBaseURL }) + profileRows)
 
     // (4) install the plugin tarball into the web profile with the package's own pnpm, fully inside root.
     const pnpmEnv = {
@@ -255,7 +293,7 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, prof
     // (6) dsh web on an OS-assigned loopback port.
     child = spawn(process.execPath, [DSH_BIN, 'web', '--no-open', '--port', '0'], {
       cwd: workspace,
-      env: { ...env, [MOCK_KEY_ENV]: 'mock-not-a-secret' },
+      env: { ...env, ...extraEnv, [MOCK_KEY_ENV]: 'mock-not-a-secret' },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true, // own process group, so stop() also reaps tool subprocesses
     })
@@ -405,11 +443,11 @@ export async function startWorkbenchRuntime({ label = 'run', pluginTarball, prof
       api,
       apiRaw,
       // port 0 (default): a new OS-assigned port; a fixed port only for a deliberate same-port restart.
-      async restartViewer({ port = 0, sameInstance = false } = {}) {
+      async restartViewer({ port = 0, sameInstance = false, capabilities } = {}) {
         const previous = viewer
         await previous.stop()
         viewer = await startViewerStub({
-          port, reportFile,
+          port, reportFile, capabilities,
           instanceId: sameInstance ? previous.instanceId : undefined,
           secret: sameInstance ? previous.secret : undefined,
         })

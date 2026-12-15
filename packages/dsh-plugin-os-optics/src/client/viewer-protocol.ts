@@ -20,6 +20,11 @@
  * `capabilities: ["context"]` also gets `os-optics.context` and echoes its
  * `context_id` in every selection. The Kit Viewer does not announce it and gets
  * the focus context through `os-optics.select` instead.
+ *
+ * Proposed extension (not yet in the Kit): a Viewer whose `ready` lists
+ * `capabilities: ["examples"]` accepts `os-optics.example.show {case?}` and shows
+ * one of its bundled, catalog-free example designs without any model call and
+ * without writing to the workspace (no `case`: the Viewer's own default example).
  */
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { validInstanceId } from './viewer-endpoint.ts'
@@ -59,6 +64,7 @@ export type ViewerOutbound =
   | { readonly type: 'os-optics.theme'; readonly v: 1; readonly theme: 'light' | 'dark' }
   | { readonly type: 'os-optics.locale'; readonly v: 1; readonly locale: ViewerLocale }
   | ViewerContextMessage
+  | { readonly type: 'os-optics.example.show'; readonly v: 1; readonly case?: string }
 
 /**
  * UI languages the Kit Viewer understands in `os-optics.locale`; it ignores

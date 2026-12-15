@@ -28,7 +28,7 @@ The plugin targets exactly the pinned runtime, `@deepseek-ai/dsh` at the version
 - A read or probe that finishes after a focus change is discarded.
 - Each Viewer iframe sits inside its own destination boundary (next section). Both the boundary iframe and the Viewer iframe have `sandbox="allow-scripts allow-same-origin"`, `referrerpolicy="no-referrer"` and an empty `allow` list, so there are no popups, no top navigation and no extra features.
 - Both are also `credentialless`. Every `127.0.0.1` port is same-site with the DSH page and shares its host-only cookies, so without this the DSH session cookie would be sent to whatever listens on the port `viewer.json` names.
-- The browser side adds no server-side code for the Viewer. The descriptor is read through the runtime's existing `workspace-files` Remote. The only Host-side code is the project skill provider (next section).
+- The browser side adds no server-side code for the Viewer. The descriptor is read through the runtime's existing `workspace-files` Remote. The Host-side code is the project skill provider (below), the autonomy guard and the Test connection route (Start view).
 - `credentialless` on the boundary iframe is set through the DOM before its `srcdoc`, because the browser reads it when a navigation starts and React renders the attribute differently in React 18 and React 19 (the DSH 0.3 client runs React 19). `viewer.spec.ts` checks that both documents really load credentialless (`window.credentialless`).
 
 **Destination boundary.** The browser keeps the embedded Viewer and the liveness probe on the approved Viewer origin. Verified in Playwright Chromium on DSH Web (`boundary.spec.ts`; observed on 0.2.2-rc.5 and 0.3.0-rc.2); not run on DSH Desktop.
@@ -52,6 +52,14 @@ The plugin targets exactly the pinned runtime, `@deepseek-ai/dsh` at the version
 - **Host.** The boundary is set up only for the v1 endpoint form `http://127.0.0.1:<port>` (next section). `localhost`, `[::1]` and non-loopback descriptors never reach the probe or the frame.
 
 **Per-window state.** Focus, the visible Viewer and the presentation are local to each open browser tab. Presentation persists per tab in `sessionStorage`; `localStorage` only seeds a new tab. The focused Session after a *reload* is the host's choice: DSH restores the last Session focused in any tab.
+
+## Start view and model setup
+
+The header's **Start** button (**开始**) opens the Start view over the workbench; it opens by itself on a page load where new Sessions cannot run: no model route can serve a model, or the default model (`models/catalog` `default`, which new Sessions start on) is not listed by a routable provider. The second case is shown as a warning, never as **Model ready**: it names the default, lists the routes that work now, and tells the user to pick a working model in the chat box's model menu (the composer's `session/selectModel`, which also saves the default). The status uses the composer model selector's own rule, and the catalog is re-read when the view opens. It stays open once the route becomes usable, so the user can test it; after that it opens only from the button. It is user-initiated UI only: it never sends a prompt and never blocks a run.
+
+- **Connect a model.** Three plain-language choices, each a short list of steps into the upstream Models page, which the Start view embeds (the same `settings.section.view` occurrence as Settings and the Plugins page, so there is one settings store): a **cloud provider** with an API key (DeepSeek's card, or **Add model provider → Third-party model provider**; the providers are the runtime's own catalog), a **company gateway** (**Custom model API**), or **this computer or LAN** (Ollama, vLLM, SGLang). The local values (Provider ID, Base URL on `127.0.0.1`, protocol, model, context length) are derived at build time from [`dsh/examples/providers/`](../../dsh/examples/providers), the routes [`docs/model-access.md`](../../docs/model-access.md) documents.
+- **Test connection** (the Start view, and every saved provider card of the Models page) asks the plugin's Host route `POST /api/os-optics.connection-test` (an exact Fetch route on the runtime's authenticated `/api` channel). The Host checks that the route exists, lists the server's models when the route is hand-declared (`llm/discoverModels`; catalog routes answer from the catalog), and makes one tiny completion offering one harmless tool. The browser sends only a provider and model and never sees a key; the detail it shows is redacted and cut to 300 characters. Each step has a 30 s limit (`OS_OPTICS_CONNECTION_TEST_TIMEOUT_MS` in the Host environment changes it, 0.5 to 120 s). Failures are told apart as: missing key, key rejected, unknown model, unreachable server, timeout, TLS, proxy (from `HTTPS_PROXY`/`NO_PROXY`), no tool calls, rate limit or quota, server error; each has a short message and what to try, in English and Chinese.
+- **Start working.** **New design**, **Open an existing design** (a `.zmx`/`.seq`/`.len` prescription to attach, or an OS Optics project folder from the Host's directory picker) and **Analyze a design** open the chosen workspace's blank Session with a draft (`uiWorkspace.startSession`, `whenDraftExists: 'append'`), never sent. The fourth entry needs no model and is feature-checked: when the visible Viewer announces the `examples` bridge capability (proposed, not yet in the Kit) it reads **See an example** and sends `os-optics.example.show`; otherwise it reads **Show the Viewer** and says it only reveals the workspace's Viewer (its starter design, if it has one), not a separate example.
 
 ## Design mode
 
@@ -225,6 +233,9 @@ The workbench follows the agent's presentation hints from the focused Session's 
 | `observedInteractions()` | Evidence only: every pending approval or question seen in any Session. The workbench never answers one. |
 | `runStatusHistory()` | Evidence only: the run statuses the workbench displayed. |
 | `diagnostics()` | The About panel's **Copy diagnostics** text (see below). |
+| `start()` | The Start view: whether it is shown, the model route (`loading`, `none`, `unusable` (another route works but the default model cannot), `ready`, `error`) and the last Test connection outcome. |
+| `setStartOpen(open)` | Same as the **Start** button. |
+| `testConnection({ provider?, model? })` | Same as **Test connection** (no argument: the default route). |
 
 ## About and diagnostics
 
@@ -237,9 +248,9 @@ The tools are Node (a version the pinned runtime's `engines.node` admits; `packa
 ```sh
 cd packages/dsh-plugin-os-optics
 npm ci
-npm run build          # lib/index.js (Host: project skill provider) + lib/client.js (browser bundle)
+npm run build          # lib/index.js (Host: project skills, autonomy guard, Test connection) + lib/client.js (browser bundle)
 npm run typecheck
-npm run test:unit      # node --test: endpoint, protocol, layout, locales, diagnostics, Viewer pool, unattended audit
+npm run test:unit      # node --test: endpoint, protocol, layout, locales, diagnostics, Viewer pool, unattended audit, onboarding
 npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on, incl. the versions of the shell's modules
 npm run test:integration  # the real Kit Viewer and layout writer; skips without a Kit
 npx playwright install chromium
@@ -276,6 +287,7 @@ Only local mock credentials are used.
 | `viewer.spec.ts` | Boundary and Viewer iframe constraints, including the boundary's `frame-src`. The bridge in both directions. Forged messages from the Viewer origin rejected by source. A real Viewer posting to `top` instead of its parent rejected as `wrong-receiver`. No popup or top navigation. Disconnected state and recovery on the same port. A restarted Viewer on a new OS-assigned port followed. Refused and missing endpoints, including `localhost` and `[::1]` (`unsupported-host`) and the DSH page's own origin (`host-origin`). |
 | `boundary.spec.ts` | Endpoint refusal: `localhost` (on the live Viewer's port and on a trap's), `[::1]` (two spellings) and non-loopback descriptors are refused, and nothing is requested from them; the same URLs fetched by the page reach each detector (controls). Redirect refusal on both paths, each to another `127.0.0.1` port, `localhost`, `[::1]` and an external name. Probe: such a Viewer URL is refused as `redirect`, and the probe received the 302. Frame: a redirect served only to the iframe navigation, which the probe never sees, is blocked. So are Viewer self-navigations (location, meta refresh, link) to those targets or a `data:` URL. Both show **refused** `navigation-blocked`, with no reload loop. Trap servers on `127.0.0.1` and `::1`, sharing one OS-assigned port, record every request, so `localhost:<trap port>` reaches a trap (with that Host header) whichever address Chromium uses. The external name is mapped to the trap by Chromium's host resolver rules, so even a followed redirect hop stays local and is recorded, and no DNS query leaves the machine. Every direct non-loopback request is also intercepted and aborted. Each detector is checked with a control. No blocked destination is requested, no popup opens, no cookie reaches the Viewer and the page does not navigate. A same-origin redirect stays inside the boundary. A direct Viewer reconnects after a same-port restart and after a restart on a new OS-assigned port, with the boundary's `frame-src` re-pinned to the new origin. |
 | `multi-session.spec.ts` | Covers several Sessions, switched only through the host's session rows and **New session in** buttons. The scenarios are listed below the table. |
+| `onboarding.spec.ts` | The Start view opens itself without a usable route (a route whose key is missing) and names the missing key; with a keyless default next to a working route it warns instead of saying ready, Test connection agrees, and choosing the working model in the chat box's model menu turns it ready; it stays once the key is saved and Test connection passes; a later page load does not open it. Each provider card reports its class in English and Chinese against the mock's connection probes (`/probe/<name>/…`: 401, unknown model, refused port, slow answer, text without tool call, 429). The entry points leave unsent drafts (no turn, no model request); the fourth entry reads **See an example** and asks a Viewer with the `examples` capability, and reads **Show the Viewer** and only reveals one without it. EN/zh, light/dark screenshots go to `OS_OPTICS_HO_EVIDENCE` when set. |
 | `project-skills.spec.ts` | The plugin's Host module activates in the real runtime. Skills in `.os-optics/skills` show up in that project's Session only; shared project, user-level and `.os-optics` copies of one name resolve in the documented order; a skill added later appears without a restart and stays out of the other project. |
 
 The `multi-session.spec.ts` scenarios:
@@ -301,6 +313,8 @@ The `multi-session.spec.ts` scenarios:
 An approval request fails even when the policy rejected it without asking. That makes this check stricter than Track 1's audit under its `approval: never` overlay.
 
 ## Known limits
+
+**Start view.** The Models page's editor state is its own, so the Start view cannot open a particular provider's editor; its steps name the page's buttons instead (observed on 0.3.0-rc.2). The runtime's own first-run key dialog (`ui-settings-models` `credentialOnboarding`, on by default) is a composition setting outside this plugin. The example design depends on the Viewer: without the proposed `examples` capability it shows whatever the workspace's Viewer shows (the launcher's starter design until a project is delivered). Prescription import relies on the composer's own attachments; the plugin has no file picker of its own.
 
 **No Desktop coverage.** DSH Desktop is not tested here. Observed on 0.2.2-rc.5: there was no Linux Desktop build, and the upstream packaging documented Linux as unsupported. Observed on 0.3.0-rc.2: upstream builds a Linux Desktop package for test feeds only, and Windows and macOS packages need those hosts, so the Desktop status has to be re-measured per platform (Windows and macOS first). Source reading shows that Desktop serves the app from `dsh-app://app/` without a CSP, so the Viewer CSP must allow `dsh-app:` as a frame ancestor. Per-window behaviour is tested with two browser tabs, not two Desktop windows.
 

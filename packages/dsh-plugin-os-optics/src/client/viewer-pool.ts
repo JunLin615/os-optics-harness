@@ -163,6 +163,10 @@ export interface PoolEntry {
   readonly authFailure: AuthFailure | undefined
   /** Page kind the Viewer announced in its last `ready` (`live`, `audit`, `classic`, ...). */
   readonly page: string | undefined
+  /** Bridge capabilities the Viewer announced in its last `ready` (feature checks such as `examples`). */
+  readonly capabilities: readonly string[]
+  /** The Viewer posted `ready` since this entry's document was (re)created, so `page` and `capabilities` are its own. */
+  readonly announced: boolean
   /** Context id the focus context was last sent for through `os-optics.select`. */
   readonly selectContextId: string | undefined
   readonly lastUsed: number
@@ -570,7 +574,7 @@ export class ViewerPool {
     if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
       const contextAware = entry.contextAware || message.capabilities.includes('context')
-      this.updateEntry(entry.url, { page: message.page, contextAware })
+      this.updateEntry(entry.url, { page: message.page, contextAware, capabilities: message.capabilities, announced: true })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) this.sendContext()
       return true
@@ -934,7 +938,7 @@ export class ViewerPool {
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
+          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, capabilities: [], announced: false, authFailure: undefined, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
@@ -971,7 +975,7 @@ export class ViewerPool {
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, lastUsed: now, contextAware: false,
+      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, capabilities: [], announced: false, lastUsed: now, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)

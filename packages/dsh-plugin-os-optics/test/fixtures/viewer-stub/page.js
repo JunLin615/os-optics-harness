@@ -12,8 +12,10 @@
   const framed = window.parent !== window
   const parentOrigin = framed && ancestorOrigins.length > 0 ? ancestorOrigins[0] : null
   const params = new URLSearchParams(location.search)
-  // Prototype capability (kit#143 still to agree): `context` = every selection echoes context_id.
-  const capabilities = params.get('capabilities') === 'none' ? [] : ['context']
+  // Prototype capabilities (kit#143 still to agree): `context` = every selection echoes context_id;
+  // `examples` = the page accepts os-optics.example.show. The server names them (startViewerStub `capabilities`).
+  const announced = document.querySelector('meta[name="os-optics-capabilities"]')?.content ?? 'context'
+  const capabilities = params.get('capabilities') === 'none' ? [] : announced.split(',').filter(c => /^[a-z][a-z0-9-]{0,31}$/.test(c))
   const NONCE = /^[A-Za-z0-9_-]{43,342}$/
   let seq = 0
   let context = null
@@ -51,6 +53,9 @@
       case 'os-optics.locale':
         // os-optics-kit#163: the Viewer UI language.
         return data.locale === 'en' || data.locale === 'zh-CN' ? { ok: true } : { ok: false, reason: 'invalid-locale' }
+      case 'os-optics.example.show':
+        // Proposed (not yet in the Kit): show a bundled example; only for a page that announced `examples`.
+        return capabilities.includes('examples') && optionalString(data.case) ? { ok: true } : { ok: false, reason: 'invalid-example' }
       case 'os-optics.context': {
         // Prototype focus payload (shape still to be agreed under kit#143).
         const optional = ['workspace_id', 'workspace_path', 'workspace_name', 'working_directory', 'branch']
@@ -100,6 +105,8 @@
     } else if (data.type === 'os-optics.locale') {
       $('locale').textContent = data.locale
       document.body.dataset.locale = data.locale
+    } else if (data.type === 'os-optics.example.show') {
+      document.body.dataset.example = data.case ?? 'default'
     }
     report({ kind: 'received', origin: event.origin, message: safeClone(data) })
   })

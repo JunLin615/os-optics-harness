@@ -20,6 +20,8 @@ Nothing outside the run root is touched: no `~/.dsh`, no global pnpm store, and 
 
 ## `startWorkbenchRuntime({ label, pluginTarball })`
 
+Options besides `label` and `pluginTarball`: `profileRows` (extra profile rows), `designMode` (the saved design mode), `modelRoute` (`true` by default; `false` configures no model route, a first start; `'keyless'` configures the mock route under the credential reference `LATE_KEY_REF`, which nothing provides until a test stores it with `credentials/set`), `probes` (extra mock routes `probe-<name>`, one per connection probe below; `refused` points at a loopback port nothing listens on) and `env` (extra environment for `dsh web`).
+
 Resolves to a `Runtime` with these members.
 
 **Paths and connection**
@@ -47,7 +49,7 @@ Everything the run produces stays under `root`:
 | --- | --- |
 | `mock` | The `startMockModel` handle: `{ origin, port, baseURL, requests(), stop() }` |
 | `viewer` | A getter for the current stub handle: `{ origin, url, port, host, instanceId, reports(), requests(), stop() }`. `host` is always `127.0.0.1`. |
-| `restartViewer({ port = 0, sameInstance = false })` | Stops the stub and starts a new one on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
+| `restartViewer({ port = 0, sameInstance = false, capabilities })` | Stops the stub and starts a new one (announcing `capabilities` in its `ready`, default `['context']`) on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
 | `writeViewerEndpoint(overrides)` | Writes `<workspace>/.os-optics/run/viewer.json` atomically (tmp file, then rename). |
 | `removeViewerEndpoint()` | Deletes the endpoint file. |
 | `addWorkspace({ name, path?, shareViewerWith? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
@@ -114,6 +116,8 @@ Two optional markers apply to any scenario:
 Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text`.
 
 The `classification` values are `tool-call`, `final`, `title`, `models`, `http-error` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.
+
+**Connection probes.** A request under `/probe/<name>/v1/…` answers as a Test connection target, logged with `classification: 'probe'`: `ok` (lists the model, calls the offered tool), `auth` (401 with a masked key in the message), `nomodel` (lists another model; chat answers 404 `model_not_found`), `notools` (answers in text only), `ratelimit` (429 with `retry-after`), `server-error` (500) and `slow-<ms>` (like `ok`, after `<ms>`, at most `MAX_DELAY_MS`).
 
 ## Observed traces (recorded on dsh 0.2.2-rc.5, web profile, API-driven: `session/create` + `session/prompt` + `session/wait`)
 

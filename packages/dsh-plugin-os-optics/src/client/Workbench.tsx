@@ -26,6 +26,9 @@ import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
 import { refusalTextKey, type WorkbenchDict } from './locales.ts'
 import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mode.ts'
+import type { OnboardingControls } from './onboarding-controller.ts'
+import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
+import { StartView } from './StartView.tsx'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -76,6 +79,8 @@ export interface WorkbenchControls {
   readonly version: string
   /** The redacted plain-text diagnostics summary (About panel). */
   diagnostics(): string
+  /** The Start view: route readiness, Test connection, drafts and the example. */
+  readonly onboarding: OnboardingControls
 }
 
 /** Owner props the panel passes to its session child. */
@@ -118,10 +123,10 @@ function boxOf(element: Element | null): Box | undefined {
   return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
-type PanelProps = PropsRuntime<'main'> & PropsRenderSlots<'osOptics.workbench.session'> & { readonly controls: WorkbenchControls }
+type PanelProps = PropsRuntime<'main'> & PropsRenderSlots<'osOptics.workbench.session'> & PropsRenderFactories & { readonly controls: WorkbenchControls }
 
 /** Root `main` occupant: the workbench chrome, the Viewer pool and the session child. */
-export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode {
+export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: PanelProps): ReactNode {
   const { t } = controls
   const layout = useObservable(controls.layout)
   const scheme = useObservable(controls.scheme)
@@ -129,6 +134,8 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
   const focus = useObservable(controls.focus)
   const follow = useObservable(controls.layoutFollow)
   const design = useObservable(controls.designMode)
+  const start = useObservable(controls.onboarding.start)
+  const showStart = startVisible(start)
   const sessionId = focus.target?.sessionId
   const status = focus.status
 
@@ -298,6 +305,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
       data-layout-revision={layout.revision}
       data-layout-pinned={follow.pinned ? 'true' : 'false'}
       data-session-id={sessionId ?? ''}
+      data-os-optics-start-visible={showStart ? 'true' : 'false'}
       style={style}
     >
       <header className="osw-header" data-os-optics-header="">
@@ -313,6 +321,16 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
             </span>
           )
           : null}
+        <button
+          type="button"
+          className="osw-reset osw-start-toggle"
+          data-os-optics-start-toggle=""
+          aria-pressed={showStart}
+          title={t('start.openHint')}
+          onClick={() => { controls.onboarding.setOpen(!showStart) }}
+        >
+          {t('start.open')}
+        </button>
         <span className="osw-spacer" />
         {selection !== null
           ? <span className="osw-selection" data-os-optics-selection={selection}>{`${t('viewer.selection')}: ${selection}`}</span>
@@ -453,6 +471,7 @@ export function WorkbenchPanel({ renderSlot, controls }: PanelProps): ReactNode 
           onKeyDown={onSeparatorKey}
         />
         <ViewerPoolView pool={pool} snapshot={viewer} visible={visible} t={t} viewerRef={viewerRef} />
+        {showStart ? <StartView controls={controls.onboarding} t={t} renderFactorySlot={renderFactorySlot} Mark={OsOpticsMark} exampleCapable={visible?.capabilities.includes(EXAMPLES_CAPABILITY) === true} /> : null}
       </div>
     </div>
   )

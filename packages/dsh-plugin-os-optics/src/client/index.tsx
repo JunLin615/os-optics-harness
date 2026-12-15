@@ -41,6 +41,11 @@ import {
   type FocusReport, type RunStatus, type WorkbenchControls,
 } from './Workbench.tsx'
 import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
+import type {} from '@deepseek-ai/dsh-client-ui-settings-models/client'
+import { installOnboarding, type OnboardingControls } from './onboarding-controller.ts'
+import { PI_AI_CARD_KEY, startVisible, type StartState, type TestOutcome } from './onboarding.ts'
+import { ProviderCardTest } from './StartView.tsx'
+import type { ConnectionTestRequest } from '../connection-check.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -50,6 +55,11 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 /** Main-panel key and sidebar list id (they must match). */
 export const PANEL_ID = 'os-optics'
+
+/** How long a host navigation may take to settle before the workbench stops following it. */
+const NAVIGATION_SETTLE_MS = 2000
+/** Shadowing rank of the provider-card Test connection: above the default, so an adapter's own entry wins. */
+const CARD_PRIORITY = 100
 
 /** Package version, stamped at build time. */
 declare const __OS_OPTICS_WORKBENCH_VERSION__: string
@@ -80,6 +90,8 @@ export interface WorkbenchViewerView extends Omit<PoolSnapshot, 'entries' | 'foc
     readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean
     readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined
     readonly authenticated: boolean; readonly verifiedInstanceId: string | undefined; readonly authFailure: string | undefined
+    /** Bridge capabilities the Viewer announced. */
+    readonly capabilities: readonly string[]
   }[]
 }
 
@@ -111,6 +123,12 @@ export interface OsOpticsWorkbenchApi {
   runStatusHistory(): readonly { readonly sessionId: string | undefined; readonly status: RunStatus; readonly at: number }[]
   /** The About panel's "Copy diagnostics" text (redacted: no secret, nonce, token or proof; the home directory as `~`). */
   diagnostics(): string
+  /** Start view state: route readiness, whether it is shown, the last Test connection outcome. */
+  start(): { readonly visible: boolean; readonly state: StartState; readonly test: TestOutcome | undefined }
+  /** Show or hide the Start view (the header's Start button). */
+  setStartOpen(open: boolean): void
+  /** Run Test connection (empty request: the default route), as the Start view's button does. */
+  testConnection(request?: ConnectionTestRequest): Promise<TestOutcome>
 }
 
 declare global {
@@ -242,6 +260,19 @@ export function apply(ctx: Context): void {
   let pool: ViewerPool | undefined
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
+  // ---- Start view: model route readiness, Test connection, drafts, example ----
+  // An entry point navigates the host to a Workspace Session; the workbench, where the user chose it, stays shown.
+  let holdWorkbenchUntil = 0
+  const onboarding: OnboardingControls = installOnboarding(ctx, {
+    t,
+    pool: () => pool,
+    focusedWorkspacePath: () => focus.getSnapshot().target?.workspacePath,
+    keepWorkbench: () => {
+      holdWorkbenchUntil = Date.now() + NAVIGATION_SETTLE_MS
+      if (ctx.layout.panelInfo.getSnapshot().activePanelId === null) ctx.layout.selectPanel(PANEL_ID as MainPanelId)
+    },
+  })
+
   // ---- Events tail over the same Remote; read-only, never written back ----
   const tailFiles = (sessionId: SessionId): TailFiles => {
     const files = ctx.remote.workspaceFiles
@@ -326,6 +357,7 @@ export function apply(ctx: Context): void {
     diagnostics: () => diagnostics(),
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
     publishPool: (next) => { pool = next },
+    onboarding,
   }
 
   const diagnostics = (): string => {
@@ -380,6 +412,7 @@ export function apply(ctx: Context): void {
         url: e.url, origin: e.origin, frameKey: e.frameKey, state: e.state,
         visible: e.url === s.visibleUrl, lastUsed: e.lastUsed, contextId: e.contextId, blocked: e.blocked?.reason,
         authenticated: e.authed, verifiedInstanceId: e.verifiedInstanceId, authFailure: e.authFailure?.reason,
+        capabilities: e.capabilities,
       })),
     }
   }
@@ -404,6 +437,12 @@ export function apply(ctx: Context): void {
     observedInteractions: () => [...interactions],
     runStatusHistory: () => [...runHistory],
     diagnostics,
+    start: () => {
+      const state = onboarding.start.getSnapshot()
+      return { visible: startVisible(state), state, test: onboarding.test.getSnapshot() }
+    },
+    setStartOpen: (open) => { onboarding.setOpen(open) },
+    testConnection: request => onboarding.testConnection(request),
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)
@@ -479,17 +518,45 @@ export function apply(ctx: Context): void {
       const was = previousPanel
       previousPanel = next
       if (was !== PANEL_ID || next !== null) return
-      if (mainChangedInTask) {
+      if (mainChangedInTask || Date.now() < holdWorkbenchUntil) {
         previousPanel = PANEL_ID as MainPanelId
         ctx.layout.selectPanel(PANEL_ID as MainPanelId)
         return
       }
       // The main Session may not be listed yet (a brand-new Session): decide once it is.
-      pending = { shown: focus.getSnapshot().target?.sessionId, deadline: Date.now() + 2000 }
+      pending = { shown: focus.getSnapshot().target?.sessionId, deadline: Date.now() + NAVIGATION_SETTLE_MS }
       queueMicrotask(evaluatePending)
     })
     return () => { offPanel(); offList() }
   }, 'os-optics: follow host navigation')
+
+  // ---- Test connection on the Models page's provider cards (Settings panel and the Start view alike) ----
+  // The card extension is keyed by the serving adapter's namespace; one entry per namespace the runtime
+  // reports. A high shadowing rank leaves the seat to an adapter's own companion plugin when one registers.
+  let cardKeys = ''
+  let disposeCards: () => void = () => undefined
+  const registerCards = (): void => {
+    const keys = [...new Set([PI_AI_CARD_KEY, ...onboarding.providers.getSnapshot().map(p => p.settingsNs)])].sort()
+    const signature = keys.join('\u0000')
+    if (signature === cardKeys) return
+    cardKeys = signature
+    disposeCards()
+    disposeCards = ctx.slots.inject('settings.models.provider-card', function* () {
+      for (const key of keys) {
+        yield ctx.slots.register({
+          name: 'settings.models.provider-card',
+          key,
+          priority: CARD_PRIORITY,
+          inject: () => ({ controls: onboarding, t }),
+        }, ProviderCardTest)
+      }
+    })
+  }
+  ctx.effect(() => {
+    registerCards()
+    const off = onboarding.providers.subscribe(registerCards)
+    return () => { off(); disposeCards(); cardKeys = '' }
+  }, 'os-optics: provider card test')
 
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
