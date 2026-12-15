@@ -38,6 +38,11 @@ test('.os-optics/skills adds skills under unused names, stays in its project, an
   const a = rt.workspace
   mkdirSync(join(a, '.git'), { recursive: true })
   mkdirSync(join(a, '.os-optics'), { recursive: true })
+  // A built-in skill of the pinned runtime, read from the runtime itself before any project or user skill exists
+  // (built-in names change between runtime versions; observed on 0.2.2-rc.5: `office-docx`, on 0.3.0-rc.2: `office`).
+  const builtins = (await skillsOf(rt.registration.workspace.workspaceId)).sort((x, y) => x.name.localeCompare(y.name))
+  expect(builtins.length, 'the pinned runtime lists at least one built-in skill').toBeGreaterThan(0)
+  const builtin = builtins[0]!
   skill(join(a, '.os-optics', 'skills'), 'oso-private', 'private copy in .os-optics')
   skill(join(a, '.agents', 'skills'), 'oso-private', 'shared copy in .agents')
   skill(join(a, '.dsh', 'skills'), 'oso-private', 'shared copy in .dsh')
@@ -46,7 +51,7 @@ test('.os-optics/skills adds skills under unused names, stays in its project, an
   skill(join(rt.dshHome, 'skills'), 'oso-private', 'user-level copy')
   skill(join(rt.dshHome, 'skills'), 'oso-user', 'user-level skill')
   skill(join(a, '.os-optics', 'skills'), 'oso-user', 'private attempt to replace a user-level skill')
-  skill(join(a, '.os-optics', 'skills'), 'office-docx', 'private attempt to replace a built-in skill')
+  skill(join(a, '.os-optics', 'skills'), builtin.name, 'private attempt to replace a built-in skill')
 
   const inA = await skillsOf(rt.registration.workspace.workspaceId)
   const byName = new Map(inA.map((s) => [s.name, s]))
@@ -55,8 +60,8 @@ test('.os-optics/skills adds skills under unused names, stays in its project, an
   expect(byName.get('oso-private')?.description, 'the shared project folder comes first').toBe('shared copy in .dsh')
   expect(byName.get('shared-only')?.description).toBe('only in the shared folder')
   expect(byName.get('oso-user')?.description, 'a user-level skill is not replaced').toBe('user-level skill')
-  expect(byName.get('office-docx')?.description, 'a built-in skill of the Host layer is not replaced')
-    .toBe('Create, read, edit, and validate Word documents (.docx).')
+  expect(byName.get(builtin.name)?.description, `the built-in skill ${builtin.name} of the Host layer is not replaced`)
+    .toBe(builtin.description)
 
   const b = await rt.addWorkspace({ name: 'project-b' })
   mkdirSync(join(b.path, '.git'), { recursive: true })

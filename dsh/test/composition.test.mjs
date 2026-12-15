@@ -9,19 +9,23 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import {
-  DSH_BIN, PACKAGE_DIR, PINNED_RUNTIME, createTestHome, dumpConfig, nonLoopbackNetwork, overlays, runDsh,
+  DSH_BIN, LAUNCHER, PACKAGE_DIR, PINNED_RUNTIME, createTestHome, dumpConfig, nonLoopbackNetwork, overlays, runDsh,
 } from './support/harness.mjs'
 import { isDisabled, parseDump, row } from './support/fixtures.mjs'
 
 const require = createRequire(import.meta.url)
 
-test('the pinned runtime is exactly @deepseek-ai/dsh 0.2.2-rc.5', async () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'))
-  assert.equal(pkg.dependencies['@deepseek-ai/dsh'], PINNED_RUNTIME, 'package.json pins the exact version')
+test(`the runtime that runs is exactly the package.json pin (@deepseek-ai/dsh ${PINNED_RUNTIME})`, async () => {
+  assert.match(PINNED_RUNTIME, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, 'package.json pins an exact version, not a range')
   const lock = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package-lock.json'), 'utf8'))
-  assert.equal(lock.packages['node_modules/@deepseek-ai/dsh'].version, PINNED_RUNTIME, 'lockfile resolves the pin')
-  const installed = JSON.parse(fs.readFileSync(require.resolve('@deepseek-ai/dsh/package.json'), 'utf8'))
-  assert.equal(installed.version, PINNED_RUNTIME, 'installed tree matches the lockfile')
+  for (const name of ['@deepseek-ai/dsh', '@deepseek-ai/dsh-app-boot']) {
+    assert.equal(lock.packages[`node_modules/${name}`]?.version, PINNED_RUNTIME, `lockfile resolves ${name} to the pin`)
+    const installed = JSON.parse(fs.readFileSync(require.resolve(`${name}/package.json`, { paths: [path.dirname(require.resolve('@deepseek-ai/dsh/package.json'))] }), 'utf8'))
+    // dsh-app-boot's version is what the runtime's plugin gate compares engines.dsh with.
+    assert.equal(installed.version, PINNED_RUNTIME, `installed ${name} matches the lockfile`)
+  }
+  // The launcher contract names the runtime its overlays were written for.
+  assert.equal(LAUNCHER.runtime, `@deepseek-ai/dsh@${PINNED_RUNTIME}`, 'launcher-environment.json runtime')
   const home = createTestHome('version')
   try {
     const run = await runDsh({ testHome: home, args: ['--version'] })
@@ -124,6 +128,12 @@ for (const { profile, groups } of CASES) {
       assert.equal(isDisabled(row(rows, id)), lan || isDisabled(row(baseRows, id)), `${id} disabled only in LAN-only`)
     }
     assert.equal(isDisabled(row(rows, 'llm-deepseek')), lan, 'DeepSeek API-key route mounted unless LAN-only')
+
+    // Remote configuration (a periodic request to the runtime vendor, new in the 0.3 Desktop Host) is never active
+    // in an OS Optics composition: the npm runtime's profiles do not compose it, and a profile that does must
+    // disable it (the desktop composition layer).
+    const remoteConfig = children(rows).filter((entry) => entry.name === '@deepseek-ai/dsh-remote-config' || entry.id === 'remote-config')
+    assert.ok(remoteConfig.every((entry) => isDisabled(entry)), `remote-config rows enabled: ${JSON.stringify(remoteConfig)}`)
 
     // The Host subagent row (Settings -> Subagent: helper cap, default depth) is the user's.
     assert.deepEqual(row(rows, 'subagent'), row(baseRows, 'subagent'), 'the Host subagent row is untouched')

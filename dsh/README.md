@@ -1,6 +1,6 @@
 # dsh: OS Optics model access on the pinned runtime
 
-This directory is Track 1 of the [v1 development brief](../docs/v1-development-brief.md) ([os-optics-harness#2](https://github.com/JunLin615/os-optics-harness/issues/2)). It holds the OS Optics runtime composition, provider examples and CI fixtures. They target the pinned runtime, DeepSeek Harness `@deepseek-ai/dsh` **0.2.2-rc.5**, pinned exactly in `package.json` and `package-lock.json`.
+This directory is Track 1 of the [v1 development brief](../docs/v1-development-brief.md) ([os-optics-harness#2](https://github.com/JunLin615/os-optics-harness/issues/2)). It holds the OS Optics runtime composition, provider examples and CI fixtures. They target the pinned runtime, DeepSeek Harness `@deepseek-ai/dsh`, at the exact version of the `dependencies` entry in `package.json`. That entry is the single source of the runtime version in this repository: the lockfile, the installed tree, `dsh --version`, the User-Agent the tests see on the wire, the composition headers, `launcher-environment.json` and the workbench plugin's pins are all checked against it. The pin moves as the project advances (see [Changing the pinned runtime](#changing-the-pinned-runtime)).
 
 OS Optics reuses the runtime's own model settings, credential store, catalog and default-model selection. This directory adds only OS Optics defaults and deployment gaps. The user-facing guide is [docs/model-access.md](../docs/model-access.md).
 
@@ -22,7 +22,7 @@ OS Optics reuses the runtime's own model settings, credential store, catalog and
 
 ## Running the tests
 
-Requires Node `>=24.9.0`.
+Requires a Node version that the runtime's own `engines.node` admits; `package.json` repeats it, and `scripts/check-runtime-pins.mjs` checks that it does.
 
 ```sh
 cd dsh
@@ -78,15 +78,27 @@ The web-app agent presets compose their tools as child rows, and a child row can
 - `os-optics-team-gui.patch.yml` inserts the `os-optics-lead`, `os-optics-staff`, `os-optics-commander` and `os-optics-secretary` presets, derived from `standard` (see `scripts/lib/team.mjs`). It leaves `standard` and every other runtime preset untouched, so edits made in the Web preset editor keep applying to them. The four team presets are set by this overlay, so editor changes to them do not apply.
 - `lan-only-gui.patch.yml` restates every preset that contains `tool-web` without that child, the four team presets included. It therefore depends on the team layer and must be applied after it.
 
-After changing the pinned runtime version:
+After changing the pinned runtime version (see below), regenerate them with `npm run generate` in this directory. CI runs `npm run check:generated`. It fails when a committed file no longer matches the pinned presets.
+
+## Changing the pinned runtime
+
+The pinned version is a project decision that moves with the project. Rehearse a candidate first, in a scratch copy, with one command from the repository root (the checkout is not modified; logs, the re-pinned copy and a diff of the regenerated layers land in the output directory):
 
 ```sh
-cd dsh
-npm ci --ignore-scripts
-npm run generate
+node scripts/rehearse-runtime-pin.mjs <version> [--out <dir>] [--netns] [--e2e]
 ```
 
-CI runs `npm run check:generated`. It fails when a committed file no longer matches the pinned presets.
+It runs `scripts/set-runtime-pin.mjs`, installs the exact version in `dsh/` and the workbench plugin, regenerates the GUI layers, runs `scripts/check-runtime-pins.mjs`, the dsh suite and the plugin's build, typecheck, unit, smoke and integration suites (with `--e2e` also its Playwright suite), and lists every failing step. Failures caused by duplicated literals should no longer occur; what remains is real upstream change to read.
+
+To make the change:
+
+1. `node scripts/set-runtime-pin.mjs <version>` rewrites every hand-maintained pin: the dependency here and `engines.node` (the runtime's own, from `npm view`), the plugin's `@deepseek-ai/dsh*` devDependencies and `engines.dsh`, the plugin version (next minor, with a row in `packages/dsh-plugin-os-optics/runtime-history.json`), the composition headers and `launcher-environment.json` `runtime`.
+2. `npm install --ignore-scripts && npm run generate` here, and `npm install` in `packages/dsh-plugin-os-optics`.
+3. `node scripts/check-runtime-pins.mjs --require-installed dsh --require-installed plugin` from the repository root. It also reports a plugin devDependency outside a runtime peer range and a Node floor below the runtime's.
+4. Read the regenerated layers' diff, fix the real failures of `npm test`, `npm run test:netns` and the plugin suites, and record behaviour that changed as "observed on <version>" where a test or document depends on it.
+5. Open one pull request for both packages; a change to either runs both workflows, and both run the pin check.
+
+The OS Optics Agent then moves what ships (its own `versions.lock.json` `dsh` and `harness` pins).
 
 ## Design team (os-optics-agent issue 12)
 
@@ -94,5 +106,5 @@ The design team itself is the OS Optics Kit's `os-optics-kit team`: the shared r
 
 - Delegation depth. The runtime lets a session start direct children only. The lead, commander and secretary presets set `maxDepth: 3` on their own delegation tools, so a lead's commanders and secretary can start staff. The Host `subagent` row is not touched: Settings → Subagent (helper cap, default depth) keeps working, and every other preset, and the headless profile, keep the default. The team presets' fixed depth also ignores a lower Host depth, so setting depth 0 in Settings does not turn off delegation for them; use another preset for that. Agents that a team preset starts through a workflow follow the Host depth. The cap on active helpers per session tree (8 unless the user changes it) applies to the team too, and a parent waiting on its helpers keeps its own slot. `test/team.test.mjs` checks that a tool-level depth of 3 lets the second level start and that the default refuses it.
 - Design mode. The workbench header's **Design mode** select is the user's `os-optics-kit mode`, saved in the Kit's settings file (`OS_OPTICS_USER_SETTINGS`, else `~/.os-optics/settings.json`). **Autonomous** (the default) makes the OS Optics lead the default preset for new sessions, so the agent decides per task whether to work alone or start a team. **User-Directed** gives the default preset back (to `standard`, unless the user picked another); the team presets stay available to pick by hand. The plugin writes only the agent-preset registry's `selectedDefault` setting, never the `default` that this overlay or the user's composition sets, and only when the mode changes or nothing is selected yet. While the mode is Autonomous the plugin also denies `ask_user_question` to every agent, so no design waits for an answer; see the plugin README.
-- Role presets (web and desktop). Start a session with the **OS Optics lead** preset; its `subagent` tool may name `os-optics-staff`, `os-optics-commander` or `os-optics-secretary` as `agent_preset`. Commanders may start staff and commanders, secretaries any role. Commanders and secretaries are meant to be started by another agent (picking one by hand gives a session without the question tool), so their presets drop `tool-ask-user` (the runtime refuses a subagent's question anyway) and their plan-mode rules return the plan to the agent that started them instead of asking the user to switch modes; the lead keeps the question tool for User-Directed mode. Omitting `agent_preset` starts a helper with the caller's own preset, so only staff are truly limited. Staff keep an allowlist of the standard preset's children (`STAFF_CHILDREN`) with file writing, editing and patching off: no delegation, planning, scheduling, office or plugin tools and no question to the user. Staff keep `present` and, outside LAN-only, the web tools; Host-level tools that are not preset children (the team task board, `working_directory`) stay. `test/catalog.test.mjs` fails if staff gain any tool beyond that reviewed set. Presets are not a security sandbox: staff keep the shell, to run read-only Kit commands.
+- Role presets (web and desktop). Start a session with the **OS Optics lead** preset; its `subagent` tool may name `os-optics-staff`, `os-optics-commander` or `os-optics-secretary` as `agent_preset`. Commanders may start staff and commanders, secretaries any role. Commanders and secretaries are meant to be started by another agent (picking one by hand gives a session without the question tool), so their presets drop `tool-ask-user` (the runtime refuses a subagent's question anyway) and their plan-mode rules return the plan to the agent that started them instead of asking the user to switch modes; the lead keeps the question tool for User-Directed mode. Omitting `agent_preset` starts a helper with the caller's own preset, so only staff are truly limited. Staff keep an allowlist of the standard preset's children (`STAFF_CHILDREN`) with file writing, editing and patching off: no delegation, planning, scheduling, office or plugin tools and no question to the user. Staff keep `present` and, outside LAN-only, the web tools whose backend is ready for their route; Host-level tools that are not preset children (the team task board, `working_directory`) may stay. `test/catalog.test.mjs` fails if staff gain any tool beyond that reviewed set. Reviewed for 0.3.0-rc.2, whose `standard` preset adds `apply_patch` (patching on by default) and `cordis_inspect` (read-only runtime API inspection, no network): staff get neither, and the lead, commanders and secretaries keep both, like write and edit. Presets are not a security sandbox: staff keep the shell, to run read-only Kit commands.
 - Private skills. The project skill provider reads `<project>/.os-optics/skills`, and the runtime reads `$DSH_HOME/skills` inside the OS Optics data folder, where the Agent launcher points the Kit's user-scope private skills.

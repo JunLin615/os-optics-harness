@@ -71,7 +71,7 @@ export const SCENARIOS = Object.freeze({
     tool: 'run_code',
     args: {
       description: 'Negative control: ask a question from code',
-      code: "return await tools.ask_user_question({ questions: [{ id: 'os-optics-nested', header: 'Confirm', question: 'Nested negative control: continue?', options: [{ label: 'Continue', description: 'Continue.' }, { label: 'Stop', description: 'Stop.' }], multi_select: false }] })",
+      code: "await tools.ask_user_question({ questions: [{ id: 'os-optics-nested', header: 'Confirm', question: 'Nested negative control: continue?', options: [{ label: 'Continue', description: 'Continue.' }, { label: 'Stop', description: 'Stop.' }], multi_select: false }] })",
     },
     final: 'MOCK-FINAL: nested question finished',
   },

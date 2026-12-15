@@ -3,12 +3,14 @@
 // workbench depends on. Checks read parsed values from the runtime (AST / exported functions / compiled types),
 // never literal text of our own sources. Exit 1 when any check FAILs.
 //
-//   (a) engines.dsh is an exact version == installed @deepseek-ai/dsh == devDependency pin == `dsh --version`
+//   (a) engines.dsh is an exact version == the harness pin (dsh/package.json) == every @deepseek-ai/dsh* devDependency
+//       == installed @deepseek-ai/dsh == dsh-app-boot == `dsh --version`
 //   (b) generated client slot catalog: `main` keyed/root, `sidebar.panellist` list/root with owner props size+active,
 //       the `conversation.content` Factory declares conversation.composer.bar (and the other children we rely on)
-//   (c) the conversation.content Factory still accepts our { variant, phase, hero } occurrence (tsc on a probe)
+//   (c) the conversation.content Factory still accepts our { variant, phase, hero, onWorkspaceSelected } occurrence (tsc on a probe)
 //   (d) Desktop origin: the runtime still treats dsh-app://app/ as the Desktop app origin; prints the stub's frame-ancestors
-//   (e) lib/client.js (if built) requires only the pinned shell's platform modules (+ declared dsh.client.external)
+//   (e) the build's external module table == the shell's platform module table; the versions the shell provides,
+//       with each @types/* devDependency on the same major; lib/client.js (if built) requires only those modules
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -34,6 +36,17 @@ await guarded('a', 'version pin', async () => {
   record('a', 'engines.dsh is an exact version', exact, `engines.dsh = ${JSON.stringify(pin)}`)
   const dev = pkg.devDependencies?.['@deepseek-ai/dsh']
   record('a', 'devDependencies pin == engines.dsh', dev === pin, `devDependencies['@deepseek-ai/dsh'] = ${JSON.stringify(dev)}`)
+  // The client packages the plugin compiles against come from the same runtime release.
+  const runtimeDevDeps = Object.entries(pkg.devDependencies ?? {}).filter(([name]) => /^@deepseek-ai\/dsh(-|$)/.test(name))
+  const offPin = runtimeDevDeps.filter(([, v]) => v !== pin)
+  record('a', 'every @deepseek-ai/dsh* devDependency == engines.dsh', offPin.length === 0,
+    offPin.length === 0 ? `${runtimeDevDeps.length} packages` : offPin.map(([n, v]) => `${n} ${v}`).join(', '))
+  // The harness pin (dsh/package.json) is the single source; the repository checker covers the rest of the chain.
+  const harness = join(PKG_DIR, '../../dsh/package.json')
+  if (existsSync(harness)) {
+    const source = JSON.parse(readFileSync(harness, 'utf8')).dependencies?.['@deepseek-ai/dsh']
+    record('a', 'engines.dsh == the harness pin (dsh/package.json)', source === pin, `dsh/package.json pins ${source}`)
+  }
   const installed = JSON.parse(readFileSync(join(pkgDir('@deepseek-ai/dsh'), 'package.json'), 'utf8')).version
   record('a', 'installed @deepseek-ai/dsh == engines.dsh', installed === pin, `installed ${installed}`)
   // The plugin-compatibility gate compares against dsh-app-boot's version (getDshRuntimeVersion).
@@ -91,10 +104,10 @@ await guarded('c', 'factory contract', async () => {
   const tsc = join(pkgDir('typescript'), 'bin/tsc')
   try {
     execFileSync(process.execPath, [tsc, '-p', tsconfig, '--pretty', 'false'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-    record('c', "renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero }) type-checks", true,
+    record('c', "renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected }) type-checks", true,
       `tsc -p ${tsconfig.slice(PKG_DIR.length + 1)} (TypeScript ${ts.version})`)
   } catch (e) {
-    record('c', "renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero }) type-checks", false,
+    record('c', "renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected }) type-checks", false,
       `tsc failed:\n${`${e.stdout ?? ''}${e.stderr ?? ''}`.trim()}`)
   }
 })
@@ -151,15 +164,93 @@ function bundleRequires(file) {
   return { specs: [...specs].sort(), dynamic }
 }
 
+/** Package name of a module specifier (`react/jsx-runtime` -> `react`, `@scope/pkg/x` -> `@scope/pkg`). */
+const packageOf = spec => spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/')
+
+/** Versions of bundled third-party packages, read from the `.pnpm/<name>@<version>` paths in a source map. */
+function bundledVersions(mapFile) {
+  const found = new Map()
+  if (!existsSync(mapFile)) return found
+  for (const m of readFileSync(mapFile, 'utf8').matchAll(/\.pnpm\/((?:@[^/+"]+\+)?[^/@"]+)@(\d+\.\d+\.\d+[^_/"]*)/g)) {
+    const name = m[1].replace('+', '/')
+    if (!found.has(name)) found.set(name, new Set())
+    found.get(name).add(m[2])
+  }
+  return found
+}
+
+/**
+ * The version of each platform module the page actually provides. A module comes either from a browser package
+ * that declares it in its `provides` table (lib/client.js; React since 0.3) or from the shell bundle itself
+ * (dsh-web-frontend; everything at 0.2.2-rc.5); @deepseek-ai packages are the installed, pinned ones.
+ */
+function providedVersions(modules) {
+  const providers = new Map()
+  const scope = dirname(pkgDir('@deepseek-ai/dsh-web-frontend'))
+  for (const dir of readdirSync(scope)) {
+    const client = join(scope, dir, 'lib/client.js')
+    if (!existsSync(client)) continue
+    const text = readFileSync(client, 'utf8')
+    if (!text.includes('provides:')) continue
+    for (const m of text.matchAll(/"([^"]+)":require=>require\("\.\/([^"]+)"\)/g)) {
+      providers.set(m[1], { source: `@deepseek-ai/${dir}`, map: join(scope, dir, 'lib', `${m[2]}.map`) })
+    }
+  }
+  const assets = join(pkgDir('@deepseek-ai/dsh-web-frontend'), 'dist/assets')
+  const shell = new Map()
+  for (const f of readdirSync(assets).filter(n => n.endsWith('.js.map'))) {
+    for (const [name, versions] of bundledVersions(join(assets, f))) {
+      if (!shell.has(name)) shell.set(name, new Set())
+      for (const v of versions) shell.get(name).add(v)
+    }
+  }
+  const out = new Map()
+  for (const spec of modules) {
+    const name = packageOf(spec)
+    const provider = providers.get(spec)
+    let versions
+    let source
+    if (name.startsWith('@deepseek-ai/')) {
+      try {
+        versions = new Set([JSON.parse(readFileSync(join(pkgDir(name), 'package.json'), 'utf8')).version])
+        source = 'installed'
+      } catch { versions = new Set() }
+    } else if (provider !== undefined) {
+      versions = bundledVersions(provider.map).get(name) ?? new Set()
+      source = provider.source
+    } else {
+      versions = shell.get(name) ?? new Set()
+      source = '@deepseek-ai/dsh-web-frontend'
+    }
+    out.set(spec, { name, versions: [...versions].sort(), source })
+  }
+  return out
+}
+
+const major = version => Number(/^(\d+)\./.exec(version ?? '')?.[1] ?? NaN)
+
 await guarded('e', 'client requires', async () => {
   const platform = shellPlatformModules()
-  // Baseline at the 0.2.2-rc.5 pin (packaging.md §0.3), shown so a bump reviewer sees any table change.
-  const BASELINE = ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis', 'zod', '@tanstack/react-virtual',
-    '@deepseek-ai/dsh-client-store', '@deepseek-ai/dsh-client-ui-slots', '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-dockkit']
-  const added = platform.modules.filter(m => !BASELINE.includes(m))
-  const removed = BASELINE.filter(m => !platform.modules.includes(m))
-  record('e', 'shell platform module table', null,
-    `${platform.modules.length} modules from ${platform.source}${added.length + removed.length ? `; CHANGED vs 0.2.2-rc.5 baseline: +[${added}] -[${removed}]` : '; unchanged vs 0.2.2-rc.5 baseline'}`)
+  const { PLATFORM_MODULES } = await import(pathToFileURL(join(PKG_DIR, 'scripts/platform-modules.mjs')).href)
+  // The build keeps exactly the shell's table external: a module the shell stops providing would be missing at
+  // runtime, and one it starts providing would be bundled twice.
+  const added = platform.modules.filter(m => !PLATFORM_MODULES.includes(m))
+  const removed = PLATFORM_MODULES.filter(m => !platform.modules.includes(m))
+  record('e', 'build externals (scripts/platform-modules.mjs) == shell platform module table', added.length + removed.length === 0,
+    `${platform.modules.length} modules from ${platform.source}${added.length + removed.length ? `; shell adds [${added}], drops [${removed}]` : ''}`)
+  // Versions, not just names: a major change of a provided module (React 18 -> 19 at 0.3) keeps every name.
+  const provided = providedVersions(platform.modules)
+  record('e', 'shell platform module versions', null,
+    [...provided].map(([spec, p]) => `${spec}@${p.versions.join('|') || '?'} (${p.source})`).join('\n'))
+  for (const [types, range] of Object.entries(pkg.devDependencies ?? {}).filter(([n]) => n.startsWith('@types/'))) {
+    const target = types.slice('@types/'.length).replace(/^([^_]+)__/, '@$1/')
+    const modules = [...provided.values()].filter(p => p.name === target)
+    if (modules.length === 0) continue
+    const versions = [...new Set(modules.flatMap(p => p.versions))]
+    const ok = versions.length > 0 && versions.every(v => major(v) === major(range))
+    record('e', `${types} major == the ${target} major the shell provides`, ok,
+      `${types} ${range}; shell ${target} ${versions.join('|') || 'unknown (no version found in the provider source maps)'}`)
+  }
   const client = join(PKG_DIR, 'lib/client.js')
   if (!existsSync(client)) { record('e', 'lib/client.js requires only platform modules', null, 'lib/client.js not built; skipped'); return }
   const external = pkg.dsh?.client?.external ?? []

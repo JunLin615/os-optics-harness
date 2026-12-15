@@ -4,18 +4,13 @@ import { build } from 'esbuild'
 import { readFileSync, rmSync, mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { PLATFORM_MODULES } from './platform-modules.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
-// The shell's shared module table (dsh-client-web PLATFORM_MODULES at the
-// pinned runtime). Everything else is bundled; the workbench only requires
-// React and Cordis types at runtime.
-const PLATFORM_MODULES = [
-  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis', 'zod',
-  '@tanstack/react-virtual', '@deepseek-ai/dsh-client-store', '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-dockkit',
-]
+// The shell's shared module table stays external; everything else is bundled. The workbench only requires React
+// and Cordis types at runtime.
 
 rmSync(join(root, 'lib'), { recursive: true, force: true })
 mkdirSync(join(root, 'lib'), { recursive: true })

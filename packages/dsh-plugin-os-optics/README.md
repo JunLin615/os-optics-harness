@@ -8,7 +8,7 @@ This is Part 1 of [harness#1](https://github.com/JunLin615/os-optics-harness/iss
 - the design tree (the tree page's selection is not yet reflected; see Known limits);
 - writing events (the workbench only reads `.os-optics/events.jsonl`).
 
-The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.dsh`. The runtime refuses to install it on any other version.
+The plugin targets exactly the pinned runtime, `@deepseek-ai/dsh` at the version in [`dsh/package.json`](../../dsh/package.json) (the repository's single source), through `engines.dsh`. The runtime refuses to install it on any other version. Each plugin version is built for one runtime: when `engines.dsh` changes, the plugin version changes too, and [`runtime-history.json`](runtime-history.json) records the runtime of every plugin version (`scripts/check-runtime-pins.mjs` at the repository root checks all of this). Statements below marked "observed on" a version were measured on that runtime version.
 
 ## What it adds
 
@@ -18,19 +18,20 @@ The plugin targets exactly `@deepseek-ai/dsh` **0.2.2-rc.5**, set by `engines.ds
 
 **Following host navigation.** Host navigation resets the main panel to the plain conversation. When that reset follows a change of the main Session in the same task, the workbench re-selects itself in the same notification. So it stays open and mounted, and its cached Viewers survive. Closing the panel without changing Session is left alone.
 
-**Conversation.** The chat is the shipped `conversation.content` factory, rendered with `variant: 'embedded'` for the focused Session, with exactly one composer per window. A blank Session gets the host's hero, by the same rule as the shipped embedded conversation. The hero carries the host's Session options: the workspace chip, the agent mode and, when the experimental forge bundle is enabled in a git workspace, its **New worktree** checkbox and base-branch picker. Within a Session, the factory renders once at a fixed DOM position and presentation changes only through CSS, so the composer node, the draft and the transcript stay intact. Each Session keeps its own draft through DSH's per-Session draft storage, so drafts survive focus switches too. Tasks keep running when their Session is not focused.
+**Conversation.** The chat is the shipped `conversation.content` factory, rendered with `variant: 'embedded'` for the focused Session, with exactly one composer per window. A blank Session gets the host's hero, by the same rule as the shipped embedded conversation. The hero carries the host's Session options: the workspace chip (a workspace picked there opens that workspace's Session as the main Session through the host's own workspace navigation, which the workbench then shows), the agent mode and, when the experimental forge bundle is enabled in a git workspace, its **New worktree** checkbox and base-branch picker. Within a Session, the factory renders once at a fixed DOM position and presentation changes only through CSS, so the composer node, the draft and the transcript stay intact. Each Session keeps its own draft through DSH's per-Session draft storage, so drafts survive focus switches too. Tasks keep running when their Session is not focused.
 
 **Viewer pool.** Each window keeps up to four same-page Viewer iframes, keyed by validated URL; the visible one counts toward the four.
 
-- On focus, the workbench reads the focused Session's `.os-optics/run/viewer.json`.
+- On focus, the workbench reads `.os-optics/run/viewer.json` under the focused Session's workspace, by absolute path from the workspace the Session is registered in (the Session list's `cwd`). Branch Sessions of one workspace, whose working directory is a worktree, therefore share that workspace's Viewer and reach it with their branch context (below). Since DSH 0.3 the runtime resolves a relative path against a live Session's sandbox root, which is the worktree (observed on 0.3.0-rc.2), so a relative read would miss the Viewer.
 - It shows that URL's iframe if it is cached, without a remount, so WebGL state survives. Otherwise it probes the URL first. Only when the URL answers from its own origin does it add an iframe, evicting the least recently used hidden one. A dead descriptor shows **disconnected** and leaves the pool alone. A URL that redirects out of its origin is refused as `redirect`; the redirect is not followed.
 - Hidden iframes stay laid out at full size but are invisible and inert.
 - A read or probe that finishes after a focus change is discarded.
 - Each Viewer iframe sits inside its own destination boundary (next section). Both the boundary iframe and the Viewer iframe have `sandbox="allow-scripts allow-same-origin"`, `referrerpolicy="no-referrer"` and an empty `allow` list, so there are no popups, no top navigation and no extra features.
 - Both are also `credentialless`. Every `127.0.0.1` port is same-site with the DSH page and shares its host-only cookies, so without this the DSH session cookie would be sent to whatever listens on the port `viewer.json` names.
-- The browser side adds no server-side code for the Viewer. The descriptor is read through the runtime's existing `workspace-files` Remote, which resolves paths from the Session's workspace. The only Host-side code is the project skill provider (next section).
+- The browser side adds no server-side code for the Viewer. The descriptor is read through the runtime's existing `workspace-files` Remote. The only Host-side code is the project skill provider (next section).
+- `credentialless` on the boundary iframe is set through the DOM before its `srcdoc`, because the browser reads it when a navigation starts and React renders the attribute differently in React 18 and React 19 (the DSH 0.3 client runs React 19). `viewer.spec.ts` checks that both documents really load credentialless (`window.credentialless`).
 
-**Destination boundary.** The browser keeps the embedded Viewer and the liveness probe on the approved Viewer origin. Verified on DSH Web 0.2.2-rc.5 in Playwright Chromium (`boundary.spec.ts`); not run on DSH Desktop.
+**Destination boundary.** The browser keeps the embedded Viewer and the liveness probe on the approved Viewer origin. Verified in Playwright Chromium on DSH Web (`boundary.spec.ts`; observed on 0.2.2-rc.5 and 0.3.0-rc.2); not run on DSH Desktop.
 
 - **Frame.** Each pooled entry is a `srcdoc` boundary iframe. It has the DSH page's origin, which the Viewer, being cross-origin, cannot script. Its Content-Security-Policy is `default-src 'none'; frame-src <Viewer origin>; script-src 'nonce-…'`. The workbench attaches a `securitypolicyviolation` listener and a message listener to it, then adds the Viewer iframe inside it.
   - Chromium checks `frame-src` on every navigation of the Viewer iframe: the initial load, each server redirect hop, and navigations the Viewer starts itself (location, meta refresh, links, `data:` URLs).
@@ -195,7 +196,7 @@ A Viewer that announces `capabilities: ["context"]` in `ready` (the test stub do
 ```
 
 - `working_directory` is sent when it differs from the workspace.
-- `branch` is sent when the runtime reports one. In 0.2.2-rc.5 that means the worktree projection of the experimental forge bundle.
+- `branch` is sent when the runtime reports one: the worktree projection of the experimental forge bundle (observed on 0.2.2-rc.5 and 0.3.0-rc.2).
 - A Viewer echoes `context_id` in `os-optics.selection` and announces that it does with `capabilities: ["context"]` in `os-optics.ready`.
 - The payload, the echo and the capability are a fixture-level proposal; the Kit's v1 bridge carries the context in `select` instead. For a Viewer without the capability, the focus epoch above is the guard: a selection is accepted only after the proof that follows the focus change, which the Kit bridge sends before its first selection of that epoch.
 
@@ -231,7 +232,7 @@ The workbench follows the agent's presentation hints from the focused Session's 
 
 ## Develop and test
 
-The tools are Node 24 and npm. The package lockfile is self-contained.
+The tools are Node (a version the pinned runtime's `engines.node` admits; `package.json` repeats it) and npm. The package lockfile is self-contained, and resolves every `@deepseek-ai` package to the same version and integrity as `dsh/package-lock.json`. To move the runtime, follow [`dsh/README.md`](../../dsh/README.md#changing-the-pinned-runtime); it moves this package's pins too.
 
 ```sh
 cd packages/dsh-plugin-os-optics
@@ -239,10 +240,10 @@ npm ci
 npm run build          # lib/index.js (Host: project skill provider) + lib/client.js (browser bundle)
 npm run typecheck
 npm run test:unit      # node --test: endpoint, protocol, layout, locales, diagnostics, Viewer pool, unattended audit
-npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on
+npm run test:smoke     # re-checks the pinned DSH facts the plugin relies on, incl. the versions of the shell's modules
 npm run test:integration  # the real Kit Viewer and layout writer; skips without a Kit
 npx playwright install chromium
-npm run test:e2e       # real `dsh web` 0.2.2-rc.5 + mock model + Viewer stub, in Chromium
+npm run test:e2e       # real `dsh web` (the pinned runtime) + mock model + Viewer stub, in Chromium
 ```
 
 ### Kit integration tests
@@ -301,9 +302,9 @@ An approval request fails even when the policy rejected it without asking. That 
 
 ## Known limits
 
-**No Desktop coverage.** DSH Desktop is not tested: 0.2.2-rc.5 has no Linux Desktop build, and the upstream packaging documents Linux as unsupported. Source reading shows that Desktop serves the app from `dsh-app://app/` without a CSP, so the Viewer CSP must allow `dsh-app:` as a frame ancestor. Per-window behaviour is tested with two browser tabs, not two Desktop windows.
+**No Desktop coverage.** DSH Desktop is not tested here. Observed on 0.2.2-rc.5: there was no Linux Desktop build, and the upstream packaging documented Linux as unsupported. Observed on 0.3.0-rc.2: upstream builds a Linux Desktop package for test feeds only, and Windows and macOS packages need those hosts, so the Desktop status has to be re-measured per platform (Windows and macOS first). Source reading shows that Desktop serves the app from `dsh-app://app/` without a CSP, so the Viewer CSP must allow `dsh-app:` as a frame ancestor. Per-window behaviour is tested with two browser tabs, not two Desktop windows.
 
-**Branch Sessions need the forge bundle.** Core 0.2.2-rc.5 has no branch concept. `@deepseek-ai/dsh-experimental-forge-bundle` is installed with the runtime but disabled by default. It provides:
+**Branch Sessions need the forge bundle.** Core DSH has no branch concept (observed on 0.2.2-rc.5 and 0.3.0-rc.2). `@deepseek-ai/dsh-experimental-forge-bundle` is installed with the runtime but disabled by default. It provides:
 
 - the worktree service;
 - the **New worktree** option in the hero (`conversation.hero.options`);

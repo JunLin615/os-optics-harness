@@ -14,7 +14,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent, KeyboardEvent as
 import type { PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { WorkspaceSelectedHandler } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
@@ -64,6 +64,11 @@ export interface WorkbenchControls {
   setFloat(rect: FloatRect): void
   /** Called by the session child whenever the focused Session, its context or its status changes. */
   reportFocus(report: FocusReport): void
+  /**
+   * A Workspace picked in the embedded Conversation's Hero: open its blank Session as the main Session, which
+   * the workbench shows, moving the draft with `adopt` (the host's own `uiWorkspace` navigation).
+   */
+  openWorkspace: WorkspaceSelectedHandler
   createPool(): ViewerPool
   publishPool(pool: ViewerPool | undefined): void
   readonly t: WorkbenchT
@@ -501,7 +506,7 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   )
   useEffect(() => { controls.reportFocus({ target, status }) }, [controls, target, status])
 
-  return renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero })
+  return renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected: controls.openWorkspace })
 }
 
 /**
@@ -665,6 +670,8 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
   const title = t('viewer.title')
   const onLoad = useCallback((event: { currentTarget: HTMLIFrameElement }) => {
     const boundary = event.currentTarget
+    // Only the boundary document counts, never the initial about:blank before `srcdoc` is assigned (see `detach`).
+    if (boundary.contentDocument?.URL !== 'about:srcdoc') return
     if (boundary.dataset.osOpticsMounted !== undefined) return
     boundary.dataset.osOpticsMounted = ''
     const mounted = mountViewer(boundary, url, title, {
@@ -679,8 +686,20 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
   const boundaryRef = useRef<HTMLIFrameElement | null>(null)
   const detach = useCallback((element: HTMLIFrameElement | null) => {
     boundaryRef.current = element
-    if (element === null) pool.attachFrame(url, frameKey, null)
-  }, [pool, url, frameKey])
+    if (element === null) {
+      pool.attachFrame(url, frameKey, null)
+      return
+    }
+    // Loopback ports share the DSH page's site and host cookies: the boundary
+    // and every frame below it use an ephemeral, cookie-less partition, so the
+    // DSH session cookie is never sent to (or readable by) whatever listens
+    // there. `credentialless` is set through the DOM, as viewer-frame.ts does,
+    // because React 18 renders it only as a string and React 19 only as a
+    // boolean; and before `srcdoc`, because the browser reads it when a
+    // navigation starts.
+    if (!element.hasAttribute('credentialless')) element.setAttribute('credentialless', '')
+    if (element.getAttribute('srcdoc') !== srcDoc) element.srcdoc = srcDoc
+  }, [pool, url, frameKey, srcDoc])
   // The Viewer iframe is built once per boundary; keep its accessible title in step with the locale.
   useEffect(() => {
     const inner = boundaryRef.current?.contentDocument?.querySelector('iframe')
@@ -691,7 +710,6 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
       <iframe
         key={frameKey}
         ref={detach}
-        srcDoc={srcDoc}
         onLoad={onLoad}
         title={title}
         tabIndex={visible ? undefined : -1}
@@ -702,11 +720,7 @@ function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: Pool
         // them: own origin (needed for the origin check) and scripts only. No
         // popups, no top navigation, no forms, no modals.
         sandbox={FRAME_SANDBOX}
-        // Loopback ports share the DSH page's site and host cookies: the
-        // boundary and every frame below it use an ephemeral, cookie-less
-        // partition, so the DSH session cookie is never sent to (or readable
-        // by) whatever listens there.
-        {...{ credentialless: '' }}
+        // `credentialless` and `srcdoc` are set in `detach`, in that order.
         referrerPolicy="no-referrer"
         allow=""
       />

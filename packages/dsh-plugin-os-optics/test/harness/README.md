@@ -81,7 +81,7 @@ Startup sequence:
    - session JSONL with `compression: none`;
    - the welcome-notice ack;
    - `credentialOnboarding: false`.
-4. Run `dsh plugin --profile web add <tgz>` with the package's own pnpm, isolated under `root`. A failure throws with the full output. One example is an `engines.dsh` mismatch, which shows "installation rejected: … incompatible with dsh 0.2.2-rc.5".
+4. Run `dsh plugin --profile web add <tgz>` with the package's own pnpm, isolated under `root`. A failure throws with the full output. One example is an `engines.dsh` mismatch, which shows "installation rejected: … incompatible with dsh <version>" (text observed on 0.2.2-rc.5).
 5. Write `viewer.json`.
 6. Run `dsh web --no-open --port 0` with:
    - cwd set to `workspace`;
@@ -115,7 +115,7 @@ Each request is written to the log as one JSONL line with these fields: `seq`, `
 
 The `classification` values are `tool-call`, `final`, `title`, `models`, `http-error` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.
 
-## Observed traces (dsh 0.2.2-rc.5, web profile, API-driven: `session/create` + `session/prompt` + `session/wait`)
+## Observed traces (recorded on dsh 0.2.2-rc.5, web profile, API-driven: `session/create` + `session/prompt` + `session/wait`)
 
 Each run sent three model requests in the order tool-call, title, final. The title request runs concurrently with the main loop.
 

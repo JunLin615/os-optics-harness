@@ -13,6 +13,8 @@ The run from submission to delivery must require zero human inputs. Test for fol
 
 Run the two tracks concurrently in `os-optics-harness` against `@deepseek-ai/dsh` **`0.2.2-rc.5`**. Each track has its own fixtures, tests and focused PR. Both can be implemented, reviewed and merged while [kit#137](https://github.com/JunLin615/os-optics-kit/issues/137) is in progress. The mock model and loopback viewer fixtures are independent of Kit's design-tree store. Product packaging, the real Viewer and design-tree integration have their own release gates.
 
+> **Note (2026-12-15).** This supersedes only the version in the line above: the runtime version is not fixed for the project. The owner's direction of 2026-12-15 is that the pinned version moves as the project advances. The single source is the exact `@deepseek-ai/dsh` dependency in [`dsh/package.json`](../dsh/package.json) (moved to `0.3.0-rc.2` on 2026-12-15); every other pin is checked against it (`scripts/check-runtime-pins.mjs`), and [`dsh/README.md`](../dsh/README.md#changing-the-pinned-runtime) describes how to move it. `0.2.2-rc.5` remains the runtime OS Optics 1.0.0 shipped with. The rest of this brief stands as written.
+
 ## Track 1. Existing model access and LAN integration
 
 [os-optics-harness#2](https://github.com/JunLin615/os-optics-harness/issues/2)

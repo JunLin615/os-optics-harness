@@ -5,7 +5,8 @@
  * page observed, and returns every reason the run was NOT unattended. An
  * empty list means it was.
  *
- * Record shapes are those of `@deepseek-ai/dsh` 0.2.2-rc.5:
+ * Record shapes as observed on `@deepseek-ai/dsh` 0.2.2-rc.5 and 0.3.0-rc.2 (the
+ * negative controls in test/e2e/negative-control.spec.ts re-check them on the pin):
  * - turns: `turn/start {turn}`, `turn/end {turn, reason:{kind}}`;
  * - tools: `tool/call {callId, name}`, `tool/result {message:{toolCallId}}`;
  *   code-dispatched (PTC) sub-calls: `tool/ptc-dispatch-start` and

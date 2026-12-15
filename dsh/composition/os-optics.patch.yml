@@ -1,7 +1,7 @@
 # OS Optics runtime composition, common layer.
 #
 # Version: os-optics-composition/1
-# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5 (see ../package.json and ../package-lock.json)
+# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2 (see ../package.json and ../package-lock.json)
 # Applies to: every OS Optics profile built on @deepseek-ai/dsh-base (headless, web, desktop).
 # Applied by: the OS Optics launcher as a `--patch` overlay, above the profile and home
 # user layers, so customers cannot widen these defaults by editing their own settings.

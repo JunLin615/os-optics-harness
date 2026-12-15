@@ -11,6 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
@@ -19,6 +20,7 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
@@ -26,8 +28,8 @@ import {
   parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
 } from './layout.ts'
-import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.ts'
-import { publicEndpoint, VIEWER_ENDPOINT_PATH, type PublicViewerEndpoint } from './viewer-endpoint.ts'
+import { ViewerPool, type EndpointRead, type FocusTarget, type PoolSnapshot } from './viewer-pool.ts'
+import { publicEndpoint, viewerEndpointPath, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
 import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
@@ -116,7 +118,7 @@ declare global {
   var __OS_OPTICS_WORKBENCH__: OsOpticsWorkbenchApi | undefined
 }
 
-export const inject = ['slots', 'layout', 'locale', 'uiSession', 'sessions', 'remote', 'remote.workspaceFiles', 'theme']
+export const inject = ['slots', 'layout', 'locale', 'uiSession', 'uiSession.sessionStatus', 'sessions', 'remote', 'remote.workspaceFiles', 'theme']
 
 /**
  * Presentation state is per tab/window: `sessionStorage` keeps it across a
@@ -202,9 +204,11 @@ export function apply(ctx: Context): void {
   }, 'os-optics: observe pending interactions')
 
   // ---- Viewer endpoint reader over the existing workspace-files Remote ----
-  const readEndpoint = async (sessionId: string, signal: AbortSignal): Promise<EndpointRead> => {
+  // The file under the Session's workspace registration root: branch Sessions share their workspace's Viewer.
+  const readEndpoint = async (target: FocusTarget, signal: AbortSignal): Promise<EndpointRead> => {
     const files = ctx.remote.workspaceFiles
-    const result = await files.read(sessionId as SessionId, VIEWER_ENDPOINT_PATH, { offset: 1, limit: 400 }, signal)
+    const path = viewerEndpointPath(target.workspacePath)
+    const result = await files.read(target.sessionId as SessionId, path, { offset: 1, limit: 400 }, signal)
     if (result.ok) {
       return result.value.eof ? { kind: 'ok', text: result.value.text } : { kind: 'too-large' }
     }
@@ -226,6 +230,13 @@ export function apply(ctx: Context): void {
       designMode.set({ state: 'unavailable' })
       setDesignMode = () => undefined
     }, 'os-optics: design mode')
+  })
+
+  // ---- Hero workspace picks: the host's own navigation opens the Workspace's Session as the main Session ----
+  let workspaceNavigation: Pick<UiWorkspace, 'openWorkspace'> | undefined
+  ctx.inject(['uiWorkspace'], (child) => {
+    workspaceNavigation = child.uiWorkspace
+    child.effect(() => () => { workspaceNavigation = undefined }, 'os-optics: workspace navigation')
   })
 
   let pool: ViewerPool | undefined
@@ -307,6 +318,10 @@ export function apply(ctx: Context): void {
     },
     designMode,
     setDesignMode: (mode) => { setDesignMode(mode) },
+    // Without the host's workspace navigation a pick cannot open anything: reject, so the Hero drops it.
+    openWorkspace: (workspaceId, adopt) => (workspaceNavigation === undefined
+      ? Promise.reject(new Error('os-optics: workspace navigation unavailable'))
+      : workspaceNavigation.openWorkspace(workspaceId, adopt)),
     version,
     diagnostics: () => diagnostics(),
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),

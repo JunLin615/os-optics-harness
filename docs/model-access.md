@@ -2,7 +2,7 @@
 
 This guide covers how OS Optics connects to language models: cloud API keys, custom endpoints for customer gateways, on-device models, and LAN deployments. It also covers the LAN-only deployment preset and its network behaviour. Track 1 of the [v1 development brief](v1-development-brief.md) ([os-optics-harness#2](https://github.com/JunLin615/os-optics-harness/issues/2)) defines this scope.
 
-OS Optics runs on a private copy of the pinned runtime, DeepSeek Harness `@deepseek-ai/dsh` **0.2.2-rc.5** (MIT). Unless a statement says otherwise, it describes that version. The files referenced here are under [`dsh/`](../dsh/README.md).
+OS Optics runs on a private copy of the pinned runtime, DeepSeek Harness `@deepseek-ai/dsh` (MIT), at the exact version in [`dsh/package.json`](../dsh/package.json). That pin moves as the project advances; [`dsh/README.md`](../dsh/README.md#changing-the-pinned-runtime) describes how. This guide describes the pinned version. A statement marked "observed on" a version was measured on that version and may differ on another. The files referenced here are under [`dsh/`](../dsh/README.md).
 
 ## What OS Optics reuses
 
@@ -13,7 +13,7 @@ OS Optics has no model settings of its own and needs no second profile. It reuse
 | Provider settings | **Settings → Models** (`ui-settings-models`), which writes the profile layer `$DSH_HOME/profiles/<profile>/cordis.patch.yml` |
 | Credential storage | `$DSH_HOME/.credentials.yaml` (`credentials`, `dsh-credentials-local`) |
 | DeepSeek API-key access | entry `llm-deepseek` (`@deepseek-ai/dsh-llm-deepseek-api-key`), route `deepseek-official` |
-| Third-party catalog | entry `llm-pi-ai` (`@deepseek-ai/dsh-llm-pi-ai`): the 42 chat providers of the installed pi-ai catalog, plus custom model APIs |
+| Third-party catalog | entry `llm-pi-ai` (`@deepseek-ai/dsh-llm-pi-ai`): every chat provider of the installed pi-ai catalog, plus custom model APIs |
 | Default model | entry `agent-default-model`, config `provider`, `model`, optional `reasoningEffort` |
 
 The runtime's own guide for the Models page ships with the pinned runtime as `dsh/node_modules/@deepseek-ai/dsh/docs/user/guide/providers.md`. Field-level references are in the `dsh-llm-pi-ai` and `dsh-llm-deepseek` package READMEs. This guide adds only what is specific to OS Optics.
@@ -234,6 +234,7 @@ These are the outbound paths found in the pinned runtime, and how OS Optics trea
 | DeepSeek model requests | `deepseek-official` route (Anthropic Messages wire). The body also carries the extension fields `dsh_session_log` and `dsh_plugin_packages`, and a `x-deepseek-harness-user-id` header | Only when the customer selects that route; not registered in LAN-only |
 | Session telemetry exporter, default `https://dsh-otel-collector.deepseeksvc.com/v1/logs` (`session-telemetry-otel`) | Feedback upload | Disabled by `DSH_TELEMETRY_DISABLED=1` (and `DSH_TELEMETRY_MODE=DISABLED`); `DSH_TELEMETRY_OTLP_URL` unset |
 | Desktop product analytics, same default collector (`desktop-product-telemetry`, `product-analytics`; desktop profile only) | Environment and device metadata, sent once `product-analytics` mounts (it needs the account service) | Not covered by the telemetry variables, and unsetting `DSH_PRODUCT_ANALYTICS_OTLP_URL` leaves the default collector in place. `os-optics-gui.patch.yml` disables both rows, also when the optional account overlays are applied; CI checks the rows are disabled in the composed web profile |
+| Remote configuration, `https://harness.deepseek.com/api/v0/config` (`remote-config`, `@deepseek-ai/dsh-remote-config`; observed on 0.3.0-rc.2 in the Desktop Host bundle only) | Periodic request carrying the anonymous Harness-home id; can recommend an update channel or experimental plugins | The npm runtime's headless and web profiles do not compose it; CI fails if any OS Optics composition enables it. A desktop composition must disable the row |
 | Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) | When set in the launch environment or `$DSH_HOME/.env` | The launcher does not unset them. A proxy can carry model requests, including LAN routes, through another host; set `NO_PROXY` for the LAN endpoints or leave the proxy unset in LAN-only deployments |
 | Web search and fetch tools | Model calls `web_search` / `web_fetch` | Removed in LAN-only |
 | `bash` and `workflow` tools | Any command the model runs | **Not confined.** The local bwrap sandbox profile has no `--unshare-net`. |
@@ -257,30 +258,31 @@ A product release must still check this on a real air-gapped LAN:
 
 ### Offline installation
 
-- The runtime is installed from a lockfile-pinned npm tree (`dsh/package-lock.json`, `@deepseek-ai/dsh` `0.2.2-rc.5`, Node `>=24.9.0`).
-- CI installs with `npm ci --ignore-scripts`. Four packages declare install scripts: `@deepseek-ai/dsh-subprocess-local`, `koffi`, `node-pty`, `protobufjs`. The headless suite needs none of them; `node-pty` ships prebuilt binaries.
+- The runtime is installed from a lockfile-pinned npm tree (`dsh/package-lock.json`). The Node versions it supports are the runtime's own `engines.node`, which `dsh/package.json` repeats and `scripts/check-runtime-pins.mjs` checks.
+- CI installs with `npm ci --ignore-scripts`. The packages that declare install scripts are those with `hasInstallScript` in the lockfile (observed on 0.2.2-rc.5 and on 0.3.0-rc.2: `@deepseek-ai/dsh-subprocess-local`, `koffi`, `node-pty`, `protobufjs`). The headless suite needs none of them; `node-pty` ships prebuilt binaries. The OS Optics Agent's `allowScripts` list is the checked list for what ships.
 - The first launch creates `$DSH_HOME/profiles/<profile>/` from the shipped templates without network.
 - Packaging is owned by the installer ([os-optics-agent#1](https://github.com/JunLin615/os-optics-agent/issues/1)). That includes whether the GUI or other platforms need those scripts or a populated package cache.
 
 ## Known runtime facts
 
 - **Session-title side request.** The first turn of a session makes a second request to the same route and model, from entry `session-title-llm`. It carries no tools, and its output cap is `max_tokens: 4096` whatever the model's `maxTokens`, clamped only to the context. Servers see it as ordinary traffic. Disabling `session-title-llm` removes it, and the title then falls back to the first words of the brief.
-- **pi-ai version.** `@deepseek-ai/dsh-llm-pi-ai` declares `@earendil-works/pi-ai` `^1.3.0`. Upstream builds it with a pnpm patch against 1.3.0. npm resolves 1.9.1 and applies no patch; the lockfile pins 1.9.1. The upstream patch fixes the quadratic re-parse of streamed tool-call arguments and Gemini thought signatures. Very large tool arguments are therefore slower than upstream.
-- **Catalog drift.** The built-in pi-ai catalog changes with the pi-ai version. In 1.9.1 it has 42 chat providers. Do not rely on exact catalog contents beyond the lockfile.
+- **pi-ai version.** `@deepseek-ai/dsh-llm-pi-ai` declares a range of `@earendil-works/pi-ai`, and upstream builds it with a pnpm patch that npm does not apply; the lockfile pins what npm resolved. Observed on 0.2.2-rc.5: range `^1.3.0`, patch against 1.3.0 (quadratic re-parse of streamed tool-call arguments, Gemini thought signatures), lockfile 1.9.1, so very large tool arguments were slower than upstream. Observed on 0.3.0-rc.2: range `^1.9.0`, patch against 1.10.0 (Gemini thought signatures on OpenAI-compatible endpoints only), lockfile 1.10.0, so a Gemini route through the OpenAI-compatible API can lose the thought signature on replay.
+- **Catalog drift.** The built-in pi-ai catalog changes with the pi-ai version (observed: 42 chat providers with pi-ai 1.9.1 and with 1.10.0). The tests read the installed catalog; do not rely on exact catalog contents beyond the lockfile.
 - **Patch warnings.** A patch row with an unknown id or a mismatched `name` is skipped. The warning appears only on `--dump-config` stderr, which also exits 0. To check a composition, run `dsh --profile <p> --patch … --dump-config` and require empty stderr.
 
 ## What CI proves and what it does not
 
 The workflow `.github/workflows/model-access.yml` runs the pinned runtime from a fresh OS Optics-owned test home, laid out by `launcher-environment.json`, against a deterministic OpenAI-compatible loopback stub. It proves the following, on Linux, for the pinned versions:
 
-- **Composition gate.** `--dump-config` succeeds with no patch warnings for the headless and web profiles, with and without LAN-only and with the optional account groups. Account sign-in is disabled unless opted in, desktop product analytics is disabled, approval policy is `never` on every permission preset with its sandbox unchanged, and the provider, default-model, credential and sandbox rows are identical to the runtime's own. The generated `os-optics-team-gui.patch.yml` and `lan-only-gui.patch.yml` match the pinned presets, the team presets mount with their own tools (staff without write, edit or delegation), staff gain no tool beyond the reviewed set, the team's delegation tools nest three levels (a child can start a child of its own only with that depth), and the runtime presets, `standard` included, and the Host `subagent` row stay as shipped.
+- **Composition gate.** `--dump-config` succeeds with no patch warnings for the headless and web profiles, with and without LAN-only and with the optional account groups. Account sign-in is disabled unless opted in, desktop product analytics is disabled, no remote-configuration row is enabled, approval policy is `never` on every permission preset with its sandbox unchanged, and the provider, default-model, credential and sandbox rows are identical to the runtime's own. The generated `os-optics-team-gui.patch.yml` and `lan-only-gui.patch.yml` match the pinned presets, the team presets mount with their own tools (staff without write, edit, patch, runtime inspection or delegation), staff gain no tool beyond the reviewed set, the team's delegation tools nest three levels (a child can start a child of its own only with that depth), and the runtime presets, `standard` included, and the Host `subagent` row stay as shipped.
 - **Built-in catalog.** The `deepseek-official` models and the pi-ai catalog provider list are available. The pi-ai `deepseek` catalog route, pointed at loopback, sends its catalog-supplied `contextWindow` and `max_tokens` on the wire.
 - **Custom routes from the profile layer.** Routes load with the credential taken from the stored credential file, the home `.env`, and the launch environment. The runtime reports the declared capacity (`contextWindow`, `defaultMaxTokens`), and the explicit `max_tokens` appears on the wire. The provider examples load with only `baseURL` rewritten.
 - **Tool round trip.** A streamed tool call runs a permitted tool, its result reaches the next request, and the run ends with a terminal answer after one submitted brief.
 - **Blocked path.** `web_fetch` returns `UNKNOWN_TOOL` and `ask_user_question` returns `UNKNOWN_TOOL`. A write outside the workspace returns `FS_SANDBOX_DENIED`. A sandbox escalation request is rejected by policy `never` without asking. The run then reaches a terminal answer.
 - **Provider refusal.** A provider error produces an explicit terminal failure with exit code 1. So does a brief submitted with no model configured; it does not wait.
 - **Zero interactions.** Each run is audited from its persisted session trace: one user message (the brief), no question replies, no approvals routed to an answerer, no plan mode, no manual resume, no permission change, and a terminal outcome with stdin closed.
-- **LAN-only effective agent.** Headless requests on the wire offer no web tools. Every web-profile preset, assembled in its own scope, has none either.
+- **LAN-only effective agent.** Headless requests on the wire offer no web tools. An Agent created on each web-profile preset has none either.
+- **Web tools follow readiness.** Outside LAN-only, the runtime offers each Agent the web tools whose backend can authenticate for its route, and only those (observed on 0.3.0-rc.2: `web_fetch` through plain HTTP needs no key; `web_search` needs the route's Web credential). The suite checks this relation for an Agent created on `standard` and on each team preset, with and without a key, rather than a fixed tool list.
 - **Magpie header example.** It sends one stable `X-Magpie-Session` per session, on the main and title requests.
 - **Optional account overlay.** Re-applying the opt-in groups registers the account route again.
 - **Network.** Every run reaches only loopback. CI runs the whole suite inside a loopback-only network namespace (`npm run test:netns`).

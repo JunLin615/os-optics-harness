@@ -10,6 +10,10 @@ on:
     paths:
       - packages/dsh-plugin-os-optics/**
       - .github/workflows/workbench.yml
+      # The runtime pin source and the pin scripts: a bump of either package runs both workflows.
+      - dsh/package.json
+      - dsh/package-lock.json
+      - scripts/**
 
 permissions:
   contents: read
@@ -33,15 +37,26 @@ jobs:
         with:
           ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
           persist-credentials: false
+          # The parent commit is the base the runtime pin check compares the plugin version history with.
+          fetch-depth: 2
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          # Exact, like model-access.yml; scripts/check-runtime-pins.mjs checks it against the runtime's engines.node.
+          node-version: '24.23.0'
           cache: npm
           cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
 
+      - name: Runtime pin checker unit tests
+        working-directory: .
+        run: node --test 'scripts/test/*.test.mjs'
+
       - name: Install dependencies
         run: npm ci
+
+      - name: Runtime pins agree (both packages, installed plugin tree, base plugin version)
+        working-directory: .
+        run: node scripts/check-runtime-pins.mjs --require-installed plugin --base-ref HEAD^1
 
       - name: Build
         run: npm run build

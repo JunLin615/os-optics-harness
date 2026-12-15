@@ -11,6 +11,12 @@ Start both tracks in the [OS Optics v1 development brief](docs/v1-development-br
 
 [os-optics](https://github.com/JunLin615/os-optics) supplies optical modeling and evaluation, [os-optics-kit](https://github.com/JunLin615/os-optics-kit) supplies design tools, the Viewer and the optical-design skill, and [os-optics-lens](https://github.com/JunLin615/os-optics-lens) supplies starting prescriptions.
 
+The DeepSeek Harness version is pinned once, as the exact `@deepseek-ai/dsh` dependency in
+[`dsh/package.json`](dsh/package.json); everything else follows it. `node scripts/check-runtime-pins.mjs` checks
+that the plugin, both lockfiles, the installed trees, the Node floors and the composition headers agree, and
+[Changing the pinned runtime](dsh/README.md#changing-the-pinned-runtime) describes a bump and its one-command
+rehearsal (`node scripts/rehearse-runtime-pin.mjs <version>`).
+
 ## License
 
 MIT ([LICENSE](LICENSE)) for the code of this repository. The workbench plugin's built module bundles

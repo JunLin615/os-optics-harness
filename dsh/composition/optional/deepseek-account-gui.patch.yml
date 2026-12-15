@@ -2,7 +2,7 @@
 # desktop profiles only).
 #
 # Version: os-optics-composition/1
-# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5
+# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
 # Apply after optional/deepseek-account.patch.yml and os-optics-gui.patch.yml. It
 # restores the account settings section and the sign-in step of first-run onboarding.
 - id: ui-settings-account

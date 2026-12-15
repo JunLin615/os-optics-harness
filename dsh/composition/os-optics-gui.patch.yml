@@ -1,7 +1,7 @@
 # OS Optics runtime composition, GUI layer (web and desktop profiles only).
 #
 # Version: os-optics-composition/1
-# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5
+# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
 # Apply after os-optics.patch.yml when the profile includes @deepseek-ai/dsh-web-app.
 # The headless profile has none of these entries.
 

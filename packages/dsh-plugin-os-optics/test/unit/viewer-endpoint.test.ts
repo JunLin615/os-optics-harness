@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { checkViewerUrl, parseViewerEndpoint, publicEndpoint, sameViewer } from '../../src/client/viewer-endpoint.ts'
+import { checkViewerUrl, parseViewerEndpoint, publicEndpoint, sameViewer, VIEWER_ENDPOINT_PATH, viewerEndpointPath } from '../../src/client/viewer-endpoint.ts'
 
 const SECRET = Buffer.alloc(32, 7).toString('base64url')
 const doc = (overrides: Record<string, unknown>) => JSON.stringify({
@@ -156,4 +156,19 @@ test('a new instance or URL is a different viewer', () => {
   const d = parseViewerEndpoint(doc({ secret: Buffer.alloc(32, 8).toString('base64url') }))
   assert.ok(d.ok)
   if (d.ok) assert.equal(sameViewer(a.endpoint, d.endpoint), false, 'another secret is another Viewer')
+})
+
+test('the endpoint file is read under the workspace registration root, so branch Sessions share its Viewer', () => {
+  // A worktree Session's workspace root is still the registered workspace (the Session list's cwd); the
+  // runtime would resolve a relative path against the worktree instead.
+  assert.equal(viewerEndpointPath('/home/u/optics-repo'), '/home/u/optics-repo/.os-optics/run/viewer.json')
+  assert.equal(viewerEndpointPath('/home/u/optics-repo/'), '/home/u/optics-repo/.os-optics/run/viewer.json')
+  assert.equal(viewerEndpointPath('/'), '/.os-optics/run/viewer.json')
+  assert.equal(viewerEndpointPath('C:\\Users\\u\\optics-repo'), 'C:\\Users\\u\\optics-repo\\.os-optics\\run\\viewer.json')
+  assert.equal(viewerEndpointPath('C:\\'), 'C:\\.os-optics\\run\\viewer.json')
+  assert.equal(viewerEndpointPath('\\\\server\\share\\repo'), '\\\\server\\share\\repo\\.os-optics\\run\\viewer.json')
+  assert.equal(viewerEndpointPath('D:/work/repo'), 'D:/work/repo\\.os-optics\\run\\viewer.json')
+  // Unknown workspace: the runtime's own resolution of the workspace-relative path.
+  assert.equal(viewerEndpointPath(undefined), VIEWER_ENDPOINT_PATH)
+  assert.equal(viewerEndpointPath(''), VIEWER_ENDPOINT_PATH)
 })

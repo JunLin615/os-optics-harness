@@ -58,10 +58,10 @@ function harness(capacity?: number, hostOrigin?: string) {
   let probeGate: Promise<void> | undefined
   const counts = { reads: 0, probes: 0 }
   const pool = new ViewerPool({
-    readEndpoint: async (sessionId) => {
+    readEndpoint: async (focus) => {
       counts.reads += 1
       if (gate !== undefined) await gate
-      return files.get(sessionId) ?? { kind: 'missing' }
+      return files.get(focus.sessionId) ?? { kind: 'missing' }
     },
     probe: async (url, _signal, timeoutMs) => {
       counts.probes += 1

@@ -215,8 +215,8 @@ export interface PoolSnapshot {
 
 /** Everything the pool needs from its environment. */
 export interface ViewerPoolDeps {
-  /** Reader for one Session's endpoint file. */
-  readonly readEndpoint: (sessionId: string, signal: AbortSignal) => Promise<EndpointRead>
+  /** Reader for the endpoint file of the focused Session's workspace (`viewerEndpointPath`). */
+  readonly readEndpoint: (focus: FocusTarget, signal: AbortSignal) => Promise<EndpointRead>
   /**
    * `alive` when an HTTP response arrives from the URL's own origin (any status),
    * `redirect` when the URL redirected out of its origin (never followed), `dead` on a network failure
@@ -1058,7 +1058,7 @@ export class ViewerPool {
     }
     let result: EndpointRead
     try {
-      result = await this.deps.readEndpoint(focus.sessionId, signal)
+      result = await this.deps.readEndpoint(focus, signal)
     } catch (error) {
       result = { kind: 'error', message: error instanceof Error ? error.message : String(error) }
     }
