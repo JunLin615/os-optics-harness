@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 14:53:59 +0300
+Subject: [PATCH 08/11] Packaging from a source export: the caller names the
+ upstream commit
+
+---
+ apps/desktop/scripts/package-target.ts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
+index 5d3058d820b4db492fed6be3cc8ae67268e2c541..d097751f83126c80883a19f6378e7218aaccee78 100644
+--- a/apps/desktop/scripts/package-target.ts
++++ b/apps/desktop/scripts/package-target.ts
+@@ -370,7 +370,9 @@ async function main(): Promise<void> {
+     return
+   }
+   process.stdout.write(`desktop package: ${target.name} builds ${buildVersion}${buildVersion === productVersion ? '' : ` for product version ${productVersion}`}\n`)
+-  const packaged = readDesktopBuildCommit(REPOSITORY_ROOT)
++  // OS Optics: builds run from a `git archive` export plus the OS Optics series, so the caller names the upstream
++  // commit (and marks the tree modified) instead of this tree being a checkout.
++  const packaged = resolveDesktopBuildCommit(environment) ?? readDesktopBuildCommit(REPOSITORY_ROOT)
+   Object.assign(environment, desktopBuildCommitEnvironment(packaged))
+   const secrets = Object.entries(environment).filter(([name]) => /KEY|SECRET|TOKEN|PASSWORD|APPLE_ID/iu.test(name)).map(([, value]) => value ?? '')
+   const run = createPackagingRun(join(APP_ROOT, '.desktop-build', 'packaging-runs'), {

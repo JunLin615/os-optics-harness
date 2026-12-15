@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 14:40:04 +0300
+Subject: [PATCH 03/11] No update feed and no mandatory-update policy unless an
+ OS Optics feed is configured
+
+---
+ .../scripts/desktop-package-environment.mjs   | 11 +---
+ .../scripts/electron-builder-config.mjs       |  8 +--
+ apps/desktop/scripts/oso-updates.mjs          | 54 +++++++++++++++++++
+ apps/desktop/scripts/package-target.ts        |  3 +-
+ apps/desktop/src/main.ts                      |  5 +-
+ 5 files changed, 67 insertions(+), 14 deletions(-)
+ create mode 100644 apps/desktop/scripts/oso-updates.mjs
+
+diff --git a/apps/desktop/scripts/desktop-package-environment.mjs b/apps/desktop/scripts/desktop-package-environment.mjs
+index 48a66b457ab4e0d8c327f9bef8434d3fdbbe6fbe..b81fee2493794c14477506e7a5426c3e76727b7b 100644
+--- a/apps/desktop/scripts/desktop-package-environment.mjs
++++ b/apps/desktop/scripts/desktop-package-environment.mjs
+@@ -126,18 +126,11 @@ export function validateDesktopPackageEnvironment(environment, target, options =
+   resolveDesktopTargetBuildPaths(environment, target.platform, target.arch)
+   resolveDesktopAppId(environment)
+   resolveNpmRegistry(environment)
+-  if (target.platform === 'linux') {
+-    if (!options.unsigned) {
+-      resolveDesktopPolicyEnvironment(environment)
+-      resolveDesktopAutoUpdateConfig(environment, target.platform, target.arch)
+-    }
+-    return
+-  }
+-  if (target.platform !== 'darwin' || !options.unsigned) resolveDesktopPolicyEnvironment(environment)
++  // OS Optics: the update feed and the mandatory-update policy are optional (scripts/oso-updates.mjs).
++  if (target.platform === 'linux') return
+   if (target.platform === 'darwin') resolveMacOSPackageSettings(environment)
+   else resolveWindowsPackageSettings(environment)
+   if (options.unsigned) return
+-  if (!options.prepareOnly) resolveDesktopAutoUpdateConfig(environment, target.platform, target.arch)
+   if (target.platform === 'win32') {
+     if (!options.prepareOnly) createWindowsTokenSigner({
+       certificateFile: environment.DSH_DESKTOP_WINDOWS_CER_FILE,
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 69c49fcdea14c31f99d06c90ba424850335dcad4..a6df1b04b5b52145a33eefaaca4f4378bb0a0f4b 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -27,7 +27,7 @@ import {
+ } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
+ import { resolveDesktopBuildCommit } from './desktop-build-commit.mjs'
+ import { resolveDesktopBuildVersion } from './desktop-build-version.mjs'
+-import { resolveDesktopPolicyEnvironment } from './desktop-policy-environment.mjs'
++import { resolveOsoPolicy, resolveOsoUpdateConfig } from './oso-updates.mjs'
+ import { desktopArtifactOutput, desktopTargetBuildPaths, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
+ import { installWindowsDirectoryInstaller } from './windows-directory-installer.mjs'
+ import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
+@@ -72,7 +72,9 @@ export function createElectronBuilderConfig(
+   if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
+   const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
+   const packagesWindows = resolvedPlatform === 'win32'
+-  const policy = !packagesWindows && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
++  // OS Optics: no update feed and no mandatory-update policy unless an OS Optics feed is configured (oso-updates.mjs).
++  const osoUpdate = resolveOsoUpdateConfig(env, OSO_PRODUCT, unsigned)
++  const policy = resolveOsoPolicy(env, osoUpdate)
+   if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
+   const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
+   if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
+@@ -112,7 +114,7 @@ export function createElectronBuilderConfig(
+   if (windowsSigner !== undefined) {
+     installWindowsNsisBootstrapSigner({ sign: windowsSigner })
+   }
+-  const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)
++  const update = osoUpdate
+   if (preparedRuntime !== undefined) buildPaths.dsh = preparedRuntime
+   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
+   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
+diff --git a/apps/desktop/scripts/oso-updates.mjs b/apps/desktop/scripts/oso-updates.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..38dbd0f6bc8d2bdad49ecc3221527417c0efa0ae
+--- /dev/null
++++ b/apps/desktop/scripts/oso-updates.mjs
+@@ -0,0 +1,54 @@
++/**
++ * OS Optics update policy (OS Optics patch series, see os-optics-harness desktop/README.md).
++ * An OS Optics build has no update feed and no mandatory-update policy, signed or unsigned, unless an OS Optics
++ * feed is configured (desktop/product.json `updateFeed`, or OSO_DESKTOP_UPDATE_FEED for one build). The DeepSeek
++ * Harness feed (download.deepseek.com) and its policy service are never used.
++ */
++import { resolveDesktopUpdateChannel } from '@deepseek-ai/dsh-desktop-publisher/desktop-auto-update-environment.mjs'
++import { resolveDesktopPolicyEnvironment } from './desktop-policy-environment.mjs'
++
++/**
++ * The OS Optics update feed of this build, if any.
++ * @param {NodeJS.ProcessEnv} env - Packaging environment.
++ * @param {{ updateFeed?: string | null }} product - OS Optics product identity.
++ * @returns {string | undefined} HTTPS feed URL ending in `/`, or undefined for a build without updates.
++ */
++export function resolveOsoUpdateFeed(env, product) {
++  const value = env.OSO_DESKTOP_UPDATE_FEED ?? product.updateFeed ?? undefined
++  if (value === undefined || value === null || value === '') return undefined
++  let url
++  try { url = new URL(value) } catch { throw new Error('OS Optics desktop: the update feed must be an HTTPS URL') }
++  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
++    throw new Error('OS Optics desktop: the update feed must be an HTTPS URL without credentials, query or fragment')
++  }
++  if (/(?:^|\.)deepseek\.com$/iu.test(url.hostname)) {
++    throw new Error('OS Optics desktop: the DeepSeek Harness update feed is not an OS Optics feed')
++  }
++  return url.href.endsWith('/') ? url.href : `${url.href}/`
++}
++
++/**
++ * The updater configuration electron-builder publishes, or undefined (no app-update.yml: the app never checks).
++ * @param {NodeJS.ProcessEnv} env - Packaging environment.
++ * @param {{ updateFeed?: string | null }} product - OS Optics product identity.
++ * @param {boolean} unsigned - Unsigned builds never update themselves.
++ * @returns {{ channel: string, publicUrl: string } | undefined} Feed and channel.
++ */
++export function resolveOsoUpdateConfig(env, product, unsigned) {
++  const feed = resolveOsoUpdateFeed(env, product)
++  if (unsigned || feed === undefined) return undefined
++  return { channel: resolveDesktopUpdateChannel(env), publicUrl: feed }
++}
++
++/**
++ * The mandatory-update policy embedded in the app: only with an OS Optics feed and an explicitly configured policy
++ * origin (DSH_DESKTOP_MANDATORY_UPDATE_{TEST,PROD}_ORIGIN); never required, on any platform.
++ * @param {NodeJS.ProcessEnv} env - Packaging environment.
++ * @param {{ channel: string, publicUrl: string } | undefined} update - Resolved OS Optics updater configuration.
++ * @returns {object | undefined} Policy configuration, or undefined.
++ */
++export function resolveOsoPolicy(env, update) {
++  if (update === undefined) return undefined
++  if (!env.DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN && !env.DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN) return undefined
++  return resolveDesktopPolicyEnvironment(env)
++}
+diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
+index ce4b7b13e907b569588e410d5d0c8f2f1cf61176..5d3058d820b4db492fed6be3cc8ae67268e2c541 100644
+--- a/apps/desktop/scripts/package-target.ts
++++ b/apps/desktop/scripts/package-target.ts
+@@ -352,7 +352,8 @@ async function main(): Promise<void> {
+   if (invocation.skipNotarization) {
+     process.stdout.write('desktop package: skipping notarization and stapling; internal debugging only, not qualified for distribution or update publishing\n')
+   }
+-  const environment = (target.platform !== 'win32' && invocation.unsigned)
++  // OS Optics: every unsigned build (Windows too) uses the local defaults; none needs a policy or feed file.
++  const environment = invocation.unsigned
+     ? localUnsignedPackageEnvironment()
+     : loadDesktopPackageEnvironment(target.platform, process.env, APP_ROOT, {
+       unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..c18f3a50bc648ed1924c21dea42b558c3e8beee6 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -10,6 +10,7 @@ import { isDesktopUpdateChannel } from './settings-file.ts'
+ import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
+ import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
+ import { access, readFile, writeFile } from 'node:fs/promises'
++import { existsSync } from 'node:fs'
+ import { join } from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import {
+@@ -1243,6 +1244,7 @@ async function main(): Promise<void> {
+     updates.dispose()
+   })
+ 
++  const osoUpdatesAvailable = app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml'))
+   const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
+     : join(process.resourcesPath, 'icon.png')
+   app.setAboutPanelOptions({
+@@ -1299,7 +1301,8 @@ async function main(): Promise<void> {
+     shortcuts.settingsMenuItem(currentDesktopLocale().messages.settingsMenu,
+       enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
+     { type: 'separator' },
+-    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
++    // OS Optics: a build without an update feed (no app-update.yml) offers no update check.
++    ...osoUpdatesAvailable ? [{ label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } }] : [],
+     // OS Optics offers no "Manage dsh Command": the dsh command belongs to DeepSeek Harness.
+     { type: 'separator' },
+     ...development ? [

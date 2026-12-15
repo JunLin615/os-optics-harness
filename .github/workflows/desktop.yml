@@ -1,0 +1,75 @@
+# OS Optics desktop shell (D4, harness#11): the pinned DeepSeek Harness desktop app plus the OS Optics patch series.
+#
+# A cheap check, not a build: checks desktop/upstream.json against the runtime pin in dsh/package.json, exports the
+# pinned tag, applies desktop/patches (any hunk that does not apply fails the job), installs only the desktop app's
+# own dependencies (no Electron binary, no install scripts) and runs desktop/test against the applied tree. Packaging
+# (desktop/scripts/build.mjs) runs in the Agent release workflow on each target's own OS.
+#
+# Runs on pull requests and on merges to main that touch the desktop series or what it depends on.
+name: desktop
+
+on:
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'dsh/package.json'
+      - 'dsh/composition/os-optics-desktop.patch.yml'
+      - 'packages/dsh-plugin-os-optics/icon.svg'
+      - '.github/workflows/desktop.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'dsh/package.json'
+      - 'dsh/composition/os-optics-desktop.patch.yml'
+      - 'packages/dsh-plugin-os-optics/icon.svg'
+      - '.github/workflows/desktop.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  desktop-series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+
+      - name: Desktop pin follows the runtime pin
+        run: node desktop/scripts/check-pin.mjs
+
+      - name: Fetch the pinned upstream tag
+        run: |
+          repository=$(node -p "require('./desktop/upstream.json').repository")
+          tag=$(node -p "require('./desktop/upstream.json').tag")
+          git init -q --bare "$RUNNER_TEMP/upstream.git"
+          git --git-dir "$RUNNER_TEMP/upstream.git" fetch -q --depth 1 --no-tags "$repository" "+refs/tags/$tag:refs/tags/$tag"
+
+      - name: Apply the OS Optics series to the pinned tag
+        run: node desktop/scripts/apply-patches.mjs --tree "$RUNNER_TEMP/tree" --upstream "$RUNNER_TEMP/upstream.git"
+
+      - name: Install the desktop app's own dependencies
+        working-directory: ${{ runner.temp }}/tree
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: |
+          pnpm=$(node -p "require('${{ github.workspace }}/desktop/upstream.json').pnpm")
+          npx --yes "pnpm@$pnpm" install --frozen-lockfile --ignore-scripts --filter @deepseek-ai/dsh-desktop
+
+      - name: Desktop unit tests
+        working-directory: desktop
+        env:
+          OSO_DESKTOP_REQUIRE_TREE: '1'
+          OSO_DESKTOP_TREE: ${{ runner.temp }}/tree
+          OSO_DESKTOP_UPSTREAM_GIT: ${{ runner.temp }}/upstream.git
+        run: npm test

@@ -1,0 +1,17 @@
+{
+  "schema": "os-optics-harness.desktop-product",
+  "schema_version": 1,
+  "productName": "OS Optics",
+  "appId": "io.github.junlin615.osoptics",
+  "packageName": "os-optics-desktop",
+  "userDataName": "OS Optics",
+  "executableName": "os-optics",
+  "artifactPrefix": "OSO",
+  "attribution": "Built on DeepSeek Harness",
+  "copyright": "Copyright (c) OpenSci and the OS Optics contributors. Built on DeepSeek Harness (MIT, Copyright (c) 2026 DeepSeek).",
+  "icon": "../packages/dsh-plugin-os-optics/icon.svg",
+  "rendererOrigin": "dsh-app://app",
+  "payloadResource": "payload",
+  "windowsProfileNameBudget": 36,
+  "updateFeed": null
+}

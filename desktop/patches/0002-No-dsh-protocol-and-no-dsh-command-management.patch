@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 14:39:17 +0300
+Subject: [PATCH 02/11] No dsh:// protocol and no dsh command management
+
+---
+ apps/desktop/installer/uninstall.nsh             | 8 +++++---
+ apps/desktop/scripts/electron-builder-config.mjs | 2 +-
+ apps/desktop/src/main.ts                         | 9 ++-------
+ 3 files changed, 8 insertions(+), 11 deletions(-)
+
+diff --git a/apps/desktop/installer/uninstall.nsh b/apps/desktop/installer/uninstall.nsh
+index 151d9c7b04033fc0090c6b487c7d85981ca1e9e1..48ffb6fc0bd5197faf031e7ba6703e1ccde523a7 100644
+--- a/apps/desktop/installer/uninstall.nsh
++++ b/apps/desktop/installer/uninstall.nsh
+@@ -34,7 +34,7 @@ Function un.BeginCleanup
+   InitPluginsDir
+   File "/oname=$PLUGINSDIR\window-frame.dll" "${INSTALLER_BUILD_DIR}\window-frame.dll"
+   System::Call 'kernel32::GetCurrentProcessId() i.r0'
+-  StrCpy $UnReportPath "$TEMP\DeepSeek-Harness-uninstall-$0.txt"
++  StrCpy $UnReportPath "$TEMP\OS-Optics-uninstall-$0.txt"
+   System::Call '$PLUGINSDIR\window-frame.dll::UninstallBegin(w "$UnReportPath") p.r0 ?c'
+   StrCpy $UnSession $0
+   ${If} $UnSession == 0
+@@ -143,8 +143,10 @@ FunctionEnd
+ 
+ ; Upgrade replacement retains integrations; KEEP_APP_DATA controls only user data.
+ !define /ifndef DSH_COMMAND_ENVIRONMENT_KEY "Environment"
+-!define /ifndef DSH_COMMAND_OWNER_KEY "Software\DeepSeekHarness\Command"
+-!define /ifndef DSH_PROTOCOL_KEY "Software\Classes\dsh"
++; OS Optics registers neither a dsh command nor a dsh:// handler; its uninstaller names keys of its own, so the
++; registration cleanup can never reach the ones a DeepSeek Harness Desktop on this account owns.
++!define /ifndef DSH_COMMAND_OWNER_KEY "Software\OSOptics\Command"
++!define /ifndef DSH_PROTOCOL_KEY "Software\OSOptics\NoProtocol"
+ !define /ifndef DSH_COMMAND_MUTEX "default"
+ Function un.CleanRegistration
+   ${If} ${isUpdated}
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 0202a55340312614ed9547befb825dec76840130..69c49fcdea14c31f99d06c90ba424850335dcad4 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -121,7 +121,7 @@ export function createElectronBuilderConfig(
+   const packaged = resolveDesktopBuildCommit(env)
+   return {
+     appId,
+-    protocols: [{ name: 'DeepSeek Harness', schemes: ['dsh'] }],
++    // OS Optics registers no URL scheme: dsh:// stays with DeepSeek Harness Desktop and the dsh command.
+     extraMetadata: {
+       // OS Optics: an unscoped package name of its own, so electron-builder's per-package folders (the NSIS
+       // uninstaller's %APPDATA%\\<package name> cleanup, the updater cache) never name DeepSeek Harness Desktop's.
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 8e06d747fb0c84295e7696d216e1ad6ac3d35477..0b6c2ba57d0e0265862689c976ac9dda4b50e615 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -1300,8 +1300,7 @@ async function main(): Promise<void> {
+       enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
+     { type: 'separator' },
+     { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
+-    ...process.platform === 'darwin' || process.platform === 'win32'
+-      ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
++    // OS Optics offers no "Manage dsh Command": the dsh command belongs to DeepSeek Harness.
+     { type: 'separator' },
+     ...development ? [
+       { label: currentDesktopLocale().messages.reloadPageMenu, role: 'reload' as const },
+@@ -1588,11 +1587,7 @@ async function main(): Promise<void> {
+     window.focus()
+   }
+ 
+-  if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
+-  app.on('open-url', (event, url) => {
+-    event.preventDefault()
+-    if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
+-  })
++  // OS Optics never becomes the dsh:// handler (DeepSeek Harness Desktop owns it) and registers no scheme of its own.
+ 
+   app.on('activate', (_event, hasVisibleWindows) => {
+     if (!hasVisibleWindows) focusPrimaryWindow()

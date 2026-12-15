@@ -1,0 +1,24 @@
+# OS Optics runtime composition, desktop layer (the OS Optics desktop app's profile only).
+#
+# Version: os-optics-composition/1
+# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
+# Apply after os-optics.patch.yml and os-optics-gui.patch.yml when the profile includes the desktop Host bundle
+# (@deepseek-ai/dsh-desktop-host, built from the pinned tag by ../../desktop). The OS Optics launcher's
+# --desktop-supervisor lists it in OSO_DESKTOP_READY.patch_files (contract group `desktop`); the web and headless
+# profiles have none of these entries.
+
+# Remote configuration: the desktop Host bundle inserts this row (enabled upstream since 0.3.0) to fetch settings
+# from the runtime vendor's configuration service with an anonymous user ID; it can recommend an update channel
+# and turn on experimental plugins. OS Optics keeps it off. The desktop patch series also ships the row disabled,
+# so the app stays offline even if this layer is missing.
+- id: remote-config
+  name: '@deepseek-ai/dsh-remote-config'
+  disabled: true
+
+# DeepSeek brand: the web app bundle's official brand occupant draws the DeepSeek whale around the empty
+# conversation (and the official sidebar mark in official builds). The desktop app carries no DeepSeek brand
+# assets, so the row is off; the desktop patch series draws the OS Optics mark and name in the remaining
+# fallbacks (sidebar, conversation hero).
+- id: ui-brand-official
+  name: '@deepseek-ai/dsh-client-ui-brand-official'
+  disabled: true

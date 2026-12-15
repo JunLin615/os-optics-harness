@@ -1,0 +1,382 @@
+/**
+ * Smoke driver that runs INSIDE the loopback-only network namespace and the virtual display (run-smoke.mjs starts
+ * it). It launches the extracted app, drives it over the Chromium DevTools protocol (renderer) and the Node inspector
+ * (main process), and writes `<evidence>/smoke-result.json` with every observation and check.
+ *
+ *   node inner.mjs --app <extracted AppDir> --home <scratch HOME> --evidence <dir> --product <product.json>
+ */
+import { spawn } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { chromium } from 'playwright-core'
+
+const { values } = parseArgs({ options: {
+  app: { type: 'string' }, home: { type: 'string' }, evidence: { type: 'string' }, product: { type: 'string' },
+  'no-sandbox': { type: 'boolean', default: false },
+} })
+const product = JSON.parse(readFileSync(values.product, 'utf8'))
+const home = values.home
+const evidence = values.evidence
+// Ports inside the private network namespace: nothing else listens there, so fixed numbers cannot collide.
+const CDP_PORT = 9222
+const INSPECT_PORT = 9229
+const checks = []
+const observations = {}
+const check = (name, ok, detail) => {
+  checks.push({ name, ok: Boolean(ok), detail })
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail === undefined ? '' : ` :: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`}`)
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+async function until(what, probe, timeoutMs = 120_000, intervalMs = 500) {
+  const deadline = Date.now() + timeoutMs
+  let last
+  while (Date.now() < deadline) {
+    try { last = await probe(); if (last) return last } catch (error) { last = error }
+    await sleep(intervalMs)
+  }
+  throw new Error(`timed out waiting for ${what}: ${last instanceof Error ? last.message : JSON.stringify(last)}`)
+}
+
+/** Parent environment of a user who also has DeepSeek Harness, Claude Code and Codex: the app must not use any of it. */
+const hostile = {
+  DSH_HOME: join(home, '.dsh'),
+  DSH_AGENTS_HOME: join(home, '.agents'),
+  CLAUDE_CONFIG_DIR: join(home, '.claude'),
+  CODEX_HOME: join(home, '.codex'),
+  PYTHONPATH: join(home, 'hostile-pythonpath'),
+  PYTHONHOME: join(home, 'hostile-pythonhome'),
+}
+const environment = {
+  PATH: '/usr/local/bin:/usr/bin:/bin',
+  HOME: home,
+  USER: process.env.USER ?? 'smoke',
+  SHELL: '/bin/bash',
+  DISPLAY: process.env.DISPLAY,
+  XAUTHORITY: process.env.XAUTHORITY,
+  XDG_CONFIG_HOME: join(home, '.config'),
+  XDG_DATA_HOME: join(home, '.local', 'share'),
+  XDG_CACHE_HOME: join(home, '.cache'),
+  TMPDIR: join(home, 'tmp'),
+  LANG: 'en_US.UTF-8',
+  ...hostile,
+}
+const appArgs = [
+  `--remote-debugging-port=${CDP_PORT}`, `--inspect=${INSPECT_PORT}`,
+  `--log-net-log=${join(evidence, 'netlog.json')}`, '--net-log-capture-mode=Default',
+  // The virtual display has no GPU: software WebGL lets the Viewer draw its 3D view in the screenshots.
+  '--enable-unsafe-swiftshader',
+  ...(values['no-sandbox'] ? ['--no-sandbox'] : []),
+]
+const executable = join(values.app, product.executableName)
+const child = spawn(executable, appArgs, { env: environment, stdio: ['ignore', 'pipe', 'pipe'] })
+const appLog = []
+const redact = text => text.replace(/((?:token|secret|key)=)[^\s&"']+/gi, '$1<redacted>')
+child.stdout.on('data', chunk => appLog.push(String(chunk)))
+child.stderr.on('data', chunk => appLog.push(String(chunk)))
+let exited
+const exitPromise = new Promise(resolve => child.on('exit', (code, signal) => { exited = { code, signal }; resolve(exited) }))
+
+/**
+ * Screenshot of what the window shows. Playwright's page.screenshot() uses the viewport it saw when it attached, which
+ * is stale for a window that resizes after load (the welcome window); the DevTools capture uses the current view.
+ */
+async function capture(page, name) {
+  const session = await page.context().newCDPSession(page)
+  try {
+    const { data } = await session.send('Page.captureScreenshot', { format: 'png' })
+    writeFileSync(join(evidence, name), Buffer.from(data, 'base64'))
+  } finally {
+    await session.detach().catch(() => undefined)
+  }
+}
+
+/** Node inspector client for the Electron main process. */
+async function mainInspector() {
+  const list = await until('main-process inspector', async () => (await fetch(`http://127.0.0.1:${INSPECT_PORT}/json/list`)).json(), 60_000)
+  const socket = new WebSocket(list[0].webSocketDebuggerUrl)
+  await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject })
+  let id = 0
+  const pending = new Map()
+  socket.onmessage = (event) => {
+    const message = JSON.parse(String(event.data))
+    if (message.id !== undefined && pending.has(message.id)) { pending.get(message.id)(message); pending.delete(message.id) }
+  }
+  const send = (method, params) => new Promise((resolve) => { const n = ++id; pending.set(n, resolve); socket.send(JSON.stringify({ id: n, method, params })) })
+  await send('Runtime.enable', {})
+  return {
+    async evaluate(expression) {
+      const reply = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, includeCommandLineAPI: true })
+      if (reply.result?.exceptionDetails !== undefined) throw new Error(JSON.stringify(reply.result.exceptionDetails).slice(0, 2000))
+      return reply.result?.result?.value
+    },
+    close() { socket.close() },
+  }
+}
+
+function processes() {
+  const rows = []
+  for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean)
+      let environ = {}
+      try {
+        environ = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter(Boolean)
+          .map(entry => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]))
+      } catch { /* exited */ }
+      rows.push({ pid: Number(pid), cmdline, environ, exe: (() => { try { return readlinkSync(`/proc/${pid}/exe`) } catch { return '' } })() })
+    } catch { /* exited */ }
+  }
+  return rows
+}
+
+/** Every socket in this network namespace with its remote address (IPv4 and IPv6, TCP and UDP). */
+function sockets() {
+  const rows = []
+  for (const file of ['tcp', 'tcp6', 'udp', 'udp6']) {
+    const lines = readFileSync(`/proc/net/${file}`, 'utf8').trim().split('\n').slice(1)
+    for (const line of lines) {
+      const [, local, remote, state] = line.trim().split(/\s+/)
+      rows.push({ file, local, remote, state })
+    }
+  }
+  return rows
+}
+function loopbackOrUnset(hexAddress) {
+  const [address] = hexAddress.split(':')
+  if (/^0+$/.test(address)) return true
+  if (address.length === 8) return address.endsWith('7F') // little-endian 127.x.x.x
+  // IPv6 ::1 or IPv4-mapped 127.x
+  return address === '00000000000000000000000001000000' || /^0000000000000000FFFF0000..0000[0-9A-F]{2}7F$/i.test(address)
+    || /^0000000000000000FFFF0000[0-9A-F]{6}7F$/i.test(address)
+}
+
+let browser
+let inspector
+try {
+  browser = await until('renderer DevTools endpoint', async () => chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`), 180_000, 1000)
+  const context = browser.contexts()[0]
+  const pages = () => context.pages()
+  inspector = await mainInspector()
+
+  // First run: the OS Optics welcome (no DeepSeek sign-in), then the workspace.
+  const isMain = page => page.url().startsWith(`${product.rendererOrigin}/`)
+  const welcome = await until('welcome window or visible main window', async () => {
+    const shown = pages().find(page => /welcome/.test(page.url()))
+    if (shown !== undefined) return shown
+    for (const page of pages().filter(isMain)) {
+      if (await page.evaluate(() => document.visibilityState === 'visible' && document.querySelector('[data-os-optics-workbench]') !== null)) return page
+    }
+    return undefined
+  }, 240_000)
+  observations.firstWindow = welcome.url()
+  if (/welcome/.test(welcome.url())) {
+    await welcome.waitForSelector('#get-started', { timeout: 60_000 })
+    const text = await welcome.evaluate(() => ({
+      title: document.title,
+      heading: document.querySelector('#welcome-heading')?.textContent,
+      description: document.querySelector('#welcome-description')?.textContent,
+      attribution: document.querySelector('#oso-attribution')?.textContent,
+      signIn: document.querySelector('#sign-in') !== null,
+      apiKeyButton: document.querySelector('#api-key') !== null,
+      brandAlt: document.querySelector('img.brand')?.getAttribute('alt'),
+    }))
+    observations.welcome = text
+    check('welcome names OS Optics and attributes DeepSeek Harness, no DeepSeek sign-in',
+      text.title === product.productName && text.heading?.includes(product.productName) && text.attribution === product.attribution
+        && !text.signIn && !text.apiKeyButton && text.brandAlt === product.productName, text)
+    // The welcome window has a fixed size: every visible part of it must lie inside the window, nothing scrolls sideways.
+    const fit = await welcome.evaluate(() => {
+      const width = document.documentElement.clientWidth
+      const height = document.documentElement.clientHeight
+      const parts = ['img.brand', '#welcome-heading', '#welcome-description', '#get-started', '#oso-attribution']
+        .map(selector => [selector, document.querySelector(selector)?.getBoundingClientRect()])
+        .filter(([, box]) => box !== undefined && box.width > 0)
+        .map(([selector, box]) => ({ selector, left: Math.floor(box.left), right: Math.ceil(box.right), top: Math.floor(box.top), bottom: Math.ceil(box.bottom) }))
+      return { width, height, scrollWidth: document.documentElement.scrollWidth, outside: parts.filter(box => box.left < 0 || box.right > width || box.top < 0 || box.bottom > height), parts: parts.length }
+    })
+    observations.welcomeFit = fit
+    check('welcome content fits its fixed-size window', fit.parts > 0 && fit.outside.length === 0, fit)
+    await capture(welcome, 'welcome-light.png')
+    await welcome.click('#get-started')
+  }
+
+  const main = await until('main window', async () => pages().find(isMain), 240_000)
+  observations.mainUrl = main.url()
+  check('main window is served from the renderer origin', isMain(main), main.url())
+  const consoleLines = []
+  main.on('console', message => consoleLines.push(`${message.type()}: ${message.text()}`.slice(0, 2000)))
+  observations.console = consoleLines
+  const workbench = main.locator('[data-os-optics-workbench]')
+  await workbench.waitFor({ state: 'visible', timeout: 180_000 })
+  check('workbench plugin mounted', true)
+  // The first window opens a Session in the launcher's workspace (registered before the renderer boots).
+  const sessionBound = async () => ((await workbench.getAttribute('data-session-id')) ?? '') !== ''
+  let bound = await until('workbench bound to a Session', sessionBound, 60_000).catch(() => false)
+  observations.sessionOnFirstLoad = Boolean(bound)
+  if (!bound) {
+    await capture(main, 'no-session-first-load.png').catch(() => undefined)
+    await main.reload()
+    await workbench.waitFor({ state: 'visible', timeout: 180_000 })
+    bound = await until('workbench bound to a Session after reload', sessionBound, 60_000).catch(() => false)
+    observations.sessionAfterReload = Boolean(bound)
+  }
+  if (!bound) {
+    // What a user does next: pick the launcher workspace in the sidebar (its folder name).
+    const folder = (await inspector.evaluate('process.env.DSH_HOME')).replace(/\/dsh$/, '/workspace').split('/').at(-1)
+    await main.getByText(folder, { exact: true }).first().click().catch(error => { observations.clickError = String(error) })
+    bound = await until('workbench bound to a Session after choosing the workspace', sessionBound, 60_000).catch(() => false)
+    observations.sessionAfterChoosingWorkspace = Boolean(bound)
+    await capture(main, 'after-choosing-workspace.png').catch(() => undefined)
+  }
+  check('the first window opens a Session in the launcher workspace', observations.sessionOnFirstLoad === true,
+    { firstLoad: observations.sessionOnFirstLoad, afterReload: observations.sessionAfterReload })
+  const state = main.locator('[data-os-optics-viewer-state]')
+  try {
+    await until('Viewer authenticated', async () => (await state.getAttribute('data-os-optics-viewer-authenticated')) === 'true', 180_000)
+  } catch (error) {
+    observations.viewerOnFailure = await main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer()).catch(String)
+    await capture(main, 'viewer-failure.png').catch(() => undefined)
+    throw error
+  }
+  const viewer = await main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer())
+  observations.viewer = viewer
+  check('Kit Viewer connected and passed the HMAC challenge', viewer?.state === 'connected' && viewer?.authenticated === true
+    && typeof viewer?.verifiedInstanceId === 'string', { state: viewer?.state, authenticated: viewer?.authenticated, origin: viewer?.endpoint?.origin })
+  const viewerFrame = await until('Viewer document', async () => main.frames().find(frame => frame.url().startsWith(viewer.endpoint.origin)), 60_000)
+  const ancestors = await viewerFrame.evaluate(() => [...location.ancestorOrigins])
+  observations.viewerAncestors = ancestors
+  check('Viewer is framed under the renderer origin', ancestors.at(-1) === product.rendererOrigin, ancestors)
+  check('Viewer runs on loopback', ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(viewer.endpoint.origin).hostname), viewer.endpoint.origin)
+
+  // Window title and identity seen by the main process.
+  const title = await main.title()
+  observations.title = title
+  check('window title is the product name', title === product.productName || title.endsWith(` — ${product.productName}`), title)
+  const identity = await inspector.evaluate(`(async () => {
+    const { app, Menu, BrowserWindow, nativeTheme } = require('electron')
+    const labels = []
+    const walk = (menu) => { for (const item of menu?.items ?? []) { labels.push(item.label); walk(item.submenu) } }
+    walk(Menu.getApplicationMenu())
+    return {
+      name: app.getName(), userData: app.getPath('userData'), dshHome: process.env.DSH_HOME, agentsHome: process.env.DSH_AGENTS_HOME,
+      dshProtocolClient: app.isDefaultProtocolClient('dsh'), menuLabels: labels,
+      windowTitles: BrowserWindow.getAllWindows().map(window => window.getTitle()), dark: nativeTheme.shouldUseDarkColors,
+    }
+  })()`)
+  observations.main = identity
+  check('main process app name is the product name', identity.name === product.productName, identity.name)
+  check('userData is the OS Optics folder', identity.userData === join(environment.XDG_CONFIG_HOME, product.userDataName), identity.userData)
+  check('DSH_HOME is OS Optics\' own, not the parent\'s', identity.dshHome !== hostile.DSH_HOME && identity.dshHome?.startsWith(environment.XDG_DATA_HOME), identity.dshHome)
+  check('DSH_AGENTS_HOME is OS Optics\' own', identity.agentsHome !== hostile.DSH_AGENTS_HOME && identity.agentsHome?.startsWith(environment.XDG_DATA_HOME), identity.agentsHome)
+  check('dsh:// is not handled by the app', identity.dshProtocolClient === false)
+  check('no dsh command item and no update check in the menu', !identity.menuLabels.some(label => /dsh command|check for updates/i.test(label)), identity.menuLabels)
+  check('every window title names the product', identity.windowTitles.every(value => value === product.productName || value.endsWith(` — ${product.productName}`)), identity.windowTitles)
+
+  // The Host runs with the supervisor's environment, not the parent's or the login shell's.
+  const all = processes()
+  const host = all.find(row => row.cmdline.some(part => part.includes('dsh-desktop-host')) && row.environ.DSH_HOME !== undefined)
+  const supervisor = all.find(row => row.cmdline.some(part => part.endsWith('oso_launcher.py')) && row.cmdline.includes('--desktop-supervisor'))
+  observations.host = host === undefined ? undefined : { cmdline: host.cmdline.slice(0, 4), DSH_HOME: host.environ.DSH_HOME, DSH_AGENTS_HOME: host.environ.DSH_AGENTS_HOME,
+    CLAUDE_CONFIG_DIR: host.environ.CLAUDE_CONFIG_DIR, CODEX_HOME: host.environ.CODEX_HOME, PYTHONPATH: host.environ.PYTHONPATH, PYTHONHOME: host.environ.PYTHONHOME,
+    OSO_DESKTOP_PATCH_FILES: host.environ.OSO_DESKTOP_PATCH_FILES }
+  observations.supervisor = supervisor?.cmdline
+  check('supervisor runs the bundled launcher isolated (-I -B)', supervisor !== undefined && supervisor.cmdline.includes('-I') && supervisor.cmdline.includes('-B'), supervisor?.cmdline)
+  check('Host DSH_HOME is the app\'s', host?.environ.DSH_HOME === identity.dshHome, observations.host)
+  for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
+    check(`Host ${name} is inside the OS Optics data folder`, host !== undefined && host.environ[name] !== hostile[name]
+      && host.environ[name]?.startsWith(environment.XDG_DATA_HOME), host?.environ[name])
+  }
+  for (const name of ['PYTHONPATH', 'PYTHONHOME']) check(`Host has no parent ${name}`, host !== undefined && host.environ[name] !== hostile[name], host?.environ[name])
+  const overlays = JSON.parse(host?.environ.OSO_DESKTOP_PATCH_FILES ?? '[]')
+  check('Host received the composition overlays including the desktop layer', overlays.some(path => path.endsWith('os-optics-desktop.patch.yml')), overlays)
+
+  // Theme follows the DSH appearance setting of OS Optics' own profile (the parent's DSH has "dark"). The app's own
+  // signals are checked: the client's theme source and palette on the document (ui-layout's theme presenter) and
+  // Electron's native theme (set from the main window over the preload's IPC). The renderer's prefers-color-scheme is
+  // recorded, not checked: the DevTools connection that drives the window may emulate it.
+  const themeDom = () => main.evaluate(() => ({
+    source: document.documentElement.getAttribute('data-ds-theme-source'),
+    darkPalette: document.body.hasAttribute('data-ds-dark-theme'),
+    colorScheme: getComputedStyle(document.documentElement).colorScheme,
+    prefersDark: matchMedia('(prefers-color-scheme: dark)').matches,
+  }))
+  const nativeThemeState = () => inspector.evaluate(`(() => { const { nativeTheme } = require('electron'); return { themeSource: nativeTheme.themeSource, shouldUseDarkColors: nativeTheme.shouldUseDarkColors } })()`)
+  const appearance = async () => ({ dom: await themeDom(), native: await nativeThemeState() })
+  const isDark = state => state.dom.darkPalette && state.dom.colorScheme === 'dark' && state.native.shouldUseDarkColors === true
+  const isLight = state => !state.dom.darkPalette && state.dom.colorScheme !== 'dark' && state.native.shouldUseDarkColors === false
+  const initial = await appearance()
+  observations.themeInitial = initial
+  check('initial theme is OS Optics\' own (system, light here), not the parent DSH "dark" setting',
+    initial.dom.source === 'system' && isLight(initial) && identity.dark === false, initial)
+  await sleep(1500)
+  await capture(main, 'workbench-light.png')
+  const update = async (preference) => main.evaluate(async (value) => {
+    const rpcId = crypto.randomUUID()
+    const response = await fetch('/api/settings/update', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId, method: 'settings/update', payload: { args: { ns: 'ui-theme', patch: { preference: value } } } }),
+    })
+    const body = await response.json()
+    return { status: response.status, ok: body?.result?.ok, preference: body?.result?.value?.value?.preference }
+  }, preference)
+  observations.themeUpdate = await update('dark')
+  let afterDark
+  try {
+    afterDark = await until('dark appearance', async () => { const state = await appearance(); return isDark(state) ? state : undefined }, 30_000)
+  } finally {
+    observations.themeAfterDark = afterDark ?? await appearance().catch(String)
+  }
+  check('setting Appearance to dark switches the client palette and the native theme',
+    afterDark.dom.source === 'dark' && isDark(afterDark), afterDark)
+  await sleep(1500)
+  await capture(main, 'workbench-dark.png')
+  observations.viewerThemeAfterDark = await viewerFrame.evaluate(() => ({
+    scheme: getComputedStyle(document.documentElement).colorScheme, dataset: { ...document.documentElement.dataset },
+  })).catch(error => ({ error: String(error) }))
+  await main.emulateMedia({ colorScheme: null }).catch(() => undefined)
+  observations.prefersDarkWithoutEmulation = await main.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches).catch(String)
+  observations.themeRestore = await update('light')
+  const afterLight = await until('light appearance', async () => { const state = await appearance(); return isLight(state) ? state : undefined }, 30_000)
+  check('setting Appearance back to light restores both', afterLight.dom.source === 'light' && isLight(afterLight), afterLight)
+
+  // Sockets of this namespace while the app is fully up.
+  const open = sockets()
+  observations.sockets = open
+  check('every socket in the namespace is loopback', open.every(row => loopbackOrUnset(row.local) && loopbackOrUnset(row.remote)),
+    open.filter(row => !(loopbackOrUnset(row.local) && loopbackOrUnset(row.remote))))
+
+  // Quit like a user: the app stops the Host and closes the supervisor's stdin; nothing it started may remain.
+  const running = processes().filter(row => row.pid !== process.pid && row.cmdline.length > 0)
+  observations.processesBeforeQuit = running.map(row => row.cmdline.slice(0, 3).join(' '))
+  await inspector.evaluate(`(() => { const { app } = require('electron'); setTimeout(() => app.quit(), 100); return true })()`)
+  inspector.close()
+  inspector = undefined
+  await browser.close().catch(() => undefined)
+  browser = undefined
+  const result = await Promise.race([exitPromise, sleep(60_000).then(() => undefined)])
+  check('app exits after quit', result !== undefined, result)
+  await sleep(3000)
+  // The sandbox (bwrap, xvfb-run, the shell) and this driver are ancestors of the driver, not processes the app started.
+  const parentOf = pid => { try { return Number(readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]) } catch { return 0 } }
+  const driverAncestors = new Set()
+  for (let pid = process.pid; pid > 0 && !driverAncestors.has(pid); pid = parentOf(pid)) driverAncestors.add(pid)
+  const leftovers = processes().filter(row => !driverAncestors.has(row.pid)
+    && row.cmdline.some(part => part.includes(values.app) || part.includes('oso_launcher') || part.includes('dsh-desktop-host') || part.includes('kit')))
+  observations.leftovers = leftovers.map(row => row.cmdline.join(' '))
+  check('no process the app started survives quit (supervisor, Viewer, Host)', leftovers.length === 0, observations.leftovers)
+} catch (error) {
+  check('smoke ran to completion', false, error instanceof Error ? error.stack : String(error))
+} finally {
+  inspector?.close()
+  await browser?.close().catch(() => undefined)
+  if (exited === undefined) {
+    child.kill('SIGTERM')
+    await Promise.race([exitPromise, sleep(10_000)])
+    if (exited === undefined) child.kill('SIGKILL')
+  }
+  // The Host prints its web URL with a session token; evidence keeps the URL, never the token.
+  writeFileSync(join(evidence, 'app.log'), redact(appLog.join('')))
+  writeFileSync(join(evidence, 'smoke-inner.json'), `${JSON.stringify({ checks, observations, exited }, null, 2)}\n`)
+  process.exitCode = checks.every(entry => entry.ok) && checks.length > 0 ? 0 : 1
+}

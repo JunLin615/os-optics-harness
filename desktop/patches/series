@@ -1,0 +1,11 @@
+0001-Identity-OS-Optics-name-app-ID-userData-folder-and-a.patch
+0002-No-dsh-protocol-and-no-dsh-command-management.patch
+0003-No-update-feed-and-no-mandatory-update-policy-unless.patch
+0004-Remote-configuration-off-in-the-desktop-Host-bundle.patch
+0005-Desktop-supervisor-the-OS-Optics-launcher-prepares-t.patch
+0006-Welcome-and-copy-OS-Optics-welcome-instead-of-DeepSe.patch
+0007-Local-client-builds-keep-the-product-title.patch
+0008-Packaging-from-a-source-export-the-caller-names-the-.patch
+0009-No-outside-requests-from-the-shell-spell-check-dicti.patch
+0010-OS-Optics-mark-and-name-in-the-client-instead-of-the.patch
+0011-The-desktop-window-connects-to-its-loopback-Host-whi.patch
