@@ -10,7 +10,7 @@
  * SHA256SUMS; on Windows also the installed path budget); check the pin against dsh/package.json; export the pinned
  * upstream tag (`git archive`) into a new work folder; apply desktop/patches, the product files and desktop/brand;
  * install the upstream workspace with its own pnpm (frozen lockfile); run the upstream packager for the target with
- * the payload; copy the artifact to `<out>/OSO-<version>-<target>(-setup.exe|.dmg|.AppImage)` and write
+ * the payload; check that the payload copy inside the packaged app still matches SHA256SUMS; copy the artifact to `<out>/OSO-<version>-<target>(-setup.exe|.dmg|.AppImage)` and write
  * `<out>/desktop-build-info.json`.
  *
  * The work folder is a new `oso-desktop-build-XXXXXX` inside --work (default: the system temporary folder). Only that
@@ -29,12 +29,14 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, createReadStream, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import { applyDesktop } from './lib/apply.mjs'
 import { BUILD_INFO_SCHEMA, desktopDirectory, harnessRoot, readProduct } from './lib/paths.mjs'
 import { checkPinTree, requireConsistentPin } from './lib/pin.mjs'
-import { payloadProblems, payloadRecord, readPayload, sumsProblems, verifyPayloadSums } from './lib/payload.mjs'
+import {
+  packagedPayloadDirectories, payloadProblems, payloadRecord, readPayload, skippedNameProblems, sumsProblems, verifyPayloadSums,
+} from './lib/payload.mjs'
 import { artifactName, requireTarget } from './lib/targets.mjs'
 import { exportUpstream } from './lib/upstream.mjs'
 import { deepestRelativePath, windowsBudgetProblem, windowsPathBudget } from './lib/windows-paths.mjs'
@@ -97,7 +99,7 @@ let sums
 if (!interim) {
   console.log(`desktop build: checking ${payloadDirectory} against its SHA256SUMS`)
   sums = await verifyPayloadSums(payloadDirectory)
-  const mismatch = sumsProblems(sums)
+  const mismatch = [...sumsProblems(sums), ...skippedNameProblems(payloadDirectory)]
   if (mismatch.length > 0) fail(`--payload ${payloadDirectory}:\n  ${mismatch.join('\n  ')}`, 2)
 }
 const windows = target.platform === 'win32'
@@ -140,6 +142,17 @@ try {
     const artifacts = join(tree, 'apps', 'desktop', '.desktop-build', 'targets', target.upstream, 'unsigned-artifacts')
     const built = readdirSync(artifacts).filter(name => name.endsWith(`.${target.extension}`) && statSync(join(artifacts, name)).isFile())
     if (built.length !== 1) throw new Error(`expected one .${target.extension} in ${artifacts}, found ${JSON.stringify(built)}`)
+    // What the app carries must still be the payload checked above (electron-builder's copy skips some names whatever
+    // the filter): re-verify the packaged copy, so sums_verified describes what ships.
+    let packaged
+    if (!interim) {
+      const found = packagedPayloadDirectories(artifacts, product.payloadResource)
+      if (found.length !== 1) throw new Error(`expected one packaged payload folder in ${artifacts}, found ${JSON.stringify(found)}`)
+      const packedSums = await verifyPayloadSums(found[0])
+      const lost = sumsProblems(packedSums)
+      if (lost.length > 0) throw new Error(`the packaged payload ${found[0]} differs from --payload:\n  ${lost.join('\n  ')}`)
+      packaged = { path: relative(artifacts, found[0]).split(sep).join('/'), verified: true, files: packedSums.listed }
+    }
     let windowsPaths = null
     if (windows) {
       // The installed folder's contents: electron-builder's unpacked app (win-unpacked), payload included.
@@ -165,7 +178,7 @@ try {
       app_id: product.appId,
       artifact,
       sha256: await sha256File(join(out, artifact)),
-      payload: payloadRecord(payload, { interim, sums }),
+      payload: payloadRecord(payload, { interim, sums, packaged }),
       windows_paths: windowsPaths,
       patches: applied.patches,
     }

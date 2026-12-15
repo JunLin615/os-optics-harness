@@ -17,6 +17,12 @@ import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync } fr
 import { join } from 'node:path'
 
 export const PAYLOAD_BUILD_INFO_SCHEMA = 'os-optics-agent.build-info'
+/**
+ * File names electron-builder's copy skips whatever the filter (builder-util `walk`, out/fs.js; observed on builder-util
+ * 26.16.0). A payload file of one of these names would be missing from the installed app, which then fails its own
+ * SHA256SUMS check (`launch --check`: DAMAGED). Revisit when the pinned upstream moves electron-builder.
+ */
+export const PACKAGER_SKIPPED_NAMES = Object.freeze(['.gitkeep', '.DS_Store'])
 export const INTERIM_MARKER = 'INTERIM-PAYLOAD.txt'
 const LAUNCHER = ['app', 'launcher', 'oso_launcher.py']
 
@@ -129,6 +135,34 @@ export async function verifyPayloadSums(directory, { concurrency = 16 } = {}) {
   return { listed: listed.size, mismatched: mismatched.sort(), missing: missing.sort(), unlisted: unlisted.sort() }
 }
 
+/** @returns problem texts for payload files the packager would drop (PACKAGER_SKIPPED_NAMES); empty when none. */
+export function skippedNameProblems(directory) {
+  const skipped = listFiles(directory).filter(path => PACKAGER_SKIPPED_NAMES.includes(path.split('/').pop())).sort()
+  if (skipped.length === 0) return []
+  return [`${skipped.length} payload files have a name electron-builder never copies (${PACKAGER_SKIPPED_NAMES.join(', ')}), `
+    + `so the installed app would fail its SHA256SUMS check: ${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? ', …' : ''}`]
+}
+
+/**
+ * The payload folders inside electron-builder's output: `<x>-unpacked/resources/<resource>` (Windows, Linux) and
+ * `<mac folder>/<name>.app/Contents/Resources/<resource>` (macOS).
+ * @returns absolute paths, sorted.
+ */
+export function packagedPayloadDirectories(artifacts, resource) {
+  const found = []
+  const isDirectory = path => existsSync(path) && lstatSync(path).isDirectory()
+  for (const entry of readdirSync(artifacts, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const folder = join(artifacts, entry.name)
+    if (isDirectory(join(folder, 'resources', resource))) found.push(join(folder, 'resources', resource))
+    for (const app of readdirSync(folder, { withFileTypes: true })) {
+      const inApp = join(folder, app.name, 'Contents', 'Resources', resource)
+      if (app.isDirectory() && app.name.endsWith('.app') && isDirectory(inApp)) found.push(inApp)
+    }
+  }
+  return found.sort()
+}
+
 /** @returns the problem texts of a verifyPayloadSums result. */
 export function sumsProblems(result) {
   const sample = paths => paths.slice(0, 3).join(', ') + (paths.length > 3 ? ', …' : '')
@@ -142,8 +176,11 @@ export function sumsProblems(result) {
   return problems
 }
 
-/** @returns the `payload` record of desktop-build-info.json. */
-export function payloadRecord(payload, { interim, sums }) {
+/**
+ * @returns the `payload` record of desktop-build-info.json. `sums_verified` holds only when the payload passed in AND
+ * the copy inside the packaged app (`packaged`, when checked) both match SHA256SUMS.
+ */
+export function payloadRecord(payload, { interim, sums, packaged }) {
   return {
     name: payload.info.name ?? null,
     version: payload.info.version ?? null,
@@ -154,8 +191,9 @@ export function payloadRecord(payload, { interim, sums }) {
     build_info_sha256: payload.infoSha256,
     lock_sha256: payload.lockSha256,
     sha256sums_sha256: payload.sumsSha256,
-    sums_verified: sums !== undefined,
+    sums_verified: sums !== undefined && (packaged === undefined || packaged.verified),
     files: sums?.listed ?? null,
+    packaged: packaged === undefined ? null : { path: packaged.path, verified: packaged.verified, files: packaged.files },
     interim,
     interim_note: payload.interimNote,
   }

@@ -111,6 +111,19 @@ export function OsOpticsMark({ size }: { size: number }): ReactNode {
   )
 }
 
+/**
+ * OS Optics in the runtime's brand slots (sidebar mark and name, the empty conversation's mark). Without them the
+ * runtime draws its own fallbacks there: the DeepSeek fish and "DSH Local Build" (observed on 0.3.0-rc.2).
+ */
+export function OsOpticsBrandMark({ size }: { size: number }): ReactNode {
+  return <OsOpticsMark size={size} />
+}
+
+/** The product name beside the sidebar mark. */
+export function OsOpticsBrandName({ t }: { readonly t: (key: 'product.name') => string }): ReactNode {
+  return <span className="osw-brand-name" data-os-optics-brand="">{t('product.name')}</span>
+}
+
 /** Sidebar panel icon (the sidebar owns the button and its label). */
 export function WorkbenchPanelIcon({ size }: PropsRuntime<'sidebar.panellist'>): ReactNode {
   return <OsOpticsMark size={size} />
@@ -525,7 +538,10 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   )
   useEffect(() => { controls.reportFocus({ target, status }) }, [controls, target, status])
 
-  return renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero, onWorkspaceSelected: controls.openWorkspace })
+  // The blank-session headline names the workbench (the runtime's default is its own tagline with a Preview badge).
+  return renderFactorySlot('conversation.content', {
+    variant: 'embedded', phase, hero, onWorkspaceSelected: controls.openWorkspace, headline: controls.t('product.workbench'),
+  })
 }
 
 /**

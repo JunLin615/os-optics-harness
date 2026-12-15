@@ -37,7 +37,7 @@ import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
 import { diagnosticsText } from './diagnostics.ts'
 import {
-  SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
+  OsOpticsBrandMark, OsOpticsBrandName, SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
 } from './Workbench.tsx'
 import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
@@ -557,6 +557,14 @@ export function apply(ctx: Context): void {
     const off = onboarding.providers.subscribe(registerCards)
     return () => { off(); disposeCards(); cardKeys = '' }
   }, 'os-optics: provider card test')
+
+  // ---- Brand: OS Optics in the runtime's brand slots (the profile turns the official DeepSeek brand row off) ----
+  ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({ name: 'sidebar.brand.mark' }, OsOpticsBrandMark))
+  ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({
+    name: 'sidebar.brand.name',
+    inject: () => ({ t }),
+  }, OsOpticsBrandName))
+  ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({ name: 'conversation.hero.brand.mark' }, OsOpticsBrandMark))
 
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',

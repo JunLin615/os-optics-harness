@@ -10,7 +10,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { desktopDirectory } from '../scripts/lib/paths.mjs'
-import { INTERIM_MARKER, payloadProblems, payloadRecord, readPayload, sumsProblems, verifyPayloadSums } from '../scripts/lib/payload.mjs'
+import {
+  INTERIM_MARKER, PACKAGER_SKIPPED_NAMES, packagedPayloadDirectories, payloadProblems, payloadRecord, readPayload, skippedNameProblems,
+  sumsProblems, verifyPayloadSums,
+} from '../scripts/lib/payload.mjs'
 import { TARGETS } from '../scripts/lib/targets.mjs'
 import { WORK_PREFIX, withWorkDirectory } from '../scripts/lib/work.mjs'
 import { temporaryDirectory } from './support.mjs'
@@ -163,4 +166,49 @@ test('the work folder is removed after success unless kept, and kept after a fai
     error => error.workDirectory === used)
   assert.equal(existsSync(used), true)
   assert.equal(readFileSync(join(parent, 'sentinel.txt'), 'utf8'), 'keep me\n')
+})
+
+test('a payload file the packager never copies is refused before packaging', (t) => {
+  const root = makePayload(t)
+  assert.deepEqual(skippedNameProblems(root), [])
+  for (const name of PACKAGER_SKIPPED_NAMES) {
+    write(root, `workspace/results/${name}`, '')
+    seal(root)
+    const problems = skippedNameProblems(root)
+    assert.equal(problems.length, 1)
+    assert.match(problems[0], new RegExp(`workspace/results/${name.replace('.', '\\.')}`))
+    rmSync(join(root, 'workspace', 'results', name))
+  }
+})
+
+test('the packaged payload is found in the Windows/Linux and the macOS layouts, and a lost file is reported', async (t) => {
+  const artifacts = temporaryDirectory(t)
+  assert.deepEqual(packagedPayloadDirectories(artifacts, 'payload'), [])
+  const unpacked = join(artifacts, 'linux-unpacked', 'resources', 'payload')
+  mkdirSync(unpacked, { recursive: true })
+  assert.deepEqual(packagedPayloadDirectories(artifacts, 'payload'), [unpacked])
+  const mac = join(artifacts, 'mac-arm64', 'OS Optics.app', 'Contents', 'Resources', 'payload')
+  mkdirSync(mac, { recursive: true })
+  assert.deepEqual(packagedPayloadDirectories(artifacts, 'payload'), [unpacked, mac].sort())
+
+  // electron-builder's copy of a payload that held a placeholder: SHA256SUMS still names it.
+  const source = makePayload(t)
+  write(source, 'workspace/results/.gitkeep', '')
+  seal(source)
+  const packed = join(temporaryDirectory(t), 'payload')
+  for (const path of listFiles(source).filter(p => !p.endsWith('/.gitkeep'))) write(packed, path, readFileSync(join(source, path)))
+  const result = await verifyPayloadSums(packed)
+  assert.deepEqual(result.missing, ['workspace/results/.gitkeep'])
+  assert.equal(sumsProblems(result).length, 1)
+})
+
+test('sums_verified holds only when the packaged copy was verified too', (t) => {
+  const payload = readPayload(makePayload(t))
+  const sums = { listed: 4, missing: [], mismatched: [], unlisted: [] }
+  assert.equal(payloadRecord(payload, { interim: false, sums }).sums_verified, true)
+  assert.equal(payloadRecord(payload, { interim: false, sums }).packaged, null)
+  const verified = payloadRecord(payload, { interim: false, sums, packaged: { path: 'linux-unpacked/resources/payload', verified: true, files: 4 } })
+  assert.equal(verified.sums_verified, true)
+  assert.deepEqual(verified.packaged, { path: 'linux-unpacked/resources/payload', verified: true, files: 4 })
+  assert.equal(payloadRecord(payload, { interim: false, sums, packaged: { path: 'x', verified: false, files: 3 } }).sums_verified, false)
 })
