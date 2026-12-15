@@ -5,10 +5,13 @@
 // so the summary lists everything the bump breaks. No CI is triggered.
 //
 //   node scripts/rehearse-runtime-pin.mjs <version> [--out <dir>] [--e2e] [--netns] [--node <range>] [--plugin-version <v>]
+//                                         [--desktop-upstream <clone or URL> | --no-desktop]
 //
 //   --out   scratch directory (default: $TMPDIR/os-optics-repin-<version>); logs and a composition diff land there
 //   --e2e   also run the plugin's Playwright suite (needs `npx playwright install chromium`)
 //   --netns also run the dsh suite in a loopback-only network namespace (needs bwrap)
+//   --desktop-upstream / --no-desktop  passed to set-runtime-pin for desktop/upstream.json; the desktop pin check and
+//           the desktop unit tests run either way (the patch series itself is rebased and built separately)
 // The OS_OPTICS_KIT_* variables, if set, reach the plugin integration tests (see its README).
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -21,6 +24,11 @@ import { DSH_DIR, PLUGIN_DIR } from './check-runtime-pins.mjs'
 const SKIP_ANYWHERE = new Set(['node_modules', '.git'])
 const SKIP_IN_PLUGIN = new Set(['lib', 'dist', '.e2e-runtime', 'test-results', 'playwright-report'])
 
+/** A local clone path made absolute (set-runtime-pin runs in the copy), or a URL unchanged. */
+function resolveSource(source) {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(source) ? source : resolve(source)
+}
+
 function parse(argv) {
   const options = { root: resolve(fileURLToPath(new URL('..', import.meta.url))), e2e: false, netns: false }
   const positional = []
@@ -31,6 +39,8 @@ function parse(argv) {
     else if (arg === '--netns') options.netns = true
     else if (arg === '--node') options.node = argv[++i]
     else if (arg === '--plugin-version') options.pluginVersion = argv[++i]
+    else if (arg === '--desktop-upstream') options.desktopUpstream = resolveSource(argv[++i])
+    else if (arg === '--no-desktop') options.noDesktop = true
     else if (arg.startsWith('--')) throw new Error(`unknown argument ${arg}`)
     else positional.push(arg)
   }
@@ -76,7 +86,8 @@ function main() {
   mkdirSync(testRoot, { recursive: true })
 
   const pinArgs = [join(copy, 'scripts/set-runtime-pin.mjs'), version, ...(options.node ? ['--node', options.node] : []),
-    ...(options.pluginVersion ? ['--plugin-version', options.pluginVersion] : [])]
+    ...(options.pluginVersion ? ['--plugin-version', options.pluginVersion] : []),
+    ...(options.desktopUpstream ? ['--desktop-upstream', options.desktopUpstream] : []), ...(options.noDesktop ? ['--no-desktop'] : [])]
   if (!step('set-runtime-pin', copy, node, pinArgs)) return finish(results, out)
   step('dsh: npm install', dsh, npm, ['install', '--ignore-scripts', '--no-audit', '--no-fund'])
   step('dsh: npm run generate', dsh, npm, ['run', 'generate'])
@@ -85,6 +96,11 @@ function main() {
   writeFileSync(join(out, 'composition.diff'), diff.stdout ?? '')
   step('plugin: npm install', plugin, npm, ['install', '--no-audit', '--no-fund'])
   step('pin check', copy, node, [join(copy, 'scripts/check-runtime-pins.mjs'), '--require-installed', 'dsh', '--require-installed', 'plugin'])
+  const desktop = join(copy, 'desktop')
+  if (existsSync(desktop)) {
+    step('desktop: check-pin', desktop, node, [join(desktop, 'scripts/check-pin.mjs')])
+    step('desktop: npm test', desktop, npm, ['test'])
+  }
   step('dsh: check:generated', dsh, npm, ['run', 'check:generated'])
   step('dsh: npm test', dsh, npm, ['test'], { OSO_TEST_ROOT: testRoot })
   if (options.netns) step('dsh: test:netns', dsh, npm, ['run', 'test:netns'], { OSO_TEST_ROOT: testRoot })

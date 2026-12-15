@@ -11,11 +11,19 @@ Start both tracks in the [OS Optics v1 development brief](docs/v1-development-br
 
 [os-optics](https://github.com/JunLin615/os-optics) supplies optical modeling and evaluation, [os-optics-kit](https://github.com/JunLin615/os-optics-kit) supplies design tools, the Viewer and the optical-design skill, and [os-optics-lens](https://github.com/JunLin615/os-optics-lens) supplies starting prescriptions.
 
+- [`dsh/`](dsh/README.md): the runtime composition (overlays for the headless, web and desktop profiles), provider
+  examples and their tests.
+- [`packages/dsh-plugin-os-optics/`](packages/dsh-plugin-os-optics/README.md): the workbench plugin (Viewer, Start
+  view, design mode).
+- [`desktop/`](desktop/README.md): the OS Optics desktop app, a patch series over the pinned DeepSeek Harness desktop
+  app, and its build interface.
+
 The DeepSeek Harness version is pinned once, as the exact `@deepseek-ai/dsh` dependency in
-[`dsh/package.json`](dsh/package.json); everything else follows it. `node scripts/check-runtime-pins.mjs` checks
-that the plugin, both lockfiles, the installed trees, the Node floors and the composition headers agree, and
-[Changing the pinned runtime](dsh/README.md#changing-the-pinned-runtime) describes a bump and its one-command
-rehearsal (`node scripts/rehearse-runtime-pin.mjs <version>`).
+[`dsh/package.json`](dsh/package.json); everything else follows it, the desktop app's upstream tag included. To move
+it, follow [Changing the pinned runtime](dsh/README.md#changing-the-pinned-runtime): rehearse with
+`node scripts/rehearse-runtime-pin.mjs <version>`, re-pin with `node scripts/set-runtime-pin.mjs <version>`, then
+[rebase the desktop patch series](desktop/README.md#re-pinning-and-rebasing-the-series).
+`node scripts/check-runtime-pins.mjs` and `node desktop/scripts/check-pin.mjs` check that everything agrees.
 
 ## License
 

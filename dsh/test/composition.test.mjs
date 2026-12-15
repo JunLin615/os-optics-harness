@@ -121,6 +121,13 @@ for (const { profile, groups } of CASES) {
       for (const id of ['ui-settings-models', 'credentials', 'authorization', 'settings-controller', 'config-editor', 'ui-model-selection']) {
         assert.equal(isDisabled(row(rows, id)), false, `${id} stays mounted`)
       }
+      // First-run setup is the workbench Start view: the runtime's automatic DeepSeek-only credential dialog (on by
+      // default in the runtime's own row) stays off in every GUI composition, optional account groups included.
+      assert.notEqual(row(baseRows, 'ui-settings-models').config?.credentialOnboarding, false,
+        'the runtime row leaves the automatic credential step on, so the overlay is what turns it off')
+      // A patch row replaces the whole config, so any other value the runtime's row sets must survive unchanged.
+      assert.deepEqual(row(rows, 'ui-settings-models').config, { ...row(baseRows, 'ui-settings-models').config, credentialOnboarding: false },
+        'the automatic credential step is off and the rest of the Models row is the runtime\'s')
     }
 
     const lan = groups.includes('lanOnly')

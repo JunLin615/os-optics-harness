@@ -15,6 +15,18 @@
   name: '@deepseek-ai/dsh-client-ui-account-notifications'
   disabled: true
 
+# First-run model setup is the workbench plugin's Start view (cloud provider, company gateway,
+# this computer or LAN, with Test connection). The runtime's automatic credential step is a
+# DeepSeek-only API-key dialog that opens on its own when no route is usable and covers the
+# Start view, so OS Optics turns it off in the web and desktop profiles, also when the optional
+# account overlays are applied. Settings -> Models, its DeepSeek API-key card and explicit key
+# editing stay. `credentialOnboarding` is the row's only config field (the desktop shell's
+# preload already suppresses the step; this keeps the web profile and any other shell the same).
+- id: ui-settings-models
+  name: '@deepseek-ai/dsh-client-ui-settings-models'
+  config:
+    credentialOnboarding: false
+
 # Desktop product analytics exports to the runtime vendor's collector by default and
 # is not covered by DSH_TELEMETRY_DISABLED (that switch disables only the session
 # telemetry row). OS Optics turns both rows off in the web and desktop profiles, including when the

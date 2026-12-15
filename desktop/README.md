@@ -175,8 +175,8 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 `check-pin.mjs` and CI fail otherwise.
 
 1. Move the runtime pin as described in [dsh/README.md](../dsh/README.md#changing-the-pinned-runtime).
-2. Set `tag`, `commit` (`git ls-remote <repository> refs/tags/<tag>^{}`), `pnpm` (the tag's `packageManager`) and
-   `electron` (the tag's lockfile resolution for `apps/desktop`) in `upstream.json`.
+2. [`scripts/set-runtime-pin.mjs`](../scripts/set-runtime-pin.mjs) (step 1) also sets `tag`, `commit`, `pnpm` (the
+   tag's `packageManager`) and `electron` (the tag's lockfile resolution for `apps/desktop`) in `upstream.json`.
    `node desktop/scripts/check-pin.mjs --tree <export>` checks the last two.
 3. Rebase the series:
    1. Export the new tag into a scratch folder and `git init` it with one commit.

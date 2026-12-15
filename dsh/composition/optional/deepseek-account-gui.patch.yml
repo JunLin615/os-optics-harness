@@ -4,7 +4,10 @@
 # Version: os-optics-composition/1
 # Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
 # Apply after optional/deepseek-account.patch.yml and os-optics-gui.patch.yml. It
-# restores the account settings section and the sign-in step of first-run onboarding.
+# restores the account settings section (Settings -> Account) and its notifications.
+# The runtime's automatic first-run credential step, which hosts the sign-in choice in
+# the web profile, stays off (os-optics-gui.patch.yml): first-run setup is the
+# workbench Start view, and sign-in is reached from Settings.
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   disabled: false

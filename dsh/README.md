@@ -10,8 +10,9 @@ OS Optics reuses the runtime's own model settings, credential store, catalog and
 | --- | --- |
 | `composition/launcher-environment.json` | Launcher contract: runtime home paths, telemetry settings, variables to unset, overlay groups and their order |
 | `composition/os-optics.patch.yml` | Common overlay: approval policy `never`, DeepSeek account sign-in omitted |
-| `composition/os-optics-gui.patch.yml` | Web and desktop overlay: account UI omitted |
+| `composition/os-optics-gui.patch.yml` | Web and desktop overlay: account UI and product analytics off, the runtime's automatic first-run API-key dialog off (the workbench Start view does first-run setup) |
 | `composition/os-optics-team-gui.patch.yml` | Web and desktop overlay, generated: design-team presets (lead, staff, commander, secretary); do not edit |
+| `composition/os-optics-desktop.patch.yml` | Desktop overlay (the OS Optics desktop app's Host only, [`desktop/`](../desktop/README.md)): remote configuration and the DeepSeek brand frame off |
 | `composition/lan-only.patch.yml` | Optional LAN-only overlay: web search/fetch and the cloud DeepSeek route removed |
 | `composition/lan-only-gui.patch.yml` | Optional LAN-only web and desktop overlay, generated; do not edit |
 | `composition/optional/deepseek-account*.patch.yml` | Opt-in overlays that restore DeepSeek account sign-in as an explicitly optional provider feature |
@@ -53,10 +54,13 @@ The OS Optics launcher (owned by [os-optics-agent#1](https://github.com/JunLin61
 | Profile | Overlays |
 | --- | --- |
 | headless | `os-optics.patch.yml` |
-| web, desktop | `os-optics.patch.yml`, `os-optics-gui.patch.yml`, `os-optics-team-gui.patch.yml` |
+| web | `os-optics.patch.yml`, `os-optics-gui.patch.yml`, `os-optics-team-gui.patch.yml` |
+| desktop | the web row, then `os-optics-desktop.patch.yml` |
 | headless, LAN-only | `os-optics.patch.yml`, `lan-only.patch.yml` |
-| web, desktop, LAN-only | `os-optics.patch.yml`, `os-optics-gui.patch.yml`, `os-optics-team-gui.patch.yml`, `lan-only.patch.yml`, `lan-only-gui.patch.yml` |
+| web or desktop, LAN-only | the web or desktop row, then `lan-only.patch.yml`, `lan-only-gui.patch.yml` |
 | any, with optional account sign-in | the rows above, then `optional/deepseek-account.patch.yml` (and `optional/deepseek-account-gui.patch.yml` for web and desktop) |
+
+The groups and their order are `overlays` and `overlayOrder` in `launcher-environment.json`; this table is that order spelled out. The desktop app gets its list from the launcher's `--desktop-supervisor` (`OSO_DESKTOP_READY.patch_files`).
 
 For example:
 
@@ -88,15 +92,16 @@ The pinned version is a project decision that moves with the project. Rehearse a
 node scripts/rehearse-runtime-pin.mjs <version> [--out <dir>] [--netns] [--e2e]
 ```
 
-It runs `scripts/set-runtime-pin.mjs`, installs the exact version in `dsh/` and the workbench plugin, regenerates the GUI layers, runs `scripts/check-runtime-pins.mjs`, the dsh suite and the plugin's build, typecheck, unit, smoke and integration suites (with `--e2e` also its Playwright suite), and lists every failing step. Failures caused by duplicated literals should no longer occur; what remains is real upstream change to read.
+It runs `scripts/set-runtime-pin.mjs`, installs the exact version in `dsh/` and the workbench plugin, regenerates the GUI layers, runs `scripts/check-runtime-pins.mjs`, the desktop pin check and unit tests, the dsh suite and the plugin's build, typecheck, unit, smoke and integration suites (with `--e2e` also its Playwright suite), and lists every failing step. Failures caused by duplicated literals should no longer occur; what remains is real upstream change to read.
 
 To make the change:
 
-1. `node scripts/set-runtime-pin.mjs <version>` rewrites every hand-maintained pin: the dependency here and `engines.node` (the runtime's own, from `npm view`), the plugin's `@deepseek-ai/dsh*` devDependencies and `engines.dsh`, the plugin version (next minor, with a row in `packages/dsh-plugin-os-optics/runtime-history.json`), the composition headers and `launcher-environment.json` `runtime`.
+1. `node scripts/set-runtime-pin.mjs <version>` rewrites every hand-maintained pin: the dependency here and `engines.node` (the runtime's own, from `npm view`), the plugin's `@deepseek-ai/dsh*` devDependencies and `engines.dsh`, the plugin version (next minor, with a row in `packages/dsh-plugin-os-optics/runtime-history.json`), the composition headers, `launcher-environment.json` `runtime`, and `desktop/upstream.json` (tag `dsh-v<version>`, its commit in the upstream repository, and the tag's pnpm and Electron; `--desktop-upstream <clone>` reads a local clone, `--no-desktop` leaves it). It fetches before it writes, so a missing tag changes nothing, and it lists only files whose content changed.
 2. `npm install --ignore-scripts && npm run generate` here, and `npm install` in `packages/dsh-plugin-os-optics`.
 3. `node scripts/check-runtime-pins.mjs --require-installed dsh --require-installed plugin` from the repository root. It also reports a plugin devDependency outside a runtime peer range and a Node floor below the runtime's.
 4. Read the regenerated layers' diff, fix the real failures of `npm test`, `npm run test:netns` and the plugin suites, and record behaviour that changed as "observed on <version>" where a test or document depends on it.
-5. Open one pull request for both packages; a change to either runs both workflows, and both run the pin check.
+5. If the desktop tag moved, rebase the desktop patch series onto it ([desktop/README.md, "Re-pinning and rebasing the series"](../desktop/README.md#re-pinning-and-rebasing-the-series)); `node desktop/scripts/check-pin.mjs` is its guard.
+6. Open one pull request for both packages and the desktop record; a change to either package runs both workflows, and both run the pin check.
 
 The OS Optics Agent then moves what ships (its own `versions.lock.json` `dsh` and `harness` pins).
 
