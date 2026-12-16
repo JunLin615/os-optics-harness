@@ -132,10 +132,15 @@ export const WORKBENCH_CSS = `
 .osw-hbtn-icon .osw-btn-text { display: none; }
 .osw-hbtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
 .osw-hbtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); }
-.osw-hbtn:focus-visible, .osw-modes button:focus-visible, .osw-design select:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: 1px; }
+.osw-hbtn:focus-visible, .osw-modes button:focus-visible, .osw-views button:focus-visible, .osw-design select:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: 1px; }
+/* Chat Only has no chat card to arrange: its controls keep their place, unseen, so the view switch never moves. */
+.osw-modes[hidden], .osw-hbtn[hidden] { display: inline-flex; visibility: hidden; }
 .osw-follow[data-held="true"] { box-shadow: inset 0 0 0 1px var(--osw-accent); }
 .osw-follow, .osw-reset { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; white-space: nowrap; }
 .osw-header .osw-follow { padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm, 8px); }
+/* Below 1240px (with the view switch's icons) Follow agent shows the agent icon; its words are its name and tooltip. */
+.osw-header .osw-follow { width: 28px; padding: 0; }
+.osw-header .osw-follow .osw-btn-text { display: none; }
 .osw-follow:hover, .osw-reset:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
 .osw-design { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 18px; color: var(--osw-label-2); flex: none; white-space: nowrap; }
 .osw-design-label { display: none; }
@@ -145,15 +150,19 @@ export const WORKBENCH_CSS = `
 }
 .osw-design select option { background: var(--osw-surface); color: var(--osw-label); }
 .osw-design select:disabled { cursor: default; opacity: .7; }
-.osw-modes { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 10px; background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); flex: none; }
-.osw-modes button {
+/* The view switch and the chat presentations: the host's segmented control. */
+.osw-modes, .osw-views { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 10px; background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); flex: none; }
+.osw-modes button, .osw-views button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; box-sizing: border-box;
   height: 24px; min-width: 28px; padding: 0 6px; border: 0; border-radius: var(--dsw-radius-sm, 8px);
   font: inherit; font-size: 12px; line-height: 18px; color: var(--osw-label-2); background: transparent; cursor: pointer; white-space: nowrap;
 }
 .osw-modes .osw-btn-text { display: none; }
-.osw-modes button[aria-pressed="true"] { background: var(--dsw-alias-bg-layer-1, #fff); color: var(--osw-label); box-shadow: 0 0 0 0.5px var(--osw-rule), 0 1px 2px rgba(0,0,0,.08); }
-.osw-modes button:hover:not([aria-pressed="true"]) { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
+/* The view switch: icons (each name is its accessible label and tooltip) in a narrow workbench; the current view's name
+   from 1240px, every name from 1400px (below). */
+.osw-views .osw-btn-text { display: none; }
+.osw-modes button[aria-pressed="true"], .osw-views button[aria-pressed="true"] { background: var(--dsw-alias-bg-layer-1, #fff); color: var(--osw-label); box-shadow: 0 0 0 0.5px var(--osw-rule), 0 1px 2px rgba(0,0,0,.08); }
+.osw-modes button:hover:not([aria-pressed="true"]), .osw-views button:hover:not([aria-pressed="true"]) { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
 .osw-iconbtn, .osw-pill button {
   font: inherit; font-size: 12px; color: var(--osw-label-2); background: transparent; border: 0;
   padding: 4px 10px; cursor: pointer;
@@ -164,10 +173,16 @@ export const WORKBENCH_CSS = `
   .osw-design-label { display: inline; }
 }
 @container osw (min-width: 1240px) {
+  .osw-header .osw-follow { width: auto; padding: 0 10px; }
+  .osw-header .osw-follow .osw-btn-text { display: inline; }
+  .osw-views button[aria-pressed="true"] { padding: 0 10px; }
+  .osw-views button[aria-pressed="true"] .osw-btn-text { display: inline; }
   .osw-htools > .osw-hbtn-icon { width: auto; padding: 0 10px; }
   .osw-htools > .osw-hbtn-icon .osw-btn-text { display: inline; }
 }
 @container osw (min-width: 1400px) {
+  .osw-views button { padding: 0 10px; }
+  .osw-views .osw-btn-text { display: inline; }
   .osw-modes button { padding: 0 10px; }
   .osw-modes .osw-btn-text { display: inline; }
   .osw-selection-label { display: inline; }
@@ -251,6 +266,15 @@ export const WORKBENCH_CSS = `
 .osw-corner { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; display: none; z-index: 10;
   background: linear-gradient(135deg, transparent 50%, var(--osw-border) 50%); }
 [data-presentation="floating"] .osw-corner { display: block; }
+/* Chat Only: the conversation alone at the stage's full width, whatever the chat presentation; no Viewer pane. */
+[data-os-optics-view="chat"] .osw-stage { grid-template-columns: minmax(0, 1fr); }
+[data-os-optics-view="chat"] .osw-chat {
+  position: relative; grid-column: 1 / -1; left: auto; top: auto; bottom: auto; width: auto; height: auto;
+  border: 0; border-radius: 0; box-shadow: none;
+}
+[data-os-optics-view="chat"] .osw-chat-header { display: flex; cursor: default; }
+[data-os-optics-view="chat"] .osw-chat-body { display: flex; }
+[data-os-optics-view="chat"] .osw-pill, [data-os-optics-view="chat"] .osw-corner { display: none; }
 .osw-corner:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: -2px; }
 .osw-about {
   position: absolute; top: calc(100% + 6px); right: 12px; z-index: 20;

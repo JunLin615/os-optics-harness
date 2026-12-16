@@ -37,6 +37,7 @@ import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protoco
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
 import { diagnosticsText } from './diagnostics.ts'
+import { layoutStorage, readViewerLayout } from './viewer-layout.ts'
 import {
   OsOpticsBrandMark, OsOpticsBrandName, SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
@@ -400,6 +401,8 @@ export function apply(ctx: Context): void {
       viewerLocale: locale.getSnapshot(),
       theme: scheme.getSnapshot(),
       presentation: layout.getSnapshot().mode,
+      // The focused workspace's view, as the workbench reads it (Chat Only: no Viewer pool, so `not-mounted` below).
+      view: readViewerLayout(layoutStorage(), target?.workspacePath),
       layoutPinned: follower.state.getSnapshot().pinned,
       runStatus: status,
       workspacePath: target?.workspacePath,

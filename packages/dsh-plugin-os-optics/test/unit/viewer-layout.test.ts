@@ -2,24 +2,102 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   acceptsLayout, declinedLayout, DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY, layoutMessage, readViewerLayout, VIEWER_LAYOUT_MAX_ENTRIES,
-  VIEWER_LAYOUT_STORAGE_KEY, VIEWER_LAYOUTS, workspaceKey, writeViewerLayout, type LayoutStorage,
+  VIEWER_LAYOUT_STORAGE_KEY, VIEWER_LAYOUTS, viewShowsViewer, WORKBENCH_VIEWS, workspaceKey, writeViewerLayout, type LayoutStorage,
 } from '../../src/client/viewer-layout.ts'
 import { acceptViewerMessage } from '../../src/client/viewer-protocol.ts'
 import { BRIDGE_VERSION } from '../../src/client/viewer-auth.ts'
+import { LayoutFollower, parseEventLine } from '../../src/client/layout-events.ts'
+import type { ChatMode } from '../../src/client/viewer-protocol.ts'
 
-function memory(): LayoutStorage & { map: Map<string, string> } {
+function memory(): LayoutStorage & { map: Map<string, string>; writes: number } {
   const map = new Map<string, string>()
-  return { map, getItem: k => map.get(k) ?? null, setItem: (k, v) => { map.set(k, v) } }
+  const s = { map, writes: 0, getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => { s.writes += 1; map.set(k, v) } }
+  return s
 }
 
 const other = VIEWER_LAYOUTS.find(l => l !== DEFAULT_VIEWER_LAYOUT)!
 
-test('inside the workbench the Viewer opens in the workspace layout; presentation is the opt-in', () => {
-  assert.equal(DEFAULT_VIEWER_LAYOUT, 'workspace')
-  assert.equal(other, 'presentation')
-  assert.equal(readViewerLayout(memory(), '/data/workspace'), DEFAULT_VIEWER_LAYOUT)
-  assert.equal(readViewerLayout(undefined, '/data/workspace'), DEFAULT_VIEWER_LAYOUT, 'no storage: the default')
-  assert.equal(readViewerLayout(memory(), undefined), DEFAULT_VIEWER_LAYOUT, 'no workspace: the default')
+test('a workspace without a stored choice opens as Command Center (presentation); Engineering View and Chat Only are choices', () => {
+  assert.equal(DEFAULT_VIEWER_LAYOUT, 'presentation')
+  assert.equal(other, 'workspace')
+  assert.deepEqual([...WORKBENCH_VIEWS], ['presentation', 'workspace', 'chat'], 'the header order: Command Center, Engineering View, Chat Only')
+  assert.equal(readViewerLayout(memory(), '/data/workspace'), 'presentation')
+  assert.equal(readViewerLayout(undefined, '/data/workspace'), 'presentation', 'no storage: the default')
+  assert.equal(readViewerLayout(memory(), undefined), 'presentation', 'no workspace: the default')
+  assert.equal(viewShowsViewer('presentation'), true)
+  assert.equal(viewShowsViewer('workspace'), true)
+  assert.equal(viewShowsViewer('chat'), false, 'Chat Only shows no Viewer')
+})
+
+test('explicit Engineering View and Chat Only are stored; Command Center is stored as absence', () => {
+  const s = memory()
+  writeViewerLayout(s, '/w/a', 'workspace')
+  writeViewerLayout(s, '/w/b', 'chat')
+  assert.deepEqual(JSON.parse(s.map.get(VIEWER_LAYOUT_STORAGE_KEY)!), [['/w/a', 'workspace'], ['/w/b', 'chat']])
+  assert.equal(readViewerLayout(s, '/w/a'), 'workspace')
+  assert.equal(readViewerLayout(s, '/w/b'), 'chat')
+  assert.equal(readViewerLayout(s, '/w/c'), 'presentation', 'another workspace keeps the default')
+  writeViewerLayout(s, '/w/b', 'presentation')
+  assert.deepEqual(JSON.parse(s.map.get(VIEWER_LAYOUT_STORAGE_KEY)!), [['/w/a', 'workspace']], 'choosing Command Center forgets the workspace')
+  assert.equal(readViewerLayout(s, '/w/b'), 'presentation')
+})
+
+test('entries written by the earlier workbench stay valid: a stored presentation is Command Center, absence the new default', () => {
+  const s = memory()
+  // The earlier workbench stored only the opt-in `presentation`; its default `workspace` was stored as absence.
+  s.map.set(VIEWER_LAYOUT_STORAGE_KEY, JSON.stringify([['/w/old-presentation', 'presentation'], ['/w/next', 'workspace']]))
+  assert.equal(readViewerLayout(s, '/w/old-presentation'), 'presentation')
+  assert.equal(readViewerLayout(s, '/w/next'), 'workspace')
+  assert.equal(readViewerLayout(s, '/w/had-old-default'), 'presentation', 'absence (the old default) now opens as Command Center')
+  writeViewerLayout(s, '/w/third', 'chat')
+  assert.deepEqual(JSON.parse(s.map.get(VIEWER_LAYOUT_STORAGE_KEY)!).map(([k]: [string]) => k), ['/w/old-presentation', '/w/next', '/w/third'])
+})
+
+test('the agent never changes the view: ui.layout events move only the chat presentation, never the stored view', () => {
+  const s = memory()
+  writeViewerLayout(s, '/w/eng', 'workspace')
+  writeViewerLayout(s, '/w/chat', 'chat')
+  const stored = s.map.get(VIEWER_LAYOUT_STORAGE_KEY)
+  const writes = s.writes
+  let mode: ChatMode = 'docked'
+  let now = Date.parse('2026-12-16T10:00:00Z')
+  let ids = 0
+  const timers: { at: number; fn: () => void; id: number }[] = []
+  const applied: ChatMode[] = []
+  const follower = new LayoutFollower({
+    now: () => now,
+    setTimer: (fn, ms) => { const id = ++ids; timers.push({ at: now + ms, fn, id }); return id },
+    clearTimer: (id) => { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1) },
+    currentMode: () => mode,
+    apply: (m) => { mode = m; applied.push(m) },
+  })
+  const advance = (ms: number): void => {
+    const end = now + ms
+    for (;;) {
+      timers.sort((a, b) => a.at - b.at)
+      const next = timers[0]
+      if (next === undefined || next.at > end) break
+      timers.shift()
+      now = next.at
+      next.fn()
+    }
+    now = end
+  }
+  // Plain agent events, and ones that also name a view or a Viewer layout (fields the workbench does not take).
+  const events: [ChatMode, Record<string, unknown>][] = [
+    ['floating', {}], ['minimized', { layout: 'chat' }], ['docked', { view: 'presentation' }], ['floating', { layout: 'workspace', reason: 'show the stage' }],
+  ]
+  for (const [i, [chatMode, extra]] of events.entries()) {
+    const text = JSON.stringify({ type: 'ui.layout', seq: i + 1, t: new Date(now).toISOString().replace(/\.\d{3}Z$/, 'Z'), chat_mode: chatMode, ...extra })
+    follower.receive([{ line: parseEventLine(text), replay: false }], false, '/w/eng')
+    advance(5000)
+  }
+  assert.deepEqual(applied, events.map(([m]) => m), 'the agent events did move the chat presentation')
+  follower.dispose()
+  assert.equal(s.writes, writes, 'nothing wrote the view store')
+  assert.equal(s.map.get(VIEWER_LAYOUT_STORAGE_KEY), stored)
+  assert.equal(readViewerLayout(s, '/w/eng'), 'workspace')
+  assert.equal(readViewerLayout(s, '/w/chat'), 'chat')
 })
 
 test('the choice is kept per workspace folder and does not leak to another one', () => {
@@ -91,7 +169,7 @@ test('a ready may echo the active layout; an unknown echo is ignored, never refu
     const r = ready({ layout })
     assert.ok(r.ok && r.message.type === 'os-optics.ready' && r.message.layout === layout)
   }
-  for (const layout of ['cinema', 7, null]) {
+  for (const layout of ['cinema', 'chat', 7, null]) {
     const r = ready({ layout })
     assert.ok(r.ok, `ready with layout ${String(layout)} is still accepted`)
     assert.ok(r.message.type === 'os-optics.ready' && r.message.layout === undefined)

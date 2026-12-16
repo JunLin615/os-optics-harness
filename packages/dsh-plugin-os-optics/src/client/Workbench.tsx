@@ -18,7 +18,7 @@ import type { WorkspaceSelectedHandler } from '@deepseek-ai/dsh-client-ui-conver
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
-import { frameDisplayable, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
+import { frameDisplayable, VIEWER_POOL_CAPACITY, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
@@ -29,7 +29,10 @@ import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mod
 import type { OnboardingControls } from './onboarding-controller.ts'
 import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
 import { StartView } from './StartView.tsx'
-import { acceptsLayout, declinedLayout, layoutMessage, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, writeViewerLayout, type LayoutStorage, type PostedLayout, type ViewerLayout } from './viewer-layout.ts'
+import {
+  acceptsLayout, declinedLayout, layoutMessage, layoutStorage, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, viewShowsViewer, WORKBENCH_VIEWS,
+  writeViewerLayout, type PostedLayout, type WorkbenchView,
+} from './viewer-layout.ts'
 import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
 import type { ProductState } from './product-client.ts'
 
@@ -109,15 +112,13 @@ function useObservable<T>(source: Observable<T>): T {
 
 const NO_TITLES: Observable<WorkspaceTitles | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
 const NO_PRODUCT: Observable<ProductState | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
-
-/** This window's `localStorage`, when the page may use it. */
-function layoutStorage(): LayoutStorage | undefined {
-  try {
-    return globalThis.localStorage ?? undefined
-  } catch {
-    return undefined
-  }
+/** What the header and About read while Chat Only has no Viewer pool. */
+const NO_VIEWER_SNAPSHOT: PoolSnapshot = {
+  focus: undefined, generation: 0, contextId: undefined, state: 'no-session', refusal: undefined, visibleUrl: undefined, entries: [],
+  capacity: VIEWER_POOL_CAPACITY, selection: undefined, selectionDetail: undefined, accepted: 0, rejected: {}, savesNotMade: 0,
+  lastRead: undefined, staleReads: 0, evictions: [], boundaryBlocks: [], history: [],
 }
+const NO_VIEWER: Observable<PoolSnapshot> = { getSnapshot: () => NO_VIEWER_SNAPSHOT, subscribe: () => () => undefined }
 
 /** 16-px line icons for the header's compact controls (the text label stays the accessible name). */
 const ICON_PATHS = {
@@ -127,6 +128,8 @@ const ICON_PATHS = {
   reset: <><path d="M3.6 8.2a4.6 4.6 0 1 0 1.4-3.4" /><path d="M3.4 2.8v2.6H6" /></>,
   about: <><circle cx="8" cy="8" r="6" /><path d="M8 7.3v3.7" /><circle cx="8" cy="5.1" r=".55" fill="currentColor" stroke="none" /></>,
   presentation: <><rect x="2" y="2.8" width="12" height="8.6" rx="1.6" /><path d="M8 11.4V14M5.6 14h4.8" /><path d="M6.9 5.4v3.6l2.9-1.8z" fill="currentColor" stroke="none" /></>,
+  workspace: <><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M2 6.2h12M6.2 6.2V13" /></>,
+  chat: <><path d="M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v4.6a1.7 1.7 0 0 1-1.7 1.7H7.2L4.4 13v-2.5A1.7 1.7 0 0 1 3 8.8z" /><path d="M5.8 5.8h4.4M5.8 7.8h2.8" /></>,
   selection: <><circle cx="8" cy="8" r="5" /><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none" /></>,
   agent: <><rect x="3" y="5.2" width="10" height="7.8" rx="2" /><path d="M8 2.6v2.6" /><circle cx="6.1" cy="9.1" r=".8" fill="currentColor" stroke="none" /><circle cx="9.9" cy="9.1" r=".8" fill="currentColor" stroke="none" /></>,
 } as const
@@ -192,9 +195,39 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const sessionId = focus.target?.sessionId
   const status = focus.status
 
-  // ---- Viewer pool: one per mounted panel (per window) ----
-  const [pool] = useState(() => controls.createPool())
+  // ---- View (owner decision): Command Center by default, Engineering View or Chat Only by choice, per workspace ----
+  // Only the user changes it (the header switch, or the same choice made in another window of this profile).
+  const workspacePath = focus.target?.workspacePath
+  const [viewerLayout, setViewerLayoutState] = useState<{ readonly path: string | undefined; readonly layout: WorkbenchView }>(
+    () => ({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) }))
+  const activeLayout = viewerLayout.path === workspacePath ? viewerLayout.layout : readViewerLayout(layoutStorage(), workspacePath)
   useEffect(() => {
+    setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
+    // Another window of this profile may choose for the same workspace.
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key !== null && event.key !== VIEWER_LAYOUT_STORAGE_KEY) return
+      setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
+    }
+    window.addEventListener('storage', onStorage)
+    return () => { window.removeEventListener('storage', onStorage) }
+  }, [workspacePath])
+  // Each press asks for a post, also when the stored choice does not change (the Viewer had kept its own layout).
+  const [layoutRequest, setLayoutRequest] = useState(0)
+  const setViewerLayout = useCallback((next: WorkbenchView) => {
+    writeViewerLayout(layoutStorage(), workspacePath, next)
+    setViewerLayoutState({ path: workspacePath, layout: next })
+    setLayoutRequest(n => n + 1)
+  }, [workspacePath])
+  // Chat Only is not a cover over the Viewer: this window then has no Viewer pool at all. Its frames (and the WebGL
+  // contexts, frame loops and nested Inspect frames inside them) unmount, its endpoint polling, probes and proof
+  // timers stop with `dispose`, and nothing (a focus change, a timer, a reconnect, a late promise) can mount a frame,
+  // because there is no pool to mount it. Another view creates one pool, which reads the endpoint and opens one frame.
+  const chatOnly = !viewShowsViewer(activeLayout)
+
+  // ---- Viewer pool: one per mounted panel (per window) while a view shows the Viewer ----
+  const pool = useMemo(() => (chatOnly ? undefined : controls.createPool()), [controls, chatOnly])
+  useEffect(() => {
+    if (pool === undefined) return undefined
     controls.publishPool(pool)
     // Viewers post to their boundary window, never here: whatever arrives here
     // (forgeries, other frames, a Viewer posting to `top`) is counted and dropped.
@@ -207,8 +240,8 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
       controls.publishPool(undefined)
     }
   }, [controls, pool])
-  useEffect(() => { pool.focus(focus.target) }, [pool, focus.target])
-  const viewer = useObservable(pool.snapshot)
+  useEffect(() => { pool?.focus(focus.target) }, [pool, focus.target])
+  const viewer = useObservable(pool?.snapshot ?? NO_VIEWER)
   const visible = viewer.entries.find(e => e.url === viewer.visibleUrl)
 
   // ---- About / diagnostics panel ----
@@ -272,9 +305,10 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     }
   }, [controls, dockWidth, stage])
 
-  // ---- Floating card move / resize ----
+  // ---- Floating card move / resize (Chat Only has no card: the conversation fills the stage) ----
+  const cardMode: ChatMode = chatOnly ? 'docked' : layout.mode
   const startFloatGesture = useCallback((event: ReactPointerEvent<HTMLElement>, kind: 'move' | 'resize') => {
-    if (event.button !== 0 || layout.mode !== 'floating') return
+    if (event.button !== 0 || cardMode !== 'floating') return
     if (kind === 'move' && (event.target as Element).closest('button') !== null) return
     const target = event.currentTarget
     target.setPointerCapture(event.pointerId)
@@ -297,20 +331,20 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     target.addEventListener('pointerup', up)
     target.addEventListener('pointercancel', up)
     event.preventDefault()
-  }, [controls, float, layout.mode])
+  }, [controls, float, cardMode])
 
   // ---- Floating card keyboard: resize from the corner handle, Escape minimizes ----
   const onCornerKey = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (layout.mode !== 'floating') return
+    if (cardMode !== 'floating') return
     const next = resizeFloatByKey(float, event.key, event.shiftKey, stage)
     if (next === undefined) return
     controls.setFloat(next)
     event.preventDefault()
-  }, [controls, float, layout.mode, stage])
+  }, [controls, float, cardMode, stage])
   // Escape on the card's own chrome (its header or resize handle) minimizes it,
   // like the Minimized button; inside the conversation, Escape stays the host's.
   const onChatKey = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.key !== 'Escape' || event.defaultPrevented || layout.mode !== 'floating') return
+    if (event.key !== 'Escape' || event.defaultPrevented || cardMode !== 'floating') return
     const target = event.target as Element
     // Only the card's own DOM: not the conversation, nor a host popover portalled out of it.
     if (!event.currentTarget.contains(target) || target.closest('[data-os-optics-chat-body]') !== null) return
@@ -318,7 +352,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     event.preventDefault()
     // The focused handle is hidden now: keep the keyboard on the pill's Restore button.
     requestAnimationFrame(() => { restoreRef.current?.focus() })
-  }, [controls, layout.mode])
+  }, [controls, cardMode])
   const dockMax = stage === undefined ? undefined : clampDockWidth(Number.POSITIVE_INFINITY, stage.width)
 
   // ---- Viewer bridge: theme, locale and insets for the visible, authenticated Viewer ----
@@ -326,13 +360,14 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   // change, reload or reconnect) and whenever its own value changes.
   const connected = visible?.state === 'connected' && visible.authed
   useEffect(() => {
-    if (connected) pool.post({ type: 'os-optics.theme', v: BRIDGE_VERSION, theme: scheme })
+    if (connected) pool?.post({ type: 'os-optics.theme', v: BRIDGE_VERSION, theme: scheme })
   }, [connected, pool, scheme, visible?.url, visible?.frameKey, visible?.readySeq])
   useEffect(() => {
-    if (connected) pool.post({ type: 'os-optics.locale', v: BRIDGE_VERSION, locale })
+    if (connected) pool?.post({ type: 'os-optics.locale', v: BRIDGE_VERSION, locale })
   }, [connected, pool, locale, visible?.url, visible?.frameKey, visible?.readySeq])
-  // Keyed by the Viewer document too, so a reloaded or re-announced Viewer gets its insets again.
-  const lastInsets = useRef('')
+  // Keyed by the Viewer document and its pool, so a reloaded or re-announced Viewer gets its insets again, and so does
+  // the new pool's document after Chat Only (it may repeat the old one's url/frameKey/readySeq).
+  const lastInsets = useRef<{ readonly pool: ViewerPool | undefined; readonly key: string }>({ pool: undefined, key: '' })
   useLayoutEffect(() => {
     if (!connected) return
     const frame = boxOf(viewerRef.current)
@@ -340,33 +375,12 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     const chat = layout.mode === 'docked' ? undefined : boxOf(chatRef.current)
     const insets = computeInsets(layout.mode, frame, chat)
     const key = JSON.stringify([visible?.url, visible?.frameKey, visible?.readySeq, insets])
-    if (key === lastInsets.current) return
-    lastInsets.current = key
-    pool.post({ type: 'os-optics.insets', v: BRIDGE_VERSION, ...insets })
+    if (lastInsets.current.pool === pool && key === lastInsets.current.key) return
+    lastInsets.current = { pool, key }
+    pool?.post({ type: 'os-optics.insets', v: BRIDGE_VERSION, ...insets })
   })
 
-  // ---- Viewer layout (C4): workspace by default, presentation on request, remembered per workspace folder ----
-  const workspacePath = focus.target?.workspacePath
-  const [viewerLayout, setViewerLayoutState] = useState<{ readonly path: string | undefined; readonly layout: ViewerLayout }>(
-    () => ({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) }))
-  const activeLayout = viewerLayout.path === workspacePath ? viewerLayout.layout : readViewerLayout(layoutStorage(), workspacePath)
-  useEffect(() => {
-    setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
-    // Another window of this profile may choose for the same workspace.
-    const onStorage = (event: StorageEvent): void => {
-      if (event.key !== null && event.key !== VIEWER_LAYOUT_STORAGE_KEY) return
-      setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
-    }
-    window.addEventListener('storage', onStorage)
-    return () => { window.removeEventListener('storage', onStorage) }
-  }, [workspacePath])
-  // Each press asks for a post, also when the stored choice does not change (the Viewer had kept its own layout).
-  const [layoutRequest, setLayoutRequest] = useState(0)
-  const setViewerLayout = useCallback((next: ViewerLayout) => {
-    writeViewerLayout(layoutStorage(), workspacePath, next)
-    setViewerLayoutState({ path: workspacePath, layout: next })
-    setLayoutRequest(n => n + 1)
-  }, [workspacePath])
+  // ---- Viewer layout (C4): the view's layout goes to the visible Viewer that takes it ----
   const layoutCapable = connected && acceptsLayout(visible)
   // What was last posted, and the layout the Viewer reported instead (a later `ready` of the same document naming
   // another layout): the toggle then shows what the Viewer shows, and a press sends the choice again.
@@ -374,13 +388,13 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const [viewerKept, setViewerKept] = useState<PostedLayout | undefined>(undefined)
   // Sent after every `ready` that announced the capability (readySeq/announced/announceSeq), and on every change.
   useEffect(() => {
-    if (!layoutCapable || visible === undefined) return
+    if (!layoutCapable || visible === undefined || pool === undefined || !viewShowsViewer(activeLayout)) return
     const doc = { url: visible.url, frameKey: visible.frameKey, loadSeq: visible.loadSeq, announceSeq: visible.announceSeq }
     const kept = declinedLayout(postedLayout.current, { ...doc, layout: visible.layout })
     setViewerKept(kept === undefined ? undefined : { ...doc, layout: kept })
     if (pool.post(layoutMessage(activeLayout))) postedLayout.current = { ...doc, layout: activeLayout }
   }, [layoutCapable, pool, activeLayout, layoutRequest, visible?.url, visible?.frameKey, visible?.loadSeq, visible?.readySeq, visible?.announced, visible?.announceSeq, visible?.layout])
-  const shownLayout = viewerKept !== undefined && visible !== undefined && viewerKept.url === visible.url
+  const shownLayout: WorkbenchView = !chatOnly && viewerKept !== undefined && visible !== undefined && viewerKept.url === visible.url
     && viewerKept.frameKey === visible.frameKey && viewerKept.loadSeq === visible.loadSeq
     ? viewerKept.layout
     : activeLayout
@@ -402,6 +416,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
       className="osw-root"
       data-os-optics-workbench=""
       data-presentation={layout.mode}
+      data-os-optics-view={activeLayout}
       data-layout-source={layout.source}
       data-layout-revision={layout.revision}
       data-layout-pinned={follow.pinned ? 'true' : 'false'}
@@ -477,23 +492,29 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 className="osw-hbtn osw-follow"
                 data-os-optics-follow-agent=""
                 data-held={follow.held ? 'true' : 'false'}
+                aria-label={t('layout.follow')}
                 title={t('layout.followHint')}
                 onClick={() => { controls.followAgent() }}
               >
-                {t('layout.follow')}
+                <HeaderIcon name="agent" />
+                <span className="osw-btn-text">{t('layout.follow')}</span>
               </button>
             )
             : null}
-          <span
-            className="osw-badge"
-            role="status"
-            data-os-optics-viewer-badge={viewerState}
-            title={`${t('viewer.statusLabel')}: ${viewerStateText}`}
-            aria-label={`${t('viewer.statusLabel')}: ${viewerStateText}`}
-          >
-            <span className="osw-dot" />
-            <span className="osw-badge-text">{viewerStateText}</span>
-          </span>
+          {chatOnly
+            ? null
+            : (
+              <span
+                className="osw-badge"
+                role="status"
+                data-os-optics-viewer-badge={viewerState}
+                title={`${t('viewer.statusLabel')}: ${viewerStateText}`}
+                aria-label={`${t('viewer.statusLabel')}: ${viewerStateText}`}
+              >
+                <span className="osw-dot" />
+                <span className="osw-badge-text">{viewerStateText}</span>
+              </span>
+            )}
         </div>
         <div className="osw-hgroup osw-htools">
           {design.state === 'ready'
@@ -513,24 +534,32 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
               </label>
             )
             : null}
-          {layoutCapable
-            ? (
+          {/* The view switch: always there (also without a Viewer), the user's choice only. */}
+          <div
+            className="osw-views"
+            data-os-optics-views=""
+            role="group"
+            aria-label={t('view.group')}
+            data-os-optics-viewer-layout={shownLayout}
+            data-os-optics-viewer-layout-kept={shownLayout === activeLayout ? undefined : 'viewer'}
+          >
+            {WORKBENCH_VIEWS.map(view => (
               <button
+                key={view}
                 type="button"
-                className="osw-hbtn osw-hbtn-icon osw-viewer-layout"
-                data-os-optics-viewer-layout={shownLayout}
-                data-os-optics-viewer-layout-kept={shownLayout === activeLayout ? undefined : 'viewer'}
-                aria-pressed={shownLayout === 'presentation'}
-                aria-label={t('viewerLayout.presentation')}
-                title={shownLayout === 'presentation' ? t('viewerLayout.toWorkspace') : t('viewerLayout.toPresentation')}
-                onClick={() => { setViewerLayout(shownLayout === 'presentation' ? 'workspace' : 'presentation') }}
+                aria-pressed={shownLayout === view}
+                aria-label={t(`view.${view}`)}
+                title={t(`view.${view}Hint`)}
+                data-os-optics-view-button={view}
+                onClick={() => { setViewerLayout(view) }}
               >
-                <HeaderIcon name="presentation" />
-                <span className="osw-btn-text">{t('viewerLayout.presentation')}</span>
+                <HeaderIcon name={view} />
+                <span className="osw-btn-text">{t(`view.${view}`)}</span>
               </button>
-            )
-            : null}
-          <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="">
+            ))}
+          </div>
+          {/* Chat Only has no chat card to dock, float or minimize. */}
+          <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="" hidden={chatOnly}>
             {(['docked', 'floating', 'minimized'] as const).map(mode => (
               <button
                 key={mode}
@@ -550,6 +579,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             type="button"
             className="osw-hbtn osw-hbtn-icon"
             data-os-optics-reset-layout=""
+            hidden={chatOnly}
             aria-label={t('layout.reset')}
             title={t('layout.resetHint')}
             onClick={() => { controls.resetLayout() }}
@@ -595,8 +625,8 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
           : null}
       </header>
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
-        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
-          <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={layout.mode === 'floating' ? t('mode.move') : undefined}>
+        <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={cardMode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
+          <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={cardMode === 'floating' ? t('mode.move') : undefined}>
             <span className="osw-chat-title">{t('chat.title')}</span>
             <span className="osw-spacer" />
             <span className="osw-badge" role="status" aria-live="polite" data-os-optics-run-status={status}>
@@ -617,7 +647,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             className="osw-corner"
             data-os-optics-resize="corner"
             title={t('mode.resizeCard')}
-            {...(layout.mode === 'floating'
+            {...(cardMode === 'floating'
               ? {
                 role: 'separator',
                 tabIndex: 0,
@@ -633,28 +663,34 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             onKeyDown={onCornerKey}
           />
         </aside>
-        <div
-          className="osw-separator"
-          role="separator"
-          tabIndex={0}
-          aria-orientation="vertical"
-          aria-label={t('mode.resize')}
-          aria-valuemin={DOCK_MIN_WIDTH}
-          {...(dockMax === undefined ? {} : { 'aria-valuemax': dockMax })}
-          aria-valuenow={dockWidth}
-          data-os-optics-resize="dock"
-          onPointerDown={onSeparatorPointerDown}
-          onKeyDown={onSeparatorKey}
-        />
-        <ViewerPoolView
-          pool={pool}
-          snapshot={viewer}
-          visible={visible}
-          t={t}
-          viewerRef={viewerRef}
-          home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
-          onboarding={controls.onboarding}
-        />
+        {pool === undefined
+          ? null
+          : (
+            <>
+              <div
+                className="osw-separator"
+                role="separator"
+                tabIndex={0}
+                aria-orientation="vertical"
+                aria-label={t('mode.resize')}
+                aria-valuemin={DOCK_MIN_WIDTH}
+                {...(dockMax === undefined ? {} : { 'aria-valuemax': dockMax })}
+                aria-valuenow={dockWidth}
+                data-os-optics-resize="dock"
+                onPointerDown={onSeparatorPointerDown}
+                onKeyDown={onSeparatorKey}
+              />
+              <ViewerPoolView
+                pool={pool}
+                snapshot={viewer}
+                visible={visible}
+                t={t}
+                viewerRef={viewerRef}
+                home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
+                onboarding={controls.onboarding}
+              />
+            </>
+          )}
         {showStart ? <StartView controls={controls.onboarding} t={t} renderFactorySlot={renderFactorySlot} Mark={OsOpticsMark} exampleCapable={visible?.capabilities.includes(EXAMPLES_CAPABILITY) === true} example={visible?.capabilities.includes(EXAMPLES_CAPABILITY) === true ? visible.example : undefined} /> : null}
       </div>
     </div>

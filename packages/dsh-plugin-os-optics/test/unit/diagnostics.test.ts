@@ -15,6 +15,7 @@ function input(overrides: Partial<DiagnosticsInput['viewer']> = {}): Diagnostics
     viewerLocale: 'zh-CN',
     theme: 'dark',
     presentation: 'floating',
+    view: 'workspace',
     layoutPinned: true,
     runStatus: 'running',
     workspacePath: '/home/li/optics-repo',
@@ -115,6 +116,7 @@ test('the diagnostics summary carries the public facts and nothing secret', () =
   assert.match(text, /^Kit version: 0\.9\.0$/m)
   assert.match(text, /^Viewer locale: zh-CN$/m)
   assert.match(text, /^Presentation: floating \(pinned\)$/m)
+  assert.match(text, /^View: workspace$/m, 'the workbench view, beside the chat presentation')
   assert.match(text, /^Workspace: ~\/optics-repo$/m)
   assert.match(text, /^Working directory: ~\/optics-repo\/\.agents\/worktrees\/dsh-1$/m)
   assert.match(text, /^Rejected messages: bad-proof=2, unknown-challenge=1$/m)

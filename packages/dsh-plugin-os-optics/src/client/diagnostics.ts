@@ -18,6 +18,8 @@ export interface DiagnosticsInput {
   readonly viewerLocale: string
   readonly theme: string
   readonly presentation: string
+  /** The workbench view: `presentation` (Command Center), `workspace` (Engineering View) or `chat` (Chat Only). */
+  readonly view: string
   readonly layoutPinned: boolean
   readonly runStatus: string
   readonly workspacePath?: string | undefined
@@ -139,6 +141,7 @@ export function diagnosticsText(input: DiagnosticsInput): string {
     ['Viewer locale', input.viewerLocale],
     ['Theme', input.theme],
     ['Presentation', `${input.presentation}${input.layoutPinned ? ' (pinned)' : ''}`],
+    ['View', input.view],
     ['Run status', input.runStatus],
     ['Workspace', input.workspacePath],
     ['Working directory', input.workingDirectory],

@@ -1,20 +1,33 @@
 /**
- * The embedded Viewer's layout (contract C4): `workspace`, the engineering workspace with the optical model and
- * design controls first and diagnostics on demand, is the default inside the workbench; `presentation`, the
- * broadcast-style Live page, is the user's opt-in. The choice is kept per workspace folder in this browser profile
- * (`localStorage`, like the chat presentation), so each project opens the way it was last used.
+ * The workbench view (owner decision, Dec 2026), chosen in the header and kept per workspace folder in this browser
+ * profile (`localStorage`, like the chat presentation), so each project opens the way it was last used:
  *
- * The workbench sends `os-optics.layout {layout}` only to an authenticated Viewer whose `ready` announced the
- * `layout` capability (the Kit's Live page); a Viewer that did not (an older Kit, the classic or audit page) is never
- * sent it and the control is not shown.
+ * - `presentation`, **Command Center**: the Kit's broadcast-style Live page (the default);
+ * - `workspace`, **Engineering View**: the Live page's engineering workspace, the optical model and design controls
+ *   first and diagnostics on demand;
+ * - `chat`, **Chat Only**: the conversation alone at full width. Host-side only: the workbench closes its Viewer
+ *   frames and stops watching the Viewer until another view is chosen.
+ *
+ * Only the user changes the view: activity, the design mode, parallel work, the agent's `ui.layout` events and a
+ * Viewer reconnecting never do. The default is stored as absence, so a workspace without a stored choice (also every
+ * workspace that had the old default, `workspace`, stored as absence) opens as Command Center.
+ *
+ * The two Viewer layouts reach the Viewer as `os-optics.layout {layout}` (contract C4), sent only to an authenticated
+ * Viewer whose `ready` announced the `layout` capability (the Kit's Live page); a Viewer that did not (an older Kit,
+ * the classic or audit page) is never sent it.
  */
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 
+/** The layouts the Viewer itself shows (the bridge's `os-optics.layout`). */
 export const VIEWER_LAYOUTS = ['workspace', 'presentation'] as const
 export type ViewerLayout = typeof VIEWER_LAYOUTS[number]
 
-/** The default inside the workbench. */
-export const DEFAULT_VIEWER_LAYOUT: ViewerLayout = 'workspace'
+/** The header's views, in the order shown: the two Viewer layouts and the host-only Chat Only. */
+export const WORKBENCH_VIEWS = ['presentation', 'workspace', 'chat'] as const
+export type WorkbenchView = typeof WORKBENCH_VIEWS[number]
+
+/** The default view, and the Viewer layout it shows: Command Center. */
+export const DEFAULT_VIEWER_LAYOUT = 'presentation' satisfies ViewerLayout & WorkbenchView
 /** Bridge capability a Viewer announces in `ready` when it accepts `os-optics.layout`. */
 export const LAYOUT_CAPABILITY = 'layout'
 export const VIEWER_LAYOUT_STORAGE_KEY = 'osOptics.workbench.viewerLayout'
@@ -37,6 +50,24 @@ export function isViewerLayout(value: unknown): value is ViewerLayout {
   return typeof value === 'string' && (VIEWER_LAYOUTS as readonly string[]).includes(value)
 }
 
+export function isWorkbenchView(value: unknown): value is WorkbenchView {
+  return typeof value === 'string' && (WORKBENCH_VIEWS as readonly string[]).includes(value)
+}
+
+/** Whether the view shows the Viewer at all (Chat Only does not). */
+export function viewShowsViewer(view: WorkbenchView): view is ViewerLayout {
+  return isViewerLayout(view)
+}
+
+/** This window's `localStorage`, when the page may use it. */
+export function layoutStorage(): LayoutStorage | undefined {
+  try {
+    return globalThis.localStorage ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * The key a workspace folder is remembered under: separators unified and a trailing one dropped, so `C:\a\` and
  * `C:/a` are one workspace; Windows drive paths compare case-insensitively.
@@ -51,7 +82,7 @@ export function workspaceKey(path: string | undefined): string | undefined {
   return /^[A-Za-z]:(\/|$)/.test(key) || path.startsWith('\\\\') ? key.toLowerCase() : key
 }
 
-function readAll(storage: LayoutStorage | undefined): [string, ViewerLayout][] {
+function readAll(storage: LayoutStorage | undefined): [string, WorkbenchView][] {
   if (storage === undefined) return []
   let raw: string | null
   try {
@@ -63,32 +94,32 @@ function readAll(storage: LayoutStorage | undefined): [string, ViewerLayout][] {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
-    return parsed.filter((e): e is [string, ViewerLayout] => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && isViewerLayout(e[1]))
+    return parsed.filter((e): e is [string, WorkbenchView] => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && isWorkbenchView(e[1]))
   } catch {
     return []
   }
 }
 
 /**
- * The layout remembered for a workspace, else the workbench default.
+ * The view remembered for a workspace, else the default (Command Center).
  * @param storage - where choices are kept (undefined: none, e.g. storage is unavailable).
  * @param path - the workspace folder.
- * @returns the layout.
+ * @returns the view.
  */
-export function readViewerLayout(storage: LayoutStorage | undefined, path: string | undefined): ViewerLayout {
+export function readViewerLayout(storage: LayoutStorage | undefined, path: string | undefined): WorkbenchView {
   const key = workspaceKey(path)
   if (key === undefined) return DEFAULT_VIEWER_LAYOUT
   return readAll(storage).find(([k]) => k === key)?.[1] ?? DEFAULT_VIEWER_LAYOUT
 }
 
 /**
- * Remember a workspace's layout. The default is stored by forgetting the workspace; at most
- * {@link VIEWER_LAYOUT_MAX_ENTRIES} workspaces are kept, the most recent choice last.
+ * Remember a workspace's view. The default (Command Center) is stored by forgetting the workspace; Engineering View
+ * and Chat Only are stored; at most {@link VIEWER_LAYOUT_MAX_ENTRIES} workspaces are kept, the most recent choice last.
  * @param storage - where choices are kept.
  * @param path - the workspace folder.
- * @param layout - the chosen layout.
+ * @param layout - the chosen view.
  */
-export function writeViewerLayout(storage: LayoutStorage | undefined, path: string | undefined, layout: ViewerLayout): void {
+export function writeViewerLayout(storage: LayoutStorage | undefined, path: string | undefined, layout: WorkbenchView): void {
   const key = workspaceKey(path)
   if (storage === undefined || key === undefined) return
   const kept = readAll(storage).filter(([k]) => k !== key)

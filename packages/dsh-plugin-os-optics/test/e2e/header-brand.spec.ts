@@ -4,8 +4,9 @@
  * - the header keeps every word whole and every control usable (named, at least 24px, inside the window, not
  *   overlapping) at desktop and laptop widths, at device scale factors 1.5 and 2, in English and Chinese, light and
  *   dark, with the sidebar as the runtime lays it out;
- * - the Viewer layout control (contract C4): workspace layout by default, presentation by choice, kept per workspace
- *   across a reload, and offered only to a Viewer that announced `layout`;
+ * - the view switch: Command Center (the Viewer's `presentation` layout, contract C4) by default, Engineering View
+ *   (`workspace`) by choice, kept per workspace across a reload; the layout is sent only to a Viewer that announced
+ *   `layout`;
  * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics and the runtime it
  *   is built on, and the default workspace is named in the user's language while a title the user chose stays.
  *
@@ -174,7 +175,7 @@ test.describe('header and Viewer layout', () => {
         const page = await newPage(browser, { locale, colorScheme, size })
         await openWorkbench(page, rt)
         await viewerAnnounced(page, LAYOUT_CAPABILITY)
-        // The longest state the header has: a selection from the Viewer and the layout control.
+        // The longest state the header has: a selection from the Viewer and the view switch.
         expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('lens-group/L1-front-doublet'))).toBe(true)
         await expect(page.locator('[data-os-optics-selection]')).toHaveCount(1)
         await expect(page.locator('[data-os-optics-viewer-layout]')).toBeVisible()
@@ -234,7 +235,7 @@ test.describe('header and Viewer layout', () => {
     }
   })
 
-  test('the Viewer opens in the workspace layout; presentation is the user\'s choice, kept across a reload', async ({ browser }, info) => {
+  test('the Viewer opens as Command Center; Engineering View is the user\'s choice, kept across a reload', async ({ browser }, info) => {
     const layoutsSent = () => rt.viewer.reports()
       .filter(r => r.kind === 'received' && (r.message as { type?: string }).type === 'os-optics.layout')
       .map(r => (r.message as { layout: string }).layout)
@@ -242,34 +243,38 @@ test.describe('header and Viewer layout', () => {
     const page = await newPage(browser)
     await openWorkbench(page, rt)
     await viewerAnnounced(page, LAYOUT_CAPABILITY)
-    const toggle = page.locator('[data-os-optics-viewer-layout]')
-    await expect(toggle).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    const views = page.locator('[data-os-optics-viewer-layout]')
+    const engineering = page.locator('[data-os-optics-view-button="workspace"]')
+    const commandCenter = page.locator('[data-os-optics-view-button="presentation"]')
+    expect(DEFAULT_VIEWER_LAYOUT).toBe('presentation')
+    await expect(views).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
+    await expect(commandCenter).toHaveAttribute('aria-pressed', 'true')
+    await expect(engineering).toHaveAttribute('aria-pressed', 'false')
     await expect.poll(() => viewerLayout(page)).toBe(DEFAULT_VIEWER_LAYOUT)
     expect(layoutsSent().at(-1)).toBe(DEFAULT_VIEWER_LAYOUT)
 
-    await toggle.click()
-    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
-    await expect.poll(() => viewerLayout(page)).toBe('presentation')
-    expect(layoutsSent().at(-1)).toBe('presentation')
-    await page.screenshot({ path: shotPath('layout-presentation-1280x792', info.outputDir) })
+    await engineering.click()
+    await expect(engineering).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(() => viewerLayout(page)).toBe('workspace')
+    expect(layoutsSent().at(-1)).toBe('workspace')
+    await page.screenshot({ path: shotPath('layout-engineering-1280x792', info.outputDir) })
 
     // A reload (a new Viewer connection) restores the choice for this workspace.
     const before = layoutsSent().length
     await page.reload()
     await openWorkbench(page, rt)
     await viewerAnnounced(page, LAYOUT_CAPABILITY)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
-    await expect.poll(() => viewerLayout(page)).toBe('presentation')
+    await expect(engineering).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(() => viewerLayout(page)).toBe('workspace')
     expect(layoutsSent().slice(before)).not.toContain(DEFAULT_VIEWER_LAYOUT)
 
-    // Back to the workspace layout; the next reload opens there again.
-    await toggle.click()
+    // Back to Command Center; the next reload opens there again.
+    await commandCenter.click()
     await expect.poll(() => viewerLayout(page)).toBe(DEFAULT_VIEWER_LAYOUT)
     await page.reload()
     await openWorkbench(page, rt)
     await viewerAnnounced(page, LAYOUT_CAPABILITY)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(commandCenter).toHaveAttribute('aria-pressed', 'true')
     await expect.poll(() => viewerLayout(page)).toBe(DEFAULT_VIEWER_LAYOUT)
     await page.context().close()
   })
@@ -281,42 +286,45 @@ test.describe('header and Viewer layout', () => {
     const page = await newPage(browser)
     await openWorkbench(page, rt)
     await viewerAnnounced(page, LAYOUT_CAPABILITY)
-    const toggle = page.locator('[data-os-optics-viewer-layout]')
+    const views = page.locator('[data-os-optics-viewer-layout]')
+    const engineering = page.locator('[data-os-optics-view-button="workspace"]')
+    const commandCenter = page.locator('[data-os-optics-view-button="presentation"]')
     const frame = await viewerDocument(page)
     const stub = (call: 'keep' | 'take' | 'announce') => frame.evaluate((c) => {
       const s = (window as unknown as { __osViewerStub: { keepLayout(k: boolean): boolean; announce(): boolean } }).__osViewerStub
       return c === 'announce' ? s.announce() : s.keepLayout(c === 'keep')
     }, call)
     const shown = () => frame.evaluate(() => document.body.dataset.layout ?? null)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(commandCenter).toHaveAttribute('aria-pressed', 'true')
     await expect.poll(shown).toBe(DEFAULT_VIEWER_LAYOUT)
 
     // An older Kit, or one keeping its own choice: it takes the message and stays as it was.
     await stub('keep')
-    await toggle.click()
-    await expect.poll(() => layoutsSent().at(-1)).toBe('presentation')
+    await engineering.click()
+    await expect.poll(() => layoutsSent().at(-1)).toBe('workspace')
     expect(await shown()).toBe(DEFAULT_VIEWER_LAYOUT)
-    // Until the Viewer says otherwise the toggle shows the choice; its next ready names its own layout.
+    // Until the Viewer says otherwise the switch shows the choice; its next ready names its own layout.
     expect(await stub('announce')).toBe(true)
-    await expect(toggle).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
-    await expect(toggle).toHaveAttribute('data-os-optics-viewer-layout-kept', 'viewer')
+    await expect(views).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
+    await expect(commandCenter).toHaveAttribute('aria-pressed', 'true')
+    await expect(engineering).toHaveAttribute('aria-pressed', 'false')
+    await expect(views).toHaveAttribute('data-os-optics-viewer-layout-kept', 'viewer')
     await page.screenshot({ path: shotPath('layout-viewer-kept-1280x792', info.outputDir) })
 
     // The Viewer takes layouts again: a press sends the choice again, though it was stored already.
     await stub('take')
     const before = layoutsSent().length
-    await toggle.click()
+    await engineering.click()
     await expect.poll(() => layoutsSent().length).toBeGreaterThan(before)
-    expect(layoutsSent().at(-1)).toBe('presentation')
-    await expect.poll(shown).toBe('presentation')
+    expect(layoutsSent().at(-1)).toBe('workspace')
+    await expect.poll(shown).toBe('workspace')
     expect(await stub('announce')).toBe(true)
-    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
-    await expect(toggle).not.toHaveAttribute('data-os-optics-viewer-layout-kept', /./)
+    await expect(engineering).toHaveAttribute('aria-pressed', 'true')
+    await expect(views).not.toHaveAttribute('data-os-optics-viewer-layout-kept', /./)
     await page.context().close()
   })
 
-  test('a Viewer that did not announce the layout gets no control and no message', async ({ browser }) => {
+  test('a Viewer that did not announce the layout is sent none; the view switch stays the user\'s', async ({ browser }) => {
     await rt.restartViewer({ capabilities: ['context'] })
     rt.writeViewerEndpoint()
     try {
@@ -324,7 +332,11 @@ test.describe('header and Viewer layout', () => {
       const page = await newPage(browser)
       await openWorkbench(page, rt)
       await viewerAnnounced(page, 'context')
-      await expect(page.locator('[data-os-optics-viewer-layout]')).toHaveCount(0)
+      // The switch is the workbench's own (Chat Only needs no Viewer), so it is there; pressing it sends nothing.
+      await expect(page.locator('[data-os-optics-views]')).toBeVisible()
+      await page.locator('[data-os-optics-view-button="workspace"]').click()
+      await expect(page.locator('[data-os-optics-view-button="workspace"]')).toHaveAttribute('aria-pressed', 'true')
+      await page.waitForTimeout(1000)
       expect(rt.viewer.reports().slice(before).filter(r => (r.message as { type?: string } | undefined)?.type === 'os-optics.layout')).toEqual([])
       expect(rt.viewer.reports().slice(before).filter(r => r.kind === 'rejected')).toEqual([])
       expect(await headerProblems(page)).toEqual([])
