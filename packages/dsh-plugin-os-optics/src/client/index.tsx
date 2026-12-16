@@ -257,18 +257,27 @@ export function apply(ctx: Context): void {
     return { kind: 'error', message: `${code ?? 'error'}` }
   }
 
-  // ---- The user's design mode: the Host plugin's volatile `designMode`, through the settings forms ----
+  // ---- The user's design mode: the Kit settings file, through the plugin Host's design-mode route ----
   const designMode = cell<DesignModeView>({ state: 'unavailable' })
   let setDesignMode: (mode: DesignMode) => void = () => undefined
-  ctx.inject(['configForms'], (child) => {
-    const bound = bindDesignMode(child.configForms, designMode)
+  ctx.effect(() => {
+    const bound = bindDesignMode({
+      fetcher: (input, init) => globalThis.fetch(input, init),
+      visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+      onVisible: (listener) => {
+        if (typeof document === 'undefined') return () => undefined
+        const onChange = (): void => { if (document.visibilityState !== 'hidden') listener() }
+        document.addEventListener('visibilitychange', onChange)
+        return () => { document.removeEventListener('visibilitychange', onChange) }
+      },
+    }, designMode)
     setDesignMode = bound.set
-    child.effect(() => () => {
+    return () => {
       bound.dispose()
       designMode.set({ state: 'unavailable' })
       setDesignMode = () => undefined
-    }, 'os-optics: design mode')
-  })
+    }
+  }, 'os-optics: design mode')
 
   // ---- Hero workspace picks: the host's own navigation opens the Workspace's Session as the main Session ----
   let workspaceNavigation: Pick<UiWorkspace, 'openWorkspace'> | undefined
