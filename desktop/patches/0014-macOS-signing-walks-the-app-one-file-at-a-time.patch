@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JunLin615 <ljjjun123@gmail.com>
+Date: Wed, 16 Dec 2026 16:00:00 +0300
+Subject: [PATCH 14/14] macOS signing walks the app one file at a time
+
+electron-builder signs the macOS app (ad-hoc in unsigned builds) through @electron/osx-sign, whose walkAsync ran
+isBinaryFile on every child of a folder at once with Promise.all. With the OS Optics payload inside the app (tens of
+thousands of files) that opened more files than the process may, and the mac-arm64 build failed with EMFILE while
+signing. The upstream pnpm patch of @electron/osx-sign (fs.stat to fs.lstat) now also visits the children of a folder
+one at a time; the walk returns the same paths in the same order. pnpm-lock.yaml carries the new patch hash.
+---
+ patches/@electron__osx-sign@1.3.3.patch | 50 ++++++++++++++++++++++---
+ pnpm-lock.yaml                          |  6 +--
+ 2 files changed, 47 insertions(+), 9 deletions(-)
+
+diff --git a/patches/@electron__osx-sign@1.3.3.patch b/patches/@electron__osx-sign@1.3.3.patch
+index 791434536c44085270f3ff5dab367369feaf8802..a9342082da88284db16da5250aec98fa13abb603 100644
+--- a/patches/@electron__osx-sign@1.3.3.patch
++++ b/patches/@electron__osx-sign@1.3.3.patch
+@@ -1,26 +1,64 @@
+ diff --git a/dist/cjs/util.js b/dist/cjs/util.js
+-index 77e64b56872bc65bcb0f60ecfbec84eb3da02c6f..8d5b81eea636c3f1672cfe2c66602078bda1e847 100644
++index 77e64b56872bc65bcb0f60ecfbec84eb3da02c6f..6fd9669701fb5e92f384edaa3e5d6c3bd9edf874 100644
+ --- a/dist/cjs/util.js
+ +++ b/dist/cjs/util.js
+-@@ -153,7 +153,7 @@ async function walkAsync(dirPath) {
++@@ -151,9 +151,11 @@ async function walkAsync(dirPath) {
++     (0, exports.debugLog)('Walking... ' + dirPath);
++     async function _walkAsync(dirPath) {
+          const children = await fs.readdir(dirPath);
+-         return await Promise.all(children.map(async (child) => {
++-        return await Promise.all(children.map(async (child) => {
+++        // One child at a time: Promise.all over every child ran isBinaryFile on every file of the app at once and ended
+++        // in EMFILE once the app carries tens of thousands of files. Same results in the same order.
+++        const visit = async (child) => {
+              const filePath = path.resolve(dirPath, child);
+ -            const stat = await fs.stat(filePath);
+ +            const stat = await fs.lstat(filePath);
+              if (stat.isFile()) {
+                  switch (path.extname(filePath)) {
+                      case '.cstemp': // Temporary file generated from past codesign
++@@ -174,7 +176,12 @@ async function walkAsync(dirPath) {
++                 return walkResult;
++             }
++             return null;
++-        }));
+++        };
+++        const results = [];
+++        for (const child of children) {
+++            results.push(await visit(child));
+++        }
+++        return results;
++     }
++     const allPaths = await _walkAsync(dirPath);
++     return compactFlattenedList(allPaths);
+ diff --git a/dist/esm/util.js b/dist/esm/util.js
+-index d3f66d54b1a88e7410d78affe17de87302db02a3..e86b066d1d21628908ecc848f5bb29a7598605a7 100644
++index d3f66d54b1a88e7410d78affe17de87302db02a3..830e40edf01f70a0edf462070fa57c8bc3b51b7a 100644
+ --- a/dist/esm/util.js
+ +++ b/dist/esm/util.js
+-@@ -117,7 +117,7 @@ export async function walkAsync(dirPath) {
++@@ -115,9 +115,11 @@ export async function walkAsync(dirPath) {
++     debugLog('Walking... ' + dirPath);
++     async function _walkAsync(dirPath) {
+          const children = await fs.readdir(dirPath);
+-         return await Promise.all(children.map(async (child) => {
++-        return await Promise.all(children.map(async (child) => {
+++        // One child at a time: Promise.all over every child ran isBinaryFile on every file of the app at once and ended
+++        // in EMFILE once the app carries tens of thousands of files. Same results in the same order.
+++        const visit = async (child) => {
+              const filePath = path.resolve(dirPath, child);
+ -            const stat = await fs.stat(filePath);
+ +            const stat = await fs.lstat(filePath);
+              if (stat.isFile()) {
+                  switch (path.extname(filePath)) {
+                      case '.cstemp': // Temporary file generated from past codesign
++@@ -138,7 +140,12 @@ export async function walkAsync(dirPath) {
++                 return walkResult;
++             }
++             return null;
++-        }));
+++        };
+++        const results = [];
+++        for (const child of children) {
+++            results.push(await visit(child));
+++        }
+++        return results;
++     }
++     const allPaths = await _walkAsync(dirPath);
++     return compactFlattenedList(allPaths);
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 09dd790887d4831de022e2394e360fa11aa71cd2..923877767580420f312da5968bafd9a9a027381f 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -15,7 +15,7 @@ overrides:
+ patchedDependencies:
+   '@botiverse/oar@0.67.0': 65de2ca1966421e30893d8d4fed6a3d88e4247e131e7575fe791246e594538d6
+   '@earendil-works/pi-ai@1.9.0': ea28b0076c337ea67a1d01770a0b0721856143f595eb6ce3db9ea5699bb899da
+-  '@electron/osx-sign@1.3.3': 280e7b2816caf01423097d24e79107a66afeb563a348630ce9928ae8499a5861
++  '@electron/osx-sign@1.3.3': 8431f151e117100fb2641f0036d9f993de70ff2d2943bf08d3fa5626e549a47c
+   '@fortune-sheet/core@1.0.4': 8791a230763dbf853fd65d627c68c31de37209992851377855e16cf08ea70532
+   '@fortune-sheet/react@1.0.4': 2932e52e79afcd4ced08cfa123b5eded786c85043da32f622f3e80af6fc96c37
+   '@yao-pkg/pkg@6.21.0': 5f86cdffd46809beef2ec11e8cd2b34b263568f49546c9fb27b8094db9cc3914
+@@ -34691,7 +34691,7 @@ snapshots:
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  '@electron/osx-sign@1.3.3(patch_hash=280e7b2816caf01423097d24e79107a66afeb563a348630ce9928ae8499a5861)(supports-color@9.4.0)':
++  '@electron/osx-sign@1.3.3(patch_hash=8431f151e117100fb2641f0036d9f993de70ff2d2943bf08d3fa5626e549a47c)(supports-color@9.4.0)':
+     dependencies:
+       compare-version: 0.1.2
+       debug: 4.4.3(supports-color@9.4.0)
+@@ -37369,7 +37369,7 @@ snapshots:
+       '@electron/fuses': 1.8.0
+       '@electron/get': 3.1.0(supports-color@9.4.0)
+       '@electron/notarize': 2.5.0(supports-color@9.4.0)
+-      '@electron/osx-sign': 1.3.3(patch_hash=280e7b2816caf01423097d24e79107a66afeb563a348630ce9928ae8499a5861)(supports-color@9.4.0)
++      '@electron/osx-sign': 1.3.3(patch_hash=8431f151e117100fb2641f0036d9f993de70ff2d2943bf08d3fa5626e549a47c)(supports-color@9.4.0)
+       '@electron/rebuild': 4.2.0(supports-color@9.4.0)
+       '@electron/universal': 2.0.3(supports-color@9.4.0)
+       '@malept/flatpak-bundler': 0.4.0(supports-color@9.4.0)

@@ -44,7 +44,10 @@ export function exportUpstream(pin, into, source = pin.repository) {
       throw new Error(`upstream tag ${pin.tag} names ${commit}, but desktop/upstream.json pins ${pin.commit}; the tag moved`)
     }
     const archive = git(['--git-dir', scratch, 'archive', '--format=tar', pin.commit], { encoding: 'buffer' }).stdout
-    const tar = spawnSync('tar', ['-x', '-f', '-', '-C', into], { input: archive })
+    // The target directory is tar's working directory, not a -C argument: Git Bash's GNU tar reads a Windows drive
+    // path (`D:\...`) as a remote `host:file` and cannot open it. Member names stay relative to that directory.
+    const tar = spawnSync('tar', ['-x', '-f', '-'], { input: archive, cwd: into })
+    if (tar.error !== undefined) throw tar.error
     if (tar.status !== 0) throw new Error(`tar failed: ${String(tar.stderr)}`)
     return { commit }
   } finally {

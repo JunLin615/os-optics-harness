@@ -11,3 +11,4 @@
 0011-The-desktop-window-connects-to-its-loopback-Host-whi.patch
 0012-Agent-preset-copy-names-OS-Optics-and-Chat-mode-is-d.patch
 0013-Agent-preset-names-wrap-in-Settings-instead-of-shrin.patch
+0014-macOS-signing-walks-the-app-one-file-at-a-time.patch
