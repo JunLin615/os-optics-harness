@@ -1,0 +1,26 @@
+# Line endings never depend on a contributor's Git settings: every text file is LF in the repository and in every
+# checkout, also on Windows with core.autocrlf=true (desktop/README.md, "Line endings and Git settings").
+* text=auto eol=lf
+
+# The desktop patch series applies byte for byte to the upstream export: patches are never converted, and the blank
+# context lines git format-patch writes are not whitespace errors.
+*.patch -text -whitespace
+
+# Binary files are never converted or diffed as text.
+*.png binary
+*.ico binary
+*.icns binary
+*.bmp binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tgz binary
+*.wasm binary

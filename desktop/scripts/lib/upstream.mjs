@@ -1,11 +1,15 @@
-/** Export the pinned upstream tag as plain files (`git archive`), verifying the tag still names the pinned commit. */
+/**
+ * Export the pinned upstream tag as plain files (`git archive`), verifying the tag still names the pinned commit.
+ * Git runs with neutral line-ending settings (lib/git.mjs), so the export is the tag's LF bytes on every host.
+ */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { spawnGit } from './git.mjs'
 
 function git(args, options = {}) {
-  const result = spawnSync('git', args, { encoding: options.encoding ?? 'utf8', maxBuffer: 1 << 30, ...options })
+  const result = spawnGit(args, { encoding: options.encoding ?? 'utf8', maxBuffer: 1 << 30, ...options })
   if (result.error !== undefined) throw result.error
   if (result.status !== 0) {
     throw new Error(`git ${args.join(' ')} failed (${result.status}): ${String(result.stderr).trim()}`)
