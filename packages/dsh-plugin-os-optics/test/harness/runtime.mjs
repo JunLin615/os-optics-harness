@@ -28,6 +28,26 @@ const READY_TIMEOUT_MS = 60_000
 const STOP_GRACE_MS = 10_000
 // Ack value of the shipped Preview Notice (dsh-client-ui-settings-models onboarding-copy.ts) at the pinned runtime.
 const WELCOME_NOTICE_VERSION = '2026-09-28.1'
+/** The product composition: the overlays and their order, as the OS Optics launcher applies them. */
+export const COMPOSITION_DIR = resolve(PKG_DIR, '../../dsh/composition')
+
+/**
+ * The `--patch` overlay files of the launcher contract (`dsh/composition/launcher-environment.json`), in the
+ * contract's `overlayOrder`, for the given groups. `true` means the GUI product (`common` and `gui`), as the launcher
+ * starts the portable workbench; an array names the groups (for example `['common', 'gui', 'desktop']`).
+ * @param {boolean | string[]} composition
+ * @returns {string[]} absolute paths
+ */
+export function compositionOverlays(composition) {
+  if (!composition) return []
+  const contract = JSON.parse(readFileSync(join(COMPOSITION_DIR, 'launcher-environment.json'), 'utf8'))
+  const groups = composition === true ? ['common', 'gui'] : composition
+  for (const g of groups) {
+    if (!Object.hasOwn(contract.overlays, g)) throw new Error(`compositionOverlays: unknown overlay group ${g}`)
+  }
+  return contract.overlayOrder.filter(g => groups.includes(g)).flatMap(g => contract.overlays[g])
+    .map(file => join(COMPOSITION_DIR, file))
+}
 
 /** Parse a JSONL file into an array of records (blank lines skipped; a torn last line throws). */
 export function readJsonl(file) {
@@ -192,11 +212,15 @@ function baseEnv(root, dshHome) {
  *   isolated home's Kit settings file before the runtime starts; omitted, none is saved and autonomous applies.
  *   `modelRoute: false`: no model route is configured (a first start); `'keyless'`: the mock route without its key
  *   (LATE_KEY_REF); `probes`: extra mock routes, one per
- *   connection probe (`probe-<name>`); `env`: extra environment for `dsh web`.
+ *   connection probe (`probe-<name>`); `env`: extra environment for `dsh web`. `composition`: start `dsh web` with
+ *   the product's `--patch` overlays (`compositionOverlays`), as the launcher does: `true` for the GUI product
+ *   (common + gui), or a list of overlay groups; omitted, the bare runtime plus the plugin (every earlier spec).
  */
 export async function startWorkbenchRuntime({
   label = 'run', pluginTarball, profileRows = '', designMode, modelRoute = true, probes = [], env: extraEnv = {},
+  composition = false,
 } = {}) {
+  const overlays = compositionOverlays(composition)
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
   const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
   const expectedDsh = pkg.engines?.dsh
@@ -291,7 +315,7 @@ export async function startWorkbenchRuntime({
     writeViewerEndpoint()
 
     // (6) dsh web on an OS-assigned loopback port.
-    child = spawn(process.execPath, [DSH_BIN, 'web', '--no-open', '--port', '0'], {
+    child = spawn(process.execPath, [DSH_BIN, 'web', ...overlays.flatMap(file => ['--patch', file]), '--no-open', '--port', '0'], {
       cwd: workspace,
       env: { ...env, ...extraEnv, [MOCK_KEY_ENV]: 'mock-not-a-secret' },
       stdio: ['ignore', 'pipe', 'pipe'],

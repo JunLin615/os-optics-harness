@@ -14,6 +14,9 @@ on:
       - dsh/package.json
       - dsh/package-lock.json
       - scripts/**
+      # The product composition, which the browser and integration tests can load (startWorkbenchRuntime composition).
+      - dsh/composition/**
+      - dsh/scripts/**
 
 permissions:
   contents: read
