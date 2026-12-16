@@ -9,7 +9,7 @@ import { test, expect, type Browser, type Locator, type Page } from '@playwright
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { openWorkbench, startRuntime, type Runtime } from './support.ts'
-import { startEn, startZh } from '../../src/client/start-locales.ts'
+import { fill, startEn, startZh } from '../../src/client/start-locales.ts'
 
 function shotPath(name: string, fallback: string): string {
   const dir = process.env.OS_OPTICS_HO_EVIDENCE ?? fallback
@@ -263,11 +263,24 @@ test.describe('use a model for new chats without testing', () => {
   test('a model whose test fails is used only after the user confirms', async ({ browser }, testInfo) => {
     const page = await startPage(browser, rt, { locale: 'zh-CN', colorScheme: 'dark', size: SIZES[0]! })
     const start = page.locator('[data-os-optics-start]')
+    // M1: models were added, but the default for new chats is still the runtime's own, which nobody chose and which
+    // cannot be used here: the card asks for a choice instead of reporting an error.
+    const catalog = await rt.api('models', 'catalog')
+    expect(catalog.routableProviders).not.toContain(catalog.default.provider)
+    const status = start.locator('[data-os-optics-model-status]')
+    await expect(status).toHaveAttribute('data-os-optics-model-status', 'choose', { timeout: 30_000 })
+    await expect(status).toHaveText(startZh['mdl.choose'])
+    await expect(start.locator('[data-os-optics-model-card]')).toContainText(startZh['mdl.chooseHint'])
+    await expect(start.locator('[data-os-optics-model-card]')).not.toContainText(startZh['mdl.unusable'].split('（')[0]!)
     await start.locator('[data-os-optics-model-setup-toggle]').click()
     const picker = start.locator('[data-os-optics-model-picker]')
-    const catalog = await rt.api('models', 'catalog')
     const failing = catalog.groups.find((g: { id: string }) => g.id === 'probe-auth')
     await picker.selectOption({ value: `probe-auth\u0000${failing.models[0].id}` })
+    // M3: the choice's full name, whatever the select's width cuts off.
+    const full = `${failing.name ?? failing.id} · ${failing.models[0].name ?? failing.models[0].id}`
+    await expect(start.locator('[data-os-optics-model-picked]')).toHaveText(fill(startZh['pick.full'], { label: full }))
+    await expect(picker).toHaveAttribute('title', full)
+    await page.screenshot({ path: shotPath('start-model-choose-zh-dark', testInfo.outputDir) })
     await start.locator('[data-os-optics-model-picker-wrap] [data-os-optics-test-connection]').click()
     const result = start.locator('[data-os-optics-model-picker-wrap] .osw-test-result')
     await expect(result).toHaveAttribute('data-os-optics-test-class', 'auth', { timeout: 30_000 })
@@ -285,6 +298,42 @@ test.describe('use a model for new chats without testing', () => {
     await start.locator('[data-os-optics-use-untested-go]').click()
     await expect(start.locator('[data-os-optics-use-model-result]')).toHaveAttribute('data-os-optics-use-model-result', 'used')
     await expect.poll(async () => (await rt.api('models', 'catalog')).default).toMatchObject({ provider: 'probe-auth', model: failing.models[0].id })
+    // Chosen now: a default that is chosen and works reads as ready.
+    await expect(status).toHaveAttribute('data-os-optics-model-status', 'ready', { timeout: 30_000 })
     await page.context().close()
   })
+})
+
+test.describe('the example the Viewer announces (C9)', () => {
+  let rt: Runtime
+  const EXAMPLE = { name: 'fixture-doublet', title: 'Achromatic doublet (fixture)', title_zh: '消色差双胶合透镜（测试）' }
+  test.beforeAll(async () => {
+    rt = await startRuntime('start-view-example', { modelRoute: false })
+    await rt.restartViewer({ capabilities: KIT_CAPABILITIES, example: EXAMPLE })
+    rt.writeViewerEndpoint()
+  })
+  test.afterAll(async () => { await rt?.stop() })
+
+  for (const [locale, dict, tag] of LOCALES) {
+    test(`the card and its preview name the example that opens, ${tag}`, async ({ browser }, testInfo) => {
+      const page = await startPage(browser, rt, { locale, colorScheme: tag === 'en' ? 'light' : 'dark', size: SIZES[0]! })
+      const start = page.locator('[data-os-optics-start]')
+      await connectedWith(page, KIT_CAPABILITIES)
+      const title = tag === 'en' ? EXAMPLE.title : EXAMPLE.title_zh
+      const card = start.locator('[data-os-optics-begin-card]')
+      await expect(card.locator('[data-os-optics-example-hint]')).toHaveText(fill(dict['example.named'], { title }), { timeout: 30_000 })
+      await expect(card.locator('[data-os-optics-preview-caption]')).toHaveText(title)
+      await expect(card.locator('[data-os-optics-preview]')).toHaveAttribute('aria-label', fill(dict['example.previewNamed'], { title }))
+      // The card makes no promise about a particular design other than the one announced.
+      await expect(card).not.toContainText(dict['example.hint'])
+      expect(await clipped(start)).toEqual([])
+      await page.screenshot({ path: shotPath(`start-example-named-1280x792-${tag}`, testInfo.outputDir) })
+      // Opening it shows exactly that example in the Viewer.
+      await start.locator('[data-os-optics-entry="example"]').click()
+      await expect(start).toHaveCount(0)
+      const viewerFrame = () => page.frames().find(f => f.url().startsWith(rt.viewer.url))
+      await expect.poll(async () => viewerFrame()?.evaluate(() => document.body.dataset.example ?? null) ?? null, { timeout: 30_000 }).toBe(EXAMPLE.name)
+      await page.context().close()
+    })
+  }
 })

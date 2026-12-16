@@ -112,9 +112,86 @@ export interface StartState {
   readonly route: RouteView
   /** `undefined` while the user made no choice: then the Start view follows the route. */
   readonly open: boolean | undefined
+  /**
+   * Whether the default model for new chats was ever chosen (false: it is still the runtime's own default, which
+   * nobody picked); undefined while unknown.
+   */
+  readonly defaultChosen?: boolean | undefined
 }
 
 export const INITIAL_START: StartState = { route: { state: 'loading' }, open: undefined }
+
+/**
+ * How the Start view's model card reads a route. A default nobody chose that cannot be used is not an error to
+ * report: the user is asked to choose a model for new chats among the ones that work (`choose`).
+ * @param route - route readiness.
+ * @param defaultChosen - whether the default was ever chosen.
+ * @returns the card's state.
+ */
+export function modelCardState(route: RouteView, defaultChosen: boolean | undefined): RouteView['state'] | 'choose' {
+  if (route.state === 'unusable' && defaultChosen === false) return 'choose'
+  return route.state
+}
+
+/** What an undo's result says about the model for new chats (see {@link undoModelLine}). */
+export type UndoModelLine =
+  /** The launcher reported that the undo left a default it made unusable, and the live default is still that one. */
+  | { readonly kind: 'undo-unusable'; readonly provider: string | undefined; readonly model: string | undefined }
+  /** The live default was never chosen and cannot be used: a choice to make (the model card's M1 line). */
+  | { readonly kind: 'choose' }
+  /** No route can serve a model at all now. */
+  | { readonly kind: 'none' }
+  /** The live default (a chosen one) cannot be used; `byUndo` when its route is one the import brought. */
+  | { readonly kind: 'unusable'; readonly provider: string | undefined; readonly model: string | undefined; readonly byUndo: boolean }
+  /** The live default is the one the undo put back, and it works. */
+  | { readonly kind: 'restored'; readonly provider: string; readonly model: string }
+  /** The undo cleared the default, and the app's own default (still unchosen) works. */
+  | { readonly kind: 'cleared' }
+
+/** The launcher's record of an undo, as far as the model for new chats is concerned. */
+export interface UndoModelRecord {
+  /** The default the undo put back; null: it cleared it (none was chosen before the import). */
+  readonly restored?: { readonly provider: string; readonly model: string } | null | undefined
+  /** The default the undo left in place but made unusable (IMPORT_UNDO_DEFAULT_MODEL_UNUSABLE). */
+  readonly unusable?: { readonly route?: string | undefined; readonly model?: string | undefined } | undefined
+  /** Whether a route was brought by the import (added, or the older folder's default). */
+  readonly brought: (provider: string) => boolean
+}
+
+/**
+ * The undo result's model line. The live default (the catalog route plus whether it was ever chosen, as the model
+ * card reads it) decides; the launcher's record only chooses the words, and only while the live default is still the
+ * one the undo left. So the line never contradicts the model card beside it, and once the user picks a working model
+ * a stale warning, or a stale "restored"/"cleared" line, goes away.
+ * @param record - the launcher's record of the undo.
+ * @param route - the live route readiness.
+ * @param defaultChosen - whether the live default was ever chosen (undefined while unknown).
+ * @returns the line, or undefined when nothing needs saying (or the live state is not known yet).
+ */
+export function undoModelLine(record: UndoModelRecord, route: RouteView, defaultChosen: boolean | undefined): UndoModelLine | undefined {
+  if (route.state === 'loading') return undefined
+  if (route.state === 'error') {
+    // The live state cannot be read: say only what the launcher recorded as a problem.
+    return record.unusable === undefined ? undefined : { kind: 'undo-unusable', provider: record.unusable.route, model: record.unusable.model }
+  }
+  const isLive = (provider: string | undefined, model: string | undefined): boolean =>
+    provider !== undefined && provider === route.provider && (model === undefined || model === route.model)
+  if (route.state === 'ready') {
+    const restored = record.restored
+    if (restored !== undefined && restored !== null && isLive(restored.provider, restored.model)) {
+      return { kind: 'restored', provider: restored.provider, model: restored.model }
+    }
+    if (restored === null && defaultChosen === false) return { kind: 'cleared' }
+    return undefined
+  }
+  // The live default cannot run.
+  if (record.unusable !== undefined && isLive(record.unusable.route, record.unusable.model)) {
+    return { kind: 'undo-unusable', provider: route.provider, model: route.model }
+  }
+  if (modelCardState(route, defaultChosen) === 'choose') return { kind: 'choose' }
+  if (route.state === 'none') return { kind: 'none' }
+  return { kind: 'unusable', provider: route.provider, model: route.model, byUndo: route.provider !== undefined && record.brought(route.provider) }
+}
 
 /** Shown when the user opened it, or, without a choice, while the default route cannot run. */
 export function startVisible(s: StartState): boolean {
@@ -132,7 +209,7 @@ export function startVisible(s: StartState): boolean {
  */
 export function withRoute(s: StartState, route: RouteView): StartState {
   const keepOpen = s.open === undefined && startVisible(s) && !routeNeedsSetup(route)
-  return { route, open: keepOpen ? true : s.open }
+  return { ...s, route, open: keepOpen ? true : s.open }
 }
 
 /** Dictionary keys of a failure class's short message and what to try. */

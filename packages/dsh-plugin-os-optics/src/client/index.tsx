@@ -28,6 +28,7 @@ import {
   parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
 } from './layout.ts'
+import { saveViewerFile } from './save-file.ts'
 import { ViewerPool, type EndpointRead, type FocusTarget, type PoolSnapshot } from './viewer-pool.ts'
 import { publicEndpoint, viewerEndpointPath, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
@@ -380,7 +381,8 @@ export function apply(ctx: Context): void {
       : workspaceNavigation.openWorkspace(workspaceId, adopt)),
     version,
     diagnostics: () => diagnostics(),
-    createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
+    // A file the Viewer hands over (C8) is saved from this page: the Viewer frames may not download themselves.
+    createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) } }),
     publishPool: (next) => { pool = next },
     onboarding,
     workspaceTitles: brand.workspaceTitles,

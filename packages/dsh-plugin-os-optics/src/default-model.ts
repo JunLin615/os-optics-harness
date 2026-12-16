@@ -7,6 +7,10 @@
  * The Host enforces the rule itself: it sets a model only when Test connection passed for exactly that provider and
  * model a short while ago (the check runs on this Host, see `connection-test.ts`), or when the user explicitly chose
  * to use it without a test (`confirm`).
+ *
+ * GET on the same route says whether the default is still the runtime's own (`chosen: false`: no profile layer names
+ * a provider or model, so nobody chose it), so the Start view asks the user to choose a model instead of reporting
+ * that a default they never picked cannot be used.
  */
 import {
   DEFAULT_MODEL_PATH, parseDefaultModelRequest, type DefaultModelAnswer, type DefaultModelRequest,
@@ -42,7 +46,7 @@ export interface DefaultModelDeps {
     listModels(provider: string): Promise<readonly { id: string }[]>
   }
   readonly settings: {
-    describe(): readonly { ns: string; value: unknown }[]
+    describe(): readonly { ns: string; value: unknown; user?: unknown }[]
     update(ns: string, patch: object): Promise<void>
     mutate?(ns: string, ops: readonly ({ op: 'set'; path: readonly string[]; value: unknown } | { op: 'unset'; path: readonly string[] })[]): Promise<void>
   }
@@ -79,9 +83,22 @@ export async function setDefaultModel(deps: DefaultModelDeps, request: DefaultMo
   return { ok: true, provider: request.provider, model: request.model }
 }
 
+/**
+ * Whether the default model for new chats was chosen (by the user, the Models page, an import or this route): the
+ * profile's own layer of the `agent-default-model` row names a provider or a model. The runtime's composition default
+ * alone is not a choice.
+ * @param settings - the settings service.
+ * @returns true once chosen.
+ */
+export function defaultModelChosen(settings: Pick<DefaultModelDeps['settings'], 'describe'>): boolean {
+  const row = settings.describe().find(r => r.ns === DEFAULT_MODEL_ENTRY)
+  const user = row?.user as { provider?: unknown; model?: unknown } | undefined
+  return (typeof user?.provider === 'string' && user.provider !== '') || (typeof user?.model === 'string' && user.model !== '')
+}
+
 interface FetchRoute {
   readonly path: string
-  readonly methods: readonly 'POST'[]
+  readonly methods: readonly ('GET' | 'POST')[]
   readonly requestBody: 'buffered'
   readonly fetch: (request: Request) => Promise<Response>
 }
@@ -106,9 +123,10 @@ export function installDefaultModel(ctx: DefaultModelHostContext, passes: Recent
     child.effect(() => {
       const dispose = child.connection.fetch.register({
         path: DEFAULT_MODEL_PATH,
-        methods: ['POST'],
+        methods: ['GET', 'POST'],
         requestBody: 'buffered',
         fetch: async (request) => {
+          if (request.method === 'GET') return json(200, { chosen: defaultModelChosen(child.settings) })
           let body: unknown
           try { body = await request.json() } catch { return json(400, { error: 'body is not JSON' }) }
           const parsed = parseDefaultModelRequest(body)

@@ -17,7 +17,7 @@ import {
   EXAMPLES_CAPABILITY, INITIAL_START, draftText, modelGroupsOf, requestConnectionTest, routeViewOf, startVisible, withRoute,
   type DraftKind, type ModelGroup, type StartState, type TestOutcome,
 } from './onboarding.ts'
-import { createImportControls, importLang, requestDefaultModel, type ImportControls } from './import-client.ts'
+import { createImportControls, importLang, readDefaultModelChosen, requestDefaultModel, type ImportControls } from './import-client.ts'
 import type { DefaultModelAnswer } from '../import-contract.ts'
 import type { StartDict } from './start-locales.ts'
 import { AUTH_TIMEOUT_MS, PROBE_TIMEOUT_MAX_MS, type PoolEntry, type ViewerPool } from './viewer-pool.ts'
@@ -155,6 +155,10 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
         publishNames()
         groups.set(modelGroupsOf(response.value))
         start.update(s => withRoute(s, routeViewOf(response.value)))
+        // Whether that default was ever chosen (a default nobody picked is a choice to make, not an error).
+        void readDefaultModelChosen(fetcher).then((chosen) => {
+          if (mine === generation && chosen !== undefined) start.update(s => (s.defaultChosen === chosen ? s : { ...s, defaultChosen: chosen }))
+        })
       }, (error: unknown) => {
         if (mine === generation) start.update(s => withRoute(s, { state: 'error', message: String(error) }))
       })

@@ -25,7 +25,7 @@ export interface Runtime {
   readonly viewer: ViewerHandle
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   /** Restart the Viewer stub on 127.0.0.1: a new OS-assigned port by default, or `port` for a deliberate same-port restart. */
-  restartViewer(options?: { port?: number; sameInstance?: boolean; capabilities?: string[] }): Promise<ViewerHandle>
+  restartViewer(options?: { port?: number; sameInstance?: boolean; capabilities?: string[]; example?: { name: string; title: string; title_zh?: string } }): Promise<ViewerHandle>
   writeViewerEndpoint(overrides?: Record<string, unknown> | string): string
   removeViewerEndpoint(): void
   sessionTrace(sessionId: string): TraceRecord[]

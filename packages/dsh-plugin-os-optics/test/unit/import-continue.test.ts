@@ -11,7 +11,7 @@ import { readImport } from '../../src/import-files.ts'
 import { readJournal, statusView, writeJournal } from '../../src/import-files.ts'
 import { Continuer } from '../../src/import-routes.ts'
 
-const ev = (seq: number, type: string, surfaceOp?: string): EventFace => ({ seq, type, ...(surfaceOp === undefined ? {} : { surfaceOp }) })
+const ev = (seq: number, type: string, surfaceOp?: string, data?: unknown): EventFace => ({ seq, type, ...(surfaceOp === undefined ? {} : { surfaceOp }), ...(data === undefined ? {} : { data }) })
 
 test('the fork boundary is the latest completed turn plus the standalone events after it', () => {
   assert.equal(latestCompletedBoundary([ev(0, 'session/start'), ev(1, 'turn/start')]), undefined)
@@ -23,13 +23,21 @@ test('the fork boundary is the latest completed turn plus the standalone events 
 
 interface Stored { header: { id: string; cwd: string; origin?: string; parentSession?: string; agentPreset?: string }; events: EventFace[]; bytes: string }
 
-/** A fake runtime: an in-memory session store with the faces continuation uses, and a log of what it did. */
-function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean } = {}) {
+/**
+ * A fake runtime: an in-memory session store with the faces continuation uses, and a log of what it did. The working
+ * directory follows the runtime's projection rule (header cwd, moved by each `workspace-root/change`). `controller`:
+ * the session controller the continuation resolves when it uses it (`undefined`: not available).
+ */
+function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean; controller?: 'ready' | 'absent' } = {}) {
   const sessions = new Map<string, Stored>()
   const log: string[] = []
   const archived: string[] = []
   const workspaces = new Map<string, { id: string; path: string; sessionIds: string[] }>()
   const agentDirs = new Map<string, string>()
+  const projectedDir = (st: Stored): string => {
+    const moved = st.events.findLast(e => e.type === 'workspace-root/change')
+    return (moved?.data as { cwd?: string } | undefined)?.cwd ?? st.header.cwd
+  }
   const workspaceFace = (w: { id: string; path: string; sessionIds: string[] }) => ({
     id: w.id, path: w.path, get sessionIds() { return w.sessionIds },
     attachSession: async (sessionId: string) => {
@@ -48,7 +56,7 @@ function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean } = {
         const obs: ObservationFace = {
           header: s.header,
           cursor: s.events.length - 1,
-          projections: { values: { agentPreset: s.header.agentPreset ?? null } },
+          projections: { values: { agentPreset: s.header.agentPreset ?? null, workingDirectory: projectedDir(s) } },
           data: {
             readEvents: async (from, to) => s.events.slice(from, to),
             fork: async (childId, { at, meta }) => {
@@ -63,6 +71,7 @@ function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean } = {
         }
         return obs
       },
+      listSessions: async () => [...sessions.values()].map(st => ({ header: st.header })),
     },
     agents: {
       createFromData: async (data) => {
@@ -95,12 +104,19 @@ function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean } = {
       },
     },
     workingDirectory: {
-      set: async (agent, path) => { log.push(`cwd ${String(agent.session)}`); agentDirs.set(String(agent.session), path); return path },
+      set: async (agent, path) => {
+        const id = String(agent.session)
+        log.push(`cwd ${id}`)
+        agentDirs.set(id, path)
+        const st = sessions.get(id)
+        if (st !== undefined && projectedDir(st) !== path) st.events = [...st.events, ev(st.events.length, 'workspace-root/change', undefined, { cwd: path })]
+        return path
+      },
     },
-    sessionController: {
-      resolveAgent: async (id) => { log.push(`resolve ${id}`); return { agent: { session: id } } },
+    sessionController: async () => opts.controller === 'absent' ? undefined : {
+      resolveAgent: async (id: string) => { log.push(`resolve ${id}`); return { agent: { session: id } } },
     },
-    agentDefaultModel: { currentSelection: () => ({ provider: 'lan', model: 'm1' }) },
+    agentDefaultModel: () => ({ currentSelection: () => ({ provider: 'lan', model: 'm1' }) }),
   }
   const addOriginal = (id: string, cwd: string, events: EventFace[], extra: Partial<Stored['header']> = {}) => {
     const s: Stored = { header: { id, cwd, ...extra }, events, bytes: JSON.stringify(events) }
@@ -169,8 +185,10 @@ test('a crash after the fork resumes with the same child instead of forking twic
   const f = fakeRuntime()
   const s = setup(t, ['session-a1'])
   f.addOriginal('session-a1', s.older, turn)
-  // The child planned before a crash exists already (the fork was stored, nothing after it).
-  f.sessions.set('session-planned1', { header: { id: 'session-planned1', cwd: s.ws, parentSession: 'session-a1' }, events: turn.slice(0, 4), bytes: '' })
+  // The child planned before a crash exists already (the fork was stored, nothing after it): its inherited history
+  // still moves its working directory to the older folder.
+  const inherited = [...turn.slice(0, 3), ev(3, 'workspace-root/change', undefined, { cwd: s.older }), ev(4, 'turn/end')]
+  f.sessions.set('session-planned1', { header: { id: 'session-planned1', cwd: s.ws, parentSession: 'session-a1' }, events: inherited, bytes: '' })
   writeJournal(s.dir, { planned: { 'session-a1': 'session-planned1' }, failed: {}, archived: [], empty: [] })
   const result = await continueImport(f.rt, s.data)
   assert.deepEqual(result.outcomes['session-a1'], { state: 'continued', child: 'session-planned1', archived: true })
@@ -316,4 +334,130 @@ test('importing the same older folder again after an undo reuses the conversatio
   assert.deepEqual(second.outcomes['session-o1'], { state: 'continued', child, archived: true })
   assert.equal(f.log.some(l => l.startsWith('fork')), false, 'no second fork')
   assert.deepEqual(JSON.parse(readFileSync(join(dir2, 'continued.json'), 'utf8')), { 'session-o1': child })
+})
+
+/** Import 2 of the same older folder, after the undo of import 1 (the undo keeps continued children). */
+function secondImport(data: string, ws: string, sessions: string[]): string {
+  const dir2 = join(data, 'oso', 'i', '2')
+  mkdirSync(dir2, { recursive: true })
+  writeFileSync(join(dir2, 'status.json'), JSON.stringify({ action: 'import', state: 'done', import_id: '2', error: null }))
+  writeFileSync(join(dir2, 'report.json'), JSON.stringify({ carry_conversations: true, workspace_list: { workspace: ws }, sessions: sessions.map(id => ({ id })) }))
+  writeFileSync(join(data, 'oso', 'i', '1', 'status.json'), JSON.stringify({ action: 'rollback', state: 'rolled-back', import_id: '1', error: null }))
+  return dir2
+}
+
+test('re-import after an undo reuses the earlier child even while no session controller can be reached', async (t) => {
+  const f = fakeRuntime({ controller: 'absent' })
+  const warnings: string[] = []
+  const rt: ContinueRuntime = { ...f.rt, warn: (m) => { warnings.push(m) } }
+  const { data, ws, older } = setup(t, ['session-o1'])
+  f.addOriginal('session-o1', older, turn)
+  const first = await continueImport(rt, data, '1')
+  const child = (first.outcomes['session-o1'] as { child: string }).child
+  const dir2 = secondImport(data, ws, ['session-o1'])
+  f.log.length = 0
+  const second = await continueImport(rt, data, '2')
+  assert.deepEqual(second.outcomes['session-o1'], { state: 'continued', child, archived: true })
+  assert.equal(f.log.some(l => l.startsWith('fork')), false, 'no second copy')
+  assert.equal(f.log.some(l => l.startsWith('resolve')), false, 'a finished child needs no repair')
+  assert.deepEqual(JSON.parse(readFileSync(join(dir2, 'continued.json'), 'utf8')), { 'session-o1': child })
+  assert.deepEqual(warnings, [])
+})
+
+test('a child only the session index knows (its record lost) is reused, and never a side or foreign-folder one', async (t) => {
+  const f = fakeRuntime()
+  const { data, ws, older, dir } = setup(t, ['session-o1', 'session-o2'])
+  f.addOriginal('session-o1', older, turn)
+  f.addOriginal('session-o2', older, turn)
+  const first = await continueImport(f.rt, data, '1')
+  const child1 = (first.outcomes['session-o1'] as { child: string }).child
+  const child2 = (first.outcomes['session-o2'] as { child: string }).child
+  rmSync(join(dir, 'continued.json'))
+  // A side conversation and a fork in another folder name the same original: neither continues it here.
+  f.sessions.set('session-side1', { header: { id: 'session-side1', cwd: ws, parentSession: 'session-o2', origin: 'side' }, events: turn, bytes: '' })
+  f.sessions.delete(child2)
+  f.sessions.set('session-elsewhere', { header: { id: 'session-elsewhere', cwd: older, parentSession: 'session-o2' }, events: turn, bytes: '' })
+  const dir2 = secondImport(data, ws, ['session-o1', 'session-o2'])
+  f.log.length = 0
+  const second = await continueImport(f.rt, data, '2')
+  assert.deepEqual(second.outcomes['session-o1'], { state: 'continued', child: child1, archived: true })
+  const again = (second.outcomes['session-o2'] as { child: string }).child
+  assert.ok(![child2, 'session-side1', 'session-elsewhere'].includes(again), 'o2 is continued anew')
+  assert.deepEqual(f.log.filter(l => l.startsWith('fork')).map(l => l.split(' ')[1]), ['session-o2'])
+  assert.deepEqual(JSON.parse(readFileSync(join(dir2, 'continued.json'), 'utf8')), { 'session-o1': child1, 'session-o2': again })
+})
+
+test('a reused child whose directory was never set is repaired through the controller, and a failed reuse warns before forking', async (t) => {
+  const f = fakeRuntime()
+  const warnings: string[] = []
+  const { data, ws, older, dir } = setup(t, ['session-o1'])
+  f.addOriginal('session-o1', older, turn)
+  // An earlier import recorded a child whose history still moves its directory to the older folder.
+  f.sessions.set('session-kid1', {
+    header: { id: 'session-kid1', cwd: ws, parentSession: 'session-o1' },
+    events: [...turn.slice(0, 3), ev(3, 'workspace-root/change', undefined, { cwd: older }), ev(4, 'turn/end')], bytes: '',
+  })
+  writeFileSync(join(dir, 'continued.json'), JSON.stringify({ 'session-o1': 'session-kid1' }))
+  secondImport(data, ws, ['session-o1'])
+  const second = await continueImport(f.rt, data, '2')
+  assert.deepEqual(second.outcomes['session-o1'], { state: 'continued', child: 'session-kid1', archived: true })
+  assert.ok(f.log.includes('resolve session-kid1') && f.log.includes('cwd session-kid1'))
+  // Without any controller the same child cannot be repaired: the fork goes ahead, with a warning naming both.
+  const g = fakeRuntime({ controller: 'absent' })
+  const s2 = setup(t, ['session-o1'])
+  g.addOriginal('session-o1', s2.older, turn)
+  g.sessions.set('session-kid1', {
+    header: { id: 'session-kid1', cwd: s2.ws, parentSession: 'session-o1' },
+    events: [...turn.slice(0, 3), ev(3, 'workspace-root/change', undefined, { cwd: s2.older }), ev(4, 'turn/end')], bytes: '',
+  })
+  writeFileSync(join(s2.dir, 'continued.json'), JSON.stringify({ 'session-o1': 'session-kid1' }))
+  secondImport(s2.data, s2.ws, ['session-o1'])
+  const fallback = await continueImport({ ...g.rt, warn: (m) => { warnings.push(m) } }, s2.data, '2')
+  assert.equal(fallback.outcomes['session-o1']?.state, 'continued')
+  assert.notEqual((fallback.outcomes['session-o1'] as { child: string }).child, 'session-kid1')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0]!, /session-kid1.*session-o1/)
+})
+
+/**
+ * The Host wiring with the real runtime's order: the four services continuation injects are up first, and the
+ * session controller (whose own init injects those services) and the default model come later. Continuation reads
+ * them when it uses them.
+ */
+test('Host wiring: the session controller that starts after the continuation is used when it arrives', async (t) => {
+  const f = fakeRuntime()
+  const { data, ws, older, dir } = setup(t, ['session-o1'])
+  f.addOriginal('session-o1', older, turn)
+  // Import 1's child exists but its directory was never set (the Host stopped right after the fork).
+  f.sessions.set('session-kid1', {
+    header: { id: 'session-kid1', cwd: ws, parentSession: 'session-o1' },
+    events: [...turn.slice(0, 3), ev(3, 'workspace-root/change', undefined, { cwd: older }), ev(4, 'turn/end')], bytes: '',
+  })
+  writeFileSync(join(dir, 'continued.json'), JSON.stringify({ 'session-o1': 'session-kid1' }))
+  const dir2 = secondImport(data, ws, ['session-o1'])
+  const injects: { names: string[]; callback: (child: Record<string, unknown>) => void }[] = []
+  const warnings: string[] = []
+  const ctx = {
+    inject: (names: string[], callback: (child: Record<string, unknown>) => void) => { injects.push({ names, callback }) },
+    logger: { warn: (m: string) => { warnings.push(m) } },
+  }
+  const { installImport } = await import('../../src/import-routes.ts')
+  const continuer = installImport(ctx as never, { OS_OPTICS_DATA_DIR: data, OS_OPTICS_SHELL: 'portable' })
+  const fire = (name: string, services: Record<string, unknown>): void => {
+    const entry = injects.find(i => i.names.includes(name))!
+    entry.callback({ ...services, effect: (run: () => () => void) => { run() } })
+  }
+  const real = f.rt as unknown as Record<string, unknown>
+  fire('sessionQuery', { sessionQuery: real.sessionQuery, agents: real.agents, workspaceRegistry: real.workspaceRegistry, workingDirectory: real.workingDirectory })
+  // The automatic continuation started; the controller comes up a little later.
+  const controller = await (f.rt.sessionController!)()
+  setTimeout(() => {
+    fire('agentDefaultModel', { agentDefaultModel: f.rt.agentDefaultModel!() })
+    fire('sessionController', { sessionController: controller })
+  }, 50)
+  await continuer.run(async () => undefined)
+  assert.deepEqual(JSON.parse(readFileSync(join(dir2, 'continued.json'), 'utf8')), { 'session-o1': 'session-kid1' })
+  assert.equal(f.log.some(l => l.startsWith('fork')), false, 'no second copy')
+  assert.ok(f.log.includes('resolve session-kid1'), 'repaired through the controller that arrived later')
+  assert.deepEqual(warnings, [])
 })

@@ -2,6 +2,7 @@
  * Pure decisions behind the plugin's runtime brand surfaces (contract C5); `brand.tsx` wires them to the runtime.
  */
 import { brandEn, brandZh } from './brand-locales.ts'
+import { localizeOlderTitle } from '../import-contract.ts'
 import { workspaceKey } from './viewer-layout.ts'
 import type { ViewerLocale } from './viewer-protocol.ts'
 
@@ -114,6 +115,43 @@ export class DefaultTitleKeeper {
     this.localeRequested = false
     const rename = defaultWorkspaceRename(rows, defaultPath, locale)
     return rename === undefined ? undefined : { ...rename, reason }
+  }
+}
+
+/**
+ * When one client puts the older-folder entries' titles in its language. The launcher marks the workspace entry it
+ * keeps for an older OS Optics folder ("<name> (older OS Optics folder)", OLDER_TITLE_SUFFIX) in the language of the
+ * import; this client shows that mark in its own language, by the rules of {@link DefaultTitleKeeper}: once when it
+ * starts and once per language switch of this client, never in reaction to another client's rename. Only the mark
+ * changes; a title without it (the user's own) is never touched, nor one whose new name another entry already has.
+ */
+export class OlderTitleKeeper {
+  private due = true
+  private readonly tried = new Set<string>()
+
+  /** This client's language changed: put the marks in it once more. */
+  localeChanged(): void {
+    this.due = true
+    this.tried.clear()
+  }
+
+  /**
+   * @param rows - the workspace registry.
+   * @param locale - this client's UI locale.
+   * @returns the next rename to request, or undefined.
+   */
+  next(rows: readonly WorkspaceRow[], locale: ViewerLocale): { readonly workspaceId: string; readonly title: string } | undefined {
+    if (!this.due || rows.length === 0) return undefined
+    for (const row of rows) {
+      if (this.tried.has(row.workspaceId)) continue
+      const title = localizeOlderTitle(row.title, locale)
+      if (title === row.title || rows.some(r => r.workspaceId !== row.workspaceId && r.title === title)) continue
+      this.tried.add(row.workspaceId)
+      return { workspaceId: row.workspaceId, title }
+    }
+    this.due = false
+    this.tried.clear()
+    return undefined
   }
 }
 

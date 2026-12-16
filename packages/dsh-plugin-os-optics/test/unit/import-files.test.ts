@@ -15,11 +15,18 @@ function scratch(t: { after(fn: () => void): void }): string {
   return dir
 }
 
-/** A data folder as the launcher lays it out. */
+/** A stored conversation: its log, whose first line is the header naming the folder it was started in. */
+function conversation(data: string, id: string, cwd: string): void {
+  const dir = join(data, 'dsh', 'sessions', 'p1', id)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'session.v1.jsonl'), `${JSON.stringify({ type: 'session', id, cwd, createdAt: 1 })}\n{"type":"event"}\n`)
+}
+
+/** A data folder as the launcher lays it out; its conversations were started in its workspace. */
 function dataFolder(root: string, sessions: number, extra: { skills?: number; tree?: boolean; credentials?: boolean } = {}): string {
   mkdirSync(join(root, 'dsh', 'sessions', 'p1'), { recursive: true })
   mkdirSync(join(root, 'oso'), { recursive: true })
-  for (let i = 0; i < sessions; i++) mkdirSync(join(root, 'dsh', 'sessions', 'p1', `session-${i}abc`))
+  for (let i = 0; i < sessions; i++) conversation(root, `session-${i}abc`, join(root, 'workspace'))
   for (let i = 0; i < (extra.skills ?? 0); i++) {
     mkdirSync(join(root, 'dsh', 'skills', `s${i}`), { recursive: true })
     writeFileSync(join(root, 'dsh', 'skills', `s${i}`, 'SKILL.md'), '# s')
@@ -27,6 +34,15 @@ function dataFolder(root: string, sessions: number, extra: { skills?: number; tr
   if (extra.tree === true) mkdirSync(join(root, 'workspace', '.os-optics'), { recursive: true })
   if (extra.credentials === true) writeFileSync(join(root, 'dsh', '.credentials.yaml'), 'never read')
   return root
+}
+
+/** A workspace list (the runtime's dsh/storages/workspace.json, version 2) naming these folders. */
+function workspaceList(data: string, paths: readonly string[]): void {
+  const workspaces = Object.fromEntries(paths.map((path, i) => [`w${i}`, { path, title: 'workspace', sessionIds: [] }]))
+  mkdirSync(join(data, 'dsh', 'storages'), { recursive: true })
+  writeFileSync(join(data, 'dsh', 'storages', 'workspace.json'), JSON.stringify({
+    unit: { name: 'workspace', version: 2 }, global: { initialized: true, workspaceIds: Object.keys(workspaces) }, tables: { workspaces },
+  }))
 }
 
 /** An OS Optics folder: versions.lock.json + app/ + data/. */
@@ -56,7 +72,7 @@ test('preflight finds an older OS Optics folder or data folder, counts what it h
   assert.equal(ok.kind, 'bundle')
   assert.equal(ok.data, join(older, 'data'))
   assert.equal(ok.version, '0.9.1')
-  assert.deepEqual(ok.counts, { conversations: 3, skills: 2, designTree: true, credentials: true })
+  assert.deepEqual(ok.counts, { conversations: 3, otherConversations: 0, skills: 2, designTree: true, credentials: true })
   assert.deepEqual(readdirSync(join(older, 'data'), { recursive: true }).sort(), before, 'the older folder is only read')
   assert.equal(readPending(here), undefined, 'preflight writes no request')
   // The data folder itself is accepted as well.
@@ -188,3 +204,78 @@ test('undo follows the launcher\'s rule: the newest import that completed, even 
   assert.equal(statusView(env, true).undoable, undefined)
 })
 
+
+test('preflight counts only the conversations the import continues here (started in the older folder); the rest apart', (t) => {
+  const root = scratch(t)
+  const here = dataFolder(join(root, 'here', 'data'), 0)
+  const env = { dataDir: here, shell: 'portable' as const }
+  const older = bundleFolder(join(root, 'older'), '1.0.0', 2)
+  const data = join(older, 'data')
+  // Started in a project beside the older data folder, inside the older OS Optics folder: continued (the launcher's
+  // older roots are the data folder and, for a bundle, the bundle folder).
+  conversation(data, 'session-projectabc', join(older, 'OpticsProjects', 'telescope'))
+  // Started in folders outside it: carried over, not continued.
+  conversation(data, 'session-elsewhere1', join(root, 'some', 'repo'))
+  conversation(data, 'session-elsewhere2', join(root, 'older-sibling'))
+  // A compressed log: its folder comes from the runtime's projection cache (one inside, one outside).
+  const packed = (id: string, cwd: string) => {
+    mkdirSync(join(data, 'dsh', 'sessions', 'p1', id), { recursive: true })
+    writeFileSync(join(data, 'dsh', 'sessions', 'p1', id, 'session.v2.jsonl.zstd'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd]))
+    mkdirSync(join(data, 'dsh', 'storages', 'session_projcache', 'sessions'), { recursive: true })
+    writeJsonAtomic(join(data, 'dsh', 'storages', 'session_projcache', 'sessions', `${id}.json`), { record: { identity: { cwd } } })
+  }
+  packed('session-packedin', join(data, 'workspace'))
+  packed('session-packedout', join(root, 'tmp'))
+  // A session folder with no log is no conversation (the launcher skips it too).
+  mkdirSync(join(data, 'dsh', 'sessions', 'p1', 'session-emptyabc'), { recursive: true })
+
+  // Without a workspace list the import cannot merge one, and the launcher's older roots are the data folder only.
+  const bare = preflight(env, older)
+  assert.equal(bare.ok, true)
+  assert.deepEqual([bare.counts?.conversations, bare.counts?.otherConversations], [2 + 1, 3 + 1], 'the project one beside the data folder is not continued then')
+  // With its workspace list (as every older folder that ran has one), the OS Optics folder around it is a root too.
+  workspaceList(data, [join(data, 'workspace'), join(older, 'OpticsProjects', 'telescope')])
+  const ok = preflight(env, older)
+  assert.equal(ok.ok, true)
+  assert.equal(ok.counts?.conversations, 2 + 1 + 1, 'the workspace ones, the project one and the packed one inside')
+  assert.equal(ok.counts?.otherConversations, 3)
+  // Choosing the data folder itself: the folder around it still holds the older workspace and projects when it is the
+  // OS Optics folder (its versions.lock.json), so the counts are the same.
+  assert.deepEqual(preflight(env, data).counts, ok.counts)
+})
+
+test('preflight continues what the launcher continues for a moved older folder: its earlier, vanished places count', (t) => {
+  const root = scratch(t)
+  const here = dataFolder(join(root, 'here', 'data'), 0)
+  const env = { dataDir: here, shell: 'portable' as const }
+  // A v1.0.0 OS Optics folder that was moved: its list still names its workspace where it was (gone now), and it
+  // keeps no WORKSPACE_LOCATIONS. Its conversations were started there.
+  const older = bundleFolder(join(root, 'moved', 'OSO-1.0.0-linux-x64'), '1.0.0', 0)
+  const data = join(older, 'data')
+  const gone = join(root, 'gone', 'OSO-1.0.0-linux-x64', 'data', 'workspace')
+  conversation(data, 'session-goneabc1', gone)
+  conversation(data, 'session-goneabc2', gone)
+  // A missing folder that is no OS Optics workspace (other last names) is not a place of it.
+  const goneProject = join(root, 'gone', 'telescope')
+  conversation(data, 'session-goneproj', goneProject)
+  // A listed workspace that still exists elsewhere is not an earlier place (its conversations name it).
+  const elsewhere = join(root, 'elsewhere', 'data', 'workspace')
+  mkdirSync(elsewhere, { recursive: true })
+  conversation(data, 'session-elsewher', elsewhere)
+  workspaceList(data, [gone, goneProject, elsewhere])
+  const counts = preflight(env, older).counts!
+  assert.deepEqual([counts.conversations, counts.otherConversations], [2, 2])
+  // A place recorded in WORKSPACE_LOCATIONS that no longer exists counts as well, under any last names.
+  const recorded = join(root, 'renamed-by-user', 'ws')
+  conversation(data, 'session-recorded', recorded)
+  writeFileSync(join(data, 'oso', 'workspace-locations.json'), JSON.stringify({ schema: 'os-optics-agent.workspace-locations', v: 1, locations: [recorded] }))
+  assert.deepEqual([preflight(env, older).counts!.conversations, preflight(env, older).counts!.otherConversations], [3, 2])
+  // So does an earlier, vanished place of this folder's own workspace that this folder's list names.
+  const ownGone = join(root, 'old-here', 'data', 'workspace')
+  conversation(data, 'session-ownplace', ownGone)
+  workspaceList(here, [ownGone])
+  assert.deepEqual([preflight(env, older).counts!.conversations, preflight(env, older).counts!.otherConversations], [4, 2])
+  // A list the launcher does not know (another version): it cannot merge the lists, so only the data folder is a root.
+  writeFileSync(join(data, 'dsh', 'storages', 'workspace.json'), JSON.stringify({ unit: { name: 'workspace', version: 99 }, tables: { workspaces: {} }, global: {} }))
+  assert.deepEqual([preflight(env, older).counts!.conversations, preflight(env, older).counts!.otherConversations], [0, 6])
+})

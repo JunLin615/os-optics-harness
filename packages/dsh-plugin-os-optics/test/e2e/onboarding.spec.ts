@@ -117,15 +117,16 @@ test.describe('default model unusable while another route works', () => {
   test.beforeAll(async () => { rt = await startRuntime('onboarding-default', { modelRoute: false, probes: ['ok'] }) })
   test.afterAll(async () => { await rt?.stop() })
 
-  test('the Start view says the default cannot run, in zh dark', async ({ browser }, testInfo) => {
+  test('the Start view asks for a model for new chats (the default nobody chose cannot run), in zh dark', async ({ browser }, testInfo) => {
     const page = await startPage(browser, rt, { locale: 'zh-CN', colorScheme: 'dark' })
     const start = page.locator('[data-os-optics-start]')
     await expect(start).toBeVisible()
     await expect(start).toHaveAttribute('data-os-optics-route', 'unusable')
+    // M1: the runtime's own default was never chosen, so this is a choice to make, not an error about it.
     const status = start.locator('[data-os-optics-model-status]')
-    await expect(status).toHaveAttribute('data-os-optics-model-status', 'unusable')
-    await expect(status).toContainText('deepseek-flash')
-    expect(await status.textContent()).not.toBe(ts(startZh, 'mdl.ready'))
+    await expect(status).toHaveAttribute('data-os-optics-model-status', 'choose')
+    await expect(status).toHaveText(ts(startZh, 'mdl.choose'))
+    await expect(status).not.toContainText('deepseek-flash')
     await page.screenshot({ path: shotPath('start-default-unusable-zh-dark', testInfo.outputDir), fullPage: true })
     await page.context().close()
   })
@@ -136,12 +137,10 @@ test.describe('default model unusable while another route works', () => {
     await expect(start).toBeVisible()
     await expect(start).toHaveAttribute('data-os-optics-route', 'unusable')
     await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-os-optics-start-visible', 'true')
-    // Not "ready": the status names the default by its display name, and says it cannot be used.
+    // Not "ready", and not an error about a default nobody chose: a choice to make (M1).
     const status = start.locator('[data-os-optics-model-status]')
-    await expect(status).toHaveAttribute('data-os-optics-model-status', 'unusable')
-    const label = await status.textContent()
-    expect(label).toContain('deepseek-flash')
-    expect(label).not.toContain('deepseek-official')
+    await expect(status).toHaveAttribute('data-os-optics-model-status', 'choose')
+    await expect(status).toHaveText(ts(startEn, 'mdl.choose'))
     const state = await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.start())
     expect(state.visible).toBe(true)
     expect(state.state.route).toMatchObject({ state: 'unusable', provider: 'deepseek-official', routable: ['probe-ok'] })

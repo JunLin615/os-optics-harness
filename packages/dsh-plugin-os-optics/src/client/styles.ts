@@ -194,7 +194,17 @@ export const WORKBENCH_CSS = `
 .osw-viewer-overlay[hidden] { display: none; }
 .osw-viewer-overlay { flex-direction: column; gap: 6px; }
 .osw-overlay-text { max-width: 520px; }
+.osw-overlay-details { font-size: 11px; color: var(--osw-label-3); }
+.osw-overlay-details summary { cursor: pointer; }
 .osw-overlay-code { font-size: 11px; color: var(--osw-label-3); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* A save from the Viewer that was not made (C8): said briefly over the top of the pane, never covering the controls. */
+.osw-save-notice {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 3; box-sizing: border-box;
+  width: max-content; max-width: min(48ch, calc(100% - 24px)); margin: 0; padding: 8px 12px; border-radius: 10px;
+  border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label);
+  box-shadow: 0 12px 32px rgba(0,0,0,.18); font-size: 12px; line-height: 18px; text-align: center; overflow-wrap: anywhere;
+}
+.osw-save-notice[hidden] { display: none; }
 
 .osw-separator { grid-row: 1; grid-column: 2; cursor: col-resize; background: transparent; border-left: 1px solid var(--osw-border); touch-action: none; }
 .osw-separator:hover, .osw-separator:focus-visible { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); outline: none; }

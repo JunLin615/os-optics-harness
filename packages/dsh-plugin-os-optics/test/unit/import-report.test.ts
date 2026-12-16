@@ -9,7 +9,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  REJECTED_REL, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
+  OLDER_TITLE_SUFFIX, REJECTED_REL, UNDO_DEFAULT_MODEL_UNUSABLE, localizeOlderTitle, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
   unseenImportKey,
 } from '../../src/import-contract.ts'
 import { statusView } from '../../src/import-files.ts'
@@ -141,4 +141,29 @@ test('the status view of a real import folder, and what the client shows by itse
   const undone = statusView(env, true).latest!
   assert.notEqual(resultKey(undone), resultKey(latest))
   assert.ok(undone.keptChanged.every(k => k.aside?.startsWith(dir)), 'the replaced copies are named where they are')
+})
+
+test('an undo\'s report on the default model for new chats is read from the launcher\'s rollback status', () => {
+  const base = { action: 'rollback', state: 'rolled-back', import_id: '3', restored: 1, removed: 2 }
+  // The launcher's fields (rollback_settings_fields): {from, to} back to this folder's own, or cleared.
+  const restored = parseStatus({ ...base, default_model_restored: { from: { provider: 'older', model: 'o' }, to: { provider: 'mine', model: 'm' } }, default_model_error: null })!
+  assert.deepEqual(restored.default_model_restored, { provider: 'mine', model: 'm' })
+  assert.equal(restored.default_model_unusable, undefined)
+  const cleared = parseStatus({ ...base, default_model_restored: { from: { provider: 'older', model: 'o' }, to: null } })!
+  assert.equal(cleared.default_model_restored, null, 'none was chosen before: the app\'s own default applies')
+  const unusable = parseStatus({ ...base, default_model_restored: null, default_model_error: { code: UNDO_DEFAULT_MODEL_UNUSABLE, params: { route: 'desk-gateway', model: 'gw-1' } } })!
+  assert.equal(unusable.default_model_restored, undefined)
+  assert.deepEqual(unusable.default_model_unusable, { code: UNDO_DEFAULT_MODEL_UNUSABLE, route: 'desk-gateway', model: 'gw-1' })
+  // Another code is not this warning, and an import status carries none of it.
+  assert.equal(parseStatus({ ...base, default_model_error: { code: 'SOMETHING_ELSE' } })!.default_model_unusable, undefined)
+  const imported = parseStatus({ action: 'import', state: 'done', import_id: '3', default_model_restored: { to: { provider: 'a', model: 'b' } } })!
+  assert.equal(imported.default_model_restored, undefined)
+})
+
+test('older-record titles: the launcher\'s mark in either language is shown in the display language; other titles stay', () => {
+  for (const [from, to] of [['en', 'zh-CN'], ['zh-CN', 'en'], ['en', 'en']] as const) {
+    assert.equal(localizeOlderTitle(`telescope${OLDER_TITLE_SUFFIX[from]}`, to), `telescope${OLDER_TITLE_SUFFIX[to]}`)
+  }
+  assert.equal(localizeOlderTitle('telescope', 'zh-CN'), 'telescope')
+  assert.equal(localizeOlderTitle(OLDER_TITLE_SUFFIX.en, 'zh-CN'), OLDER_TITLE_SUFFIX.en, 'a mark alone is no record title')
 })

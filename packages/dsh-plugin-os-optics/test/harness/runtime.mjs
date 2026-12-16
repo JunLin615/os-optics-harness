@@ -443,11 +443,11 @@ export async function startWorkbenchRuntime({
       api,
       apiRaw,
       // port 0 (default): a new OS-assigned port; a fixed port only for a deliberate same-port restart.
-      async restartViewer({ port = 0, sameInstance = false, capabilities } = {}) {
+      async restartViewer({ port = 0, sameInstance = false, capabilities, example } = {}) {
         const previous = viewer
         await previous.stop()
         viewer = await startViewerStub({
-          port, reportFile, capabilities,
+          port, reportFile, capabilities, example,
           instanceId: sameInstance ? previous.instanceId : undefined,
           secret: sameInstance ? previous.secret : undefined,
         })

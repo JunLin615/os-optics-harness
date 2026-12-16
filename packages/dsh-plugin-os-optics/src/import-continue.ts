@@ -14,6 +14,13 @@
  * The originals are only read (a cold observation never writes), stay byte-identical, and are archived only after
  * their fork exists and is recorded. Progress is journaled per original before each fork (the planned child id), so
  * a crash resumes with the same child instead of forking twice; `continued.json` maps original to child.
+ *
+ * An older conversation is continued at most once per workspace: before a fork, a child that already continues it
+ * here (its `parentSession` is the original and its folder is this workspace) is reused, whether an earlier import
+ * recorded it (`continued.json`, kept by an undo) or only the session index lists it. A reused or resumed child whose
+ * working directory is already this workspace needs nothing else; only one whose directory was never set is repaired,
+ * through the session controller, which the Host resolves when it is used (it starts after the services injected
+ * here, so a snapshot taken with them stays empty). When a child cannot be reused the fork goes ahead, with a warning.
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -29,13 +36,18 @@ export interface EventFace {
   readonly type: string
   readonly seq: number
   readonly surfaceOp?: string
+  /** The event payload (`workspace-root/change` carries `{cwd}`). */
+  readonly data?: unknown
 }
 
+/** The header fields continuation reads. */
+export interface HeaderFace { readonly id: string; readonly cwd?: string; readonly origin?: string; readonly parentSession?: string }
+
 export interface ObservationFace {
-  readonly header: { readonly id: string; readonly cwd?: string; readonly origin?: string }
+  readonly header: HeaderFace
   readonly cursor: number
   readonly persistedEventCount?: number
-  readonly projections?: { readonly values: { readonly agentPreset?: string | null } }
+  readonly projections?: { readonly values: { readonly agentPreset?: string | null; readonly workingDirectory?: string | null } }
   readonly data: {
     readEvents(fromSeq: number, toSeqExclusive: number): Promise<readonly EventFace[]>
     fork(childId: string, options: { at: number; meta: Record<string, unknown> }): Promise<unknown>
@@ -52,9 +64,17 @@ export interface WorkspaceFace {
   attachSession(sessionId: string): Promise<void>
 }
 
+/** The session controller's resume, which gives the live Agent of a stored conversation. */
+export interface SessionControllerFace { resolveAgent(sessionId: string): Promise<{ agent: AgentFace } | { error: unknown }> }
+export interface AgentDefaultModelFace { currentSelection(): { provider?: string; model?: string; reasoningEffort?: unknown } }
+
 /** The Host services continuation uses (the real ones are injected; tests pass fakes). */
 export interface ContinueRuntime {
-  readonly sessionQuery: { observeSession(sessionId: string, options?: { projectionMode?: 'all' | 'none' }): Promise<ObservationFace> }
+  readonly sessionQuery: {
+    observeSession(sessionId: string, options?: { projectionMode?: 'all' | 'none' }): Promise<ObservationFace>
+    /** Every stored conversation's header (the session index), to find a child an earlier import made. */
+    listSessions?(): Promise<readonly { readonly header: HeaderFace }[]>
+  }
   readonly agents: {
     createFromData(data: unknown, options: { mode: 'create'; agentOptions?: object }): Promise<{ agent: AgentFace; dispose(): Promise<void> }>
   }
@@ -69,9 +89,13 @@ export interface ContinueRuntime {
     delete?(id: string): Promise<boolean>
   }
   readonly workingDirectory: { set(agent: AgentFace, path: string): Promise<string> }
-  /** Live working-directory repair for a child that exists but was not finished (the controller's own resume). */
-  readonly sessionController?: { resolveAgent(sessionId: string): Promise<{ agent: AgentFace } | { error: unknown }> }
-  readonly agentDefaultModel?: { currentSelection(): { provider?: string; model?: string; reasoningEffort?: unknown } }
+  /**
+   * The session controller, resolved when it is used (it may become available after the other services; undefined
+   * when it does not within the Host's wait). Live working-directory repair of a child whose directory was not set.
+   */
+  readonly sessionController?: () => Promise<SessionControllerFace | undefined>
+  /** The default model for new conversations, resolved when it is used. */
+  readonly agentDefaultModel?: () => AgentDefaultModelFace | undefined
   readonly warn?: (message: string) => void
 }
 
@@ -136,7 +160,7 @@ async function forkInto(rt: ContinueRuntime, original: string, childId: string, 
       // No `origin`: the child is an ordinary conversation, listed like any other (a `side` child is hidden).
       meta: { cwd: workspace, parentSession: original, ...(typeof preset === 'string' && preset !== '' ? { agentPreset: preset } : {}) },
     })
-    const selection = rt.agentDefaultModel?.currentSelection()
+    const selection = rt.agentDefaultModel?.()?.currentSelection()
     created = await rt.agents.createFromData(child, {
       mode: 'create',
       ...(selection?.provider !== undefined && selection.model !== undefined
@@ -152,20 +176,86 @@ async function forkInto(rt: ContinueRuntime, original: string, childId: string, 
   }
 }
 
-/** The child an earlier import recorded for `original`, when it still exists. */
-async function earlierChild(rt: ContinueRuntime, dataDir: string, importId: string, original: string): Promise<string | undefined> {
+/** Whether two folder paths name the same folder (links resolved where they exist; case-insensitive on Windows). */
+function samePlace(a: string | undefined, b: string): boolean {
+  if (a === undefined || a === '') return false
+  const key = (p: string): string => {
+    let real = p
+    try { real = realpathSync.native(p) } catch { /* as written */ }
+    return process.platform === 'win32' ? real.toLowerCase() : real
+  }
+  return key(a) === key(b)
+}
+
+/** Whether a header is an ordinary child continuing `original` in `workspace`. */
+function continues(header: HeaderFace | undefined, original: string, workspace: string): boolean {
+  return header !== undefined && header.parentSession === original && samePlace(header.cwd, workspace)
+    && header.origin !== 'side' && header.origin !== 'subagent'
+}
+
+/** A child that already continues `original` in `workspace`, and where it was found. */
+interface FoundChild { readonly id: string; readonly from: 'recorded' | 'index' }
+
+/**
+ * A child that already continues `original` in `workspace`: one an earlier import recorded (newest first) that still
+ * exists with that header, else one the session index lists.
+ */
+async function existingChild(rt: ContinueRuntime, dataDir: string, importId: string, original: string, workspace: string): Promise<FoundChild | undefined> {
   for (const id of importIds(dataDir)) {
     if (id === importId) continue
     const child = readContinued(readImport(dataDir, id).dir)[original]
-    if (child !== undefined && await exists(rt, child)) return child
+    if (child === undefined) continue
+    const header = await headerOf(rt, child)
+    if (continues(header, original, workspace)) return { id: child, from: 'recorded' }
   }
-  return undefined
+  if (rt.sessionQuery.listSessions === undefined) return undefined
+  let listed: readonly { readonly header: HeaderFace }[]
+  try {
+    listed = await rt.sessionQuery.listSessions()
+  } catch (error) {
+    rt.warn?.(`os-optics import: the session index could not be read while continuing ${original}: ${String(error)}`)
+    return undefined
+  }
+  const found = listed.find(record => record.header.id !== original && SESSION_ID.test(record.header.id) && continues(record.header, original, workspace))
+  return found === undefined ? undefined : { id: found.header.id, from: 'index' }
 }
 
-/** A child that exists but whose continuation was interrupted: set its directory through the controller's resume. */
-async function repair(rt: ContinueRuntime, childId: string, workspace: string): Promise<void> {
-  if (rt.sessionController === undefined) throw Object.assign(new Error('no session controller'), { code: 'REPAIR_UNAVAILABLE' })
-  const found = await rt.sessionController.resolveAgent(childId)
+async function headerOf(rt: ContinueRuntime, sessionId: string): Promise<HeaderFace | undefined> {
+  try {
+    const observed = await rt.sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
+    try { return observed.header } finally { observed[Symbol.dispose]() }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The working directory a stored conversation resumes in: its `workingDirectory` projection, else the header folder
+ * moved by its last `workspace-root/change` (the runtime's own projection rule).
+ */
+async function workingDirectoryOf(rt: ContinueRuntime, sessionId: string): Promise<string | undefined> {
+  const observed = await rt.sessionQuery.observeSession(sessionId, { projectionMode: 'all' })
+  try {
+    const projected = observed.projections?.values.workingDirectory
+    if (typeof projected === 'string' && projected !== '') return projected
+    const events = await observed.data.readEvents(0, observed.cursor + 1)
+    const moved = events.findLast(event => event.type === 'workspace-root/change')
+    const cwd = (moved?.data as { cwd?: unknown } | undefined)?.cwd
+    return typeof cwd === 'string' && cwd !== '' ? cwd : observed.header.cwd
+  } finally {
+    observed[Symbol.dispose]()
+  }
+}
+
+/**
+ * Make an existing child resume in the workspace: nothing when its working directory already is the workspace (a
+ * finished continuation), else set it through the controller's resume (resolved now, not when the Host started).
+ */
+async function ensureDirectory(rt: ContinueRuntime, childId: string, workspace: string): Promise<void> {
+  if (samePlace(await workingDirectoryOf(rt, childId), workspace)) return
+  const controller = await rt.sessionController?.()
+  if (controller === undefined) throw Object.assign(new Error('no session controller'), { code: 'REPAIR_UNAVAILABLE' })
+  const found = await controller.resolveAgent(childId)
   if ('error' in found) throw found.error
   await rt.workingDirectory.set(found.agent, workspace)
 }
@@ -185,18 +275,18 @@ export async function continueOne(
   const continued = readContinued(record.dir)
   const save = (): void => { writeJournal(record.dir, journal) }
   let child = continued[original]
-  // The same older conversation continued by an earlier import (imported again after an undo): that child is kept,
-  // so it is used again instead of a second copy.
+  // The same older conversation already continued here (by an earlier import, kept by its undo, or found in the
+  // session index): that child is used again instead of a second copy.
   if (child === undefined && dataDir !== undefined && journal.planned[original] === undefined) {
-    const earlier = await earlierChild(rt, dataDir, record.id, original)
+    const earlier = await existingChild(rt, dataDir, record.id, original, workspace)
     if (earlier !== undefined) {
       try {
-        await repair(rt, earlier, workspace)
-        await (await workspaceFor(rt, workspace)).attachSession(earlier)
-        writeContinued(record.dir, { ...readContinued(record.dir), [original]: earlier })
-        child = earlier
+        await ensureDirectory(rt, earlier.id, workspace)
+        await (await workspaceFor(rt, workspace)).attachSession(earlier.id)
+        writeContinued(record.dir, { ...readContinued(record.dir), [original]: earlier.id })
+        child = earlier.id
       } catch (error) {
-        rt.warn?.(`os-optics import: could not reuse ${earlier} for ${original}: ${String(error)}`)
+        rt.warn?.(`os-optics import: could not reuse ${earlier.id} (${earlier.from}) for ${original}, so it is continued again as a new conversation: ${String(error)}`)
       }
     }
   }
@@ -208,7 +298,7 @@ export async function continueOne(
     }
     try {
       if (await exists(rt, child)) {
-        await repair(rt, child, workspace)
+        await ensureDirectory(rt, child, workspace)
       } else if (await forkInto(rt, original, child, workspace) === 'empty') {
         delete journal.planned[original]
         if (!journal.empty.includes(original)) journal.empty.push(original)

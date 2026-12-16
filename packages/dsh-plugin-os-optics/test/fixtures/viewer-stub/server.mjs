@@ -92,13 +92,15 @@ fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, ke
 
 /**
  * Start one viewer stub instance.
- * @param {{ host?: '127.0.0.1', port?: number, reportFile?: string, instanceId?: string, secret?: string, capabilities?: string[] }} [options]
- *   `capabilities`: what the page's `ready` announces (default `['context']`; `examples` also accepts os-optics.example.show).
+ * @param {{ host?: '127.0.0.1', port?: number, reportFile?: string, instanceId?: string, secret?: string, capabilities?: string[], example?: { name: string, title: string, title_zh?: string } }} [options]
+ *   `capabilities`: what the page's `ready` announces (default `['context']`; `examples` also accepts os-optics.example.show;
+ *   `download` lets the test hook post os-optics.download, contract C8).
+ *   `example`: the example `os-optics.example.show` (no case) opens, announced in `ready` with `examples` (contract C9).
  *   `port` 0 (the default) takes an OS-assigned port; a fixed port is only for a deliberate same-port restart.
  *   `secret` (base64url, 32 bytes) defaults to a fresh random one; pass the previous one to restart the same instance.
  * @returns {Promise<{ origin: string, url: string, port: number, host: string, instanceId: string, secret: string, stop(): Promise<void>, reports(): object[], requests(): object[] }>}
  */
-export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile, instanceId, secret, capabilities = ['context'] } = {}) {
+export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile, instanceId, secret, capabilities = ['context'], example } = {}) {
   if (host !== VIEWER_HOST) throw new Error(`viewer stub: the embedded Viewer binds only ${VIEWER_HOST} (got ${JSON.stringify(host)})`)
   const id = instanceId ?? `viewer-fixture-${randomUUID()}`
   const key = secret ?? randomBytes(32).toString('base64url')
@@ -176,7 +178,7 @@ export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile
     const html = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }
     switch (path) {
       case '/':
-        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id)).replaceAll('{{CAPABILITIES}}', escapeHtml(capabilities.join(',')))); return
+        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id)).replaceAll('{{CAPABILITIES}}', escapeHtml(capabilities.join(','))).replaceAll('{{EXAMPLE}}', escapeHtml(example === undefined ? '' : JSON.stringify(example)))); return
       case '/page.js':
         send(res, 200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }, pageJs); return
       case '/hostile':
@@ -194,7 +196,7 @@ export async function startViewerStub({ host = VIEWER_HOST, port = 0, reportFile
         memory.push(entry)
         if (reportFile) appendFileSync(reportFile, JSON.stringify(entry) + '\n')
         if (redirect) { send(res, 302, { location: to, 'cache-control': 'no-store' }, ''); return }
-        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id)).replaceAll('{{CAPABILITIES}}', escapeHtml(capabilities.join(',')))); return
+        send(res, 200, html, pageHtml.replaceAll('{{INSTANCE_ID}}', escapeHtml(id)).replaceAll('{{CAPABILITIES}}', escapeHtml(capabilities.join(','))).replaceAll('{{EXAMPLE}}', escapeHtml(example === undefined ? '' : JSON.stringify(example)))); return
       }
       case '/favicon.ico':
         send(res, 204, { 'cache-control': 'no-store' }); return

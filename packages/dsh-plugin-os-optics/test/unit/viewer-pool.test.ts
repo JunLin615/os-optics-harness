@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { inspect } from 'node:util'
 import {
-  frameDisplayable, PROBE_TIMEOUT_MAX_MS, PROOF_TTL_MS, RECOVERY_RECHALLENGES, REFUSALS_BEFORE_DISCONNECT, SLOW_GRACE_MS, SLOW_MISSES_BEFORE_DISCONNECT, ViewerPool, type EndpointRead,
+  DOWNLOAD_CAPABILITY, DOWNLOAD_MIN_INTERVAL_MS, frameDisplayable, PROBE_TIMEOUT_MAX_MS, PROOF_TTL_MS, RECOVERY_RECHALLENGES, REFUSALS_BEFORE_DISCONNECT, SLOW_GRACE_MS, SLOW_MISSES_BEFORE_DISCONNECT, ViewerPool, type EndpointRead, type ViewerPoolDeps,
 } from '../../src/client/viewer-pool.ts'
 import { PROBE_TIMEOUT_MS } from '../../src/client/viewer-frame.ts'
 
@@ -28,7 +28,7 @@ const tick = (): Promise<void> => new Promise(r => { setImmediate(r) })
  * instance's secret, then posts `ready`; a challenge for another instance is
  * ignored.
  */
-function harness(capacity?: number, hostOrigin?: string) {
+function harness(capacity?: number, hostOrigin?: string, save?: ViewerPoolDeps['save']) {
   const files = new Map<string, EndpointRead>()
   const alive = new Map<string, boolean>()
   /** URLs whose probe reports a redirect out of their origin. */
@@ -40,6 +40,8 @@ function harness(capacity?: number, hostOrigin?: string) {
   /** Timeout the pool passed to each probe. */
   const probeTimeouts: number[] = []
   let clock = 0
+  /** The pool's scheduled callbacks (a waiting save), run by `advance` when their time comes. */
+  let timers: { at: number; fn: () => void }[] = []
   const posted: { url: string; data: any; target: string }[] = []
   /** Fake Viewer windows (the `event.source` of their messages), one per URL. */
   const frames = new Map<string, { viewer: string }>()
@@ -72,11 +74,17 @@ function harness(capacity?: number, hostOrigin?: string) {
       return (alive.get(url) ?? true) ? 'alive' : 'dead'
     },
     now: () => clock,
+    schedule: (fn, ms) => {
+      const timer = { at: clock + ms, fn }
+      timers.push(timer)
+      return () => { timers = timers.filter(t => t !== timer) }
+    },
     pollMs: 1_000_000,
     readyTimeoutMs: 5000,
     authTimeoutMs: 3000,
     ...(capacity === undefined ? {} : { capacity }),
     ...(hostOrigin === undefined ? {} : { hostOrigin }),
+    ...(save === undefined ? {} : { save }),
   })
   const frame = (url: string) => {
     let f = frames.get(url)
@@ -160,7 +168,12 @@ function harness(capacity?: number, hostOrigin?: string) {
     snap: () => pool.snapshot.getSnapshot(),
     poll: async () => { await pool.pollNow(); await settle() },
     post: (type: 'os-optics.theme') => pool.post({ type, v: 1, theme: 'dark' }),
-    advance: (ms: number) => { clock += ms },
+    advance: (ms: number) => {
+      clock += ms
+      const due = timers.filter(t => t.at <= clock)
+      timers = timers.filter(t => t.at > clock)
+      for (const t of due) t.fn()
+    },
     hold: () => { let release!: () => void; gate = new Promise(r => { release = r }); return () => { gate = undefined; release() } },
     holdProbe: () => { let release!: () => void; probeGate = new Promise(r => { release = r }); return () => { probeGate = undefined; release() } },
   }
@@ -1820,4 +1833,120 @@ test('a hung Viewer (port open, no answer) shows disconnected about 15 s after i
     assert.equal(h.snap().state, i < expected.length - 1 ? 'connected' : 'disconnected', `miss ${i + 1} at ${elapsed / 1000} s`)
   }
   assert.ok(elapsed >= SLOW_GRACE_MS && elapsed < SLOW_GRACE_MS + 1000, `detected at ${elapsed / 1000} s`)
+})
+
+test('C8: a download is saved only from the visible, authenticated Viewer at its origin that announced `download`', async () => {
+  const saved: { filename: string; mime: string; data: string }[] = []
+  const h = harness(undefined, undefined, (file) => { saved.push(file) })
+  const urlA = 'http://127.0.0.1:43123/'
+  const urlB = 'http://127.0.0.1:43124/'
+  h.pool.focus({ sessionId: 'A' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(urlA, 'a', ['context', DOWNLOAD_CAPABILITY]), true)
+  const file = { filename: 'ray fan (1).png', mime: 'image/png', data: Buffer.from('png bytes').toString('base64') }
+  const download = (extra: Record<string, unknown> = {}) => ({ type: 'os-optics.download', v: 1, instance_id: 'a', ...file, ...extra })
+  const send = (url: string, data: unknown, origin = new URL(url).origin) => h.receive({ source: h.frame(url), origin, data })
+  const refused = () => h.snap().rejected['download-refused'] ?? 0
+
+  assert.equal(send(urlA, download()), true)
+  assert.deepEqual(saved, [file], 'saved as sent')
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS)
+  const { instance_id: _omit, ...unnamed } = download()
+  assert.equal(send(urlA, unnamed), true, 'instance_id may be left out')
+  assert.equal(saved.length, 2)
+
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS)
+  assert.equal(send(urlA, download({ instance_id: 'other' })), false, 'another instance is refused')
+  assert.equal(send(urlA, download(), 'http://127.0.0.1:1'), false, 'another origin is refused')
+  assert.equal(send(urlA, download({ filename: '../x.png' })), false, 'a path is refused')
+  assert.equal(send(urlA, download({ mime: 'text/html' })), false, 'a mismatched type is refused')
+  assert.equal(saved.length, 2)
+
+  // Another Session's Viewer, without the capability: its download is refused, and A (now hidden) is refused too.
+  h.pool.focus({ sessionId: 'B' })
+  h.files.set('B', { kind: 'ok', text: endpointText(43124, 'b') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(urlB, 'b', ['context']), true)
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS)
+  assert.equal(send(urlB, download({ instance_id: 'b' })), false, 'no `download` capability')
+  assert.equal(send(urlA, download()), false, 'not the visible Viewer')
+  assert.equal(saved.length, 2)
+})
+
+test('C8: two saves in quick succession are both made, one interval apart; a third meanwhile is refused and said', async () => {
+  const saved: { filename: string }[] = []
+  const h = harness(undefined, undefined, (file) => { saved.push(file) })
+  const url = 'http://127.0.0.1:43123/'
+  h.pool.focus({ sessionId: 'A' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', ['context', DOWNLOAD_CAPABILITY]), true)
+  const send = (filename: string, mime: string) => h.receive({
+    source: h.frame(url), origin: new URL(url).origin,
+    data: { type: 'os-optics.download', v: 1, instance_id: 'a', filename, mime, data: Buffer.from(filename).toString('base64') },
+  })
+  // Save PNG, then a CSV export a moment later: the second waits for its turn instead of being dropped.
+  assert.equal(send('spot.png', 'image/png'), true)
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS / 4)
+  assert.equal(send('rays.csv', 'text/csv'), true, 'accepted to wait for its turn')
+  assert.deepEqual(saved.map(f => f.filename), ['spot.png'], 'not before the interval')
+  // A third while the second waits: not made, and counted for the pane's notice.
+  assert.equal(send('extra.json', 'application/json'), false)
+  assert.equal(h.snap().savesNotMade, 1)
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS)
+  assert.deepEqual(saved.map(f => f.filename), ['spot.png', 'rays.csv'], 'the waiting one is made at its turn')
+  assert.equal(h.snap().savesNotMade, 1)
+  // The next one after the interval is made at once.
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS)
+  assert.equal(send('again.png', 'image/png'), true)
+  assert.equal(saved.length, 3)
+
+  // A waiting save whose Viewer stopped being shown before its turn is not made, and said.
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS / 4)
+  assert.equal(send('late.png', 'image/png'), true)
+  h.pool.focus({ sessionId: 'B' })
+  await h.poll()
+  h.advance(DOWNLOAD_MIN_INTERVAL_MS)
+  assert.equal(saved.length, 3)
+  assert.equal(h.snap().savesNotMade, 2)
+})
+
+test('C8: a download is refused before the Viewer authenticated and when the host offers no save', async () => {
+  const saved: unknown[] = []
+  const h = harness(undefined, undefined, (file) => { saved.push(file) })
+  const url = 'http://127.0.0.1:43123/'
+  h.pool.focus({ sessionId: 'A' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  h.manual()
+  await h.load(url, 'a', ['context', DOWNLOAD_CAPABILITY])
+  const data = { type: 'os-optics.download', v: 1, instance_id: 'a', filename: 'a.csv', mime: 'text/csv', data: Buffer.from('x,y').toString('base64') }
+  assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data }), false)
+  assert.equal(h.snap().rejected.unauthenticated, 1)
+  assert.equal(saved.length, 0)
+
+  const bare = harness()
+  bare.pool.focus({ sessionId: 'A' })
+  bare.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await bare.poll()
+  assert.equal(await bare.mountAndReady(url, 'a', ['context', DOWNLOAD_CAPABILITY]), true)
+  assert.equal(bare.receive({ source: bare.frame(url), origin: new URL(url).origin, data }), false)
+  assert.equal(bare.snap().rejected['download-refused'], 1)
+})
+
+test('C9: the example a Viewer announces in ready is kept on its entry, and a later ready without one clears it', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:43123/'
+  h.pool.focus({ sessionId: 'A' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', ['context', 'examples']), true)
+  assert.equal(h.entryOf(url)?.example, undefined)
+  const ready = (extra: Record<string, unknown>) => ({ type: 'os-optics.ready', v: 1, instance_id: 'a', page: 'live', capabilities: ['context', 'examples'], ...extra })
+  const example = { name: 'cooke-triplet', title: 'Cooke triplet', title_zh: '库克三片式物镜' }
+  assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data: ready({ example }) }), true)
+  assert.deepEqual(h.entryOf(url)?.example, { name: example.name, title: example.title, titleZh: example.title_zh })
+  assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data: ready({}) }), true)
+  assert.equal(h.entryOf(url)?.example, undefined)
 })

@@ -1,5 +1,5 @@
 /** Runtime UI strings for the OS Optics workbench (en and zh are the runtime's required baselines). */
-import type { PoolRefusal } from './viewer-pool.ts'
+import type { PoolRefusal, ViewerState } from './viewer-pool.ts'
 import { headerEn, headerZh } from './workbench-locales.ts'
 
 export const NS = 'osOptics.workbench'
@@ -26,11 +26,16 @@ export const en = {
   'status.no-session': 'No session',
   'viewer.title': 'OS Optics Viewer',
   'viewer.no-session': 'Open a session in a workspace to show its Viewer.',
-  'viewer.no-endpoint': 'The Viewer is not running for this workspace yet. It appears here when it publishes .os-optics/run/viewer.json.',
+  'viewer.no-endpoint': 'The 3D Viewer is not open for this workspace yet. It appears here as soon as it starts, for example when the assistant runs or shows a design.',
+  'viewer.no-endpoint-project': 'This project has no 3D Viewer yet. It appears here when the assistant runs or shows a design in this project. The example and your OS Optics designs are in the OS Optics workspace.',
+  'viewer.restarting': 'The 3D Viewer stopped and is restarting. Your design comes back here in a moment.',
+  'viewer.saveNotMade': 'A file from the 3D Viewer was not saved. Save it again in a moment.',
+  'viewer.backHome': 'Back to OS Optics workspace',
+  'viewer.details': 'Details for support',
   'viewer.refused': 'The Viewer endpoint was refused',
   'viewer.connecting': 'Connecting to the Viewer…',
   'viewer.connected': 'Viewer connected',
-  'viewer.disconnected': 'Viewer disconnected. Waiting for it to restart…',
+  'viewer.disconnected': 'The 3D Viewer is not answering. It appears here again as soon as it runs, for example when the assistant runs or shows a design.',
   'viewer.selection': 'Selected node',
   'viewer.refusalCode': 'Code',
   'refusal.too-large': 'The Viewer endpoint file is too large to be a valid descriptor.',
@@ -56,7 +61,7 @@ export const en = {
   'refusal.navigation-blocked': 'The Viewer tried to open a page outside its own address and was stopped.',
   'refusal.boundary-unavailable': 'The Viewer could not be isolated safely in this window, so it was not loaded.',
   'refusal.host-origin': 'The Viewer address is the same as this app, so it cannot be embedded safely.',
-  'refusal.auth-timeout': 'The Viewer did not confirm its identity in time. Retrying…',
+  'refusal.auth-timeout': 'The 3D Viewer did not open in this window in time. It may still be starting, or it did not accept this window. Trying again…',
   'refusal.auth-failed': 'The Viewer could not prove it is the one this workspace started.',
   'layout.follow': 'Follow agent',
   'layout.followHint': 'You chose the chat presentation, so layout requests from the agent are paused. Click to follow them again.',
@@ -221,11 +226,16 @@ export const zh: WorkbenchDict = {
   'status.no-session': '无会话',
   'viewer.title': 'OS Optics 查看器',
   'viewer.no-session': '在工作区中打开会话后显示其查看器。',
-  'viewer.no-endpoint': '此工作区的查看器尚未运行。查看器发布 .os-optics/run/viewer.json 后会显示在这里。',
+  'viewer.no-endpoint': '此工作区的 3D 查看器尚未打开。查看器一启动就会显示在这里，例如助手运行或展示设计时。',
+  'viewer.no-endpoint-project': '此项目还没有 3D 查看器。当助手在此项目中运行或展示设计时，查看器会显示在这里。示例和你的 OS Optics 设计位于 OS Optics 工作区。',
+  'viewer.restarting': '3D 查看器已停止，正在重新启动。你的设计稍后会回到这里。',
+  'viewer.saveNotMade': '来自 3D 查看器的一个文件没有保存。请稍后再保存一次。',
+  'viewer.backHome': '返回 OS Optics 工作区',
+  'viewer.details': '供技术支持参考的详情',
   'viewer.refused': '查看器端点被拒绝',
   'viewer.connecting': '正在连接查看器…',
   'viewer.connected': '查看器已连接',
-  'viewer.disconnected': '查看器已断开，正在等待其重新启动…',
+  'viewer.disconnected': '3D 查看器没有响应。它一运行就会重新显示在这里，例如助手运行或展示设计时。',
   'viewer.selection': '已选节点',
   'viewer.refusalCode': '代码',
   'refusal.too-large': '查看器端点文件过大，不是有效的描述文件。',
@@ -251,7 +261,7 @@ export const zh: WorkbenchDict = {
   'refusal.navigation-blocked': '查看器试图打开其地址以外的页面，已被阻止。',
   'refusal.boundary-unavailable': '无法在此窗口中安全隔离查看器，因此未加载。',
   'refusal.host-origin': '查看器地址与本应用相同，无法安全嵌入。',
-  'refusal.auth-timeout': '查看器未能及时确认身份，正在重试…',
+  'refusal.auth-timeout': '3D 查看器未能及时在此窗口中打开。它可能仍在启动，或未接受此窗口。正在重试…',
   'refusal.auth-failed': '查看器无法证明它就是此工作区启动的查看器。',
   'layout.follow': '跟随助手',
   'layout.followHint': '你已手动选择对话呈现方式，助手的布局请求已暂停。点击后重新跟随。',
@@ -429,4 +439,53 @@ export const REFUSAL_TEXT: Readonly<Record<PoolRefusal, keyof WorkbenchDict>> = 
  */
 export function refusalTextKey(reason: string | undefined): keyof WorkbenchDict {
   return reason !== undefined && Object.hasOwn(REFUSAL_TEXT, reason) ? REFUSAL_TEXT[reason as PoolRefusal] : 'viewer.refused'
+}
+
+/**
+ * How long after the OS Optics workspace's Viewer stopped the pane says it is restarting: the launcher's Viewer start
+ * timeout (VIEWER_START_TIMEOUT_S, 120 s) plus a margin. A Viewer that is not back by then is not coming back by
+ * itself (the launcher may have turned it off), so the pane says what the state says.
+ */
+export const VIEWER_RESTART_GRACE_MS = 150_000
+
+/**
+ * Whether the pane may say the Viewer is restarting. Only the launcher restarts a Viewer, and only the OS Optics
+ * workspace's (its supervisor loop); a project's Viewer the assistant started, or a Viewer turned off, is restarted by
+ * nobody. So: the focused workspace is the OS Optics workspace, its Viewer was connected earlier in this page, it is
+ * gone now (the endpoint file is removed meanwhile: `no-endpoint`, or `disconnected`), and not for longer than the grace.
+ * @param state - pool state.
+ * @param seenBefore - this workspace's Viewer reached `connected` earlier in this page.
+ * @param home - the focused workspace is the OS Optics workspace.
+ * @param lostForMs - how long ago it stopped being connected (undefined: unknown).
+ * @returns true while a restart is to be expected.
+ */
+export function viewerRestarting(state: ViewerState, seenBefore: boolean, home: boolean, lostForMs: number | undefined): boolean {
+  return (state === 'no-endpoint' || state === 'disconnected') && seenBefore && home
+    && lostForMs !== undefined && lostForMs < VIEWER_RESTART_GRACE_MS
+}
+
+const OVERLAY_TEXT: Record<ViewerState, keyof WorkbenchDict> = {
+  'no-session': 'viewer.no-session',
+  'no-endpoint': 'viewer.no-endpoint',
+  'refused': 'viewer.refused',
+  'connecting': 'viewer.connecting',
+  'connected': 'viewer.connected',
+  'disconnected': 'viewer.disconnected',
+}
+
+/**
+ * The pane's sentence for a Viewer state, in the user's words (no file names, no codes):
+ * - `restarting` while {@link viewerRestarting} says so;
+ * - `no-endpoint-project`: no Viewer for a project that is not the OS Optics workspace (it appears once the assistant
+ *   runs or shows a design there), also after a project's Viewer stopped or stopped answering (nobody restarts it);
+ * - otherwise the state's own sentence, none of which promises a restart.
+ * @param state - pool state.
+ * @param restarting - from viewerRestarting.
+ * @param elsewhere - the focused workspace is known not to be the OS Optics workspace.
+ * @returns the dictionary key.
+ */
+export function viewerOverlayKey(state: ViewerState, restarting: boolean, elsewhere: boolean): keyof WorkbenchDict {
+  if (restarting) return 'viewer.restarting'
+  if ((state === 'no-endpoint' || state === 'disconnected') && elsewhere) return 'viewer.no-endpoint-project'
+  return OVERLAY_TEXT[state]
 }

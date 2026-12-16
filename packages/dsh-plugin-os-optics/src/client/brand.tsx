@@ -10,6 +10,8 @@
  *   title is a known default is renamed (through the runtime's `workspace/rename`) to the active locale's name, at
  *   most once per page start, runtime-named record or language switch of this client (`DefaultTitleKeeper`), so
  *   clients in different languages never rename it back and forth. A title the user chose is never touched;
+ * - the entries the launcher kept for an older OS Optics folder ("<name> (older OS Optics folder)"): their mark is put
+ *   in this client's language by the same rules (`OlderTitleKeeper`), so a zh-CN window does not show it in English;
  *
  * It also publishes the registry's titles by folder, so the workbench header names the focused workspace as the
  * sidebar does.
@@ -25,7 +27,7 @@ import type {} from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { cell, type Cell, type Observable } from './observable.ts'
 import { BRAND_NS, brandEn, brandZh, type BrandDict } from './brand-locales.ts'
-import { DefaultTitleKeeper, placeholderKind, workspaceTitles, type WorkspaceTitles } from './brand-logic.ts'
+import { DefaultTitleKeeper, OlderTitleKeeper, placeholderKind, workspaceTitles, type WorkspaceTitles } from './brand-logic.ts'
 import { viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
 import { readProductInfo, type ProductState } from './product-client.ts'
 
@@ -108,6 +110,7 @@ interface WorkspacesFace {
  */
 function bindWorkspaces(
   ctx: Context, product: Observable<ProductState>, titles: Cell<WorkspaceTitles>, locale: Observable<ViewerLocale>, keeper: DefaultTitleKeeper,
+  older: OlderTitleKeeper,
 ): void {
   ctx.inject(['workspaces'], (child) => {
     const workspaces = (child as unknown as { workspaces: WorkspacesFace }).workspaces
@@ -117,14 +120,15 @@ function bindWorkspaces(
       titles.set(workspaceTitles(rows))
       const state = product.getSnapshot()
       // While a rename is under way nothing is decided; its result (and any language switch meanwhile) is seen next.
-      if (state.state !== 'ready' || inFlight) return
-      const rename = keeper.next(rows, state.info.defaultWorkspace, locale.getSnapshot())
+      if (inFlight) return
+      const rename = (state.state === 'ready' ? keeper.next(rows, state.info.defaultWorkspace, locale.getSnapshot()) : undefined)
+        ?? older.next(rows, locale.getSnapshot())
       if (rename === undefined) return
       inFlight = true
-      // A refused rename is not retried: the keeper has used up the reason it was asked for.
+      // A refused rename is not retried: the keepers have used up the reason it was asked for (the next one goes on).
       workspaces.rename(rename.workspaceId as WorkspaceId, rename.title).then(
         () => { inFlight = false; sync() },
-        (error: unknown) => { inFlight = false; console.warn('[os-optics] could not name the default workspace', error) },
+        (error: unknown) => { inFlight = false; console.warn('[os-optics] could not rename a workspace entry', error); sync() },
       )
     }
     child.effect(() => {
@@ -155,16 +159,18 @@ export function registerBrand(ctx: Context, deps: { readonly fetcher?: typeof fe
 
   const locale = cell<ViewerLocale>(viewerLocale(ctx.locale.getLocale().active))
   const keeper = new DefaultTitleKeeper()
+  const older = new OlderTitleKeeper()
   ctx.on('locale/change', (snapshot) => {
     const next = viewerLocale(snapshot.active)
     if (next === locale.getSnapshot()) return
     // This client's own language switch: the one moment it may move the name between the plugin's titles.
     keeper.localeChanged()
+    older.localeChanged()
     locale.set(next)
   })
 
   const titles = cell<WorkspaceTitles>(new Map())
-  bindWorkspaces(ctx, product, titles, locale, keeper)
+  bindWorkspaces(ctx, product, titles, locale, keeper, older)
 
   // Composer text: every editable composer of a Session (the chain's only selector, so it always elects).
   ctx.slots.inject('conversation.input.placeholder', () => ctx.slots.register({

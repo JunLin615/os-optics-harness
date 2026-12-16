@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { PASS_VALID_MS, RecentPasses, installDefaultModel, setDefaultModel, type DefaultModelDeps } from '../../src/default-model.ts'
+import { PASS_VALID_MS, RecentPasses, defaultModelChosen, installDefaultModel, setDefaultModel, type DefaultModelDeps } from '../../src/default-model.ts'
 import { installConnectionTest, type LlmFace } from '../../src/connection-test.ts'
 import { CHECK_TOOL, CONNECTION_TEST_PATH } from '../../src/connection-check.ts'
 import { DEFAULT_MODEL_PATH } from '../../src/import-contract.ts'
@@ -84,7 +84,13 @@ function hostFake(services: Record<string, unknown>) {
     const response = await route.fetch(new Request(`http://127.0.0.1/${path}`, { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
   }
-  return { ctx, routes, post }
+  const get = async (path: string): Promise<{ status: number; body: any }> => {
+    const route = routes.get(path)
+    assert.ok(route, `route ${path} registered`)
+    const response = await route.fetch(new Request(`http://127.0.0.1/${path}`, { method: 'GET' }))
+    return { status: response.status, body: await response.json() }
+  }
+  return { ctx, routes, post, get }
 }
 
 test('the Host routes: a passed Test connection lets "Use for new chats" set exactly that model', async () => {
@@ -113,4 +119,26 @@ test('the Host routes: a passed Test connection lets "Use for new chats" set exa
   assert.deepEqual(s.rows['agent-default-model'], { provider: 'lan', model: 'm2' })
   assert.equal((await host.post(DEFAULT_MODEL_PATH, { provider: 'lan', model: 'm2', extra: 1 })).status, 400)
   assert.equal((await host.post(DEFAULT_MODEL_PATH, { provider: 'lan' })).status, 400)
+})
+
+test('M1: the default model counts as chosen only once the profile layer names one, not for the runtime\'s own default', async () => {
+  // The runtime's composition default (base layer) with no profile override: nobody chose it.
+  const rows: Record<string, { value: unknown; base?: unknown; user?: unknown }> = {
+    'agent-default-model': { value: { provider: 'deepseek-official', model: 'deepseek-flash' }, base: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+  }
+  const settings = {
+    describe: () => Object.entries(rows).map(([ns, row]) => ({ ns, ...row })),
+    update: async (ns: string, patch: object) => { rows[ns] = { ...rows[ns]!, value: { ...(rows[ns]!.value as object), ...patch }, user: { ...(rows[ns]!.user as object | undefined), ...patch } } },
+    mutate: async () => {},
+  }
+  assert.equal(defaultModelChosen(settings), false)
+  assert.equal(defaultModelChosen({ describe: () => [] }), false, 'no row: not chosen')
+  assert.equal(defaultModelChosen({ describe: () => [{ ns: 'agent-default-model', value: {}, user: { reasoningEffort: 'high' } }] }), false, 'only an effort: no model chosen')
+  // The Host route answers GET with the same, and a set through the route makes it chosen.
+  const host = hostFake({ llm: { listProviders: () => [{ id: 'lan' }], listModels: async () => [{ id: 'm1' }] }, settings })
+  installDefaultModel(host.ctx as never, new RecentPasses())
+  assert.deepEqual(await host.get(DEFAULT_MODEL_PATH), { status: 200, body: { chosen: false } })
+  assert.equal((await host.post(DEFAULT_MODEL_PATH, { provider: 'lan', model: 'm1', confirm: true })).status, 200)
+  assert.equal(defaultModelChosen(settings), true)
+  assert.deepEqual(await host.get(DEFAULT_MODEL_PATH), { status: 200, body: { chosen: true } })
 })

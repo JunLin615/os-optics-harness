@@ -47,6 +47,10 @@ export const START_CSS = `
 .oss-lens { fill: color-mix(in srgb, var(--osw-accent) 22%, transparent); stroke: var(--osw-label); stroke-width: 1.4; }
 .oss-stop { stroke: var(--osw-label); stroke-width: 3; stroke-linecap: round; }
 .oss-image { stroke: var(--osw-label-2); stroke-width: 2; }
+.oss-preview-figure { margin: 0; }
+.oss-optics-block { stroke-dasharray: 5 4; fill: color-mix(in srgb, var(--osw-accent) 16%, transparent); }
+.oss-preview-caption { margin: 4px 2px 0; font-size: 12px; color: var(--osw-label-2); overflow-wrap: anywhere; }
+.oss-picked { margin: 4px 0 0; font-size: 12px; color: var(--osw-label-2); overflow-wrap: anywhere; }
 .oss-example-text { min-width: 0; }
 .oss-h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; line-height: 1.35; }
 .oss-h3 { margin: 16px 0 8px; font-size: 13px; font-weight: 600; }

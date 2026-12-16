@@ -22,7 +22,16 @@ import {
   cancelPending, importEnv, latestRecord, preflight, statusView, undoableImport, writeImportRequest, writeRollbackRequest,
   type ImportEnv,
 } from './import-files.ts'
-import { continueImport, needsContinuation, needsTidy, tidyAfterUndo, type ContinueRuntime } from './import-continue.ts'
+import {
+  continueImport, needsContinuation, needsTidy, tidyAfterUndo,
+  type AgentDefaultModelFace, type ContinueRuntime, type SessionControllerFace,
+} from './import-continue.ts'
+
+/**
+ * How long a continuation waits for the session controller when a child needs its directory repaired. It starts
+ * after the services continuation injects (its own async init), so at Host start it may still be on its way.
+ */
+export const CONTROLLER_WAIT_MS = 20_000
 
 type Method = 'GET' | 'POST'
 interface FetchRoute {
@@ -50,6 +59,46 @@ async function body(request: Request): Promise<Record<string, unknown> | Respons
   let parsed: unknown
   try { parsed = await request.json() } catch { return json(400, { error: 'body is not JSON' }) }
   return isRecord(parsed) ? parsed : json(400, { error: 'body must be an object' })
+}
+
+/**
+ * A Host service that may become available (and go away) at any time: read when used, and waited for (bounded).
+ */
+export class LateService<T> {
+  private value: T | undefined
+  private readonly waiters = new Set<() => void>()
+
+  get current(): T | undefined { return this.value }
+
+  /**
+   * The service became available (the inject effect); returns the effect's cleanup.
+   * @param value - the service.
+   * @returns the cleanup that withdraws it.
+   */
+  provide(value: T): () => void {
+    this.value = value
+    for (const wake of [...this.waiters]) wake()
+    return () => { if (this.value === value) this.value = undefined }
+  }
+
+  /**
+   * The service now, or once it becomes available within `ms`.
+   * @param ms - longest wait.
+   * @returns the service, or undefined.
+   */
+  wait(ms: number): Promise<T | undefined> {
+    if (this.value !== undefined) return Promise.resolve(this.value)
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer)
+        this.waiters.delete(done)
+        resolve(this.value)
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      this.waiters.add(done)
+    })
+  }
 }
 
 /** The continuation service: the runtime faces once injected, and one run at a time. */
@@ -120,16 +169,26 @@ export function installImport(ctx: ImportHostContext, env: Readonly<Record<strin
   const warn = (message: string): void => { ctx.logger?.warn(message) }
   const continuer = new Continuer(ienv, warn)
 
+  // Services that may start later than those below (the session controller has its own async init and injects these
+  // same services): each is tracked by its own inject and read when continuation uses it, never snapshotted.
+  const late = new LateService<SessionControllerFace>()
+  const defaultModel = new LateService<AgentDefaultModelFace>()
+  ctx.inject(['sessionController'], (child) => {
+    child.effect(() => late.provide(child.sessionController as SessionControllerFace))
+  })
+  ctx.inject(['agentDefaultModel'], (child) => {
+    child.effect(() => defaultModel.provide(child.agentDefaultModel as AgentDefaultModelFace))
+  })
+
   ctx.inject(['sessionQuery', 'agents', 'workspaceRegistry', 'workingDirectory'], (child) => {
     child.effect(() => {
-      const get = (name: string): unknown => (child as unknown as { get?(name: string): unknown }).get?.(name)
       continuer.attach({
         sessionQuery: child.sessionQuery as ContinueRuntime['sessionQuery'],
         agents: child.agents as ContinueRuntime['agents'],
         workspaceRegistry: child.workspaceRegistry as ContinueRuntime['workspaceRegistry'],
         workingDirectory: child.workingDirectory as ContinueRuntime['workingDirectory'],
-        sessionController: get('sessionController') as ContinueRuntime['sessionController'],
-        agentDefaultModel: get('agentDefaultModel') as ContinueRuntime['agentDefaultModel'],
+        sessionController: () => late.wait(CONTROLLER_WAIT_MS),
+        agentDefaultModel: () => defaultModel.current,
         warn,
       })
       return () => { continuer.attach(undefined) }

@@ -24,13 +24,13 @@ import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './vi
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
-import { refusalTextKey, type WorkbenchDict } from './locales.ts'
+import { refusalTextKey, viewerOverlayKey, viewerRestarting, VIEWER_RESTART_GRACE_MS, type WorkbenchDict } from './locales.ts'
 import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mode.ts'
 import type { OnboardingControls } from './onboarding-controller.ts'
 import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
 import { StartView } from './StartView.tsx'
 import { acceptsLayout, declinedLayout, layoutMessage, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, writeViewerLayout, type LayoutStorage, type PostedLayout, type ViewerLayout } from './viewer-layout.ts'
-import { workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
+import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
 import type { ProductState } from './product-client.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
@@ -640,8 +640,16 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
           onPointerDown={onSeparatorPointerDown}
           onKeyDown={onSeparatorKey}
         />
-        <ViewerPoolView pool={pool} snapshot={viewer} visible={visible} t={t} viewerRef={viewerRef} />
-        {showStart ? <StartView controls={controls.onboarding} t={t} renderFactorySlot={renderFactorySlot} Mark={OsOpticsMark} exampleCapable={visible?.capabilities.includes(EXAMPLES_CAPABILITY) === true} /> : null}
+        <ViewerPoolView
+          pool={pool}
+          snapshot={viewer}
+          visible={visible}
+          t={t}
+          viewerRef={viewerRef}
+          home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
+          onboarding={controls.onboarding}
+        />
+        {showStart ? <StartView controls={controls.onboarding} t={t} renderFactorySlot={renderFactorySlot} Mark={OsOpticsMark} exampleCapable={visible?.capabilities.includes(EXAMPLES_CAPABILITY) === true} example={visible?.capabilities.includes(EXAMPLES_CAPABILITY) === true ? visible.example : undefined} /> : null}
       </div>
     </div>
   )
@@ -794,35 +802,70 @@ function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClo
   )
 }
 
-const OVERLAY_TEXT: Record<ViewerState, keyof WorkbenchDict> = {
-  'no-session': 'viewer.no-session',
-  'no-endpoint': 'viewer.no-endpoint',
-  'refused': 'viewer.refused',
-  'connecting': 'viewer.connecting',
-  'connected': 'viewer.connected',
-  'disconnected': 'viewer.disconnected',
-}
+/** How long the pane says that a save from the Viewer was not made. */
+const SAVE_NOTICE_MS = 6000
 
 /**
  * The per-window pool of same-page loopback iframes plus the state overlay.
  * Entries render in insertion order and are only hidden, never moved, so a
  * cached Viewer keeps its document when it becomes visible again.
  */
-function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
+function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding }: {
   pool: ViewerPool
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
   t: WorkbenchT
   viewerRef: { current: HTMLDivElement | null }
+  /** The OS Optics workspace folder (product info), when known. */
+  home: string | undefined
+  onboarding: OnboardingControls
 }): ReactNode {
   const { state } = snapshot
+  const workspaces = useSyncExternalStore(onboarding.workspaces.subscribe, onboarding.workspaces.getSnapshot)
+  // Workspaces whose Viewer was connected earlier in this page, and since when it is gone (only the OS Optics
+  // workspace's Viewer is restarted, by the launcher; see viewerRestarting).
+  const seen = useRef(new Set<string>())
+  const lostAt = useRef(new Map<string, number>())
+  const place = snapshot.focus?.workspacePath ?? snapshot.focus?.workspaceId
+  if (place !== undefined) {
+    if (state === 'connected') {
+      seen.current.add(place)
+      lostAt.current.delete(place)
+    } else if (seen.current.has(place) && !lostAt.current.has(place)) {
+      lostAt.current.set(place, Date.now())
+    }
+  }
+  const homeRow = home === undefined ? undefined : workspaces.find(w => samePath(w.path, home))
+  const focusPath = snapshot.focus?.workspacePath
+  const isHome = home !== undefined && focusPath !== undefined && samePath(focusPath, home)
+  const elsewhere = homeRow !== undefined && focusPath !== undefined && !isHome
+  const lost = place === undefined ? undefined : lostAt.current.get(place)
+  const restarting = viewerRestarting(state, place !== undefined && seen.current.has(place), isHome, lost === undefined ? undefined : Date.now() - lost)
+  // When the grace runs out, the pane says what the state says (re-rendered then).
+  const [, setExpired] = useState(0)
+  useEffect(() => {
+    if (!restarting || lost === undefined) return undefined
+    const timer = setTimeout(() => { setExpired(n => n + 1) }, Math.max(0, lost + VIEWER_RESTART_GRACE_MS - Date.now()) + 50)
+    return () => { clearTimeout(timer) }
+  }, [restarting, lost])
   const refusal = state === 'refused' ? snapshot.refusal?.reason : undefined
-  // A refusal reads as a plain sentence; its raw code stays visible, smaller, for support.
+  // A refusal reads as a plain sentence; its raw code stays available for support, folded away.
   const overlay = state === 'connected'
     ? undefined
     : state === 'refused'
       ? t(refusalTextKey(refusal))
-      : t(OVERLAY_TEXT[state])
+      : t(viewerOverlayKey(state, restarting, elsewhere))
+  const offerHome = elsewhere && (state === 'no-endpoint' || state === 'disconnected')
+  // A save the user asked for that was not made (C8): said for a few seconds, then gone.
+  const [noticeShown, setNoticeShown] = useState(false)
+  const notMade = useRef(snapshot.savesNotMade)
+  useEffect(() => {
+    if (snapshot.savesNotMade === notMade.current) return undefined
+    notMade.current = snapshot.savesNotMade
+    setNoticeShown(true)
+    const timer = setTimeout(() => { setNoticeShown(false) }, SAVE_NOTICE_MS)
+    return () => { clearTimeout(timer) }
+  }, [snapshot.savesNotMade])
   return (
     <div
       className="osw-viewer"
@@ -836,10 +879,23 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef }: {
       {snapshot.entries.map(entry => (
         <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
       ))}
+      <p className="osw-save-notice" role="status" data-os-optics-save-notice="" hidden={!noticeShown}>{noticeShown ? t('viewer.saveNotMade') : ''}</p>
       <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
-        <span className="osw-overlay-text">{overlay}</span>
+        <span className="osw-overlay-text" data-os-optics-viewer-text="">{overlay}</span>
+        {offerHome && homeRow !== undefined
+          ? (
+            <button type="button" className="osw-reset" data-os-optics-viewer-home="" onClick={() => { void onboarding.openProject(homeRow.workspaceId) }}>
+              {t('viewer.backHome')}
+            </button>
+          )
+          : null}
         {refusal !== undefined
-          ? <code className="osw-overlay-code" data-os-optics-refusal-code={refusal}>{`${t('viewer.refusalCode')}: ${refusal}`}</code>
+          ? (
+            <details className="osw-overlay-details">
+              <summary>{t('viewer.details')}</summary>
+              <code className="osw-overlay-code" data-os-optics-refusal-code={refusal}>{`${t('viewer.refusalCode')}: ${refusal}`}</code>
+            </details>
+          )
           : null}
       </div>
     </div>

@@ -40,6 +40,17 @@ export async function requestDefaultModel(fetcher: Fetcher, request: { provider:
   return { ok: false, error: 'unavailable' }
 }
 
+/**
+ * Whether the default model for new chats was ever chosen (the Host's view of the profile settings).
+ * @param fetcher - `fetch`.
+ * @returns true or false, or undefined when the Host could not say.
+ */
+export async function readDefaultModelChosen(fetcher: Fetcher): Promise<boolean | undefined> {
+  const answer = await call(fetcher, DEFAULT_MODEL_PATH, { method: 'GET' })
+  const chosen = (answer?.body as { chosen?: unknown } | undefined)?.chosen
+  return answer?.status === 200 && typeof chosen === 'boolean' ? chosen : undefined
+}
+
 /** The client's language as the launcher's message language. */
 export function importLang(locale: string): ImportLang {
   return locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'

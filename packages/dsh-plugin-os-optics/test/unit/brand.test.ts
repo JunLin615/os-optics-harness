@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, readFileSync, realpathSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  DEFAULT_WORKSPACE_TITLES, DefaultTitleKeeper, KNOWN_DEFAULT_TITLES, RUNTIME_DEFAULT_TITLE, defaultWorkspaceRename, placeholderKind,
+  DEFAULT_WORKSPACE_TITLES, DefaultTitleKeeper, KNOWN_DEFAULT_TITLES, OlderTitleKeeper, RUNTIME_DEFAULT_TITLE, defaultWorkspaceRename, placeholderKind,
   samePath, workspaceTitleOf, workspaceTitles, type WorkspaceRow,
 } from '../../src/client/brand-logic.ts'
 import type { ViewerLocale } from '../../src/client/viewer-protocol.ts'
@@ -260,4 +260,22 @@ test('the Host registers one exact GET route and answers it; the client reads it
   assert.equal(state.state === 'ready' && state.info.version, '1.1.0-rc.1')
   assert.deepEqual(await readProductInfo((async () => new Response('nope', { status: 404 })) as typeof fetch), { state: 'unavailable' })
   assert.deepEqual(await readProductInfo((async () => { throw new TypeError('offline') }) as typeof fetch), { state: 'unavailable' })
+})
+
+test('older-folder records: the launcher\'s mark is shown in this client\'s language, once per start or switch', () => {
+  const older = rows(['w1', '/old/data/workspace', 'workspace (older OS Optics folder)'], ['w2', '/home/u/proj', 'proj'], ['w3', '/old/x', 'x（旧 OS Optics 文件夹）'])
+  const keeper = new OlderTitleKeeper()
+  const first = keeper.next(older, 'zh-CN')
+  assert.deepEqual(first, { workspaceId: 'w1', title: 'workspace（旧 OS Optics 文件夹）' })
+  // One at a time; the next call moves on (the registry may not have answered yet).
+  assert.equal(keeper.next(older, 'zh-CN'), undefined, 'w3 is already in zh; w2 is no older record')
+  assert.equal(keeper.next(older, 'zh-CN'), undefined, 'done until the language changes')
+  keeper.localeChanged()
+  const renamed = rows(['w1', '/old/data/workspace', 'workspace（旧 OS Optics 文件夹）'], ['w2', '/home/u/proj', 'proj'], ['w3', '/old/x', 'x（旧 OS Optics 文件夹）'])
+  const back = [keeper.next(renamed, 'en'), keeper.next(renamed, 'en')]
+  assert.deepEqual(back, [{ workspaceId: 'w1', title: 'workspace (older OS Optics folder)' }, { workspaceId: 'w3', title: 'x (older OS Optics folder)' }])
+  // A title another entry already has is not taken; a user's own title (no mark) is never touched.
+  const clash = new OlderTitleKeeper()
+  assert.equal(clash.next(rows(['a', '/p', 'w (older OS Optics folder)'], ['b', '/q', 'w（旧 OS Optics 文件夹）']), 'en'), undefined)
+  assert.equal(new OlderTitleKeeper().next(rows(['a', '/p', 'My folder']), 'zh-CN'), undefined)
 })

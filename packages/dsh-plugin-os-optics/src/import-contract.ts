@@ -86,7 +86,10 @@ export interface PreflightResult {
   /** The older product version, when its folder records one. */
   readonly version?: string
   readonly counts?: {
+    /** Conversations of the older folder's own workspace (and its projects): the ones continued here. */
     readonly conversations: number
+    /** Conversations of other folders the older OS Optics also listed: carried over as they are, not continued. */
+    readonly otherConversations: number
     readonly skills: number
     readonly designTree: boolean
     readonly credentials: boolean
@@ -122,7 +125,15 @@ export interface ImportStatusFile {
   /** Rollback only: how many files were put back and removed. */
   readonly restored?: number
   readonly removed?: number
+  /** Rollback only: the default model the undo put back (the one new chats used before the import). */
+  /** The default model for new chats the undo put back (null: none was chosen before, so the app's own applies). */
+  readonly default_model_restored?: ModelRef | null
+  /** Rollback only: the default model left in place cannot be used, because the undo removed its route or key. */
+  readonly default_model_unusable?: { readonly code: string; readonly route?: string; readonly model?: string }
 }
+
+/** The launcher's code for an undo that left a default model it made unusable (its route or key was removed). */
+export const UNDO_DEFAULT_MODEL_UNUSABLE = 'IMPORT_UNDO_DEFAULT_MODEL_UNUSABLE'
 
 /** One older conversation the import listed. */
 export interface OlderSession {
@@ -206,6 +217,9 @@ export interface LatestImport {
   /** Rollback only: files put back and removed. */
   readonly restored?: number
   readonly removed?: number
+  /** Rollback only: the default model put back, or the one left that cannot be used (the launcher's record). */
+  readonly defaultModelRestored?: ModelRef | null
+  readonly defaultModelUnusable?: { readonly code: string; readonly route?: string; readonly model?: string }
   readonly report?: ReportSummary
   /** Where the conversations continue (the imported workspace). */
   readonly workspace?: string
@@ -309,6 +323,35 @@ function keptChanged(v: unknown): KeptChanged[] {
     : []
 }
 
+/**
+ * The undo's report on the default model (launcher `rollback_settings_fields`): `default_model_restored` ({from, to}:
+ * the default it put back, `to` null when none was chosen before), and the code IMPORT_UNDO_DEFAULT_MODEL_UNUSABLE
+ * with its route and model (`default_model_error: {code, params: {route, model}}`: the default names what the undo
+ * took out and stays). Read tolerantly: a bare model, or the code under `default_model`, `warnings` or the error.
+ */
+function undoDefaultModel(raw: Record<string, unknown>): Pick<ImportStatusFile, 'default_model_restored' | 'default_model_unusable'> {
+  const restoredRaw = raw.default_model_restored
+  // The launcher's shape is {from, to} (`to` null: cleared, the app's own default applies); a bare ModelRef is read too.
+  const restored: ModelRef | null | undefined = isRecord(restoredRaw) && 'to' in restoredRaw
+    ? (restoredRaw.to === null ? null : model(restoredRaw.to))
+    : model(restoredRaw) ?? (isRecord(restoredRaw) ? model(restoredRaw.kept) ?? model(restoredRaw.model) : undefined)
+      ?? (isRecord(raw.default_model) ? model(raw.default_model.restored) : undefined)
+  const candidates: unknown[] = [raw.default_model_unusable, raw.default_model_error, raw.default_model, raw.error,
+    ...(Array.isArray(raw.warnings) ? raw.warnings : [])]
+  let unusable: ImportStatusFile['default_model_unusable']
+  for (const c of candidates) {
+    if (!isRecord(c)) continue
+    const code = str(c.code)
+    if (code !== UNDO_DEFAULT_MODEL_UNUSABLE && !(c === raw.default_model_unusable && code === undefined)) continue
+    const params = isRecord(c.params) ? c.params : c
+    const route = str(params.route) ?? str(params.provider)
+    const m = str(params.model)
+    unusable = { code: code ?? UNDO_DEFAULT_MODEL_UNUSABLE, ...(route === undefined ? {} : { route }), ...(m === undefined ? {} : { model: m }) }
+    break
+  }
+  return { ...(restored === undefined ? {} : { default_model_restored: restored }), ...(unusable === undefined ? {} : { default_model_unusable: unusable }) }
+}
+
 export function parseStatus(raw: unknown): ImportStatusFile | undefined {
   if (!isRecord(raw)) return undefined
   const state = raw.state
@@ -322,7 +365,28 @@ export function parseStatus(raw: unknown): ImportStatusFile | undefined {
     ...(Array.isArray(raw.kept_changed) ? { kept_changed: keptChanged(raw.kept_changed) } : {}),
     ...(num(raw.restored) === undefined ? {} : { restored: num(raw.restored)! }),
     ...(num(raw.removed) === undefined ? {} : { removed: num(raw.removed)! }),
+    ...(action === 'rollback' ? undoDefaultModel(raw) : {}),
   }
+}
+
+/** The launcher's mark on a workspace entry it kept for the older folder (`import.older_workspace_title`), per language. */
+export const OLDER_TITLE_SUFFIX: Readonly<Record<ImportLang, string>> = {
+  en: ' (older OS Optics folder)',
+  'zh-CN': '（旧 OS Optics 文件夹）',
+}
+
+/**
+ * The title of a workspace entry the launcher kept for the older folder, in `lang`: a title carrying the launcher's
+ * mark in another language gets this language's mark; any other title is returned as it is.
+ * @param title - the stored title.
+ * @param lang - the display language.
+ * @returns the title to show.
+ */
+export function localizeOlderTitle(title: string, lang: ImportLang): string {
+  for (const suffix of Object.values(OLDER_TITLE_SUFFIX)) {
+    if (title.endsWith(suffix) && title.length > suffix.length) return `${title.slice(0, -suffix.length)}${OLDER_TITLE_SUFFIX[lang]}`
+  }
+  return title
 }
 
 /** `rollback-status.json`: an undo the launcher refused (the import's own status keeps saying how it ended). */

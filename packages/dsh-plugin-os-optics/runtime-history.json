@@ -2,6 +2,7 @@
   "description": "engines.dsh of every released or proposed workbench plugin version. Append-only: a plugin version keeps the runtime it was built for, so the plugin version changes whenever engines.dsh changes (checked by scripts/check-runtime-pins.mjs). Not part of the plugin tarball.",
   "versions": {
     "0.1.0": "0.2.2-rc.5",
-    "0.2.0": "0.3.0-rc.2"
+    "0.2.0": "0.3.0-rc.2",
+    "0.3.0": "0.3.0-rc.2"
   }
 }

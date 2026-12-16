@@ -10,13 +10,15 @@ import type {
   ByOutcome, ContinuationState, ImportStatusView, KeptChanged, LatestImport, ModelRef, PreflightResult, RequestAnswer,
   ReportSummary,
 } from '../import-contract.ts'
-import { HELPER_FAULT_STATUSES, WORKSPACE_LIST_REL, refusalKey, rejectedKey, resultKey } from '../import-contract.ts'
+import {
+  HELPER_FAULT_STATUSES, WORKSPACE_LIST_REL, localizeOlderTitle, refusalKey, rejectedKey, resultKey,
+} from '../import-contract.ts'
 import type { OnboardingControls, StartT } from './onboarding-controller.ts'
 import type { Observable } from './observable.ts'
 import type { StartDict } from './start-locales.ts'
 import { errorKey, fill } from './start-locales.ts'
 import { TestResultView } from './TestResult.tsx'
-import type { TestOutcome } from './onboarding.ts'
+import { undoModelLine, type TestOutcome } from './onboarding.ts'
 
 function useObservable<V>(source: Observable<V>): V {
   return useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
@@ -54,6 +56,7 @@ function Found({ preflight, t }: { preflight: PreflightResult; t: StartT }): Rea
   const items = [
     preflight.version === undefined ? undefined : fill(t('imp.foundVersion'), { version: preflight.version }),
     c === undefined ? undefined : fill(t('imp.foundConversations'), { n: c.conversations }),
+    c === undefined || !(c.otherConversations > 0) ? undefined : fill(t('imp.foundOtherConversations'), { n: c.otherConversations }),
     c === undefined || c.skills === 0 ? undefined : fill(t('imp.foundSkills'), { n: c.skills }),
     c?.designTree === true ? t('imp.foundTree') : undefined,
     c?.credentials === true ? t('imp.foundCredentials') : undefined,
@@ -250,8 +253,11 @@ function ConversationRow({ session, state, controls, importId }: {
   )
 }
 
-/** "Use the older folder's model": test it, then set it; a failed test offers "use without testing". */
-function UseOlderModel({ older, controls }: { older: ModelRef; controls: OnboardingControls }): ReactNode {
+/**
+ * "Use the older folder's model": test it, then set it; a failed test offers "use without testing". Once it is the
+ * default, the models line above says so (it follows the default as it is now).
+ */
+function UseOlderModel({ older, controls, onUsed }: { older: ModelRef; controls: OnboardingControls; onUsed: () => void }): ReactNode {
   const { t } = controls
   const names = useObservable(controls.routeNames)
   const [outcome, setOutcome] = useState<TestOutcome | undefined>(undefined)
@@ -260,6 +266,7 @@ function UseOlderModel({ older, controls }: { older: ModelRef; controls: Onboard
   const use = async (confirm: boolean): Promise<void> => {
     const answer = await controls.setDefault(older.provider, older.model, confirm)
     setDone(answer.ok ? 'used' : 'failed')
+    if (answer.ok) onUsed()
   }
   const run = async (): Promise<void> => {
     setDone(undefined)
@@ -272,12 +279,11 @@ function UseOlderModel({ older, controls }: { older: ModelRef; controls: Onboard
   return (
     <div className="oss-use-older" data-os-optics-use-older="">
       <div className="oss-row oss-wrap">
-        <button type="button" className="osw-reset" data-os-optics-use-older-button="" disabled={outcome?.state === 'running'} onClick={() => { void run() }}>{t('res.modelsUseOlder')}</button>
+        {done === 'used' ? null : <button type="button" className="osw-reset" data-os-optics-use-older-button="" disabled={outcome?.state === 'running'} onClick={() => { void run() }}>{t('res.modelsUseOlder')}</button>}
         {failedTest ? <button type="button" className="oss-link" data-os-optics-use-older-untested="" onClick={() => { setConfirming(true) }}>{t('pick.useUntested')}</button> : null}
       </div>
       {failedTest ? <p className="oss-warn">{t('res.modelsTestFailed')}</p> : null}
       <TestResultView outcome={outcome} t={t} />
-      {done === 'used' ? <p className="oss-ok" role="status" data-os-optics-use-older-done="">{fill(t('res.modelsUsed'), { label: label(names, older) })}</p> : null}
       {done === 'failed' ? <p className="oss-warn" role="alert">{t('pick.failed')}</p> : null}
       {confirming
         ? (
@@ -330,14 +336,27 @@ function OutcomeLines({ names, keys, kind }: {
   )
 }
 
+/** A file the launcher records by its path, in words: what it holds for the user (undefined: no plain name). */
+function keptName(t: StartT, path: string): string | undefined {
+  if (path === WORKSPACE_LIST_REL) return t('res.keptWorkspaceList')
+  if (/^dsh\/profiles\/[^/]+\/cordis\.patch\.yml$/.test(path) || path === 'oso/settings.json') return t('res.keptSettings')
+  if (/(^|\/)\.credentials\.yaml$/.test(path) || /(^|\/)\.env$/.test(path)) return t('res.keptCredentials')
+  return undefined
+}
+
+/** The files an undo left as they were, in words (the paths themselves only under Details). */
 function keptChangedText(t: StartT, kept: readonly KeptChanged[]): string {
-  return list(kept.map(k => (k.path === WORKSPACE_LIST_REL ? t('res.keptWorkspaceList') : k.path)))
+  const named = [...new Set(kept.flatMap(k => keptName(t, k.path) ?? []))]
+  const others = kept.filter(k => keptName(t, k.path) === undefined).length
+  return list([...named, ...(others > 0 ? [fill(t('res.keptOther'), { n: others })] : [])])
 }
 
 /** The parts of a finished import: conversations, models, settings, keys and sign-ins, tree, Live, skills. */
 function ReportParts({ latest, report, controls }: { latest: LatestImport; report: ReportSummary; controls: OnboardingControls }): ReactNode {
   const { t } = controls
   const names = useObservable(controls.routeNames)
+  const route = useObservable(controls.start).route
+  const [usedOlder, setUsedOlder] = useState(false)
   const states = report.sessions.map(s => latest.continuation[s.id]?.state ?? 'not-requested')
   const anyArchived = report.sessions.some(s => { const c = latest.continuation[s.id]; return c?.state === 'continued' && c.archived })
   const dm = report.defaultModel
@@ -346,6 +365,12 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
   const helperFault = (HELPER_FAULT_STATUSES as readonly string[]).includes(providersStatus ?? '')
   const routeName = (id: string): string => names[id] ?? id
   const readOnlyEntries = report.olderRecords.filter(r => r.readOnlyIntent)
+  // What new chats use now (the default may have changed since the import: "Use the older folder's model", or
+  // elsewhere), else what the import kept.
+  const current: ModelRef | undefined = (route.state === 'ready' || route.state === 'unusable' || route.state === 'none')
+    && route.provider !== undefined && route.model !== undefined ? { provider: route.provider, model: route.model } : dm?.kept
+  const nowOlder = dm?.older != null && (usedOlder || (current !== undefined && current.provider === dm.older.provider && current.model === dm.older.model))
+  const lang = controls.lang()
   return (
     <>
       {report.files > 0 ? <p className="oss-note">{fill(t('res.files'), { n: report.files })}</p> : null}
@@ -366,7 +391,7 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
         ? (
           <p className="oss-note" data-os-optics-older-records={readOnlyEntries.length}>
             {fill(t(report.sessions.length > 0 ? 'res.olderEntry' : 'res.olderEntryNoConv'), {
-              list: list(readOnlyEntries.map(r => `“${r.title ?? r.path ?? t('res.convUntitled')}”`)),
+              list: list(readOnlyEntries.map(r => `“${r.title === undefined ? r.path ?? t('res.convUntitled') : localizeOlderTitle(r.title, lang)}”`)),
             })}
           </p>
         )
@@ -394,9 +419,11 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
         {defaultDiffers
           ? (
             <>
-              <p data-os-optics-default-conflict="">{fill(t('res.modelsDefault'), { kept: label(names, dm.kept!), older: label(names, dm.older!) })}</p>
+              {nowOlder
+                ? <p className="oss-ok" role="status" data-os-optics-default-conflict="" data-os-optics-use-older-done="">{fill(t('res.modelsDefaultNowOlder'), { older: label(names, dm.older!) })}</p>
+                : <p data-os-optics-default-conflict="">{fill(t('res.modelsDefault'), { kept: label(names, current ?? dm.kept!), older: label(names, dm.older!) })}</p>}
               {dm.olderUsable
-                ? <UseOlderModel older={dm.older!} controls={controls} />
+                ? (nowOlder && !usedOlder ? null : <UseOlderModel older={dm.older!} controls={controls} onUsed={() => { setUsedOlder(true) }} />)
                 : <p className="oss-note">{fill(t('res.modelsOlderUnusable'), { older: label(names, dm.older!) })}</p>}
             </>
           )
@@ -454,6 +481,46 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
   )
 }
 
+/**
+ * After an undo: what new chats use now. The live default (route plus whether it was ever chosen, exactly as the
+ * model card reads it) decides what is said; the launcher's record (the default it put back, or the code for a default
+ * it made unusable) only words it while the live default is still the one the undo left (`undoModelLine`).
+ */
+function UndoModel({ latest, controls }: { latest: LatestImport; controls: OnboardingControls }): ReactNode {
+  const { t } = controls
+  const names = useObservable(controls.routeNames)
+  const { route, defaultChosen } = useObservable(controls.start)
+  const report = latest.report
+  const line = undoModelLine({
+    restored: latest.defaultModelRestored,
+    unusable: latest.defaultModelUnusable,
+    brought: provider => report !== undefined
+      && (report.providers.added.includes(provider) || report.defaultModel?.older?.provider === provider),
+  }, route, defaultChosen)
+  if (line === undefined) return null
+  if (line.kind === 'restored') {
+    return <p className="oss-ok" data-os-optics-undo-model="restored">{fill(t('res.undoModelRestored'), { label: label(names, line) })}</p>
+  }
+  if (line.kind === 'cleared') return <p className="oss-ok" data-os-optics-undo-model="cleared">{t('res.undoModelCleared')}</p>
+  const named = line.kind === 'undo-unusable' || line.kind === 'unusable'
+    ? (line.provider === undefined ? undefined : line.model === undefined ? names[line.provider] ?? line.provider : label(names, { provider: line.provider, model: line.model }))
+    : undefined
+  const byUndo = line.kind === 'undo-unusable' || (line.kind === 'unusable' && line.byUndo)
+  const text = line.kind === 'choose' ? t('mdl.choose')
+    : line.kind === 'none' ? t('mdl.none')
+      : byUndo
+        ? (named === undefined ? t('res.undoModelUnusableNoName') : fill(t('res.undoModelUnusable'), { label: named }))
+        : fill(t('mdl.unusable'), { label: named ?? '—' })
+  return (
+    <div className={line.kind === 'choose' ? 'oss-note' : 'oss-warn'} role={line.kind === 'choose' ? 'status' : 'alert'} data-os-optics-undo-model={line.kind === 'undo-unusable' ? 'unusable' : line.kind} data-os-optics-undo-model-cause={byUndo ? 'undo' : 'setup'}>
+      <p>{text}</p>
+      <div className="oss-row">
+        <button type="button" className="osw-primary" data-os-optics-undo-choose-model="" onClick={() => { controls.openPanel('model') }}>{line.kind === 'none' ? t('mdl.setup') : t('res.undoChooseModel')}</button>
+      </div>
+    </div>
+  )
+}
+
 /** The result of the latest import (or of its undo). */
 export function ImportResult({ latest, view, controls, onClose }: {
   latest: LatestImport; view: ImportStatusView; controls: OnboardingControls; onClose: () => void
@@ -504,11 +571,20 @@ export function ImportResult({ latest, view, controls, onClose }: {
             {latest.restored !== undefined && latest.removed !== undefined
               ? <p className="oss-note">{fill(t('res.undoCounts'), { restored: latest.restored, removed: latest.removed })}</p>
               : null}
+            <UndoModel latest={latest} controls={controls} />
             {latest.keptChanged.length > 0
-              ? <p className="oss-note" data-os-optics-kept-changed="">{fill(t('res.keptChanged'), { list: keptChangedText(t, latest.keptChanged) })}</p>
+              ? (
+                <div data-os-optics-kept-changed="">
+                  <p className="oss-note">{fill(t('res.keptChanged'), { list: keptChangedText(t, latest.keptChanged) })}</p>
+                  <details className="oss-details" data-os-optics-kept-files="">
+                    <summary>{t('res.keptFiles')}</summary>
+                    <ul className="oss-plain">{latest.keptChanged.map(k => <li key={k.path}><code>{k.path}</code></li>)}</ul>
+                  </details>
+                </div>
+              )
               : null}
             {latest.tidied !== undefined && latest.tidied.length > 0
-              ? <p className="oss-note" data-os-optics-tidied="">{fill(t('res.tidied'), { list: list(latest.tidied) })}</p>
+              ? <p className="oss-note" data-os-optics-tidied="">{fill(t('res.tidied'), { list: list(latest.tidied.map(title => localizeOlderTitle(title, controls.lang()))) })}</p>
               : null}
             {continuedRows.length > 0
               ? (
@@ -556,7 +632,7 @@ export function ImportResult({ latest, view, controls, onClose }: {
               ? <p data-os-optics-undo-continued="">{fill(t('res.undoContinued'), { n: continuedHere.length })}</p>
               : null}
             <p className="oss-note">{t('res.undoList')}</p>
-            <p className="oss-note">{t(desktop ? 'imp.confirmDesktop' : 'imp.confirmPortable')}</p>
+            <p className="oss-note" data-os-optics-undo-restart="">{t(desktop ? 'res.undoRestartDesktop' : 'res.undoRestartPortable')}</p>
           </Confirm>
         )
         : null}
@@ -621,6 +697,7 @@ export function ImportSettingsSection({ controls, close }: { controls: Onboardin
   const scoped: OnboardingControls = {
     ...controls,
     openConversation: (sessionId) => { close(); return controls.openConversation(sessionId) },
+    openPanel: (panel) => { close(); controls.openPanel(panel) },
   }
   return (
     <div className="oss-scope oss-settings" data-os-optics-import-settings="">

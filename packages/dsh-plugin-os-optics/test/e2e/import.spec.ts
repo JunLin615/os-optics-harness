@@ -18,7 +18,7 @@ import { openWorkbench, startRuntime, type Runtime } from './support.ts'
 const LAUNCHER = join(import.meta.dirname, '..', 'fixtures', 'launcher-import')
 const launcherFile = (name: string): any => JSON.parse(readFileSync(join(LAUNCHER, name), 'utf8'))
 import { startEn, startZh } from '../../src/client/start-locales.ts'
-import { REQUEST_REL, REQUEST_SCHEMA } from '../../src/import-contract.ts'
+import { REQUEST_REL, REQUEST_SCHEMA, localizeOlderTitle } from '../../src/import-contract.ts'
 
 function shotPath(name: string, fallback: string): string {
   const dir = process.env.OS_OPTICS_HO_EVIDENCE ?? fallback
@@ -86,7 +86,12 @@ test.describe('import from an older OS Optics folder', () => {
     older = join(scratch, 'older')
     mkdirSync(join(older, 'app'), { recursive: true })
     writeFileSync(join(older, 'versions.lock.json'), JSON.stringify({ product: { version: '0.9.0' } }))
-    for (const id of ['session-0ld0001', 'session-0ld0002']) mkdirSync(join(older, 'data', 'dsh', 'sessions', 'p1', id), { recursive: true })
+    // Its conversations: two started in its workspace (continued here after an import), one in another folder (carried
+    // over as it is). Each log's first line is the header naming the folder it was started in.
+    for (const [id, cwd] of [['session-0ld0001', join(older, 'data', 'workspace')], ['session-0ld0002', join(older, 'data', 'workspace')], ['session-0ld0003', join(scratch, 'elsewhere')]] as const) {
+      mkdirSync(join(older, 'data', 'dsh', 'sessions', 'p1', id), { recursive: true })
+      writeFileSync(join(older, 'data', 'dsh', 'sessions', 'p1', id, 'session.v1.jsonl'), `${JSON.stringify({ type: 'session', id, cwd, createdAt: 1 })}\n`)
+    }
     mkdirSync(join(older, 'data', 'dsh', 'skills', 'lens-notes'), { recursive: true })
     writeFileSync(join(older, 'data', 'dsh', 'skills', 'lens-notes', 'SKILL.md'), '# notes\n')
     mkdirSync(join(older, 'data', 'oso'), { recursive: true })
@@ -123,6 +128,7 @@ test.describe('import from an older OS Optics folder', () => {
     await expect(found).toBeVisible()
     await expect(found).toContainText('0.9.0')
     await expect(found).toContainText(startEn['imp.foundConversations'].replace('{n}', '2'))
+    await expect(found).toContainText(startEn['imp.foundOtherConversations'].replace('{n}', '1'))
     await expect(panel.locator('[data-os-optics-import-carry]')).toBeChecked()
     expect(existsSync(requestFile()), 'checking writes nothing').toBe(false)
     await page.screenshot({ path: shotPath('import-found-en-light', testInfo.outputDir) })
@@ -251,7 +257,8 @@ test.describe('import from an older OS Optics folder', () => {
     const readOnly = report.workspace_list.older_records.filter((r: any) => r.read_only_intent === true)
     const olderEntry = result.locator('[data-os-optics-older-records]')
     await expect(olderEntry).toHaveAttribute('data-os-optics-older-records', String(readOnly.length))
-    for (const r of readOnly) await expect(olderEntry).toContainText(r.title)
+    // Shown with the mark in the display language, whichever language the launcher wrote it in.
+    for (const r of readOnly) await expect(olderEntry).toContainText(localizeOlderTitle(r.title, 'en'))
     await expect(olderEntry).toContainText(startEn['res.convContinue'])
     await result.scrollIntoViewIfNeeded()
     await page.screenshot({ path: shotPath('import-result-en-light', testInfo.outputDir) })
@@ -277,6 +284,10 @@ test.describe('import from an older OS Optics folder', () => {
     await result.locator('[data-os-optics-use-older-button]').click()
     await expect(result.locator('[data-os-optics-use-older-done]')).toBeVisible({ timeout: 30_000 })
     await expect.poll(async () => (await rt.api('models', 'catalog')).default).toMatchObject({ provider: 'probe-ok', model: working.models[0].id })
+    // One line about the default model, the new one: no stale "New chats use <the previous model>" beside it.
+    await expect(result.locator('[data-os-optics-default-conflict]')).toHaveCount(1)
+    await expect(result.locator('[data-os-optics-use-older-button]')).toHaveCount(0)
+    await page.screenshot({ path: shotPath('import-use-older-done-en-light', testInfo.outputDir) })
 
     // Open: the continued conversation opens in the workbench.
     await row.locator('[data-os-optics-conversation-open]').click()
@@ -291,6 +302,9 @@ test.describe('import from an older OS Optics folder', () => {
     await expect(dialog).toContainText(startEn['res.undoBody'])
     await expect(dialog.locator('[data-os-optics-undo-continued]')).toHaveText(startEn['res.undoContinued'].replace('{n}', '1'))
     await expect(dialog).toContainText(startEn['res.undoList'])
+    // Its own words about when the undo happens, not the import's.
+    await expect(dialog.locator('[data-os-optics-undo-restart]')).toHaveText(startEn['res.undoRestartPortable'])
+    await expect(dialog).not.toContainText(startEn['imp.confirmPortable'])
     await page.screenshot({ path: shotPath('import-undo-confirm-en-light', testInfo.outputDir) })
     await expect(dialog.locator('[data-os-optics-confirm-go]')).toHaveText(startEn['res.undoGoPortable'])
     await dialog.locator('[data-os-optics-confirm-go]').click()
@@ -316,11 +330,32 @@ test.describe('import from an older OS Optics folder', () => {
     // The launcher then undoes it at the next start: the workspace list changed after the import (the continuation
     // attached the child), so the undo kept it, and the continued conversation stays (the launcher's own undo record).
     writeFileSync(join(dir, 'report.json'), JSON.stringify({ ...report, status: 'rolled-back' }))
-    writeFileSync(join(dir, 'status.json'), JSON.stringify(launcherFile('undo-after-continuation.status.json')))
+    // The undo also reports the default model for new chats left naming a route it took out (the launcher's
+    // default_model_error). The default here has since become a working one (the user chose the older folder's model
+    // above), so the panel says nothing that contradicts the model card (import-undo-model.spec.ts covers each case).
+    const undoStatus = {
+      ...launcherFile('undo-after-continuation.status.json'),
+      default_model_restored: null,
+      default_model_error: { code: 'IMPORT_UNDO_DEFAULT_MODEL_UNUSABLE', params: { route: 'probe-ok', model: working.models[0].id } },
+    }
+    writeFileSync(join(dir, 'status.json'), JSON.stringify(undoStatus))
     const undonePage = await startPage(browser, rt)
     const undone = undonePage.locator('[data-os-optics-import-result]')
     await expect(undone).toHaveAttribute('data-os-optics-import-result', 'rolled-back', { timeout: 30_000 })
     await expect(undone.locator('[data-os-optics-kept-changed]')).toContainText(startEn['res.keptWorkspaceList'])
+    // Kept files in words; their paths only behind "Which files".
+    const keptPrimary = await undone.locator('[data-os-optics-kept-changed]').evaluate((el) => {
+      const copy = el.cloneNode(true) as HTMLElement
+      copy.querySelectorAll('details').forEach(d => { d.remove() })
+      return copy.textContent ?? ''
+    })
+    for (const k of undoStatus.kept_changed) expect(keptPrimary).not.toContain(k.path)
+    await expect(undone.locator('[data-os-optics-kept-files] code')).toHaveCount(undoStatus.kept_changed.length)
+    // The live default works: no stale warning beside the model card that says so.
+    await expect(undonePage.locator('[data-os-optics-start] [data-os-optics-model-status]')).toHaveAttribute('data-os-optics-model-status', 'ready', { timeout: 30_000 })
+    await expect(undone.locator('[data-os-optics-undo-model]')).toHaveCount(0)
+    await undone.scrollIntoViewIfNeeded()
+    await undonePage.screenshot({ path: shotPath('import-undone-model-en-light', testInfo.outputDir) })
     await expect(undone.locator(`[data-os-optics-conversation-open="${child}"]`)).toBeVisible()
     await expect(undone.locator('[data-os-optics-import-undo]')).toHaveCount(0)
     await undonePage.screenshot({ path: shotPath('import-undone-en-light', testInfo.outputDir) })
@@ -457,6 +492,54 @@ test.describe('import from an older OS Optics folder', () => {
       rmSync(requestFile(), { force: true })
       rmSync(dir2, { recursive: true, force: true })
       rmSync(dir3, { recursive: true, force: true })
+    }
+  })
+  test('a re-import after Undo continues the same conversations again, never as second copies', async ({ browser }, testInfo) => {
+    const dir1 = join(dataDir, 'oso', 'i', '1')
+    const recorded = JSON.parse(readFileSync(join(dir1, 'continued.json'), 'utf8')) as Record<string, string>
+    const [original, child] = Object.entries(recorded)[0]!
+    expect(rt.childTraces(original).map(c => c.sessionId)).toEqual([child])
+    const report = JSON.parse(readFileSync(join(dir1, 'report.json'), 'utf8'))
+    const status1 = readFileSync(join(dir1, 'status.json'), 'utf8')
+    // The launcher undid import 1 (the continued conversation stays); the same folder is then imported again, and
+    // the next import lists the same older conversation.
+    writeFileSync(join(dir1, 'status.json'), JSON.stringify(launcherFile('undo-after-continuation.status.json')))
+    const again = async (id: string): Promise<string | null> => {
+      const dirN = join(dataDir, 'oso', 'i', id)
+      mkdirSync(dirN, { recursive: true })
+      writeFileSync(join(dirN, 'request.json'), JSON.stringify({ ...launcherFile('import-done.request.json'), source: older }))
+      writeFileSync(join(dirN, 'report.json'), JSON.stringify(report))
+      writeFileSync(join(dirN, 'status.json'), JSON.stringify({ ...launcherFile('import-done.status.json'), import_id: id }))
+      const page = await startPage(browser, rt)
+      const result = page.locator('[data-os-optics-import-result]')
+      await expect(result).toHaveAttribute('data-os-optics-import-id', id, { timeout: 30_000 })
+      const row = result.locator(`[data-os-optics-conversation="${original}"]`)
+      await expect(row).toHaveAttribute('data-state', 'continued', { timeout: 60_000 })
+      const shown = await row.locator('[data-os-optics-conversation-open]').getAttribute('data-os-optics-conversation-open')
+      await page.screenshot({ path: shotPath(`import-reimport-${id}-en-light`, testInfo.outputDir) })
+      await page.context().close()
+      return shown
+    }
+    const hidden: string[] = []
+    try {
+      // Import 2: the earlier import's record names the child.
+      expect(await again('2')).toBe(child)
+      expect(rt.childTraces(original).map(c => c.sessionId), 'no second copy').toEqual([child])
+      expect(JSON.parse(readFileSync(join(dataDir, 'oso', 'i', '2', 'continued.json'), 'utf8'))).toEqual({ [original]: child })
+      // Import 3, with every earlier record gone: the runtime's own session index still knows the child.
+      writeFileSync(join(dataDir, 'oso', 'i', '2', 'status.json'), JSON.stringify({ ...launcherFile('undo-after-continuation.status.json'), import_id: '2' }))
+      for (const d of ['1', '2']) {
+        const file = join(dataDir, 'oso', 'i', d, 'continued.json')
+        writeFileSync(`${file}.hidden`, readFileSync(file))
+        rmSync(file)
+        hidden.push(file)
+      }
+      expect(await again('3')).toBe(child)
+      expect(rt.childTraces(original).map(c => c.sessionId), 'no second copy').toEqual([child])
+    } finally {
+      for (const file of hidden) { writeFileSync(file, readFileSync(`${file}.hidden`)); rmSync(`${file}.hidden`) }
+      for (const d of ['2', '3']) rmSync(join(dataDir, 'oso', 'i', d), { recursive: true, force: true })
+      writeFileSync(join(dir1, 'status.json'), status1)
     }
   })
 })

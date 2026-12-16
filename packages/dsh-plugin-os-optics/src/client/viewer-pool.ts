@@ -73,7 +73,8 @@ import { boundarySource, PROBE_TIMEOUT_MS, type ProbeResult, type ViewerFrameHan
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
   acceptViewerMessage, selectMessage,
-  type SelectionDetail, type ViewerContextMessage, type ViewerInbound, type ViewerMessageLike, type ViewerOutbound, type ViewerRejection,
+  type SelectionDetail, type ViewerContextMessage, type ViewerDownload, type ViewerExample, type ViewerInbound, type ViewerMessageLike,
+  type ViewerOutbound, type ViewerRejection,
 } from './viewer-protocol.ts'
 
 /** Connection state shown for the focused Session. */
@@ -168,6 +169,8 @@ export interface PoolEntry {
   readonly capabilities: readonly string[]
   /** The Viewer posted `ready` since this entry's document was (re)created, so `page` and `capabilities` are its own. */
   readonly announced: boolean
+  /** The example its default `os-optics.example.show` opens, as its last `ready` named it (C9). */
+  readonly example: ViewerExample | undefined
   /** The layout the Viewer echoed in its last `ready` (contract C4), if it named one. */
   readonly layout: ViewerLayout | undefined
   /** Counts the `ready` messages this entry took (any document); with `layout`, tells a new echo from an old one. */
@@ -211,6 +214,11 @@ export interface PoolSnapshot {
   readonly selectionDetail: SelectionDetail | undefined
   readonly accepted: number
   readonly rejected: Readonly<Partial<Record<ViewerRejection, number>>>
+  /**
+   * Saves the user asked for from the visible Viewer that were not made (a third one while one waited for its turn,
+   * or the Viewer stopped being shown or connected before its turn): the pane says so briefly (C8, never silent).
+   */
+  readonly savesNotMade: number
   /** Outcome of the last endpoint read (`ok`, `missing:<code>`, `error:<message>`), for diagnostics. */
   readonly lastRead: string | undefined
   /** Reads whose result was discarded because the focus changed while they ran. */
@@ -249,7 +257,22 @@ export interface ViewerPoolDeps {
    * many ms ago; an older one is refreshed (and, while it is, nothing is sent).
    */
   readonly proofTtlMs?: number
+  /**
+   * Save a file the visible, authenticated Viewer handed over (C8, `os-optics.download`, already checked); without
+   * it such messages are refused.
+   */
+  readonly save?: (file: ViewerDownload) => void
+  /** Run `fn` after `ms` (tests pass a manual one); returns a cancel function. Defaults to setTimeout. */
+  readonly schedule?: (fn: () => void, ms: number) => () => void
 }
+
+/** The bridge capability of a Viewer page that hands files to the workbench to save (C8). */
+export const DOWNLOAD_CAPABILITY = 'download'
+/**
+ * One save per this many ms at most: a Viewer cannot open a run of save dialogs. A save asked for sooner waits for its
+ * turn (one at a time); a further one meanwhile is not made, and the pane says so.
+ */
+export const DOWNLOAD_MIN_INTERVAL_MS = 1000
 
 /** Default and maximum pool size from the brief. */
 export const VIEWER_POOL_CAPACITY = 4
@@ -403,6 +426,7 @@ export class ViewerPool {
       selectionDetail: undefined,
       accepted: 0,
       rejected: {},
+      savesNotMade: 0,
       lastRead: undefined,
       staleReads: 0,
       evictions: [],
@@ -425,6 +449,8 @@ export class ViewerPool {
     this.abort.abort()
     this.focusAbort?.abort()
     if (this.timer !== undefined) clearTimeout(this.timer)
+    this.pendingSave?.cancel()
+    this.pendingSave = undefined
     this.frames.clear()
     this.challenges.clear()
     this.verifying.clear()
@@ -576,10 +602,14 @@ export class ViewerPool {
       return true
     }
     if (!entry.authed) return this.reject('unauthenticated')
+    if (message.type === 'os-optics.download') return this.receiveDownload(entry, snapshot, message)
     if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
       const contextAware = entry.contextAware || message.capabilities.includes('context')
-      this.updateEntry(entry.url, { page: message.page, contextAware, capabilities: message.capabilities, announced: true, layout: message.layout, announceSeq: entry.announceSeq + 1 })
+      this.updateEntry(entry.url, {
+        page: message.page, contextAware, capabilities: message.capabilities, announced: true, layout: message.layout,
+        announceSeq: entry.announceSeq + 1, example: message.example,
+      })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) this.sendContext()
       return true
@@ -629,6 +659,75 @@ export class ViewerPool {
   }
 
   // ---- internals ----
+
+  private lastSave = Number.NEGATIVE_INFINITY
+  /** The one save waiting for its turn (DOWNLOAD_MIN_INTERVAL_MS after the last), and how to cancel its timer. */
+  private pendingSave: { readonly url: string; readonly file: ViewerDownload; readonly cancel: () => void } | undefined
+
+  /**
+   * A file the Viewer hands over to be saved (C8): only from the visible, connected Viewer that proved itself, that
+   * announced `download`, as the verified instance when it names one. Saves are at least DOWNLOAD_MIN_INTERVAL_MS
+   * apart: one asked for sooner waits for its turn (and is made then if that Viewer is still the visible, connected
+   * one); a further one meanwhile is refused. A save the user asked for from the visible Viewer that is not made is
+   * counted in `savesNotMade`, which the pane shows: never silently dropped.
+   */
+  private receiveDownload(entry: PoolEntry, snapshot: PoolSnapshot, message: Extract<ViewerInbound, { type: 'os-optics.download' }>): boolean {
+    if (message.instanceId !== undefined && message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
+    if (entry.url !== snapshot.visibleUrl) return this.reject('not-focused')
+    const save = this.deps.save
+    if (save === undefined || !entry.capabilities.includes(DOWNLOAD_CAPABILITY)) return this.reject('download-refused')
+    if (entry.state !== 'connected') return this.notMade('not-ready')
+    const wait = this.lastSave + DOWNLOAD_MIN_INTERVAL_MS - this.now()
+    if (wait <= 0 && this.pendingSave === undefined) {
+      this.saveNow(save, message.file)
+      return true
+    }
+    if (this.pendingSave !== undefined) return this.notMade('download-refused')
+    const url = entry.url
+    const cancel = this.schedule(() => { this.flushPendingSave() }, Math.max(0, wait))
+    this.pendingSave = { url, file: message.file, cancel }
+    this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
+    return true
+  }
+
+  /** The waiting save, at its turn: made if its Viewer is still the visible, connected, proved one. */
+  private flushPendingSave(): void {
+    const pending = this.pendingSave
+    if (pending === undefined) return
+    const wait = this.lastSave + DOWNLOAD_MIN_INTERVAL_MS - this.now()
+    if (wait > 0) {
+      this.pendingSave = { ...pending, cancel: this.schedule(() => { this.flushPendingSave() }, wait) }
+      return
+    }
+    this.pendingSave = undefined
+    const snapshot = this.cell.getSnapshot()
+    const entry = snapshot.entries.find(e => e.url === pending.url)
+    const save = this.deps.save
+    if (save === undefined || entry === undefined || snapshot.visibleUrl !== pending.url || entry.state !== 'connected' || !entry.authed
+      || !entry.capabilities.includes(DOWNLOAD_CAPABILITY)) {
+      this.notMade('download-refused')
+      return
+    }
+    this.saveNow(save, pending.file)
+  }
+
+  private saveNow(save: (file: ViewerDownload) => void, file: ViewerDownload): void {
+    this.lastSave = this.now()
+    this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
+    save(file)
+  }
+
+  /** A save the user asked for that is not made: refused, and counted for the pane's notice. */
+  private notMade(reason: ViewerRejection): false {
+    this.cell.update(s => ({ ...s, savesNotMade: s.savesNotMade + 1 }))
+    return this.reject(reason)
+  }
+
+  private schedule(fn: () => void, ms: number): () => void {
+    if (this.deps.schedule !== undefined) return this.deps.schedule(fn, ms)
+    const timer = setTimeout(fn, ms)
+    return () => { clearTimeout(timer) }
+  }
 
   private nextContextId(): string {
     this.contextCounter += 1
@@ -943,7 +1042,7 @@ export class ViewerPool {
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, capabilities: [], announced: false, layout: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
+          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, capabilities: [], announced: false, example: undefined, layout: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
@@ -980,7 +1079,7 @@ export class ViewerPool {
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, capabilities: [], announced: false, layout: undefined, announceSeq: 0, lastUsed: now, contextAware: false,
+      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, capabilities: [], announced: false, example: undefined, layout: undefined, announceSeq: 0, lastUsed: now, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)

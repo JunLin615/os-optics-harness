@@ -30,6 +30,16 @@
  *
  * Layout (contract C4): a Viewer whose `ready` lists `capabilities: ["layout"]` accepts `os-optics.layout` after the
  * proof and may echo its active layout as `ready.layout`; an unknown echo is ignored, never refused.
+ *
+ * Example identity (contract C9): with `examples`, `ready.example` `{name, title, title_zh}` names the example
+ * `os-optics.example.show` without a case opens, so the Start view describes exactly that one. A malformed one is
+ * ignored, never refused.
+ *
+ * Host-mediated save (contract C8): a Viewer framed without downloads (the Desktop sandbox) hands a file the user
+ * saves to the workbench instead: `os-optics.download {filename, mime, data}` (base64), from the Live page that
+ * announced `capabilities: ["download"]`. It is the one inbound message allowed above VIEWER_MESSAGE_MAX_BYTES (up to
+ * DOWNLOAD_MAX_BYTES decoded); the name, type and size are checked here, the sender (authenticated, visible, with the
+ * capability) by the pool, and the workbench page saves it.
  */
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { validInstanceId } from './viewer-endpoint.ts'
@@ -44,6 +54,35 @@ export interface SelectionDetail {
   readonly auto?: boolean
 }
 
+/** The example a Viewer opens when asked for its default one (C9). */
+export interface ViewerExample {
+  readonly name: string
+  readonly title: string
+  readonly titleZh: string
+}
+
+/** A file the Viewer hands over to be saved by the workbench (C8), checked. */
+export interface ViewerDownload {
+  readonly filename: string
+  readonly mime: DownloadMime
+  /** Base64 of the file's bytes (at most DOWNLOAD_MAX_BYTES once decoded). */
+  readonly data: string
+}
+
+/** Files the workbench saves for a Viewer: extension and the one type each may be sent as. */
+export const DOWNLOAD_TYPES = {
+  png: 'image/png',
+  csv: 'text/csv',
+  json: 'application/json',
+  txt: 'text/plain',
+} as const
+export type DownloadMime = typeof DOWNLOAD_TYPES[keyof typeof DOWNLOAD_TYPES]
+/** Largest file (decoded bytes) a Viewer may hand over to be saved. */
+export const DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024
+/** A file name the workbench saves under: plain characters, no folder part, not hidden, with an allowed extension. */
+const DOWNLOAD_NAME = /^(?!\.)[A-Za-z0-9._ ()-]{1,120}$/
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/
+
 /** Messages the Viewer may send to the workbench. */
 export type ViewerInbound =
   | { readonly type: 'os-optics.auth.proof'; readonly nonce: string; readonly instanceId: string; readonly proof: string }
@@ -55,6 +94,14 @@ export type ViewerInbound =
     readonly capabilities: readonly string[]
     /** The layout the Viewer says it shows (C4 echo), when it says one this workbench knows. */
     readonly layout?: ViewerLayout
+    /** The example its default `os-optics.example.show` opens (C9), when it names a well-formed one. */
+    readonly example?: ViewerExample
+  }
+  | {
+    readonly type: 'os-optics.download'
+    /** Named when the bridge sends it (its `post` adds it); then it must be the verified instance. */
+    readonly instanceId: string | undefined
+    readonly file: ViewerDownload
   }
   | {
     readonly type: 'os-optics.selection'
@@ -145,6 +192,8 @@ export type ViewerRejection =
   | 'stale-context'
   | 'missing-context'
   | 'wrong-instance'
+  /** A save from a Viewer that did not announce `download`, or one asked too soon after the last. */
+  | 'download-refused'
 
 /** The minimal shape of a `MessageEvent` the guard reads. */
 export interface ViewerMessageLike {
@@ -166,6 +215,47 @@ const NONCE = /^[A-Za-z0-9_-]{43,342}$/
 const PROOF = /^[A-Za-z0-9_-]{43}$/
 /** Longest string member the Kit bridge sends or takes (embed-bridge.js `str`). */
 export const BRIDGE_STRING_MAX = 300
+
+/** Text of a C9 example: a case name, and titles within the bridge's string bound. */
+const EXAMPLE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/
+
+/**
+ * `ready.example`, when well formed.
+ * @param value - the field.
+ * @returns the example, or undefined.
+ */
+export function parseExample(value: unknown): ViewerExample | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const v = value as Record<string, unknown>
+  const text = (x: unknown): string | undefined => (typeof x === 'string' && x.trim() !== '' && x.length <= BRIDGE_STRING_MAX ? x : undefined)
+  const name = typeof v.name === 'string' && EXAMPLE_NAME.test(v.name) ? v.name : undefined
+  const title = text(v.title)
+  if (name === undefined || title === undefined) return undefined
+  return { name, title, titleZh: text(v.title_zh) ?? title }
+}
+
+/**
+ * The file of an `os-optics.download` message, checked: a plain file name with an allowed extension, the type that
+ * extension is sent as, and base64 data of at most DOWNLOAD_MAX_BYTES.
+ * @param record - the message.
+ * @returns the file, or the reason it is refused.
+ */
+export function parseDownload(record: Record<string, unknown>): { ok: true; file: ViewerDownload } | { ok: false; reason: ViewerRejection } {
+  const { filename, mime, data } = record
+  if (typeof filename !== 'string' || !DOWNLOAD_NAME.test(filename)) return { ok: false, reason: 'bad-field' }
+  const dot = filename.lastIndexOf('.')
+  const ext = dot <= 0 ? '' : filename.slice(dot + 1).toLowerCase()
+  if (!Object.hasOwn(DOWNLOAD_TYPES, ext)) return { ok: false, reason: 'bad-field' }
+  if (mime !== DOWNLOAD_TYPES[ext as keyof typeof DOWNLOAD_TYPES]) return { ok: false, reason: 'bad-field' }
+  if (typeof data !== 'string' || data.length === 0 || data.length % 4 !== 0) return { ok: false, reason: 'bad-field' }
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  if ((data.length / 4) * 3 - padding > DOWNLOAD_MAX_BYTES) return { ok: false, reason: 'too-large' }
+  if (!BASE64.test(data)) return { ok: false, reason: 'bad-field' }
+  return { ok: true, file: { filename, mime: mime as DownloadMime, data } }
+}
+
+/** Keys an `os-optics.download` may carry. */
+const DOWNLOAD_KEYS = new Set(['type', 'v', 'instance_id', 'filename', 'mime', 'data'])
 
 function optionalText(value: unknown): string | undefined | false {
   if (value === undefined || value === null) return undefined
@@ -191,6 +281,16 @@ export function acceptViewerMessage(
   if (event.origin !== expected.origin) return { ok: false, reason: 'wrong-origin' }
   const data = event.data
   if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-object' }
+  if ((data as Record<string, unknown>).type === 'os-optics.download') {
+    // The one large message: its fields are checked one by one instead of serialising megabytes.
+    const record = data as Record<string, unknown>
+    if (Object.keys(record).some(k => !DOWNLOAD_KEYS.has(k))) return { ok: false, reason: 'bad-field' }
+    if (record.v !== BRIDGE_VERSION) return { ok: false, reason: 'bad-version' }
+    if (record.instance_id !== undefined && !validInstanceId(record.instance_id)) return { ok: false, reason: 'bad-field' }
+    const file = parseDownload(record)
+    if (!file.ok) return file
+    return { ok: true, message: { type: 'os-optics.download', instanceId: record.instance_id as string | undefined, file: file.file } }
+  }
   let json: string
   try {
     json = JSON.stringify(data)
@@ -222,7 +322,14 @@ export function acceptViewerMessage(
         return { ok: false, reason: 'bad-field' }
       }
       const layout = isViewerLayout(record.layout) ? { layout: record.layout } : {}
-      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, page, capabilities: (capabilities ?? []) as string[], ...layout } }
+      const example = parseExample(record.example)
+      return {
+        ok: true,
+        message: {
+          type: 'os-optics.ready', instanceId: instance, page, capabilities: (capabilities ?? []) as string[], ...layout,
+          ...(example === undefined ? {} : { example }),
+        },
+      }
     }
     default: {
       const nodeId = record.node_id

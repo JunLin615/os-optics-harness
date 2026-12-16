@@ -16,6 +16,14 @@
   // `examples` = the page accepts os-optics.example.show. The server names them (startViewerStub `capabilities`).
   const announced = document.querySelector('meta[name="os-optics-capabilities"]')?.content ?? 'context'
   const capabilities = params.get('capabilities') === 'none' ? [] : announced.split(',').filter(c => /^[a-z][a-z0-9-]{0,31}$/.test(c))
+  // Contract C9: the example `os-optics.example.show` (no case) opens, announced in `ready` by a page with `examples`.
+  const exampleText = document.querySelector('meta[name="os-optics-example"]')?.content ?? ''
+  const example = exampleText === '' ? undefined : JSON.parse(exampleText)
+  const readyMessage = () => {
+    const ready = { type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }
+    if (example !== undefined && capabilities.includes('examples')) ready.example = example
+    return ready
+  }
   const NONCE = /^[A-Za-z0-9_-]{43,342}$/
   let seq = 0
   let context = null
@@ -116,7 +124,7 @@
         document.body.dataset.layout = data.layout
       }
     } else if (data.type === 'os-optics.example.show') {
-      document.body.dataset.example = data.case ?? 'default'
+      document.body.dataset.example = data.case ?? example?.name ?? 'default'
     }
     report({ kind: 'received', origin: event.origin, message: safeClone(data) })
   })
@@ -136,7 +144,7 @@
         if (window.__osViewerStubHoldProof === true) { report({ kind: 'proof-held' }); return }
         window.parent.postMessage({ type: 'os-optics.auth.proof', v: 1, nonce: p.nonce, instance_id: p.instance_id, proof: p.proof }, parentOrigin)
         authed = true
-        window.parent.postMessage({ type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }, parentOrigin)
+        window.parent.postMessage(readyMessage(), parentOrigin)
         report({ kind: 'ready-posted', targetOrigin: parentOrigin })
       })
       .catch(() => report({ kind: 'proof-failed' }))
@@ -166,11 +174,22 @@
     // A later `ready` of this document (as after a renewed authentication), naming the layout it shows, as the Kit does.
     announce: () => {
       if (!authed || parentOrigin === null) return false
-      const ready = { type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }
+      const ready = readyMessage()
       const shown = document.body.dataset.layout
       if (capabilities.includes('layout') && (shown === 'workspace' || shown === 'presentation')) ready.layout = shown
       window.parent.postMessage(ready, parentOrigin)
       report({ kind: 'ready-posted', targetOrigin: parentOrigin, layout: ready.layout ?? null })
+      return true
+    },
+    // Contract C8: ask the host to save a file (`file`: { filename, mime, data (base64) }), as the Kit's Live page does;
+    // `instance` false leaves out instance_id (allowed), a string names another one.
+    download: (file, instance = true) => {
+      if (parentOrigin === null) return false
+      const message = { type: 'os-optics.download', v: 1, filename: file.filename, mime: file.mime, data: file.data }
+      if (instance === true) message.instance_id = instanceId
+      else if (typeof instance === 'string') message.instance_id = instance
+      window.parent.postMessage(message, parentOrigin)
+      report({ kind: 'download-posted', filename: file.filename, bytes: file.data.length })
       return true
     },
     // Protocol violation on purpose: a well-formed selection posted to `top` instead of `parent`.

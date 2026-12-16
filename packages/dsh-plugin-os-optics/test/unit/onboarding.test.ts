@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  DRAFT_KINDS, INITIAL_START, PI_AI_CARD_KEY, draftText, failureKeys, requestConnectionTest, routeViewOf, startVisible, withRoute,
-  type RouteView,
+  DRAFT_KINDS, modelCardState, INITIAL_START, PI_AI_CARD_KEY, draftText, failureKeys, requestConnectionTest, routeViewOf, startVisible, undoModelLine, withRoute,
+  type RouteView, type UndoModelRecord,
 } from '../../src/client/onboarding.ts'
 import { CONNECTION_TEST_ROUTE, CONNECTION_TEST_SCHEMA, FAILURE_CLASSES } from '../../src/connection-check.ts'
 import { en, zh, type WorkbenchDict } from '../../src/client/locales.ts'
@@ -108,4 +108,75 @@ test('Test connection posts the route only, never a key, and accepts only a resu
 test('the provider-card key is the Models page pi-ai adapter namespace', () => {
   const store = readFileSync(join(import.meta.dirname, '../../node_modules/@deepseek-ai/dsh-client-ui-settings-models/lib/types/client/store.d.ts'), 'utf8')
   assert.equal(/PI_AI_ADAPTER_NS = "([^"]+)"/.exec(store)?.[1], PI_AI_CARD_KEY)
+})
+
+test('M1: a default nobody chose that cannot serve asks for a choice; a chosen one that cannot serve stays a warning', () => {
+  const catalog = { default: { provider: 'deepseek-official', model: 'deepseek-flash' }, routableProviders: ['lan'], groups: [{ id: 'lan', models: [{ id: 'm1' }] }] }
+  const route = routeViewOf(catalog)
+  assert.equal(route.state, 'unusable')
+  assert.equal(modelCardState(route, false), 'choose')
+  assert.equal(modelCardState(route, true), 'unusable')
+  assert.equal(modelCardState(route, undefined), 'unusable', 'until the Host says, the route decides')
+  const ready = routeViewOf({ ...catalog, default: { provider: 'lan', model: 'm1' } })
+  assert.equal(modelCardState(ready, false), 'ready')
+  assert.equal(modelCardState(routeViewOf({}), false), 'none')
+  // The Host's answer survives route updates.
+  const known = { ...INITIAL_START, defaultChosen: false }
+  assert.equal(withRoute(known, route).defaultChosen, false)
+})
+
+test('the undo result\'s model line follows the live default and only borrows the launcher\'s words while they hold', () => {
+  const older = { provider: 'lab', model: 'lab-m' }
+  const mine = { provider: 'mine', model: 'mine-m' }
+  const brought = (p: string): boolean => p === older.provider
+  const routeOf = (ref: { provider: string; model: string }, works: boolean): RouteView => works
+    ? { state: 'ready', provider: ref.provider, model: ref.model, routable: [ref.provider, 'other'] }
+    : { state: 'unusable', provider: ref.provider, model: ref.model, routable: ['other'] }
+  const other = { provider: 'other', model: 'o' }
+  const unusable: UndoModelRecord = { unusable: { route: older.provider, model: older.model }, brought }
+  const cleared: UndoModelRecord = { restored: null, brought }
+  const restored: UndoModelRecord = { restored: mine, brought }
+  const kindOf = (r: UndoModelRecord, route: RouteView, chosen: boolean | undefined): string | undefined => undoModelLine(r, route, chosen)?.kind
+
+  // The undo left a default it made unusable, and it is still the default: the undo's warning.
+  assert.deepEqual(undoModelLine(unusable, routeOf(older, false), true), { kind: 'undo-unusable', provider: older.provider, model: older.model })
+  // The user then picked a working model: nothing stale beside the card.
+  assert.equal(kindOf(unusable, routeOf(other, true), true), undefined)
+  // ... or picked another one that does not work either: said as the card says it, not as the undo's doing.
+  assert.deepEqual(undoModelLine(unusable, routeOf(mine, false), true), { kind: 'unusable', provider: mine.provider, model: mine.model, byUndo: false })
+  // The undo cleared the default; the app's own default, never chosen, cannot run: the card's "choose" (M1), not an error.
+  const appOwn = { provider: 'app', model: 'app-m' }
+  assert.equal(modelCardState(routeOf(appOwn, false), false), 'choose')
+  assert.equal(kindOf(cleared, routeOf(appOwn, false), false), 'choose')
+  // ... it works: "the app's own default again".
+  assert.equal(kindOf(cleared, routeOf(appOwn, true), false), 'cleared')
+  // ... the user chose a model since: no "app's own default again".
+  assert.equal(kindOf(cleared, routeOf(other, true), true), undefined)
+  // The undo put the earlier default back and it is still the default and works: "restored", with that model.
+  assert.deepEqual(undoModelLine(restored, routeOf(mine, true), true), { kind: 'restored', ...mine })
+  // ... the user changed it since: nothing.
+  assert.equal(kindOf(restored, routeOf(other, true), true), undefined)
+  // ... it is the default but cannot run now: the setup's words, not "restored".
+  assert.equal(kindOf(restored, routeOf(mine, false), true), 'unusable')
+  // A chosen default the import brought that cannot run, without a launcher code: still named as the undo's doing.
+  assert.deepEqual(undoModelLine({ brought }, routeOf(older, false), true), { kind: 'unusable', provider: older.provider, model: older.model, byUndo: true })
+  // No route at all.
+  assert.equal(kindOf(cleared, { state: 'none', provider: undefined, model: undefined }, false), 'none')
+  // Nothing said while the live state is loading; when it cannot be read, only the launcher's warning.
+  assert.equal(kindOf(unusable, { state: 'loading' }, undefined), undefined)
+  assert.equal(kindOf(unusable, { state: 'error', message: 'x' }, undefined), 'undo-unusable')
+  assert.equal(kindOf(restored, { state: 'error', message: 'x' }, undefined), undefined)
+  // Each line agrees with the model card: a warning never sits beside a working default, and a "works" line never
+  // beside a default that cannot run.
+  const routes = [routeOf(older, false), routeOf(older, true), routeOf(mine, false), routeOf(mine, true), routeOf(other, true), routeOf(appOwn, false)]
+  for (const record of [unusable, cleared, restored, { brought }]) {
+    for (const route of routes) {
+      for (const chosen of [true, false, undefined]) {
+        const kind = kindOf(record, route, chosen)
+        if (route.state === 'ready') assert.ok(kind === undefined || kind === 'restored' || kind === 'cleared', `${kind} beside a working default`)
+        else assert.ok(kind !== 'restored' && kind !== 'cleared', `${kind} beside a default that cannot run`)
+        if (kind === 'choose') assert.equal(modelCardState(route, chosen), 'choose')
+      }
+    }
+  }
 })

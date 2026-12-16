@@ -14,12 +14,13 @@ import type { ReactNode } from 'react'
 import type { RenderFactorySlot } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import {
-  choiceKey, initialChoice, parseChoice, type DraftKind, type ModelGroup, type RouteView, type TestOutcome,
+  choiceKey, initialChoice, modelCardState, parseChoice, type DraftKind, type ModelGroup, type RouteView, type TestOutcome,
 } from './onboarding.ts'
 import type { OnboardingControls, StartPanel, StartT } from './onboarding-controller.ts'
 import { LOCAL_KINDS, PROTOCOL_LABELS, localPresets, type LocalKind, type LocalPreset } from './local-presets.ts'
 import type { WorkbenchDict } from './locales.ts'
 import type { Observable } from './observable.ts'
+import type { ViewerExample } from './viewer-protocol.ts'
 import { fill, type StartDict } from './start-locales.ts'
 import { OpticsPreview } from './OpticsPreview.tsx'
 import { ImportSection } from './ImportView.tsx'
@@ -181,6 +182,9 @@ function ModelPicker({ controls, route }: { controls: OnboardingControls; route:
     return <p className="oss-note" data-os-optics-model-picker-empty="">{t('pick.none')}</p>
   }
   const pickLabel = routeLabel(names, pick.provider, pick.model)
+  // The option's own text (route and model names), in full.
+  const pickedGroup = groups.find(g => g.id === pick.provider)
+  const pickedName = `${pickedGroup?.name ?? pick.provider} · ${pickedGroup?.models.find(m => m.id === pick.model)?.name ?? pick.model}`
   const isDefault = route.state === 'ready' && route.provider === pick.provider && route.model === pick.model
   const shown = tested === current ? outcome : undefined
   const passed = shown?.state === 'done' && shown.result.ok
@@ -201,6 +205,7 @@ function ModelPicker({ controls, route }: { controls: OnboardingControls; route:
           <select
             id={selectId}
             value={current}
+            title={pickedName}
             data-os-optics-model-picker=""
             onChange={(e) => { setChosen(e.currentTarget.value); setMessage(undefined); setConfirming(false) }}
           >
@@ -215,6 +220,8 @@ function ModelPicker({ controls, route }: { controls: OnboardingControls; route:
               </optgroup>
             ))}
           </select>
+          {/* A narrow pane cuts the closed select's text: the full name of the choice, wrapped, under it. */}
+          <span className="oss-picked" data-os-optics-model-picked="">{fill(t('pick.full'), { label: pickedName })}</span>
         </label>
         <button
           type="button"
@@ -259,27 +266,31 @@ function ModelPicker({ controls, route }: { controls: OnboardingControls; route:
 }
 
 /** Compact model status; the setup unfolds on demand. */
-function ModelCard({ controls, route, panel, renderFactorySlot }: {
-  controls: OnboardingControls; route: RouteView; panel: StartPanel; renderFactorySlot: RenderFactorySlot
+function ModelCard({ controls, route, defaultChosen, panel, renderFactorySlot }: {
+  controls: OnboardingControls; route: RouteView; defaultChosen: boolean | undefined; panel: StartPanel; renderFactorySlot: RenderFactorySlot
 }): ReactNode {
   const { t } = controls
   const names = useObservable(controls.routeNames)
   const open = panel === 'model'
   const known = route.state !== 'loading' && route.state !== 'error'
   const label = known ? routeLabel(names, route.provider, route.model) : ''
-  const line = route.state === 'loading' ? t('mdl.loading')
-    : route.state === 'error' ? t('mdl.error')
-      : route.state === 'ready' ? fill(t('mdl.ready'), { label })
-        : route.state === 'unusable' ? fill(t('mdl.unusable'), { label: label === '' ? '—' : label })
-          : t('mdl.none')
+  // A default nobody chose (the runtime's own) that cannot serve is a choice to make, not an error.
+  const state = modelCardState(route, defaultChosen)
+  const line = state === 'loading' ? t('mdl.loading')
+    : state === 'error' ? t('mdl.error')
+      : state === 'ready' ? fill(t('mdl.ready'), { label })
+        : state === 'choose' ? t('mdl.choose')
+          : state === 'unusable' ? fill(t('mdl.unusable'), { label: label === '' ? '—' : label })
+            : t('mdl.none')
   return (
     <section className="oss-card oss-model" data-os-optics-model-card="" data-open={open ? 'true' : 'false'}>
       <h2 className="oss-h2">{t('mdl.heading')}</h2>
-      <p className="oss-status" data-os-optics-model-status={route.state}>
-        <span className="oss-dot" data-state={route.state} />
+      <p className="oss-status" data-os-optics-model-status={state}>
+        <span className="oss-dot" data-state={state} />
         <span data-os-optics-route-label="">{line}</span>
       </p>
-      {route.state === 'unusable' ? <p className="oss-note">{t('mdl.unusableHint')}</p> : null}
+      {state === 'unusable' ? <p className="oss-note">{t('mdl.unusableHint')}</p> : null}
+      {state === 'choose' ? <p className="oss-note">{t('mdl.chooseHint')}</p> : null}
       <button
         type="button"
         className={route.state === 'ready' || open ? 'osw-reset' : 'osw-primary'}
@@ -388,10 +399,15 @@ function ActionRow({ id, title, hint, expanded, onClick, children }: {
 }
 
 /** The Start view, over the workbench stage. */
-export function StartView({ controls, renderFactorySlot, Mark, exampleCapable }: {
+export function StartView({ controls, renderFactorySlot, Mark, exampleCapable, example: announced }: {
   controls: OnboardingControls
   /** The visible Viewer announced the `examples` capability. */
   exampleCapable: boolean
+  /**
+   * The example that Viewer's `os-optics.example.show` (no case) opens, as it announced it in `ready` (C9): the card
+   * describes that one; without it, the card describes no particular design.
+   */
+  example?: ViewerExample | undefined
   /** Unused: the view reads its strings from `controls.t` (workbench and Start dictionaries). */
   t?: unknown
   renderFactorySlot: RenderFactorySlot
@@ -400,6 +416,9 @@ export function StartView({ controls, renderFactorySlot, Mark, exampleCapable }:
   const { t } = controls
   const start = useObservable(controls.start)
   const panel = useObservable(controls.panel)
+  const named = exampleCapable && announced !== undefined
+    ? (controls.lang() === 'zh-CN' ? announced.titleZh : announced.title)
+    : undefined
   const workspaces = useObservable(controls.workspaces)
   const focused = useObservable(controls.focusedPath)
   const route = start.route
@@ -434,10 +453,17 @@ export function StartView({ controls, renderFactorySlot, Mark, exampleCapable }:
         <div className="oss-grid">
           <div className="oss-main">
             <section className="oss-card oss-example" data-os-optics-begin-card="">
-              <div className="oss-preview"><OpticsPreview label={t('example.preview')} /></div>
+              <div className="oss-preview" data-os-optics-example-name={named !== undefined ? announced?.name : undefined}>
+                <OpticsPreview
+                  label={named !== undefined ? fill(t('example.previewNamed'), { title: named }) : t('example.preview')}
+                  caption={named}
+                />
+              </div>
               <div className="oss-example-text">
                 <h2 className="oss-h2">{t(exampleCapable ? 'example.heading' : 'example.viewerHeading')}</h2>
-                <p className="oss-note">{t(exampleCapable ? 'example.hint' : 'begin.viewerHint')}</p>
+                <p className="oss-note" data-os-optics-example-hint="">
+                  {named !== undefined ? fill(t('example.named'), { title: named }) : t(exampleCapable ? 'example.hint' : 'begin.viewerHint')}
+                </p>
                 <div className="oss-row oss-wrap">
                   {/* Only a Viewer that announces `examples` shows a bundled example; otherwise the entry only reveals the Viewer and says so. */}
                   <button
@@ -474,7 +500,7 @@ export function StartView({ controls, renderFactorySlot, Mark, exampleCapable }:
             </details>
           </div>
           <aside className="oss-side">
-            <ModelCard controls={controls} route={route} panel={panel} renderFactorySlot={renderFactorySlot} />
+            <ModelCard controls={controls} route={route} defaultChosen={start.defaultChosen} panel={panel} renderFactorySlot={renderFactorySlot} />
             <section className="oss-card oss-where" data-os-optics-where="">
               {current !== undefined
                 ? (
