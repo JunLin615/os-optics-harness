@@ -45,6 +45,8 @@ hard-coded in the patches: they come from `product.json` through the generated f
 | 9 | No outside requests from the shell | On Windows and Linux, Chromium's spell checker downloads Hunspell dictionaries from Google; the patch turns it off there. macOS uses the system spell checker. The Linux smoke found this request. |
 | 10 | OS Optics mark in the client | The client's fish logo (sidebar fallback, conversation hero) draws the OS Optics mark. The sidebar and hero name the product, and the "Into the Unknown" tagline and its "Preview" badge are dropped. The composition's desktop layer turns off `@deepseek-ai/dsh-client-ui-brand-official`, the whale frame around the empty conversation. |
 | 11 | Offline computers | The window talks to its own Host on 127.0.0.1, so the browser's offline report must not stop the connection. Upstream shows "Disconnected" and never loads the workspace on a computer with no network interface up. The patch sets `followBrowserNetwork: false` on the connection row. The Linux smoke, run in a loopback-only network namespace, found this. |
+| 12 | Agent-preset copy | Settings → Agent presets is the runtime's own page. Its copy named the runtime ("add capabilities to DSH", "Customize DSH through conversation", "make your own DSH plugin", the Creator mode guide) and described Chat mode as "close to DeepSeek Chat on the web". In every language the client registers (`src/client/oso-copy.ts` in `ui-agent-preset`), every string that names DSH names OS Optics, and Chat mode is described by what it does. Standard mode's guide paragraph about the dsh-doc skill is not renamed but replaced (English and Chinese, the languages whose guide has it): that skill documents the runtime OS Optics is built on, so the guide says it helps with plugin and preset work and no longer sends questions about OS Optics there; keys and every other string stay upstream, so names stay localized and the presets stay in the Built-in group. The product name is the generated `oso-product.ts` below. The composition gives the same two presets an OS Optics persona ([dsh/README.md](../dsh/README.md)). The web profile of the portable bundle runs the published client and keeps the runtime's copy there. |
+| 13 | Agent-preset names wrap | On the same page a preset that publishes its own name, such as the OS Optics design-team presets, showed as "OS…" beside its badge and id at the app's usual window sizes (1280×792: the card leaves the name about a third of its width). The name wraps at word boundaries and the badge moves to the next line when there is no room (`AgentPresetSection.module.css`); built-in names fit and look as before. The web profile of the portable bundle runs the published client and still shortens long names there. |
 
 Generated at apply time from `product.json`, so the patches carry no product values:
 
@@ -52,6 +54,7 @@ Generated at apply time from `product.json`, so the patches carry no product val
 - `apps/desktop/src/oso-product.ts`;
 - `apps/desktop/installer/oso-product.h` (the name the Windows installer's native helper shows);
 - `packages/client/ui-primitives/src/client/OsoMark.tsx` (the icon as React, basic SVG shapes only);
+- `packages/client/ui-agent-preset/src/client/oso-product.ts` (the product name in the agent-preset copy);
 - the name fields of `apps/web/public/manifest.webmanifest`.
 
 Brand images are copied from `brand/files/` (see `brand/brand.json`). Apply refuses to run if the icon changed
@@ -76,6 +79,12 @@ switches its overlays. Those two variables are for the portable bundle only; the
 from files in its data folder (`%LOCALAPPDATA%\OS Optics`, `~/Library/Application Support/OS Optics`, or
 `$XDG_DATA_HOME/os-optics`): an empty file `oso/lan-only` for LAN-only mode, and `oso/lan-model-hosts.txt` (one host
 per line) for the LAN model hosts.
+
+After that scrub the app adds one variable of its own, `OSO_LANG`: the app's language (the one it last confirmed, kept
+in its locale cache, else the one it starts in from the system languages). The launcher's people-facing text (startup
+errors, the import and undo results) therefore follows the app, not the login shell's locale or a stale `OSO_LANG`; the
+small import window uses the same language. The supervisor's language is fixed for one run: after a language change in
+Settings, the launcher's text follows at the next start.
 
 Machine lines are `<KIND> <json>` with ASCII-only JSON (the launcher escapes every other character as `\uXXXX`, a
 surrogate pair outside the BMP), so they read the same under any Windows code page or locale; Chinese paths, Latin-1
@@ -264,11 +273,13 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 ## Tests, CI and the smoke
 
 - `cd desktop && npm test`. The pin, apply-mechanics, line-ending, brand-record, artifact-name and `build.mjs` argument
-  tests run anywhere. The supervisor tests (`test/supervisor.test.mjs`: inherited environment, ASCII machine lines
+  tests run anywhere. The supervisor tests (`test/supervisor.test.mjs`: inherited environment and the app's language as `OSO_LANG`, ASCII machine lines
   with CJK, Latin-1 and non-BMP text, `OSO_DESKTOP_RELAUNCH` and its quit decision, `OSO_DESKTOP_IMPORTING` and the
   start deadline, the import notice, the bounded `will-quit` wait, real child processes) read
   `src/oso-supervisor.ts` from patch 5 and run it with Node's type stripping (Node 22.18+); with a Python 3 on `PATH`
-  the machine lines come from Python's own `json.dumps(..., ensure_ascii=True)`.
+  the machine lines come from Python's own `json.dumps(..., ensure_ascii=True)`. The agent-preset copy test
+  (`test/preset-copy.test.mjs`) runs patch 12's `oso-copy.ts` the same way, and with the applied tree checks the
+  upstream dictionaries of every language as shipped.
   Tests that need the applied tree run when `OSO_DESKTOP_TREE=<applied tree>` is set, after
   `pnpm install --frozen-lockfile --ignore-scripts --filter @deepseek-ai/dsh-desktop` for the builder-config tests.
   Set `OSO_DESKTOP_UPSTREAM_GIT=<clone>` for the upstream-brand comparison, and `OSO_DESKTOP_REQUIRE_TREE=1` to turn

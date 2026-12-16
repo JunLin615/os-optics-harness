@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Wed, 16 Dec 2026 11:00:00 +0300
+Subject: [PATCH 12/13] Agent-preset copy names OS Optics, and Chat mode is
+ described without the vendor comparison
+
+---
+ .../ui-agent-preset/src/client/index.ts       |  4 +-
+ .../ui-agent-preset/src/client/oso-copy.ts    | 99 +++++++++++++++++++
+ 2 files changed, 102 insertions(+), 1 deletion(-)
+ create mode 100644 packages/client/ui-agent-preset/src/client/oso-copy.ts
+
+diff --git a/packages/client/ui-agent-preset/src/client/index.ts b/packages/client/ui-agent-preset/src/client/index.ts
+index f6ce8eea687ee7625a854975b7b2fa8c83058424..1caea0e22c419105182cb711d82807787b61867d 100644
+--- a/packages/client/ui-agent-preset/src/client/index.ts
++++ b/packages/client/ui-agent-preset/src/client/index.ts
+@@ -51,6 +51,7 @@ import type { AgentPresetSectionInjected } from './AgentPresetSection.tsx'
+ import { AgentPresetSeatController, type AgentPresetStage } from './seat-store.ts'
+ import { AgentPresetSectionController } from './section-store.ts'
+ import { en, ja, es, fr, de, ru, pt, zh, type AgentPresetSettingsKey } from './locales.ts'
++import { osoPresetDictionaries } from './oso-copy.ts'
+ import { AGENT_PRESET_SETTINGS_NS, AgentPresetSettingsController } from './settings-store.ts'
+ import { analyticsMode } from './analytics.ts'
+ 
+@@ -139,7 +140,8 @@ export function apply(ctx: ClientContext): void {
+     return binding === undefined ? undefined : seatFor(binding)
+   }
+ 
+-  ctx.effect(() => ctx.locale.register('settings.agentPreset', { zh, en, ja, es, fr, de, ru, pt }), 'ui-agent-preset: settings row dictionaries')
++  // OS Optics: the copy names OS Optics, not the runtime product (oso-copy.ts).
++  ctx.effect(() => ctx.locale.register('settings.agentPreset', osoPresetDictionaries({ zh, en, ja, es, fr, de, ru, pt })), 'ui-agent-preset: settings row dictionaries')
+ 
+   ctx.effect(() => {
+     let requested = 0
+diff --git a/packages/client/ui-agent-preset/src/client/oso-copy.ts b/packages/client/ui-agent-preset/src/client/oso-copy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfe3ec8642e1d5be81a62444572feb341b119318
+--- /dev/null
++++ b/packages/client/ui-agent-preset/src/client/oso-copy.ts
+@@ -0,0 +1,99 @@
++/**
++ * OS Optics copy over the agent-preset dictionaries (OS Optics patch series, see os-optics-harness desktop/README.md).
++ *
++ * The upstream Settings -> Agent presets copy speaks for the runtime product: the section intro, Creator mode, its
++ * guide and the plugin menu name "DSH", and Chat mode is described as "close to DeepSeek Chat on the web". In the
++ * OS Optics app every string that names DSH names OS Optics instead (the product name comes from the generated
++ * `oso-product.ts`), and Chat mode is described by what it does. Standard mode's guide says what the dsh-doc skill
++ * documents (the runtime), so it does not send questions about OS Optics there. Every language keeps its own copy and
++ * every key; strings that name neither stay exactly the upstream ones.
++ */
++import { OSO_PRODUCT_NAME } from './oso-product.ts'
++
++/** The upstream product as these dictionaries name it (`dsh-doc`, a skill name, is not matched). */
++const UPSTREAM_PRODUCT = /\bDSH\b/gu
++/** English "a DSH plugin": the article follows the name that replaces it. */
++const ENGLISH_ARTICLE = /\b(a|A) DSH\b/gu
++
++/** Chat mode by what it does, without the comparison with the runtime vendor's web chat. */
++const CHAT_DESCRIPTION: Readonly<Record<string, string>> = {
++  en: 'A conversation that searches the web and reads links as needed. It does not read or change files or run commands.',
++  zh: '日常对话：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
++  ja: '会話のためのモードです。必要に応じてウェブ検索やリンクの読み取りを行って回答します。ファイルの読み書きやコマンドの実行は行いません。',
++  es: 'Una conversación con búsqueda web. El agente busca en la web y lee enlaces cuando hace falta; no lee ni modifica archivos ni ejecuta comandos.',
++  fr: "Une conversation avec recherche sur le web. L'agent recherche sur le web et lit des liens au besoin ; il ne lit ni ne modifie de fichiers et n'exécute aucune commande.",
++  de: 'Eine Unterhaltung mit Websuche. Der Agent sucht bei Bedarf im Web und liest Links; er liest und ändert keine Dateien und führt keine Befehle aus.',
++  ru: 'Диалог с поиском в интернете. Агент при необходимости ищет в интернете и читает ссылки; он не читает и не изменяет файлы и не выполняет команды.',
++  pt: 'Uma conversa com pesquisa na web. O agente pesquisa na web e lê links quando necessário; ele não lê nem altera arquivos e não executa comandos.',
++}
++
++/**
++ * Standard mode's guide paragraph about the dsh-doc skill, by language. Upstream it reads "For questions about DSH and
++ * plugin or preset work you request, the dsh-doc skill guides the agent to the installed documentation and source".
++ * With the product name in place of DSH it would send optics questions to the runtime's documentation, which does not
++ * document OS Optics: here it covers plugin and preset work and names what it documents, the runtime OS Optics is built
++ * on. A language without an entry keeps its own paragraph, renamed like every other string.
++ */
++const DSH_DOC_PARAGRAPH: Readonly<Record<string, string>> = {
++  en: `For plugin or preset work you request, the dsh-doc skill guides the agent to the installed documentation and source of the agent runtime ${OSO_PRODUCT_NAME} is built on. Its instructions load only when requested or relevant; loading it does not change files, tools, or the profile.`,
++  zh: `对于你要求的插件或预设工作，dsh-doc skill 引导 Agent 查阅 ${OSO_PRODUCT_NAME} 所基于的 Agent 运行时的已安装文档和源码。其指令仅在被要求加载或与当前任务相关时加载；加载该 skill 不会改变文件、工具或 profile。`,
++}
++/** The dictionary key whose dsh-doc paragraph {@link DSH_DOC_PARAGRAPH} replaces. */
++const DSH_DOC_KEY = 'guideStandardExplanation'
++/** A paragraph that names the dsh-doc skill. */
++const DSH_DOC_SKILL = /\bdsh-doc\b/u
++
++/**
++ * Standard mode's guide with the OS Optics dsh-doc paragraph (paragraphs are separated by a blank line).
++ * @param text - upstream guide text.
++ * @param language - dictionary language.
++ * @returns the guide with that paragraph replaced, or `text` unchanged when the language has no replacement.
++ */
++export function osoDshDocGuide(text: string, language: string): string {
++  const paragraph = DSH_DOC_PARAGRAPH[language]
++  if (paragraph === undefined) return text
++  return text.split('\n\n').map((part) => (DSH_DOC_SKILL.test(part) ? paragraph : part)).join('\n\n')
++}
++
++/**
++ * One string with the product name in place of the upstream one. In English, "a DSH plugin" takes the article the
++ * name needs; other languages keep their words around the name.
++ * @param text - upstream string.
++ * @param language - dictionary language.
++ * @returns the string naming OS Optics.
++ */
++export function osoRename(text: string, language: string): string {
++  const an = /^[aeiou]/iu.test(OSO_PRODUCT_NAME)
++  const articled = language === 'en'
++    ? text.replace(ENGLISH_ARTICLE, (_match: string, article: string) =>
++      `${article === 'A' ? (an ? 'An' : 'A') : (an ? 'an' : 'a')} ${OSO_PRODUCT_NAME}`)
++    : text
++  return articled.replace(UPSTREAM_PRODUCT, OSO_PRODUCT_NAME)
++}
++
++/**
++ * One language's dictionary with OS Optics copy.
++ * @param language - dictionary language (`en`, `zh`, ...).
++ * @param dictionary - upstream dictionary.
++ * @returns a new dictionary with the same keys.
++ */
++export function osoPresetCopy<D extends Readonly<Record<string, string>>>(language: string, dictionary: D): D {
++  const copy: Record<string, string> = {}
++  for (const [key, value] of Object.entries(dictionary)) {
++    copy[key] = osoRename(key === DSH_DOC_KEY ? osoDshDocGuide(value, language) : value, language)
++  }
++  const chat = CHAT_DESCRIPTION[language]
++  if (chat !== undefined && Object.hasOwn(copy, 'presetChatDescription')) copy.presetChatDescription = chat
++  return copy as D
++}
++
++/**
++ * Every language's dictionary with OS Optics copy, for the `settings.agentPreset` registration.
++ * @param dictionaries - upstream dictionaries by language.
++ * @returns the same languages and keys.
++ */
++export function osoPresetDictionaries<T extends Readonly<Record<string, Readonly<Record<string, string>>>>>(dictionaries: T): T {
++  const result: Record<string, Readonly<Record<string, string>>> = {}
++  for (const [language, dictionary] of Object.entries(dictionaries)) result[language] = osoPresetCopy(language, dictionary)
++  return result as T
++}

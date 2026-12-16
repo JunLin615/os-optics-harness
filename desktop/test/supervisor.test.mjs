@@ -78,6 +78,25 @@ test('the supervisor inherits no OSO_* variable and no Electron Node mode; every
   assert.equal(inherited.OSO_ROOT, '/portable/OSO-0.9.0-linux-x64', 'the caller\'s environment is not modified')
 })
 
+test('after the scrub the supervisor gets the app\'s language as OSO_LANG, never an inherited one', { skip }, async (t) => {
+  const { osoSupervisorEnvironment } = await supervisorModule(t)
+  // A login shell that says English everywhere, and a stale OSO_LANG from a portable run: the app's language wins.
+  const inherited = { PATH: '/usr/bin', LANG: 'en_US.UTF-8', LC_ALL: 'en_US.UTF-8', OSO_LANG: 'en', oso_lang: 'de', OSO_ROOT: '/portable' }
+  for (const language of ['zh-CN', 'en', 'ja']) {
+    const environment = osoSupervisorEnvironment(inherited, language)
+    const ours = Object.keys(environment).filter(name => name.toUpperCase().startsWith('OSO_'))
+    assert.deepEqual(ours, ['OSO_LANG'], `${language}: the app's language is the only OS Optics variable`)
+    assert.equal(environment.OSO_LANG, language)
+    assert.equal(environment.LANG, inherited.LANG, 'the locale variables stay for the tools the launcher starts')
+  }
+  // Without a language (an older caller) or with something that is not a language id, nothing is added.
+  for (const language of [undefined, '', 'zh CN', 'zh-CN; rm -rf /', '../../etc', 'zh_CN.UTF-8']) {
+    const environment = osoSupervisorEnvironment(inherited, language)
+    assert.ok(Object.keys(environment).every(name => !name.toUpperCase().startsWith('OSO_')), String(language))
+  }
+  assert.equal(inherited.OSO_LANG, 'en', 'the caller\'s environment is not modified')
+})
+
 test('machine lines are ASCII and carry CJK, Latin-1 and non-BMP text exactly', { skip }, async (t) => {
   const { parseOsoSupervisorLine } = await supervisorModule(t)
   const lines = [`OSO_DESKTOP_READY ${asciiJson(ready)}`]
@@ -382,6 +401,24 @@ ${body}
   writeFileSync(join(payload, 'app', 'launcher', 'oso_launcher.py'), '# the fake runtime above stands in for the launcher\n')
   return { payload, events: () => { try { return readFileSync(events, 'utf8') } catch { return '' } } }
 }
+
+test('a real supervisor process reads the app\'s language from OSO_LANG and no other inherited OSO_* value',
+  { skip: skip || (process.platform === 'win32' ? 'the fake runtime is a script; Windows runs python.exe' : false) }, async (t) => {
+    const { OsoSupervisor } = await supervisorModule(t)
+    const { payload } = scriptedPayload(t, `
+const seen = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^oso_/iu.test(name)))
+send('OSO_DESKTOP_READY', { ...ready, env: { ...ready.env, SEEN: JSON.stringify(seen) } })`)
+    for (const language of ['zh-CN', 'en']) {
+      const supervisor = await OsoSupervisor.start(payload, {
+        ...process.env, LANG: 'de_DE.UTF-8', OSO_LANG: language === 'en' ? 'zh-CN' : 'en', OSO_ROOT: '/portable/OSO-0.9.0-linux-x64',
+      }, { parentOrigin: 'dsh-app://app', logDirectory: temporaryDirectory(t, 'oso-desktop-logs-'), timeoutMs: 20_000, language })
+      try {
+        assert.deepEqual(JSON.parse(supervisor.ready.env.SEEN), { OSO_LANG: language })
+      } finally {
+        await supervisor.stop(2_000)
+      }
+    }
+  })
 
 const realProcess = skip || (process.platform === 'win32' ? 'the fake runtime is a script; Windows runs python.exe' : false)
 

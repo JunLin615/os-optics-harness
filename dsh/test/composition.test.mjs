@@ -12,6 +12,7 @@ import {
   DSH_BIN, LAUNCHER, PACKAGE_DIR, PINNED_RUNTIME, createTestHome, dumpConfig, nonLoopbackNetwork, overlays, runDsh,
 } from './support/harness.mjs'
 import { isDisabled, parseDump, row } from './support/fixtures.mjs'
+import { RESTATED_PRESETS } from '../scripts/lib/runtime-presets.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -158,10 +159,16 @@ for (const { profile, groups } of CASES) {
           continue
         }
         // Every runtime preset, standard included, is unchanged apart from LAN-only's
-        // tool-web removal, so Web preset-editor edits to them keep applying.
+        // tool-web removal, so Web preset-editor edits to them keep applying. Chat and
+        // Creator differ only in their persona text (runtime-identity.test.mjs).
         const before = structuredClone(row(baseRows, preset.id))
         if (lan) before.config.plugins = before.config.plugins.filter((entry) => entry.name !== '@deepseek-ai/dsh-tool-web')
         const after = structuredClone(preset)
+        if (RESTATED_PRESETS.includes(preset.config.id)) {
+          const persona = (rowValue) => children(rowValue.config.plugins).find((entry) => entry.id === 'persona')
+          assert.notEqual(persona(after).config.prefix, persona(before).config.prefix, `${preset.id} has the OS Optics persona`)
+          persona(after).config.prefix = persona(before).config.prefix
+        }
         assert.deepEqual(after, before, `${preset.id} is otherwise unchanged`)
       }
 

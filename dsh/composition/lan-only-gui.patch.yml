@@ -12,7 +12,7 @@
 # row cannot be patched by id, and a preset whose `tool-web` child cannot find the
 # `web` service (disabled by lan-only.patch.yml) fails to mount. Each preset that
 # composes `tool-web` is therefore restated unchanged except that its `tool-web`
-# child is removed: preset-standard (./presets/standard.patch.yml), preset-chat (./presets/chat.patch.yml), preset-ptc (./presets/ptc.patch.yml), preset-cordis (./presets/cordis.patch.yml), preset-os-optics-lead (os-optics-team-gui.patch.yml), preset-os-optics-staff (os-optics-team-gui.patch.yml), preset-os-optics-commander (os-optics-team-gui.patch.yml), preset-os-optics-secretary (os-optics-team-gui.patch.yml).
+# child is removed: preset-standard (./presets/standard.patch.yml), preset-chat (os-optics-team-gui.patch.yml), preset-ptc (./presets/ptc.patch.yml), preset-cordis (os-optics-team-gui.patch.yml), preset-os-optics-lead (os-optics-team-gui.patch.yml), preset-os-optics-staff (os-optics-team-gui.patch.yml), preset-os-optics-commander (os-optics-team-gui.patch.yml), preset-os-optics-secretary (os-optics-team-gui.patch.yml).
 # While this overlay is applied, preset edits saved from the Web preset editor do
 # not apply to these presets, because a command-line overlay wins over the profile layer.
 
@@ -157,7 +157,7 @@
       - id: persona
         name: '@deepseek-ai/dsh-persona'
         config:
-          prefix: 该助手为DeepSeek，由深度求索公司创造。
+          prefix: You are the chat assistant in OS Optics, an app for designing, simulating and reviewing optical systems. Answer in the language the user writes in.
           complete: true
           includeRuntimeContext: false
       - id: latest-reminder
@@ -310,7 +310,7 @@
       - id: persona
         name: '@deepseek-ai/dsh-persona'
         config:
-          prefix: You are a coding agent powered by the {{model}} model. You help the user customize DeepSeek Harness itself.
+          prefix: 'You are a coding agent powered by the {{model}} model. You help the user customize OS Optics, an optical design app built on DeepSeek Harness, with plugins and presets. OS Optics sets the `chat` and `cordis` presets (Chat and Creator mode) itself, so a preset or bundle that overrides them by id does not take effect: to change how one of them works, make a new preset with its own id.'
       - id: agent-instructions
         name: '@deepseek-ai/dsh-agent-instructions'
         config:

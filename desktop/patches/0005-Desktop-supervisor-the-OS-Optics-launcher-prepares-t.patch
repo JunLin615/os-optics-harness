@@ -1,15 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 14:44:11 +0300
-Subject: [PATCH 05/11] Desktop supervisor: the OS Optics launcher prepares the
+Subject: [PATCH 05/13] Desktop supervisor: the OS Optics launcher prepares the
  Host environment, overlays, plugin and workspace
 
 ---
  apps/desktop-host/src/index.ts                |  18 +-
  .../scripts/electron-builder-config.mjs       |  14 +
- apps/desktop/src/main.ts                      |  96 ++-
- apps/desktop/src/oso-supervisor.ts            | 605 ++++++++++++++++++
- 4 files changed, 724 insertions(+), 9 deletions(-)
+ apps/desktop/src/main.ts                      | 101 ++-
+ apps/desktop/src/oso-supervisor.ts            | 619 ++++++++++++++++++
+ 4 files changed, 743 insertions(+), 9 deletions(-)
  create mode 100644 apps/desktop/src/oso-supervisor.ts
 
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
@@ -81,7 +81,7 @@ index 57941cbc503fccd984aa6574ce0824bba9e44b19..06db6a38f8f70ee7c2e3a9afa9f5f6cd
        // OS Optics: DeepSeek Harness's MIT license and third-party notices travel with the app it is built on.
        { from: fileURLToPath(new URL('../../../LICENSE', import.meta.url)), to: 'licenses/DeepSeek-Harness-LICENSE.txt' },
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d41e5bed8 100644
+index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b24fd2054 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -62,6 +62,10 @@ import { DesktopUpdateSchedule, resolveDesktopUpdateScheduleConfig } from './upd
@@ -109,7 +109,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
    // Dock and Finder launches inherit only launchd's environment; every Host shares one login-shell read.
    const loginShellRead = new AbortController()
    // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
-@@ -419,8 +416,74 @@ async function main(): Promise<void> {
+@@ -419,8 +416,79 @@ async function main(): Promise<void> {
      for (const failure of result.failures) console.warn(`desktop login shell: ${failure.shell} failed (${failure.reason})`)
      return result.environment
    })
@@ -118,6 +118,11 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
 +  // the user's environment carries before this process resolves a path under them.
 +  // An import from an older folder (or its undo, requested in the app) runs in the launcher before it is ready; while
 +  // its progress lines arrive, a small window says so, since nothing else is on screen yet. Closing it only hides it.
++  // The launcher's people-facing text (startup errors, import results) and this notice speak the app's language: the
++  // one the app last confirmed (its locale cache, which an in-app language change rewrites), else the one it starts in
++  // from the system languages. The supervisor gets it as OSO_LANG after every inherited OSO_* variable is removed.
++  const osoLanguage = (windowsLanguage === undefined
++    ? resolveDesktopStartupLocale(null, app.getPreferredSystemLanguages()) : resolveDesktopLocale(windowsLanguage)).id
 +  let importNotice: BrowserWindow | undefined
 +  let importNoticeShown = false
 +  // Without a window-all-closed listener Electron quits when its last window closes; the app's own listener comes
@@ -126,7 +131,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
 +  const showImportNotice = (progress: OsoImportProgress): void => {
 +    if (importNoticeShown) return
 +    importNoticeShown = true
-+    const notice = osoImportNotice(currentDesktopLocale().id, progress.action)
++    const notice = osoImportNotice(osoLanguage, progress.action)
 +    app.on('window-all-closed', keepStarting)
 +    const window = new BrowserWindow({
 +      width: 460, height: 150, useContentSize: true, resizable: false, minimizable: false, maximizable: false,
@@ -147,7 +152,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
 +    void window.loadURL(osoImportNoticeUrl(notice, nativeTheme.shouldUseDarkColors)).catch((error: unknown) => { console.warn(error) })
 +  }
 +  const oso = await OsoSupervisor.start(osoPayloadDirectory(app.isPackaged, process.resourcesPath, process.env), await loginShell, {
-+    parentOrigin: OSO_PRODUCT.rendererOrigin, logDirectory: app.getPath('logs'),
++    parentOrigin: OSO_PRODUCT.rendererOrigin, logDirectory: app.getPath('logs'), language: osoLanguage,
 +    onImporting: (progress) => {
 +      console.info(`OS Optics desktop: launcher progress: ${progress.action}, ${String(progress.elapsedSeconds ?? 0)} s`)
 +      showImportNotice(progress)
@@ -185,7 +190,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
    let quitting = false
    let startup: Promise<void> | undefined
    let workspaceRecovery: Promise<void> | undefined
-@@ -587,6 +650,9 @@ async function main(): Promise<void> {
+@@ -587,6 +655,9 @@ async function main(): Promise<void> {
          if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
          injections = ready.injections
          welcomeBackend = connectDesktopWelcome(ready.url, cookie)
@@ -195,7 +200,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
          analyticsEnabled = await welcomeBackend.analyticsEnabled().catch(() => false)
          if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
          stopAccount?.()
-@@ -725,6 +791,7 @@ async function main(): Promise<void> {
+@@ -725,6 +796,7 @@ async function main(): Promise<void> {
        await navigateMain(applicationUrl)
        await backend.start(async () => {
          await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
@@ -203,7 +208,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -1629,6 +1696,8 @@ async function main(): Promise<void> {
+@@ -1629,6 +1701,8 @@ async function main(): Promise<void> {
        }),
        platformView.dispose(),
        disposeFileDrag(),
@@ -212,7 +217,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
      ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
        .then(() => { app.quit() })
    }
-@@ -1655,6 +1724,17 @@ async function main(): Promise<void> {
+@@ -1655,6 +1729,17 @@ async function main(): Promise<void> {
        if (!enteredWorkspace && !recovery.active) void showWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
      }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) finishQuit() })
    })
@@ -232,10 +237,10 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d
    if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
 diff --git a/apps/desktop/src/oso-supervisor.ts b/apps/desktop/src/oso-supervisor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..155bb7f872978bfd1579993f0a0829a40fc4434e
+index 0000000000000000000000000000000000000000..d1d204dace3ca4ec315ae7145c9e25b76a6555f4
 --- /dev/null
 +++ b/apps/desktop/src/oso-supervisor.ts
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,619 @@
 +/**
 + * OS Optics desktop supervisor (OS Optics patch series, see os-optics-harness desktop/README.md).
 + *
@@ -351,6 +356,11 @@ index 0000000000000000000000000000000000000000..155bb7f872978bfd1579993f0a0829a4
 +  return { command, args: ['-I', '-B', join(payload, 'app', 'launcher', 'oso_launcher.py'), '--desktop-supervisor', '--parent-origin', parentOrigin] }
 +}
 +
++/** The launcher's language override (os-optics-agent oso_launcher.py LANGUAGE_VARIABLES, read first). */
++export const OSO_LANGUAGE_ENV = 'OSO_LANG'
++/** A BCP 47-style language id as the app resolves it (`en`, `zh-CN`, `ja`, ...). */
++const LANGUAGE_ID = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u
++
 +/**
 + * The environment the supervisor starts with: the login-shell environment without the Electron Node-mode switch and
 + * without any inherited OS Optics variable. OSO_* variables steer the portable launcher (OSO_ROOT names the bundle,
@@ -358,16 +368,23 @@ index 0000000000000000000000000000000000000000..155bb7f872978bfd1579993f0a0829a4
 + * the environment must never redirect the installed app to another bundle or folder. The app's payload alone
 + * decides, and the launcher sets what the Host needs in its ready line. Names compare case-insensitively, as
 + * Windows environment names do.
++ *
++ * After that scrub the app adds one variable of its own: OSO_LANG, the app's language, so the launcher's
++ * people-facing text (startup errors, import and undo results) follows the app rather than the login shell's locale
++ * or a stale OSO_LANG. The launcher reads it before LANGUAGE, LC_* and LANG, maps every Chinese id to zh-CN and every
++ * other language to English. A value that is not a language id is not passed (the launcher then detects as before).
 + * @param environment - Login-shell environment.
++ * @param language - The app's language (resolveDesktopLocale id, for example `zh-CN`), or undefined.
 + * @returns Copy for the supervisor.
 + */
-+export function osoSupervisorEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
++export function osoSupervisorEnvironment(environment: NodeJS.ProcessEnv, language?: string): NodeJS.ProcessEnv {
 +  const copy: NodeJS.ProcessEnv = {}
 +  for (const [name, value] of Object.entries(environment)) {
 +    const upper = name.toUpperCase()
 +    if (upper.startsWith('OSO_') || upper === 'ELECTRON_RUN_AS_NODE') continue
 +    copy[name] = value
 +  }
++  if (language !== undefined && LANGUAGE_ID.test(language)) copy[OSO_LANGUAGE_ENV] = language
 +  return copy
 +}
 +
@@ -659,13 +676,15 @@ index 0000000000000000000000000000000000000000..155bb7f872978bfd1579993f0a0829a4
 +   * Start the supervisor and wait for its ready line.
 +   * @param payload - OS Optics bundle directory.
 +   * @param environment - Login-shell environment.
-+   * @param options - Renderer origin, log folder, deadline (counted from the start and again from each import
-+   * progress line), platform, and a listener for import progress before ready.
++   * @param options - Renderer origin, log folder, the app's language (OSO_LANG for the launcher's text), deadline
++   * (counted from the start and again from each import progress line), platform, and a listener for import progress
++   * before ready.
 +   * @returns The running supervisor.
 +   */
 +  static start(payload: string, environment: NodeJS.ProcessEnv, options: {
 +    readonly parentOrigin: string
 +    readonly logDirectory: string
++    readonly language?: string
 +    readonly timeoutMs?: number
 +    readonly platform?: NodeJS.Platform
 +    readonly onImporting?: (progress: OsoImportProgress) => void
@@ -678,7 +697,7 @@ index 0000000000000000000000000000000000000000..155bb7f872978bfd1579993f0a0829a4
 +    const log = createWriteStream(join(options.logDirectory, 'supervisor.log'), { flags: 'a' })
 +    log.write(`--- ${new Date().toISOString()} ${command} ${args.join(' ')}\n`)
 +    const child = spawn(command, args, {
-+      cwd: payload, env: osoSupervisorEnvironment(environment), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
++      cwd: payload, env: osoSupervisorEnvironment(environment, options.language), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
 +    })
 +    child.stderr.pipe(log, { end: false })
 +    return new Promise((resolve, reject) => {

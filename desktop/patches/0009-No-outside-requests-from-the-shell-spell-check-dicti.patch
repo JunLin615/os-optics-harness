@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 15:14:53 +0300
-Subject: [PATCH 09/11] No outside requests from the shell: spell-check
+Subject: [PATCH 09/13] No outside requests from the shell: spell-check
  dictionaries are not downloaded
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH 09/11] No outside requests from the shell: spell-check
  create mode 100644 apps/desktop/src/oso-network.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 48414c2d77ffd8d2716d9c0936b2ee6f295e6284..d337984fcdbaea5ed3fae9efb0728fe48bf4134f 100644
+index e64b60ba683e336d03ee665a1349039dccb7c812..dfce8820cb2a100bd60a33bc8456d792c780f4b7 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -2,6 +2,7 @@

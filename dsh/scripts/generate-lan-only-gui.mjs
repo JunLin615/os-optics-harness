@@ -10,24 +10,30 @@
 // file is generated from the installed, lockfile-pinned presets rather than
 // hand-copied, and `--check` fails when the committed file no longer matches.
 // The design-team presets that os-optics-team-gui.patch.yml inserts
-// (scripts/lib/team.mjs) are restated too, so this layer needs that one before it.
+// (scripts/lib/team.mjs), and the Chat and Creator presets as that layer restates them
+// (scripts/lib/runtime-presets.mjs), are restated from there, so this layer needs that
+// one before it.
 //
 // Usage: node scripts/generate-lan-only-gui.mjs [--check]
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { TOOL_WEB, clone, dshVersion, dumpRows, pinnedPresets, removeChildren, webAppVersion, writeOrCheck } from './lib/presets.mjs'
+import { runtimePresets } from './lib/runtime-presets.mjs'
 import { teamPresets } from './lib/team.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const target = path.resolve(here, '..', 'composition', 'lan-only-gui.patch.yml')
 
 // The presets as the layers before this one leave them: the pinned rows, with the
-// design-team layer (os-optics-team-gui.patch.yml) applied.
+// design-team layer (os-optics-team-gui.patch.yml) applied: its restated runtime rows
+// replace the pinned ones, and its team rows follow.
 const pinned = pinnedPresets()
+const TEAM_LAYER = 'os-optics-team-gui.patch.yml'
+const restated = new Map(runtimePresets(pinned).map((row) => [row.id, row]))
 const effective = [
-  ...pinned,
-  ...teamPresets(pinned).map((row) => ({ row, file: 'os-optics-team-gui.patch.yml' })),
+  ...pinned.map(({ row, file }) => (restated.has(row.id) ? { row: restated.get(row.id), file: TEAM_LAYER } : { row, file })),
+  ...teamPresets(pinned).map((row) => ({ row, file: TEAM_LAYER })),
 ]
 
 const rows = []
