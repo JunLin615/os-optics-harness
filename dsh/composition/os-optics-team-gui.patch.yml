@@ -39,7 +39,7 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user''s goal and decide per task how much organisation it needs: work alone on a simple task; for a long or hard one, start staff, commanders and secretaries to do the rest.'
+              prefix: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user''s goal and decide per task how much organisation it needs: work alone on a simple task; for a long or hard one, start staff, commanders and secretaries to do the rest. Decide again whenever the work turns out longer or harder than it looked; independent optical and mission reviews come from fresh staff, never from yourself.'
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -132,13 +132,11 @@
                     - os-optics-staff
                     - os-optics-commander
                     - os-optics-secretary
-                  maxDepth: 3
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
-                  maxDepth: 3
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
                 config:
@@ -340,13 +338,11 @@
                   allowedAgentPresets:
                     - os-optics-staff
                     - os-optics-commander
-                  maxDepth: 3
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
-                  maxDepth: 3
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
                 config:
@@ -478,13 +474,11 @@
                     - os-optics-staff
                     - os-optics-commander
                     - os-optics-secretary
-                  maxDepth: 3
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
-                  maxDepth: 3
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
                 config:
