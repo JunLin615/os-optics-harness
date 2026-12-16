@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JunLin615 <ljjjun123@gmail.com>
+Date: Wed, 16 Dec 2026 20:00:00 +0300
+Subject: [PATCH 16/16] macOS Intel smoke gives LibreOffice time
+
+On the macOS Intel CI runners one LibreOffice operation of the desktop runtime smoke ran past the Office Kit's
+60 s deadline (its `office-kit` row's `timeoutMs`): an xlsx operation in the prepare:dsh smoke, and in another run an
+xlsx PDF conversion in the packaged smoke; both smokes are smoke-runtime.ts. For a darwin x64 runtime the smoke's
+temporary profile now sets `timeoutMs` to 180 s (restating the web-app bundle's outputDirectory, since a patch row
+replaces the whole config), and the requests that wait on Office work keep the upstream 60 s beyond the operations
+behind them: PDF conversion 180 + 60 = 240 s (was 120 s), image rendering, conversion and xlsx recalculation
+3 x 180 + 60 = 600 s (was 240 s). Node's fetch fails a response after 300 s on its own, so on that runtime the two
+Office requests use node:http with the same Response checks. Other runtimes, the app's Office Kit configuration and
+the conversions and their validation are unchanged; there are no retries.
+---
+ apps/desktop/scripts/oso-smoke-office.d.mts | 35 +++++++++
+ apps/desktop/scripts/oso-smoke-office.mjs   | 86 +++++++++++++++++++++
+ apps/desktop/scripts/smoke-runtime.ts       | 14 ++--
+ 3 files changed, 130 insertions(+), 5 deletions(-)
+ create mode 100644 apps/desktop/scripts/oso-smoke-office.d.mts
+ create mode 100644 apps/desktop/scripts/oso-smoke-office.mjs
+
+diff --git a/apps/desktop/scripts/oso-smoke-office.d.mts b/apps/desktop/scripts/oso-smoke-office.d.mts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e152730d6a89d21a8406622d271f9571570ceb4
+--- /dev/null
++++ b/apps/desktop/scripts/oso-smoke-office.d.mts
+@@ -0,0 +1,35 @@
++/** OS Optics: Office deadlines of the desktop runtime smoke; raised for a macOS Intel runtime only. */
++export const OFFICE_KIT_DEFAULT_TIMEOUT_MS: number
++export const INTEL_MAC_SMOKE_TIMEOUT_MS: number
++export const SMOKE_REQUEST_SLACK_MS: number
++export const SMOKE_OPERATIONS_PER_REQUEST: number
++export const FETCH_RESPONSE_TIMEOUT_MS: number
++
++/** Request headers and deadline of a smoke Office request. */
++export interface SmokeRequestInit {
++  readonly headers?: Record<string, string>
++  readonly signal?: AbortSignal
++}
++
++/**
++ * A GET with the fetch API's result but without fetch's own response timeouts.
++ * @param url An `http:` URL.
++ * @param init Request headers and deadline.
++ * @returns The complete response.
++ */
++export function fetchWithoutResponseTimeout(url: URL | string, init?: SmokeRequestInit): Promise<Response>
++
++/**
++ * The Office settings of the runtime smoke for one target runtime.
++ * @param target The verified runtime descriptor's platform and architecture.
++ * @returns The Office Kit deadline in effect, the rows appended to the smoke profile's `cordis.patch.yml` (empty when
++ * the Office Kit keeps its default), the deadlines of the PDF conversion and Office operations requests, and the fetch
++ * for those requests.
++ */
++export function osoSmokeOffice(target: { readonly platform: string; readonly arch: string }): {
++  timeoutMs: number
++  profileRows: string
++  conversionDeadlineMs: number
++  operationsDeadlineMs: number
++  fetch: (url: URL, init: SmokeRequestInit) => Promise<Response>
++}
+diff --git a/apps/desktop/scripts/oso-smoke-office.mjs b/apps/desktop/scripts/oso-smoke-office.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b798971898190d630788f5683b75ad170c197c07
+--- /dev/null
++++ b/apps/desktop/scripts/oso-smoke-office.mjs
+@@ -0,0 +1,86 @@
++/**
++ * OS Optics: Office deadlines of the desktop runtime smoke (smoke-runtime.ts), which runs in prepare:dsh and again on
++ * the packaged app (smoke-packaged-runtime.ts). Both runs give the Office Kit a temporary profile, so the deadline is
++ * set there, for the smoke only: the app's own Office Kit configuration and every other platform are unchanged.
++ *
++ * The Office Kit's deadline of one LibreOffice operation is its `office-kit` row's `timeoutMs` (milliseconds; default
++ * 60 s, passed to the LibreOffice Kit converter). On the macOS Intel CI runners one xlsx operation ran past 60 s, in the
++ * prepare:dsh smoke and, in another run, in the packaged smoke, while the same smoke passed on other runs. For a
++ * darwin x64 runtime the smoke profile raises it to 180 s. Each HTTP request of the smoke that waits on Office work
++ * keeps the upstream room over the LibreOffice operations behind it: 60 s beyond one operation (PDF conversion,
++ * upstream 120 s) and beyond three (image rendering, conversion and xlsx recalculation, upstream 240 s), so the
++ * Office Kit's own timeout, not the request's, still reports a slow operation. Node's fetch has its own 300 s
++ * response timeouts, so where a deadline is longer (macOS Intel: the operations request, 600 s) the smoke's Office
++ * requests are made over node:http; with the default deadlines the smoke keeps Node's fetch.
++ */
++import { request as httpRequest } from 'node:http'
++
++/** The Office Kit's own `timeoutMs` default (packages/document/office-kit `Config`). */
++export const OFFICE_KIT_DEFAULT_TIMEOUT_MS = 60_000
++/** The smoke's `timeoutMs` for a macOS Intel runtime. */
++export const INTEL_MAC_SMOKE_TIMEOUT_MS = 180_000
++/** Room a smoke request leaves beyond the LibreOffice operations it waits on. */
++export const SMOKE_REQUEST_SLACK_MS = 60_000
++/** LibreOffice operations behind one `/desktop-smoke-office-operations/` request at most (xlsx). */
++export const SMOKE_OPERATIONS_PER_REQUEST = 3
++/** Node's fetch (undici) fails a response whose headers or body take longer than this, whatever the signal says. */
++export const FETCH_RESPONSE_TIMEOUT_MS = 300_000
++
++/**
++ * A GET with the fetch API's result but without fetch's own response timeouts: the request ends only when the
++ * response is complete, on an error, or when `signal` aborts. For a deadline beyond FETCH_RESPONSE_TIMEOUT_MS; the
++ * smoke's Office routes answer only after all their work, so their response headers arrive at the end.
++ * @param {URL | string} url - An `http:` URL (the smoke's Host on 127.0.0.1).
++ * @param {{ headers?: Record<string, string>, signal?: AbortSignal }} [init] - Request headers and deadline.
++ * @returns {Promise<Response>} The complete response, status and body as received.
++ */
++export function fetchWithoutResponseTimeout(url, { headers = {}, signal } = {}) {
++  const target = new URL(url)
++  if (target.protocol !== 'http:') return Promise.reject(new TypeError(`expected an http: URL, not ${target.protocol}`))
++  return new Promise((resolve, reject) => {
++    const request = httpRequest(target, { method: 'GET', headers, signal, agent: false }, (response) => {
++      /** @type {Buffer[]} */
++      const chunks = []
++      response.on('data', (chunk) => { chunks.push(chunk) })
++      response.on('error', (error) => { reject(signal?.aborted ? signal.reason : error) })
++      response.on('close', () => {
++        if (!response.complete) { reject(signal?.aborted ? signal.reason : new Error('the response ended early')); return }
++        const responseHeaders = new Headers()
++        for (let index = 0; index < response.rawHeaders.length; index += 2) {
++          responseHeaders.append(response.rawHeaders[index], response.rawHeaders[index + 1])
++        }
++        const status = response.statusCode ?? 0
++        const body = [101, 204, 205, 304].includes(status) ? null : Buffer.concat(chunks)
++        resolve(new Response(body, { status, statusText: response.statusMessage ?? '', headers: responseHeaders }))
++      })
++    })
++    request.on('error', (error) => { reject(signal?.aborted ? signal.reason : error) })
++    request.end()
++  })
++}
++
++/**
++ * The Office settings of the runtime smoke for one target runtime.
++ * @param {{ platform: string, arch: string }} target - The verified runtime descriptor's platform and architecture.
++ * @returns {{ timeoutMs: number, profileRows: string, conversionDeadlineMs: number, operationsDeadlineMs: number,
++ *   fetch: (url: URL, init: { headers: Record<string, string>, signal: AbortSignal }) => Promise<Response> }}
++ *   The Office Kit deadline in effect, the rows the smoke appends to its profile's `cordis.patch.yml` (none when the
++ *   Office Kit keeps its default), the deadlines of the PDF conversion and Office operations requests, and the fetch
++ *   for those requests (Node's fetch while the deadlines are within its own response timeouts).
++ */
++export function osoSmokeOffice(target) {
++  const raised = target.platform === 'darwin' && target.arch === 'x64'
++  const timeoutMs = raised ? INTEL_MAC_SMOKE_TIMEOUT_MS : OFFICE_KIT_DEFAULT_TIMEOUT_MS
++  // A patch row replaces the row's whole config: restate the web-app bundle's outputDirectory.
++  const profileRows = raised
++    ? `- id: office-kit\n  config:\n    outputDirectory: !!js dshHomePath('office-kit', 'outputs')\n    timeoutMs: ${timeoutMs}\n`
++    : ''
++  const conversionDeadlineMs = timeoutMs + SMOKE_REQUEST_SLACK_MS
++  const operationsDeadlineMs = SMOKE_OPERATIONS_PER_REQUEST * timeoutMs + SMOKE_REQUEST_SLACK_MS
++  return {
++    timeoutMs, profileRows, conversionDeadlineMs, operationsDeadlineMs,
++    fetch: Math.max(conversionDeadlineMs, operationsDeadlineMs) < FETCH_RESPONSE_TIMEOUT_MS
++      ? globalThis.fetch
++      : fetchWithoutResponseTimeout,
++  }
++}
+diff --git a/apps/desktop/scripts/smoke-runtime.ts b/apps/desktop/scripts/smoke-runtime.ts
+index 175aa3e985d2823800c3c9ea3867885cb90fab6f..a4ec6815c8390616ec52fd22e0061983b81bb290 100644
+--- a/apps/desktop/scripts/smoke-runtime.ts
++++ b/apps/desktop/scripts/smoke-runtime.ts
+@@ -11,6 +11,7 @@ import { readPrimaryRuntime, workspaceDependencyPaths } from '../../../packages/
+ import { DesktopHostProcess } from '../src/host-process.ts'
+ import { createPluginProfile } from '../src/project-manager.ts'
+ import type { DesktopRuntimeDescriptor } from '../src/runtime-tree.ts'
++import { osoSmokeOffice } from './oso-smoke-office.mjs'
+ 
+ const OFFICE_SKILLS = ['office']
+ 
+@@ -39,6 +40,9 @@ export async function smokeDesktopRuntime(
+   root: string, node: string, runtime: DesktopRuntimeDescriptor, environment: NodeJS.ProcessEnv, resourcesRuntime: string,
+ ): Promise<void> {
+   const home = mkdtempSync(join(tmpdir(), 'dsh-desktop-smoke-'))
++  // OS Optics: the Office Kit deadline of this smoke profile, and the deadlines and fetch of the Office requests
++  // (oso-smoke-office.mjs; raised for a macOS Intel runtime only).
++  const office = osoSmokeOffice(runtime)
+   const profile = join(home, 'profiles', 'desktop')
+   const hostEnvironment = {
+     ...Object.fromEntries(Object.entries(environment).filter(([name]) => !/^(?:npm|pnpm|corepack)_/iu.test(name))),
+@@ -181,7 +185,7 @@ export function apply(ctx) {
+     manifest.dependencies = { ...manifest.dependencies, [pluginName]: `file:${plugin}` }
+     manifest.dsh.profile.bundles.push(pluginName)
+     writeFileSync(join(profile, 'package.json'), JSON.stringify(manifest))
+-    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: webserver\n  config:\n    host: 127.0.0.1\n    port: 0\n')
++    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: webserver\n  config:\n    host: 127.0.0.1\n    port: 0\n' + office.profileRows)
+     const ready = await Promise.race([host.start(), new Promise<never>((_, reject) => {
+       timer = setTimeout(() => { reject(new Error('desktop runtime: Host readiness exceeded 120 seconds')) }, 120_000)
+     })])
+@@ -207,8 +211,8 @@ export function apply(ctx) {
+     assertOfficeSkillsLoadable(loadedSkills)
+     console.log('desktop runtime: packaged Office skills listed and loaded')
+     for (const { extension } of inputs) {
+-      const converted = await fetch(new URL(`/desktop-smoke-office/${extension}`, ready.url), {
+-        headers: { cookie }, signal: AbortSignal.timeout(120_000),
++      const converted = await office.fetch(new URL(`/desktop-smoke-office/${extension}`, ready.url), {
++        headers: { cookie }, signal: AbortSignal.timeout(office.conversionDeadlineMs),
+       })
+       if (!converted.ok) throw new Error(`desktop runtime: ${extension} conversion failed: ${await converted.text()}`)
+       const pdf = Buffer.from(await converted.arrayBuffer())
+@@ -218,8 +222,8 @@ export function apply(ctx) {
+       }
+     }
+     for (const { extension } of inputs) {
+-      const operations = await fetch(new URL(`/desktop-smoke-office-operations/${extension}`, ready.url), {
+-        headers: { cookie }, signal: AbortSignal.timeout(240_000),
++      const operations = await office.fetch(new URL(`/desktop-smoke-office-operations/${extension}`, ready.url), {
++        headers: { cookie }, signal: AbortSignal.timeout(office.operationsDeadlineMs),
+       })
+       if (!operations.ok) throw new Error(`desktop runtime: ${extension} Office operations failed: ${await operations.text()}`)
+       const result = await operations.json() as { images: string[]; converted: string; recalculated: string | null }

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JunLin615 <ljjjun123@gmail.com>
+Date: Wed, 16 Dec 2026 20:00:00 +0300
+Subject: [PATCH 15/15] macOS signing leaves the OS Optics payload as verified
+
+electron-builder signs the macOS app (ad-hoc in unsigned builds) through @electron/osx-sign, which signs every
+Mach-O file, .app and .framework under <app>/Contents that mac.signIgnore does not exclude. The OS Optics bundle in
+resources/<payloadResource> carries nested apps, binaries and libraries (DSH Computer Use.app, LibreOfficeDev.app,
+Python, Node.js), so the mac-arm64 build re-signed them and the desktop build then rejected the packaged bundle: 365
+files differed from its SHA256SUMS and 5 new _CodeSignature files were not in it. signIgnore now also excludes that
+resource tree, the way it already excludes the prepared DSH runtime trees: the pattern is built from
+payloadResource and matches the bundle root and every path below it, not a sibling resource such as payload2. The
+app itself, its helpers and frameworks, and every other resource are still signed, and the app's own signature still
+seals the bundle as resources.
+---
+ .../scripts/electron-builder-config.mjs       | 21 ++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 06db6a38f8f70ee7c2e3a9afa9f5f6cd252660ae..c3a6ea6cb9965d091c61481225fe54ae31800df4 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -82,6 +82,23 @@ export function osoPayload(env) {
+   return payload
+ }
+ 
++/**
++ * The `mac.signIgnore` entry that leaves the OS Optics bundle in resources/<payloadResource> as it was built: the
++ * desktop build checks every file there against the bundle's SHA256SUMS after packaging, and signing re-signed the
++ * nested apps, binaries and libraries in it. app-builder-lib makes each entry a RegExp and tests it, unanchored,
++ * against the absolute path of every file @electron/osx-sign would sign (what its walk of <app>/Contents finds, then
++ * the app itself); an ignored directory still gets walked, so the pattern matches the bundle root and every path
++ * below it, but not a sibling whose name only starts with the same characters.
++ * @param {string} payloadResource - desktop/product.json payloadResource, relative to the app's resources.
++ * @returns {string} Regular expression source.
++ */
++export function osoPayloadSignIgnore(payloadResource) {
++  if (typeof payloadResource !== 'string' || payloadResource === '' || payloadResource.startsWith('/') || payloadResource.endsWith('/')) {
++    throw new Error(`OS Optics desktop: payloadResource ${JSON.stringify(payloadResource)} is not a resources-relative path`)
++  }
++  return `/Contents/Resources/${payloadResource.replace(/[\\^$.*+?()[\]{}|]/gu, '\\$&')}(?:/|$)`
++}
++
+ /**
+  * Create electron-builder configuration from one release environment.
+  * @param {NodeJS.ProcessEnv} env - Packaging environment.
+@@ -254,7 +271,9 @@ export function createElectronBuilderConfig(
+       entitlements: fileURLToPath(new URL('./macos-entitlements.plist', import.meta.url)),
+       entitlementsInherit: fileURLToPath(new URL('./macos-entitlements.plist', import.meta.url)),
+       // Prepared runtime files retain their signatures; PAK resources are sealed by their enclosing bundle.
+-      signIgnore: ['/Contents/Resources/app\\.asar\\.unpacked/dsh(?:/|$)', '/Contents/Resources/runtime/primary-runtime(?:/|$)', '\\.pak$'],
++      // OS Optics: so does the OS Optics bundle; the app that encloses it is still signed and seals it.
++      signIgnore: ['/Contents/Resources/app\\.asar\\.unpacked/dsh(?:/|$)', '/Contents/Resources/runtime/primary-runtime(?:/|$)', '\\.pak$',
++        osoPayloadSignIgnore(OSO_PRODUCT.payloadResource)],
+       notarize: !unsigned && !skipNotarization,
+       target: unsigned ? ['dmg'] : ['dmg', 'zip'],
+     },
