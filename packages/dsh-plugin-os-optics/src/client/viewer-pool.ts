@@ -126,6 +126,11 @@ export interface FocusTarget {
   /** Current working directory when it differs from the workspace (e.g. a worktree). */
   readonly workingDirectory?: string | undefined
   readonly branch?: string | undefined
+  /**
+   * Sessions the focused one was rewound from, nearest first (at most LINEAGE_MAX): a Live page with the `scope`
+   * capability takes their runs as this Session's design too (C2).
+   */
+  readonly lineage?: readonly string[] | undefined
 }
 
 /** Why the descriptor an entry was loaded for could not be verified. */
@@ -805,8 +810,9 @@ export class ViewerPool {
 
   /**
    * Send the focus context to the visible, authenticated Viewer once per
-   * context id: the Session's branch and working directory through
-   * `os-optics.select`, and, to a Viewer that announced the `context`
+   * context id: the Session's branch, working directory, id and lineage
+   * through `os-optics.select` (a Viewer without the `scope` capability
+   * ignores the last two), and, to a Viewer that announced the `context`
    * capability, the full `os-optics.context`.
    */
   private sendContext(): void {
@@ -815,7 +821,9 @@ export class ViewerPool {
     if (entry === undefined || entry.state !== 'connected' || !entry.authed || s.focus === undefined || s.contextId === undefined) return
     const f = s.focus
     if (entry.selectContextId !== s.contextId) {
-      const select = selectMessage(undefined, { branch: f.branch, context: f.workingDirectory ?? f.workspacePath })
+      const select = selectMessage(undefined, {
+        branch: f.branch, context: f.workingDirectory ?? f.workspacePath, session: f.sessionId, lineage: f.lineage,
+      })
       if (select === undefined || this.post(select)) this.updateEntry(entry.url, { selectContextId: s.contextId })
     }
     if (!entry.contextAware || entry.contextId === s.contextId) return
@@ -1473,4 +1481,5 @@ function sameFocus(a: FocusTarget | undefined, b: FocusTarget | undefined): bool
   if (a === undefined || b === undefined) return a === b
   return a.sessionId === b.sessionId && a.workspaceId === b.workspaceId && a.workspacePath === b.workspacePath
     && a.workspaceName === b.workspaceName && a.workingDirectory === b.workingDirectory && a.branch === b.branch
+    && (a.lineage ?? []).join('\n') === (b.lineage ?? []).join('\n')
 }

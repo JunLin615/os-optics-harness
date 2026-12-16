@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  acceptViewerMessage, computeInsets, DOWNLOAD_MAX_BYTES, parseExample, selectionLabel, selectMessage, VIEWER_MESSAGE_MAX_BYTES, viewerLocale,
+  acceptViewerMessage, computeInsets, DOWNLOAD_MAX_BYTES, LINEAGE_MAX, parseExample, rewindLineage, SCOPE_STATES, selectionLabel, selectMessage, VIEWER_MESSAGE_MAX_BYTES,
+  viewerLocale,
 } from '../../src/client/viewer-protocol.ts'
 
 const frame = { name: 'viewer-window' }
@@ -71,6 +72,53 @@ test('select messages carry only a valid node id and the focus context', () => {
   assert.deepEqual(selectMessage(undefined, { branch: 'b', context: 'x'.repeat(301) }), { type: 'os-optics.select', v: 1, branch: 'b' }, 'an over-long context is left out')
   assert.equal(selectMessage(undefined, {}), undefined)
   assert.equal(selectMessage('javascript:alert(1)//<x>'), undefined)
+})
+
+test('select messages name the focused conversation and its lineage within bounds (C2 scope)', () => {
+  assert.deepEqual(selectMessage(undefined, { context: '/w', session: 's-b' }), { type: 'os-optics.select', v: 1, context: '/w', session: 's-b' })
+  assert.deepEqual(selectMessage(undefined, { session: 's-b' }), { type: 'os-optics.select', v: 1, session: 's-b' }, 'a session alone is a select')
+  // The lineage: valid ids only, without the session itself or repeats, at most LINEAGE_MAX, and only with a session.
+  const many = Array.from({ length: 12 }, (_, i) => `s-${i}`)
+  const built = selectMessage(undefined, { session: 's-b', lineage: ['s-b', 's-a', 's-a', '', 'x'.repeat(301), ...many] })
+  assert.deepEqual(built?.lineage, ['s-a', ...many.slice(0, LINEAGE_MAX - 1)])
+  assert.equal(selectMessage(undefined, { context: '/w', lineage: ['s-a'] })?.lineage, undefined)
+  assert.equal(selectMessage(undefined, { session: 'x'.repeat(301) }), undefined, 'an over-long session is left out')
+  assert.equal(selectMessage(undefined, { session: '' }), undefined)
+})
+
+test('a rewind child takes its sources\' conversation as lineage; a subagent or side child is its own (C2 scope)', () => {
+  const byId = {
+    r3: { parentId: 'r2', origin: 'rewind' },
+    r2: { parentId: 'r1', origin: 'rewind' },
+    r1: { parentId: 'root', origin: 'rewind' },
+    root: {},
+    helper: { parentId: 'root', origin: 'subagent' },
+    side: { parentId: 'root', origin: 'side' },
+    orphan: { parentId: 'gone', origin: 'rewind' },
+    loop: { parentId: 'loop2', origin: 'rewind' },
+    loop2: { parentId: 'loop', origin: 'rewind' },
+  }
+  assert.deepEqual(rewindLineage('r3', byId), ['r2', 'r1', 'root'])
+  assert.deepEqual(rewindLineage('root', byId), [])
+  assert.deepEqual(rewindLineage('helper', byId), [])
+  assert.deepEqual(rewindLineage('side', byId), [])
+  assert.deepEqual(rewindLineage('orphan', byId), ['gone'], 'a source missing from the store still counts')
+  assert.deepEqual(rewindLineage('loop', byId), ['loop2'])
+  assert.deepEqual(rewindLineage('unknown', byId), [])
+  const chain: Record<string, { parentId: string; origin: string }> = {}
+  for (let i = 0; i < 20; i++) chain[`c${i}`] = { parentId: `c${i + 1}`, origin: 'rewind' }
+  assert.equal(rewindLineage('c0', chain).length, LINEAGE_MAX)
+})
+
+test('a Live page selection echoes its scope; an unknown scope is ignored, not refused', () => {
+  const of = (scope: unknown) => acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.selection', v: 1, instance_id: 'i', page: 'live', scope } }, expected)
+  for (const state of SCOPE_STATES) {
+    const r = of(state)
+    assert.equal(r.ok && r.message.type === 'os-optics.selection' ? r.message.detail.scope : 'refused', state)
+  }
+  const later = of('shared')
+  assert.equal(later.ok, true)
+  assert.equal(later.ok && later.message.type === 'os-optics.selection' ? later.message.detail.scope : 'refused', undefined)
 })
 
 test('insets describe the covered part of the viewer frame', () => {
