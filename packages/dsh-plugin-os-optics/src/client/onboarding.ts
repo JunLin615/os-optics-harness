@@ -56,6 +56,52 @@ export function routeViewOf(catalog: CatalogFace): RouteView {
   return { state: 'unusable', provider, model, routable }
 }
 
+/** One provider route the model picker lists, with its models (the catalog's routable groups). */
+export interface ModelGroup {
+  readonly id: string
+  readonly name: string
+  readonly models: readonly { readonly id: string; readonly name: string }[]
+}
+
+/**
+ * The model picker's choices: every catalog group that lists models (the catalog only lists routes that can serve
+ * one now), by display name.
+ * @param catalog - the `models/catalog` value.
+ * @returns the groups.
+ */
+export function modelGroupsOf(catalog: CatalogFace): ModelGroup[] {
+  return (catalog.groups ?? []).flatMap((g) => {
+    if (typeof g.id !== 'string' || g.id === '') return []
+    const name = typeof (g as { name?: unknown }).name === 'string' && (g as { name: string }).name !== '' ? (g as { name: string }).name : g.id
+    const models = (g.models ?? []).flatMap(m => typeof m.id === 'string' && m.id !== ''
+      ? [{ id: m.id, name: typeof (m as { name?: unknown }).name === 'string' && (m as { name: string }).name !== '' ? (m as { name: string }).name : m.id }]
+      : [])
+    return models.length === 0 ? [] : [{ id: g.id, name, models }]
+  })
+}
+
+/** `provider\u0000model`: one picker value. */
+export const choiceKey = (provider: string, model: string): string => `${provider}\u0000${model}`
+export function parseChoice(key: string): { provider: string; model: string } | undefined {
+  const at = key.indexOf('\u0000')
+  return at <= 0 || at === key.length - 1 ? undefined : { provider: key.slice(0, at), model: key.slice(at + 1) }
+}
+
+/**
+ * The picker's initial choice: the current default when it can run, else the first model listed.
+ * @param groups - picker groups.
+ * @param route - route readiness.
+ * @returns the choice key, or undefined without any model.
+ */
+export function initialChoice(groups: readonly ModelGroup[], route: RouteView): string | undefined {
+  if ((route.state === 'ready' || route.state === 'unusable' || route.state === 'none') && route.provider !== undefined && route.model !== undefined
+    && groups.some(g => g.id === route.provider && g.models.some(m => m.id === route.model))) {
+    return choiceKey(route.provider, route.model)
+  }
+  const first = groups[0]
+  return first === undefined ? undefined : choiceKey(first.id, first.models[0]!.id)
+}
+
 /** Route states in which new Sessions cannot run, so the Start view shows itself. */
 export function routeNeedsSetup(route: RouteView): boolean {
   return route.state === 'none' || route.state === 'unusable'

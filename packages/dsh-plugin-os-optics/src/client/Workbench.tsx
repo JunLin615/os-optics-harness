@@ -29,6 +29,9 @@ import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mod
 import type { OnboardingControls } from './onboarding-controller.ts'
 import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
 import { StartView } from './StartView.tsx'
+import { acceptsLayout, declinedLayout, layoutMessage, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, writeViewerLayout, type LayoutStorage, type PostedLayout, type ViewerLayout } from './viewer-layout.ts'
+import { workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
+import type { ProductState } from './product-client.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -81,6 +84,10 @@ export interface WorkbenchControls {
   diagnostics(): string
   /** The Start view: route readiness, Test connection, drafts and the example. */
   readonly onboarding: OnboardingControls
+  /** Workspace display titles by folder (`registerBrand`); without them the header shows the folder's name. */
+  readonly workspaceTitles?: Observable<WorkspaceTitles>
+  /** The product identity from the plugin Host (`registerBrand`), shown in About. */
+  readonly product?: Observable<ProductState>
 }
 
 /** Owner props the panel passes to its session child. */
@@ -98,6 +105,39 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 function useObservable<T>(source: Observable<T>): T {
   return useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
+}
+
+const NO_TITLES: Observable<WorkspaceTitles | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
+const NO_PRODUCT: Observable<ProductState | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
+
+/** This window's `localStorage`, when the page may use it. */
+function layoutStorage(): LayoutStorage | undefined {
+  try {
+    return globalThis.localStorage ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 16-px line icons for the header's compact controls (the text label stays the accessible name). */
+const ICON_PATHS = {
+  docked: <><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M6.5 3v10" /></>,
+  floating: <><rect x="2" y="3" width="12" height="10" rx="2" /><rect x="7.5" y="7" width="4.5" height="4" rx="1" /></>,
+  minimized: <><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M4.5 10.8h4" strokeWidth="1.8" /></>,
+  reset: <><path d="M3.6 8.2a4.6 4.6 0 1 0 1.4-3.4" /><path d="M3.4 2.8v2.6H6" /></>,
+  about: <><circle cx="8" cy="8" r="6" /><path d="M8 7.3v3.7" /><circle cx="8" cy="5.1" r=".55" fill="currentColor" stroke="none" /></>,
+  presentation: <><rect x="2" y="2.8" width="12" height="8.6" rx="1.6" /><path d="M8 11.4V14M5.6 14h4.8" /><path d="M6.9 5.4v3.6l2.9-1.8z" fill="currentColor" stroke="none" /></>,
+  selection: <><circle cx="8" cy="8" r="5" /><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none" /></>,
+  agent: <><rect x="3" y="5.2" width="10" height="7.8" rx="2" /><path d="M8 2.6v2.6" /><circle cx="6.1" cy="9.1" r=".8" fill="currentColor" stroke="none" /><circle cx="9.9" cy="9.1" r=".8" fill="currentColor" stroke="none" /></>,
+} as const
+
+function HeaderIcon({ name }: { name: keyof typeof ICON_PATHS }): ReactNode {
+  return (
+    <svg className="osw-hicon" width={16} height={16} viewBox="0 0 16 16" aria-hidden="true" focusable="false"
+      fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      {ICON_PATHS[name]}
+    </svg>
+  )
 }
 
 /** OS Optics mark: a biconvex lens on an optical axis. */
@@ -119,9 +159,9 @@ export function OsOpticsBrandMark({ size }: { size: number }): ReactNode {
   return <OsOpticsMark size={size} />
 }
 
-/** The product name beside the sidebar mark. */
+/** The product name beside the sidebar mark (`data-os-optics-brand` stays the workbench header's own). */
 export function OsOpticsBrandName({ t }: { readonly t: (key: 'product.name') => string }): ReactNode {
-  return <span className="osw-brand-name" data-os-optics-brand="">{t('product.name')}</span>
+  return <span className="osw-brand-name" data-os-optics-sidebar-brand="">{t('product.name')}</span>
 }
 
 /** Sidebar panel icon (the sidebar owns the button and its label). */
@@ -173,6 +213,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
 
   // ---- About / diagnostics panel ----
   const [aboutOpen, setAboutOpen] = useState(false)
+  const [reasonOpen, setReasonOpen] = useState(false)
   const aboutButtonRef = useRef<HTMLButtonElement | null>(null)
   const restoreRef = useRef<HTMLButtonElement | null>(null)
 
@@ -304,11 +345,58 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     pool.post({ type: 'os-optics.insets', v: BRIDGE_VERSION, ...insets })
   })
 
+  // ---- Viewer layout (C4): workspace by default, presentation on request, remembered per workspace folder ----
+  const workspacePath = focus.target?.workspacePath
+  const [viewerLayout, setViewerLayoutState] = useState<{ readonly path: string | undefined; readonly layout: ViewerLayout }>(
+    () => ({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) }))
+  const activeLayout = viewerLayout.path === workspacePath ? viewerLayout.layout : readViewerLayout(layoutStorage(), workspacePath)
+  useEffect(() => {
+    setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
+    // Another window of this profile may choose for the same workspace.
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key !== null && event.key !== VIEWER_LAYOUT_STORAGE_KEY) return
+      setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
+    }
+    window.addEventListener('storage', onStorage)
+    return () => { window.removeEventListener('storage', onStorage) }
+  }, [workspacePath])
+  // Each press asks for a post, also when the stored choice does not change (the Viewer had kept its own layout).
+  const [layoutRequest, setLayoutRequest] = useState(0)
+  const setViewerLayout = useCallback((next: ViewerLayout) => {
+    writeViewerLayout(layoutStorage(), workspacePath, next)
+    setViewerLayoutState({ path: workspacePath, layout: next })
+    setLayoutRequest(n => n + 1)
+  }, [workspacePath])
+  const layoutCapable = connected && acceptsLayout(visible)
+  // What was last posted, and the layout the Viewer reported instead (a later `ready` of the same document naming
+  // another layout): the toggle then shows what the Viewer shows, and a press sends the choice again.
+  const postedLayout = useRef<PostedLayout | undefined>(undefined)
+  const [viewerKept, setViewerKept] = useState<PostedLayout | undefined>(undefined)
+  // Sent after every `ready` that announced the capability (readySeq/announced/announceSeq), and on every change.
+  useEffect(() => {
+    if (!layoutCapable || visible === undefined) return
+    const doc = { url: visible.url, frameKey: visible.frameKey, loadSeq: visible.loadSeq, announceSeq: visible.announceSeq }
+    const kept = declinedLayout(postedLayout.current, { ...doc, layout: visible.layout })
+    setViewerKept(kept === undefined ? undefined : { ...doc, layout: kept })
+    if (pool.post(layoutMessage(activeLayout))) postedLayout.current = { ...doc, layout: activeLayout }
+  }, [layoutCapable, pool, activeLayout, layoutRequest, visible?.url, visible?.frameKey, visible?.loadSeq, visible?.readySeq, visible?.announced, visible?.announceSeq, visible?.layout])
+  const shownLayout = viewerKept !== undefined && visible !== undefined && viewerKept.url === visible.url
+    && viewerKept.frameKey === visible.frameKey && viewerKept.loadSeq === visible.loadSeq
+    ? viewerKept.layout
+    : activeLayout
+
+  const titles = useObservable(controls.workspaceTitles ?? NO_TITLES)
+  const product = useObservable(controls.product ?? NO_PRODUCT)
   const viewerState = viewer.state
   const restoreMode = layout.expandedMode
   const selection = selectionLabel(viewer.selection ?? null, viewer.selectionDetail)
+  const workspaceTitle = focus.target?.workspaceName === undefined
+    ? undefined
+    : workspaceTitleOf(titles, focus.target.workspacePath, focus.target.workspaceName)
+  const viewerStateText = t(`viewer.state.${viewerState}` as keyof WorkbenchDict)
   // Shown as plain text only (React escapes it); the follower already stripped controls and capped it.
   const agentReason = follow.active?.reason
+  const showReason = agentReason !== undefined && !follow.pinned
   return (
     <div
       className="osw-root"
@@ -322,115 +410,184 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
       style={style}
     >
       <header className="osw-header" data-os-optics-header="">
-        <div className="osw-brand" data-os-optics-brand="">
-          <OsOpticsMark size={22} />
-          <span className="osw-brand-name">{t('product.name')}</span>
-          <span className="osw-brand-sub">{t('product.workbench')}</span>
+        <div className="osw-hgroup osw-hlead">
+          <div className="osw-brand" data-os-optics-brand="" title={t('product.workbench')}>
+            <OsOpticsMark size={22} />
+            <span className="osw-brand-name">{t('product.name')}</span>
+            <span className="osw-brand-sub">{t('product.workbench')}</span>
+          </div>
+          {workspaceTitle !== undefined
+            ? (
+              <span className="osw-context" data-os-optics-context="" title={`${t('header.workspace')}: ${focus.target?.workspacePath ?? ''}`}>
+                {focus.target?.branch === undefined ? workspaceTitle : `${workspaceTitle} · ${focus.target.branch}`}
+              </span>
+            )
+            : null}
+          <button
+            type="button"
+            className="osw-hbtn osw-start-toggle"
+            data-os-optics-start-toggle=""
+            aria-pressed={showStart}
+            title={t('start.openHint')}
+            onClick={() => { controls.onboarding.setOpen(!showStart) }}
+          >
+            {t('start.open')}
+          </button>
         </div>
-        {focus.target?.workspaceName !== undefined
-          ? (
-            <span className="osw-context" data-os-optics-context="" title={focus.target.workspacePath}>
-              {focus.target.branch === undefined ? focus.target.workspaceName : `${focus.target.workspaceName} · ${focus.target.branch}`}
-            </span>
-          )
-          : null}
-        <button
-          type="button"
-          className="osw-reset osw-start-toggle"
-          data-os-optics-start-toggle=""
-          aria-pressed={showStart}
-          title={t('start.openHint')}
-          onClick={() => { controls.onboarding.setOpen(!showStart) }}
-        >
-          {t('start.open')}
-        </button>
-        <span className="osw-spacer" />
-        {selection !== null
-          ? <span className="osw-selection" data-os-optics-selection={selection}>{`${t('viewer.selection')}: ${selection}`}</span>
-          : null}
-        {agentReason !== undefined && !follow.pinned
-          ? <span className="osw-layout-reason" data-os-optics-layout-reason="" title={t('layout.reason')}>{agentReason}</span>
-          : null}
-        {follow.pinned
-          ? (
-            <button
-              type="button"
-              className="osw-follow"
-              data-os-optics-follow-agent=""
-              data-held={follow.held ? 'true' : 'false'}
-              title={t('layout.followHint')}
-              onClick={() => { controls.followAgent() }}
-            >
-              {t('layout.follow')}
-            </button>
-          )
-          : null}
-        <span className="osw-badge" role="status" data-os-optics-viewer-badge={viewerState}>
-          <span className="osw-dot" />
-          {t(`viewer.state.${viewerState}` as keyof WorkbenchDict)}
-        </span>
-        {design.state === 'ready'
-          ? (
-            <label className="osw-design" data-os-optics-design-mode={design.mode} title={design.saving ? t('design.saving') : t(`design.${design.mode}Hint`)}>
-              <span>{t('design.label')}</span>
-              <select
-                value={design.mode}
-                disabled={!design.writable}
-                aria-busy={design.saving}
-                data-os-optics-design-mode-select=""
-                onChange={(event) => { controls.setDesignMode(event.currentTarget.value as DesignMode) }}
+        <div className="osw-hgroup osw-hstatus">
+          {selection !== null
+            ? (
+              <span className="osw-selection" data-os-optics-selection={selection} title={`${t('viewer.selection')}: ${selection}`}>
+                <HeaderIcon name="selection" />
+                <span className="osw-selection-label">{`${t('viewer.selection')}: `}</span>
+                <span className="osw-selection-value">{selection}</span>
+              </span>
+            )
+            : null}
+          {showReason
+            ? (
+              // The agent's reason is up to 200 characters: one short control in the toolbar, the whole text on demand
+              // (and as its accessible name and tooltip), so the header keeps its height.
+              <button
+                type="button"
+                className="osw-hbtn osw-layout-reason"
+                data-os-optics-layout-reason=""
+                aria-expanded={reasonOpen}
+                aria-controls={reasonOpen ? 'os-optics-layout-reason' : undefined}
+                aria-label={`${t('layout.reason')}: ${agentReason}`}
+                title={`${t('layout.reason')}: ${agentReason}`}
+                onClick={() => { setReasonOpen(open => !open); setAboutOpen(false) }}
+                onKeyDown={(event) => { if (event.key === 'Escape' && reasonOpen) { event.preventDefault(); setReasonOpen(false) } }}
               >
-                {DESIGN_MODES.map(mode => <option key={mode} value={mode} title={t(`design.${mode}Hint`)}>{t(`design.${mode}`)}</option>)}
-              </select>
-            </label>
+                <HeaderIcon name="agent" />
+                <span className="osw-btn-text">{t('layout.byAgent')}</span>
+              </button>
+            )
+            : null}
+          {follow.pinned
+            ? (
+              <button
+                type="button"
+                className="osw-hbtn osw-follow"
+                data-os-optics-follow-agent=""
+                data-held={follow.held ? 'true' : 'false'}
+                title={t('layout.followHint')}
+                onClick={() => { controls.followAgent() }}
+              >
+                {t('layout.follow')}
+              </button>
+            )
+            : null}
+          <span
+            className="osw-badge"
+            role="status"
+            data-os-optics-viewer-badge={viewerState}
+            title={`${t('viewer.statusLabel')}: ${viewerStateText}`}
+            aria-label={`${t('viewer.statusLabel')}: ${viewerStateText}`}
+          >
+            <span className="osw-dot" />
+            <span className="osw-badge-text">{viewerStateText}</span>
+          </span>
+        </div>
+        <div className="osw-hgroup osw-htools">
+          {design.state === 'ready'
+            ? (
+              <label className="osw-design" data-os-optics-design-mode={design.mode} title={design.saving ? t('design.saving') : t(`design.${design.mode}Hint`)}>
+                <span className="osw-design-label">{t('design.label')}</span>
+                <select
+                  value={design.mode}
+                  disabled={!design.writable}
+                  aria-busy={design.saving}
+                  aria-label={t('design.label')}
+                  data-os-optics-design-mode-select=""
+                  onChange={(event) => { controls.setDesignMode(event.currentTarget.value as DesignMode) }}
+                >
+                  {DESIGN_MODES.map(mode => <option key={mode} value={mode} title={t(`design.${mode}Hint`)}>{t(`design.${mode}`)}</option>)}
+                </select>
+              </label>
+            )
+            : null}
+          {layoutCapable
+            ? (
+              <button
+                type="button"
+                className="osw-hbtn osw-hbtn-icon osw-viewer-layout"
+                data-os-optics-viewer-layout={shownLayout}
+                data-os-optics-viewer-layout-kept={shownLayout === activeLayout ? undefined : 'viewer'}
+                aria-pressed={shownLayout === 'presentation'}
+                aria-label={t('viewerLayout.presentation')}
+                title={shownLayout === 'presentation' ? t('viewerLayout.toWorkspace') : t('viewerLayout.toPresentation')}
+                onClick={() => { setViewerLayout(shownLayout === 'presentation' ? 'workspace' : 'presentation') }}
+              >
+                <HeaderIcon name="presentation" />
+                <span className="osw-btn-text">{t('viewerLayout.presentation')}</span>
+              </button>
+            )
+            : null}
+          <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="">
+            {(['docked', 'floating', 'minimized'] as const).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={layout.mode === mode}
+                aria-label={t(`mode.${mode}`)}
+                title={t(`mode.${mode}`)}
+                data-os-optics-mode-button={mode}
+                onClick={() => { controls.setMode(mode) }}
+              >
+                <HeaderIcon name={mode} />
+                <span className="osw-btn-text">{t(`mode.${mode}`)}</span>
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="osw-hbtn osw-hbtn-icon"
+            data-os-optics-reset-layout=""
+            aria-label={t('layout.reset')}
+            title={t('layout.resetHint')}
+            onClick={() => { controls.resetLayout() }}
+          >
+            <HeaderIcon name="reset" />
+            <span className="osw-btn-text">{t('layout.reset')}</span>
+          </button>
+          <button
+            type="button"
+            className="osw-hbtn osw-hbtn-icon"
+            ref={aboutButtonRef}
+            data-os-optics-about=""
+            aria-label={t('about.open')}
+            title={t('about.title')}
+            aria-expanded={aboutOpen}
+            aria-controls={aboutOpen ? 'os-optics-about' : undefined}
+            onClick={() => { setAboutOpen(open => !open); setReasonOpen(false) }}
+          >
+            <HeaderIcon name="about" />
+            <span className="osw-btn-text">{t('about.open')}</span>
+          </button>
+        </div>
+        {showReason && reasonOpen
+          ? (
+            <div className="osw-reason-panel" id="os-optics-layout-reason" role="note" data-os-optics-layout-reason-panel="">
+              <p className="osw-reason-title">{t('layout.reason')}</p>
+              <p className="osw-reason-text">{agentReason}</p>
+            </div>
           )
           : null}
-        <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="">
-          {(['docked', 'floating', 'minimized'] as const).map(mode => (
-            <button
-              key={mode}
-              type="button"
-              aria-pressed={layout.mode === mode}
-              data-os-optics-mode-button={mode}
-              onClick={() => { controls.setMode(mode) }}
-            >
-              {t(`mode.${mode}`)}
-            </button>
-          ))}
-        </div>
-        <button
-          type="button"
-          className="osw-reset"
-          data-os-optics-reset-layout=""
-          title={t('layout.resetHint')}
-          onClick={() => { controls.resetLayout() }}
-        >
-          {t('layout.reset')}
-        </button>
-        <button
-          type="button"
-          className="osw-reset"
-          ref={aboutButtonRef}
-          data-os-optics-about=""
-          aria-expanded={aboutOpen}
-          aria-controls={aboutOpen ? 'os-optics-about' : undefined}
-          onClick={() => { setAboutOpen(open => !open) }}
-        >
-          {t('about.open')}
-        </button>
+        {aboutOpen
+          ? (
+            <AboutPanel
+              t={t}
+              version={controls.version}
+              product={product}
+              snapshot={viewer}
+              visible={visible}
+              diagnostics={controls.diagnostics}
+              onClose={() => { setAboutOpen(false); aboutButtonRef.current?.focus() }}
+            />
+          )
+          : null}
       </header>
-      {aboutOpen
-        ? (
-          <AboutPanel
-            t={t}
-            version={controls.version}
-            snapshot={viewer}
-            visible={visible}
-            diagnostics={controls.diagnostics}
-            onClose={() => { setAboutOpen(false); aboutButtonRef.current?.focus() }}
-          />
-        )
-        : null}
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
         <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={layout.mode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
           <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={layout.mode === 'floating' ? t('mode.move') : undefined}>
@@ -566,9 +723,10 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
  * and Kit version, and a button that copies the redacted diagnostics summary.
  * Escape or Close dismisses it and returns focus to the About button.
  */
-function AboutPanel({ t, version, snapshot, visible, diagnostics, onClose }: {
+function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClose }: {
   t: WorkbenchT
   version: string
+  product: ProductState | undefined
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
   diagnostics: () => string
@@ -587,7 +745,12 @@ function AboutPanel({ t, version, snapshot, visible, diagnostics, onClose }: {
     clipboard.writeText(text).then(() => { setCopy({ state: 'copied' }) }, () => { setCopy({ state: 'failed', text }) })
   }
   const unknown = t('about.unknown')
+  const info = product?.state === 'ready' ? product.info : undefined
   const rows: [keyof WorkbenchDict, string, string][] = [
+    ...(product === undefined ? [] : [
+      ['about.productVersion', info === undefined ? unknown : info.version ?? t('about.developmentBuild'), 'product-version'],
+      ['about.runtimeVersion', info?.runtime.version == null ? unknown : `${info.runtime.name} ${info.runtime.version}`, 'runtime-version'],
+    ] as [keyof WorkbenchDict, string, string][]),
     ['about.pluginVersion', version, 'plugin-version'],
     ['about.viewerStatus', t(`viewer.state.${snapshot.state}` as keyof WorkbenchDict), 'viewer-status'],
     ['about.viewerInstance', visible?.endpoint.instanceId ?? unknown, 'viewer-instance'],

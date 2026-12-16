@@ -68,6 +68,7 @@
  */
 import { cell, type Cell, type Observable } from './observable.ts'
 import { BRIDGE_VERSION, newNonce } from './viewer-auth.ts'
+import type { ViewerLayout } from './viewer-layout.ts'
 import { boundarySource, PROBE_TIMEOUT_MS, type ProbeResult, type ViewerFrameHandle } from './viewer-frame.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
@@ -167,6 +168,10 @@ export interface PoolEntry {
   readonly capabilities: readonly string[]
   /** The Viewer posted `ready` since this entry's document was (re)created, so `page` and `capabilities` are its own. */
   readonly announced: boolean
+  /** The layout the Viewer echoed in its last `ready` (contract C4), if it named one. */
+  readonly layout: ViewerLayout | undefined
+  /** Counts the `ready` messages this entry took (any document); with `layout`, tells a new echo from an old one. */
+  readonly announceSeq: number
   /** Context id the focus context was last sent for through `os-optics.select`. */
   readonly selectContextId: string | undefined
   readonly lastUsed: number
@@ -574,7 +579,7 @@ export class ViewerPool {
     if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
       const contextAware = entry.contextAware || message.capabilities.includes('context')
-      this.updateEntry(entry.url, { page: message.page, contextAware, capabilities: message.capabilities, announced: true })
+      this.updateEntry(entry.url, { page: message.page, contextAware, capabilities: message.capabilities, announced: true, layout: message.layout, announceSeq: entry.announceSeq + 1 })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) this.sendContext()
       return true
@@ -938,7 +943,7 @@ export class ViewerPool {
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, capabilities: [], announced: false, authFailure: undefined, lastUsed: now, blocked: undefined,
+          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, capabilities: [], announced: false, layout: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
@@ -975,7 +980,7 @@ export class ViewerPool {
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, capabilities: [], announced: false, lastUsed: now, contextAware: false,
+      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, capabilities: [], announced: false, layout: undefined, announceSeq: 0, lastUsed: now, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)

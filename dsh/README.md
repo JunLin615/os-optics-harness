@@ -10,7 +10,7 @@ OS Optics reuses the runtime's own model settings, credential store, catalog and
 | --- | --- |
 | `composition/launcher-environment.json` | Launcher contract: runtime home paths, telemetry settings, variables to unset, overlay groups and their order |
 | `composition/os-optics.patch.yml` | Common overlay: approval policy `never`, DeepSeek account sign-in omitted |
-| `composition/os-optics-gui.patch.yml` | Web and desktop overlay: account UI and product analytics off, the runtime's automatic first-run API-key dialog off (the workbench Start view does first-run setup) |
+| `composition/os-optics-gui.patch.yml` | Web and desktop overlay: account UI and product analytics off, the runtime's automatic first-run API-key dialog off (the workbench Start view does first-run setup), and the six personalized-recommendation rows off (their copy speaks for the runtime product; `test/runtime-identity.test.mjs`). The runtime's Chat and Creator mode presets stay available unchanged |
 | `composition/os-optics-team-gui.patch.yml` | Web and desktop overlay, generated: design-team presets (lead, staff, commander, secretary); do not edit |
 | `composition/os-optics-desktop.patch.yml` | Desktop overlay (the OS Optics desktop app's Host only, [`desktop/`](../desktop/README.md)): remote configuration and the DeepSeek brand frame off |
 | `composition/lan-only.patch.yml` | Optional LAN-only overlay: web search/fetch and the cloud DeepSeek route removed |

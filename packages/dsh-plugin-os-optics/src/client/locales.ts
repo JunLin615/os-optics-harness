@@ -1,9 +1,11 @@
 /** Runtime UI strings for the OS Optics workbench (en and zh are the runtime's required baselines). */
 import type { PoolRefusal } from './viewer-pool.ts'
+import { headerEn, headerZh } from './workbench-locales.ts'
 
 export const NS = 'osOptics.workbench'
 
 export const en = {
+  ...headerEn,
   'product.name': 'OS Optics',
   'product.workbench': 'Optical design workbench',
   'panel.label': 'OS Optics',
@@ -198,6 +200,7 @@ export const en = {
 export type WorkbenchDict = typeof en
 
 export const zh: WorkbenchDict = {
+  ...headerZh,
   'product.name': 'OS Optics',
   'product.workbench': '光学设计工作台',
   'panel.label': 'OS Optics',

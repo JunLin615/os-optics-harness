@@ -37,3 +37,28 @@
 - id: product-analytics
   name: '@deepseek-ai/dsh-client-product-analytics'
   disabled: true
+
+# Personalized recommendations: the runtime's optional card below an answer that offers a
+# "personalized page" or an official DeepSeek Harness plugin, its Settings switch ("Personalized
+# recommendations ... for what you want from DSH") and the two recommendation skills. They speak
+# for the runtime product, not for OS Optics, so the six rows (Host and client, from the web
+# bundle) are off in the web and desktop profiles. The headless profile composes none of them.
+- id: action-cards
+  name: '@deepseek-ai/dsh-action-cards'
+  disabled: true
+- id: client-ui-action-cards
+  name: '@deepseek-ai/dsh-client-ui-action-cards'
+  disabled: true
+- id: creation-recommendations
+  name: '@deepseek-ai/dsh-creation-recommendations'
+  disabled: true
+- id: client-ui-creation-recommendations
+  name: '@deepseek-ai/dsh-client-ui-creation-recommendations'
+  disabled: true
+- id: plugin-recommendations
+  name: '@deepseek-ai/dsh-plugin-recommendations'
+  disabled: true
+- id: client-ui-plugin-recommendations
+  name: '@deepseek-ai/dsh-client-ui-plugin-recommendations'
+  disabled: true
+

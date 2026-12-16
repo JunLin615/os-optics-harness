@@ -1,22 +1,31 @@
 /**
- * The OS Optics Start view: identity, model setup with Test connection, and
- * the optics entry points. Model settings are the upstream Models page,
- * rendered here as the same `settings.section.view` occurrence the Settings
- * panel and the Plugins page use, so there is one settings store.
+ * The OS Optics Start view: an optics preview with the working no-key example first, then the first actions (open
+ * an existing project, import from an older OS Optics folder, start a design), and a compact model status whose
+ * setup unfolds on demand: a model picker built from the runtime's model catalog, Test for the chosen model and
+ * "Use for new chats" (set on the Host after a passed test or an explicit confirmation), the guides to add a model,
+ * and the full upstream Models page under "Advanced" (the same `settings.section.view` occurrence the Settings panel
+ * uses, so there is one settings store).
  *
- * The view is user-initiated UI only: it never sends a prompt (entry points
- * leave an unsent draft) and never blocks a run.
+ * The view is user-initiated UI only: it never sends a prompt (entry points leave an unsent draft) and never blocks
+ * a run.
  */
-import { useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { RenderFactorySlot } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { StepResult } from '../connection-check.ts'
-import { failureKeys, type DraftKind, type RouteView, type TestOutcome } from './onboarding.ts'
-import type { OnboardingControls } from './onboarding-controller.ts'
+import {
+  choiceKey, initialChoice, parseChoice, type DraftKind, type ModelGroup, type RouteView, type TestOutcome,
+} from './onboarding.ts'
+import type { OnboardingControls, StartPanel, StartT } from './onboarding-controller.ts'
 import { LOCAL_KINDS, PROTOCOL_LABELS, localPresets, type LocalKind, type LocalPreset } from './local-presets.ts'
 import type { WorkbenchDict } from './locales.ts'
 import type { Observable } from './observable.ts'
+import { fill, type StartDict } from './start-locales.ts'
+import { OpticsPreview } from './OpticsPreview.tsx'
+import { ImportSection } from './ImportView.tsx'
+import { TestResultView } from './TestResult.tsx'
+
+export { TestResultView }
 
 type T = (key: keyof WorkbenchDict) => string
 
@@ -30,54 +39,7 @@ function routeLabel(names: Readonly<Record<string, string>>, provider: string | 
   return [name, model].filter((x): x is string => x !== undefined && x !== '').join(' · ')
 }
 
-/** The result of one Test connection: a short localized message, what to try, and the redacted detail. */
-export function TestResultView({ outcome, t }: { outcome: TestOutcome | undefined; t: T }): ReactNode {
-  if (outcome === undefined) return null
-  if (outcome.state === 'running') {
-    return <p className="osw-test-result" role="status" aria-live="polite" data-os-optics-test-state="running">{t('test.running')}</p>
-  }
-  if (outcome.state === 'unavailable') {
-    return <p className="osw-test-result" role="status" aria-live="polite" data-os-optics-test-state="unavailable">{t('test.unavailable')}</p>
-  }
-  const { result } = outcome
-  if (result.ok) {
-    return (
-      <div className="osw-test-result" role="status" aria-live="polite" data-os-optics-test-state="ok">
-        <p className="osw-test-title">{t('test.ok')}</p>
-        <StepList steps={result.steps} t={t} />
-      </div>
-    )
-  }
-  const failure = result.failure?.class ?? 'other'
-  const keys = failureKeys(failure)
-  const detail = [result.failure?.code, result.failure?.detail].filter(x => x !== undefined && x !== '').join(': ')
-  return (
-    <div className="osw-test-result" role="status" aria-live="polite" data-os-optics-test-state="failed" data-os-optics-test-class={failure}>
-      <p className="osw-test-title">{t(keys.title)}</p>
-      <p className="osw-test-hint">{t(keys.hint)}</p>
-      <details className="osw-test-details">
-        <summary>{t('test.details')}</summary>
-        <StepList steps={result.steps} t={t} />
-        {detail !== '' ? <code data-os-optics-test-detail="">{detail}</code> : null}
-      </details>
-    </div>
-  )
-}
-
-function StepList({ steps, t }: { steps: readonly StepResult[]; t: T }): ReactNode {
-  return (
-    <ul className="osw-test-steps">
-      {steps.map(step => (
-        <li key={step.id} data-os-optics-test-step={step.id} data-status={step.status}>
-          <span>{t(`test.step.${step.id}` as keyof WorkbenchDict)}</span>
-          <span>{t(`test.status.${step.status}` as keyof WorkbenchDict)}</span>
-        </li>
-      ))}
-    </ul>
-  )
-}
-
-function CopyValue({ value, t, field }: { value: string; t: T; field: string }): ReactNode {
+function CopyValue({ value, t, field }: { value: string; t: StartT; field: string }): ReactNode {
   const [copied, setCopied] = useState(false)
   return (
     <span className="osw-copy">
@@ -95,7 +57,7 @@ function CopyValue({ value, t, field }: { value: string; t: T; field: string }):
   )
 }
 
-function LocalGuide({ t }: { t: T }): ReactNode {
+function LocalGuide({ t }: { t: StartT }): ReactNode {
   const presets = localPresets()
   const [kind, setKind] = useState<LocalKind>(LOCAL_KINDS[0])
   const preset: LocalPreset | undefined = presets.find(p => p.kind === kind)
@@ -111,7 +73,7 @@ function LocalGuide({ t }: { t: T }): ReactNode {
       <ol className="osw-steps">
         <li>{t('local.step1')}</li>
         <li>
-          {t('local.step2')}
+          {t('add.local2')}
           {preset !== undefined
             ? (
               <dl className="osw-preset">
@@ -124,11 +86,11 @@ function LocalGuide({ t }: { t: T }): ReactNode {
             )
             : null}
         </li>
-        <li>{t('local.step3')}</li>
+        <li>{t('add.local3')}</li>
       </ol>
-      <p className="osw-start-note">{t('local.lan')}</p>
+      <p className="oss-note">{t('local.lan')}</p>
       {preset?.contextWindow !== undefined
-        ? <p className="osw-start-note">{t('local.context').replace('{n}', String(preset.contextWindow))}</p>
+        ? <p className="oss-note">{t('local.context').replace('{n}', String(preset.contextWindow))}</p>
         : null}
     </div>
   )
@@ -137,18 +99,21 @@ function LocalGuide({ t }: { t: T }): ReactNode {
 type Choice = 'cloud' | 'gateway' | 'local'
 const CHOICES: readonly Choice[] = ['cloud', 'gateway', 'local']
 
-function SetupGuide({ controls, t, renderFactorySlot }: { controls: OnboardingControls; t: T; renderFactorySlot: RenderFactorySlot }): ReactNode {
+/** How to add a model route: the three ways, each with its steps; the upstream Models page under Advanced. */
+function AddModel({ controls, renderFactorySlot }: { controls: OnboardingControls; renderFactorySlot: RenderFactorySlot }): ReactNode {
+  const { t } = controls
   const [choice, setChoice] = useState<Choice>('cloud')
+  const [advanced, setAdvanced] = useState(false)
   const providers = useObservable(controls.providers)
   const catalog = providers.filter(p => !p.declared)
   return (
     <>
-      <h3 className="osw-start-h3">{t('choice.heading')}</h3>
-      <div className="osw-choices" role="group" aria-label={t('choice.heading')}>
+      <h3 className="oss-h3">{t('add.heading')}</h3>
+      <div className="osw-choices" role="group" aria-label={t('add.heading')}>
         {CHOICES.map(c => (
           <button key={c} type="button" className="osw-choice" aria-pressed={choice === c} data-os-optics-setup-choice={c} onClick={() => { setChoice(c) }}>
-            <span className="osw-choice-title">{t(`choice.${c}` as keyof WorkbenchDict)}</span>
-            <span className="osw-choice-hint">{t(`choice.${c}Hint` as keyof WorkbenchDict)}</span>
+            <span className="osw-choice-title">{t(`add.${c}` as keyof StartDict)}</span>
+            <span className="osw-choice-hint">{t(`add.${c}Hint` as keyof StartDict)}</span>
           </button>
         ))}
       </div>
@@ -156,10 +121,10 @@ function SetupGuide({ controls, t, renderFactorySlot }: { controls: OnboardingCo
         {choice === 'cloud'
           ? (
             <>
-              <ol className="osw-steps"><li>{t('cloud.step1')}</li><li>{t('cloud.step2')}</li><li>{t('cloud.step3')}</li></ol>
+              <ol className="osw-steps"><li>{t('add.cloud1')}</li><li>{t('add.cloud2')}</li><li>{t('add.cloud3')}</li></ol>
               {catalog.length > 0
                 ? (
-                  <details className="osw-start-note">
+                  <details className="oss-details">
                     <summary>{`${t('cloud.providers')} (${catalog.length})`}</summary>
                     <p data-os-optics-cloud-providers="">{catalog.map(p => p.displayName).join(', ')}</p>
                   </details>
@@ -170,208 +135,359 @@ function SetupGuide({ controls, t, renderFactorySlot }: { controls: OnboardingCo
           : choice === 'gateway'
             ? (
               <>
-                <ol className="osw-steps"><li>{t('gateway.step1')}</li><li>{t('gateway.step2')}</li><li>{t('gateway.step3')}</li></ol>
-                <p className="osw-start-note">{t('gateway.proxy')}</p>
+                <ol className="osw-steps"><li>{t('add.gateway1')}</li><li>{t('add.gateway2')}</li><li>{t('add.gateway3')}</li></ol>
+                <p className="oss-note">{t('add.gatewayProxy')}</p>
               </>
             )
             : <LocalGuide t={t} />}
-        <p className="osw-start-note" data-os-optics-make-default="">{t('setup.makeDefault')}</p>
       </div>
-      <div className="osw-start-models" data-os-optics-models-embed="">
-        {renderFactorySlot('settings.section.view', { id: 'models', close: () => undefined }, {
-          fallback: <p className="osw-start-note" data-os-optics-models-unavailable="">{t('models.unavailable')}</p>,
-        })}
-      </div>
+      <details
+        className="oss-advanced"
+        data-os-optics-models-advanced=""
+        open={advanced}
+        onToggle={(e) => { setAdvanced(e.currentTarget.open) }}
+      >
+        <summary>{t('adv.summary')}</summary>
+        {advanced
+          ? (
+            <div className="osw-start-models" data-os-optics-models-embed="">
+              {renderFactorySlot('settings.section.view', { id: 'models', close: () => undefined }, {
+                fallback: <p className="oss-note" data-os-optics-models-unavailable="">{t('models.unavailable')}</p>,
+              })}
+            </div>
+          )
+          : null}
+      </details>
     </>
   )
 }
 
-function ModelStatus({ route, names, t }: { route: RouteView; names: Readonly<Record<string, string>>; t: T }): ReactNode {
-  switch (route.state) {
-    case 'loading':
-      return <p className="osw-start-status">{t('model.loading')}</p>
-    case 'error':
-      return <p className="osw-start-status">{t('model.error')}</p>
-    case 'none': {
-      const label = routeLabel(names, route.provider, route.model)
-      return (
-        <>
-          <p className="osw-start-status">{t('model.none')}</p>
-          {label !== '' ? <p className="osw-start-note">{`${t('model.default')}: ${label}`}</p> : null}
-        </>
-      )
-    }
-    case 'unusable': {
-      const label = routeLabel(names, route.provider, route.model)
-      const working = route.routable.map(id => names[id] ?? id).join(', ')
-      return (
-        <>
-          <p className="osw-start-status osw-start-warn" data-os-optics-route-unusable="">{t('model.unusable')}</p>
-          {label !== '' ? <p className="osw-start-note">{`${t('model.default')}: `}<span data-os-optics-route-label="">{label}</span></p> : null}
-          <p className="osw-start-note">{`${t('model.working')}: `}<span data-os-optics-route-working="">{working}</span></p>
-          <p className="osw-start-note">{t('model.unusableHint')}</p>
-        </>
-      )
-    }
-    case 'ready':
-      return (
-        <p className="osw-start-status osw-start-ok">
-          <span className="osw-dot" />
-          {`${t('model.ready')}: `}
-          <span data-os-optics-route-label="">{routeLabel(names, route.provider, route.model)}</span>
-        </p>
-      )
-  }
-}
-
-/** Entry points: each prepares an unsent draft, except the example, which needs no model at all. */
-function EntryPoints({ controls, t, route, exampleCapable }: { controls: OnboardingControls; t: T; route: RouteView; exampleCapable: boolean }): ReactNode {
-  const workspaces = useObservable(controls.workspaces)
-  const [workspaceId, setWorkspaceId] = useState<string | undefined>(undefined)
-  const [openMenu, setOpenMenu] = useState(false)
-  const [notice, setNotice] = useState<keyof WorkbenchDict | undefined>(undefined)
+/** Pick a model, test it, and make it the default for new chats, without a chat. */
+function ModelPicker({ controls, route }: { controls: OnboardingControls; route: RouteView }): ReactNode {
+  const { t } = controls
+  const groups: readonly ModelGroup[] = useObservable(controls.groups)
+  const outcome = useObservable(controls.test)
+  const names = useObservable(controls.routeNames)
+  const [chosen, setChosen] = useState<string | undefined>(undefined)
+  const [tested, setTested] = useState<string | undefined>(undefined)
+  const [confirming, setConfirming] = useState(false)
+  const [message, setMessage] = useState<{ kind: 'used' | 'failed'; label: string } | undefined>(undefined)
   const [busy, setBusy] = useState(false)
-  const selected = workspaceId !== undefined && workspaces.some(w => w.workspaceId === workspaceId) ? workspaceId : undefined
-  const draft = (kind: DraftKind, vars?: { path?: string }): void => {
-    setNotice(controls.draft(kind, selected, vars) === 'drafted' ? undefined : 'begin.unavailable')
+  const selectId = useId()
+  const valid = chosen !== undefined && groups.some(g => g.models.some(m => choiceKey(g.id, m.id) === chosen))
+  const current = valid ? chosen : initialChoice(groups, route)
+  const pick = current === undefined ? undefined : parseChoice(current)
+  if (groups.length === 0 || pick === undefined) {
+    return <p className="oss-note" data-os-optics-model-picker-empty="">{t('pick.none')}</p>
   }
-  const pickProject = async (): Promise<void> => {
+  const pickLabel = routeLabel(names, pick.provider, pick.model)
+  const isDefault = route.state === 'ready' && route.provider === pick.provider && route.model === pick.model
+  const shown = tested === current ? outcome : undefined
+  const passed = shown?.state === 'done' && shown.result.ok
+  const use = async (confirm: boolean): Promise<void> => {
     setBusy(true)
     try {
-      const picked = await controls.pickFolder()
-      if (picked === null) return
-      if (picked === 'unavailable') {
-        setNotice('begin.pickerUnavailable')
-        draft('project')
-        return
-      }
-      draft('project', { path: picked })
+      const answer = await controls.setDefault(pick.provider, pick.model, confirm)
+      setMessage({ kind: answer.ok ? 'used' : 'failed', label: pickLabel })
     } finally {
       setBusy(false)
     }
   }
+  return (
+    <div className="oss-picker" data-os-optics-model-picker-wrap="">
+      <div className="oss-row oss-wrap">
+        <label className="oss-field oss-grow" htmlFor={selectId}>
+          <span className="oss-field-label">{t('pick.label')}</span>
+          <select
+            id={selectId}
+            value={current}
+            data-os-optics-model-picker=""
+            onChange={(e) => { setChosen(e.currentTarget.value); setMessage(undefined); setConfirming(false) }}
+          >
+            {groups.map(g => (
+              <optgroup key={g.id} label={g.name}>
+                {g.models.map(m => (
+                  <option key={m.id} value={choiceKey(g.id, m.id)}>
+                    {/* The closed select shows only the option: name the route too (two routes may serve a same-named model). */}
+                    {`${g.name} · ${m.name}${route.state === 'ready' && route.provider === g.id && route.model === m.id ? ` (${t('pick.current')})` : ''}`}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="osw-reset"
+          data-os-optics-test-connection=""
+          disabled={outcome?.state === 'running'}
+          onClick={() => { setTested(current); setMessage(undefined); void controls.testConnection({ provider: pick.provider, model: pick.model }) }}
+        >
+          {t('pick.test')}
+        </button>
+      </div>
+      <TestResultView outcome={shown} t={t} />
+      {!isDefault
+        ? (
+          <div className="oss-row oss-wrap">
+            <button type="button" className="osw-primary" data-os-optics-use-model="" disabled={!passed || busy} onClick={() => { void use(false) }}>{t('pick.use')}</button>
+            {!passed ? <button type="button" className="oss-link" data-os-optics-use-untested="" onClick={() => { setConfirming(true) }}>{t('pick.useUntested')}</button> : null}
+          </div>
+        )
+        : null}
+      {!isDefault ? <p className="oss-note">{t('pick.useHint')}</p> : null}
+      {confirming
+        ? (
+          <div className="oss-inline-confirm" role="alertdialog" aria-label={t('pick.useUntested')} data-os-optics-use-untested-confirm="">
+            <p>{fill(t('pick.confirmUntested'), { label: pickLabel })}</p>
+            <div className="oss-row">
+              <button type="button" className="osw-reset" onClick={() => { setConfirming(false) }}>{t('pick.cancel')}</button>
+              <button type="button" className="osw-primary" data-os-optics-use-untested-go="" disabled={busy} onClick={() => { setConfirming(false); void use(true) }}>{t('pick.confirm')}</button>
+            </div>
+          </div>
+        )
+        : null}
+      {message !== undefined
+        ? (
+          <p className={message.kind === 'used' ? 'oss-ok' : 'oss-warn'} role="status" data-os-optics-use-model-result={message.kind}>
+            {message.kind === 'used' ? fill(t('pick.used'), { label: message.label }) : t('pick.failed')}
+          </p>
+        )
+        : null}
+    </div>
+  )
+}
+
+/** Compact model status; the setup unfolds on demand. */
+function ModelCard({ controls, route, panel, renderFactorySlot }: {
+  controls: OnboardingControls; route: RouteView; panel: StartPanel; renderFactorySlot: RenderFactorySlot
+}): ReactNode {
+  const { t } = controls
+  const names = useObservable(controls.routeNames)
+  const open = panel === 'model'
+  const known = route.state !== 'loading' && route.state !== 'error'
+  const label = known ? routeLabel(names, route.provider, route.model) : ''
+  const line = route.state === 'loading' ? t('mdl.loading')
+    : route.state === 'error' ? t('mdl.error')
+      : route.state === 'ready' ? fill(t('mdl.ready'), { label })
+        : route.state === 'unusable' ? fill(t('mdl.unusable'), { label: label === '' ? '—' : label })
+          : t('mdl.none')
+  return (
+    <section className="oss-card oss-model" data-os-optics-model-card="" data-open={open ? 'true' : 'false'}>
+      <h2 className="oss-h2">{t('mdl.heading')}</h2>
+      <p className="oss-status" data-os-optics-model-status={route.state}>
+        <span className="oss-dot" data-state={route.state} />
+        <span data-os-optics-route-label="">{line}</span>
+      </p>
+      {route.state === 'unusable' ? <p className="oss-note">{t('mdl.unusableHint')}</p> : null}
+      <button
+        type="button"
+        className={route.state === 'ready' || open ? 'osw-reset' : 'osw-primary'}
+        aria-expanded={open}
+        data-os-optics-model-setup-toggle=""
+        onClick={() => { controls.openPanel(open ? 'none' : 'model') }}
+      >
+        {open ? t('mdl.hide') : route.state === 'ready' ? t('mdl.change') : t('mdl.setup')}
+      </button>
+      {open
+        ? (
+          <div className="oss-model-setup" data-os-optics-model-setup="">
+            <ModelPicker controls={controls} route={route} />
+            <AddModel controls={controls} renderFactorySlot={renderFactorySlot} />
+          </div>
+        )
+        : null}
+    </section>
+  )
+}
+
+/** Where the user's projects are, and opening one (or another folder). */
+function ProjectsPanel({ controls }: { controls: OnboardingControls }): ReactNode {
+  const { t } = controls
+  const workspaces = useObservable(controls.workspaces)
+  const focused = useObservable(controls.focusedPath)
+  const [path, setPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const inputId = useId()
+  const open = async (run: () => Promise<boolean>): Promise<void> => {
+    setBusy(true)
+    setFailed(false)
+    try {
+      if (!await run()) setFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const choose = async (): Promise<void> => {
+    const picked = await controls.pickFolder()
+    if (typeof picked === 'string' && picked !== 'unavailable') {
+      setPath(picked)
+      await open(() => controls.openFolder(picked))
+    }
+  }
+  return (
+    <div className="oss-projects" data-os-optics-projects="">
+      <p className="oss-note">{t('projects.where')}</p>
+      {workspaces.length === 0
+        ? <p className="oss-note">{t('projects.none')}</p>
+        : (
+          <ul className="oss-project-list">
+            {workspaces.map(w => (
+              <li key={w.workspaceId} className="oss-project" data-os-optics-project={w.workspaceId}>
+                <span className="oss-project-text">
+                  <span className="oss-strong">{w.title}</span>
+                  <span className="oss-path" title={w.path}>{w.path}</span>
+                </span>
+                {focused === w.path
+                  ? <span className="oss-chip" data-state="current">{t('projects.current')}</span>
+                  : <button type="button" className="osw-reset" disabled={busy} data-os-optics-project-open={w.workspaceId} onClick={() => { void open(() => controls.openProject(w.workspaceId)) }}>{t('projects.open')}</button>}
+              </li>
+            ))}
+          </ul>
+        )}
+      <p className="oss-strong oss-mt">{t('projects.other')}</p>
+      <div className="oss-row oss-wrap">
+        <button type="button" className="osw-reset" disabled={busy} data-os-optics-project-choose="" onClick={() => { void choose() }}>{t('projects.choose')}</button>
+        <label className="oss-field" htmlFor={inputId}>
+          <span className="oss-visually-hidden">{t('projects.pathLabel')}</span>
+          <input
+            id={inputId}
+            type="text"
+            value={path}
+            spellCheck={false}
+            placeholder={t('projects.pathPlaceholder')}
+            data-os-optics-project-path=""
+            onChange={(e) => { setPath(e.currentTarget.value); setFailed(false) }}
+          />
+        </label>
+        <button type="button" className="osw-reset" disabled={busy || path.trim() === ''} data-os-optics-project-add="" onClick={() => { void open(() => controls.openFolder(path.trim())) }}>
+          {busy ? t('projects.busy') : t('projects.add')}
+        </button>
+      </div>
+      {failed ? <p className="oss-warn" role="alert" data-os-optics-project-failed="">{t('projects.failed')}</p> : null}
+    </div>
+  )
+}
+
+function ActionRow({ id, title, hint, expanded, onClick, children }: {
+  id: string; title: string; hint: string; expanded?: boolean; onClick: () => void; children?: ReactNode
+}): ReactNode {
+  return (
+    <li className="oss-action" data-expanded={expanded === true ? 'true' : 'false'}>
+      <button type="button" className="oss-action-button" data-os-optics-entry={id} {...(expanded === undefined ? {} : { 'aria-expanded': expanded })} onClick={onClick}>
+        <span className="oss-action-text">
+          <span className="oss-action-title">{title}</span>
+          <span className="oss-action-hint">{hint}</span>
+        </span>
+        <span className="oss-action-chevron" aria-hidden="true">{expanded === undefined ? '→' : expanded ? '▾' : '▸'}</span>
+      </button>
+      {expanded === true ? <div className="oss-action-body">{children}</div> : null}
+    </li>
+  )
+}
+
+/** The Start view, over the workbench stage. */
+export function StartView({ controls, renderFactorySlot, Mark, exampleCapable }: {
+  controls: OnboardingControls
+  /** The visible Viewer announced the `examples` capability. */
+  exampleCapable: boolean
+  /** Unused: the view reads its strings from `controls.t` (workbench and Start dictionaries). */
+  t?: unknown
+  renderFactorySlot: RenderFactorySlot
+  Mark: (props: { size: number }) => ReactNode
+}): ReactNode {
+  const { t } = controls
+  const start = useObservable(controls.start)
+  const panel = useObservable(controls.panel)
+  const workspaces = useObservable(controls.workspaces)
+  const focused = useObservable(controls.focusedPath)
+  const route = start.route
+  const [notice, setNotice] = useState<keyof WorkbenchDict | undefined>(undefined)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { void controls.imports.refresh() }, [controls])
+  const current = workspaces.find(w => w.path === focused)
+  const toggle = (next: StartPanel): void => { controls.openPanel(panel === next ? 'none' : next) }
+  const draft = (kind: DraftKind): void => {
+    setNotice(controls.draft(kind, current?.workspaceId) === 'drafted' ? undefined : 'begin.unavailable')
+  }
   const example = async (): Promise<void> => {
     setBusy(true)
     try {
-      const outcome = await controls.showExample(selected)
+      const outcome = await controls.showExample(current?.workspaceId)
       setNotice(outcome === 'unavailable' ? 'begin.exampleUnavailable' : undefined)
     } finally {
       setBusy(false)
     }
   }
   return (
-    <>
-      {workspaces.length > 1
-        ? (
-          <label className="osw-start-workspace">
-            <span>{t('begin.workspace')}</span>
-            <select
-              value={selected ?? ''}
-              data-os-optics-start-workspace=""
-              onChange={(event) => { setWorkspaceId(event.currentTarget.value === '' ? undefined : event.currentTarget.value) }}
-            >
-              <option value="">{'—'}</option>
-              {workspaces.map(w => <option key={w.workspaceId} value={w.workspaceId} title={w.path}>{w.title}</option>)}
-            </select>
-          </label>
-        )
-        : null}
-      <div className="osw-entries">
-        <button type="button" className="osw-entry" data-os-optics-entry="new" onClick={() => { draft('new') }}>
-          <span className="osw-choice-title">{t('begin.new')}</span>
-          <span className="osw-choice-hint">{t('begin.newHint')}</span>
-        </button>
-        <div className="osw-entry-wrap">
-          <button type="button" className="osw-entry" aria-expanded={openMenu} data-os-optics-entry="open" onClick={() => { setOpenMenu(o => !o) }}>
-            <span className="osw-choice-title">{t('begin.open')}</span>
-            <span className="osw-choice-hint">{t('begin.openHint')}</span>
-          </button>
-          {openMenu
-            ? (
-              <div className="osw-entry-menu" data-os-optics-open-menu="">
-                <button type="button" className="osw-reset" data-os-optics-entry="prescription" onClick={() => { draft('prescription') }}>{t('begin.openPrescription')}</button>
-                <button type="button" className="osw-reset" data-os-optics-entry="project" disabled={busy} onClick={() => { void pickProject() }}>{t('begin.openProject')}</button>
-              </div>
-            )
-            : null}
-        </div>
-        <button type="button" className="osw-entry" data-os-optics-entry="analyze" onClick={() => { draft('analyze') }}>
-          <span className="osw-choice-title">{t('begin.analyze')}</span>
-          <span className="osw-choice-hint">{t('begin.analyzeHint')}</span>
-        </button>
-        {/* Only a Viewer that announces `examples` shows a bundled example; otherwise the entry only reveals the Viewer and says so. */}
-        <button
-          type="button"
-          className="osw-entry"
-          data-os-optics-entry="example"
-          data-os-optics-example-mode={exampleCapable ? 'example' : 'viewer'}
-          disabled={busy}
-          onClick={() => { void example() }}
-        >
-          <span className="osw-choice-title">{t(exampleCapable ? 'begin.example' : 'begin.viewer')}</span>
-          <span className="osw-choice-hint">{t(exampleCapable ? 'begin.exampleHint' : 'begin.viewerHint')}</span>
-        </button>
-      </div>
-      <p className="osw-start-note">{t('begin.draftNote')}</p>
-      {route.state !== 'ready' ? <p className="osw-start-note">{t('begin.needsModel')}</p> : null}
-      {notice !== undefined ? <p className="osw-start-notice" role="status" data-os-optics-start-notice={notice}>{t(notice)}</p> : null}
-    </>
-  )
-}
-
-/** The Start view, over the workbench stage. */
-export function StartView({ controls, t, renderFactorySlot, Mark, exampleCapable }: {
-  controls: OnboardingControls
-  /** The visible Viewer announced the `examples` capability. */
-  exampleCapable: boolean
-  t: T
-  renderFactorySlot: RenderFactorySlot
-  Mark: (props: { size: number }) => ReactNode
-}): ReactNode {
-  const start = useObservable(controls.start)
-  const outcome = useObservable(controls.test)
-  const names = useObservable(controls.routeNames)
-  const route = start.route
-  const ready = route.state === 'ready'
-  return (
-    <section className="osw-start" data-os-optics-start="" data-os-optics-route={route.state} aria-labelledby="os-optics-start-title">
-      <div className="osw-start-inner">
-        <header className="osw-start-hero">
-          <span className="osw-start-mark"><Mark size={44} /></span>
-          <div className="osw-start-heading">
+    <section className="osw-start oss-start" data-os-optics-start="" data-os-optics-route={route.state} data-os-optics-start-panel={panel} aria-labelledby="os-optics-start-title">
+      <div className="oss-inner">
+        <header className="oss-hero">
+          <span className="oss-mark"><Mark size={36} /></span>
+          <div className="oss-heading">
             <h1 id="os-optics-start-title">{t('start.title')}</h1>
-            <p>{t('start.subtitle')}</p>
+            <p>{t(exampleCapable ? 'home.subtitle' : 'home.subtitleViewer')}</p>
           </div>
-          <button type="button" className="osw-reset" data-os-optics-start-close="" onClick={() => { controls.setOpen(false) }}>{t('start.close')}</button>
+          <button type="button" className="osw-reset" data-os-optics-start-close="" onClick={() => { controls.setOpen(false) }}>{t('home.back')}</button>
         </header>
-        <section className="osw-start-card" data-os-optics-model-card="">
-          <h2>{t('model.heading')}</h2>
-          <ModelStatus route={route} names={names} t={t} />
-          <div className="osw-start-actions">
-            <button
-              type="button"
-              className="osw-primary"
-              data-os-optics-test-connection=""
-              disabled={outcome?.state === 'running' || route.state === 'loading'}
-              onClick={() => { void controls.testConnection() }}
-            >
-              {t('test.button')}
-            </button>
+        <div className="oss-grid">
+          <div className="oss-main">
+            <section className="oss-card oss-example" data-os-optics-begin-card="">
+              <div className="oss-preview"><OpticsPreview label={t('example.preview')} /></div>
+              <div className="oss-example-text">
+                <h2 className="oss-h2">{t(exampleCapable ? 'example.heading' : 'example.viewerHeading')}</h2>
+                <p className="oss-note">{t(exampleCapable ? 'example.hint' : 'begin.viewerHint')}</p>
+                <div className="oss-row oss-wrap">
+                  {/* Only a Viewer that announces `examples` shows a bundled example; otherwise the entry only reveals the Viewer and says so. */}
+                  <button
+                    type="button"
+                    className="osw-primary"
+                    data-os-optics-entry="example"
+                    data-os-optics-example-mode={exampleCapable ? 'example' : 'viewer'}
+                    disabled={busy}
+                    onClick={() => { void example() }}
+                  >
+                    {t(exampleCapable ? 'example.button' : 'example.viewerButton')}
+                  </button>
+                </div>
+                <p className="oss-note">{t('example.back')}</p>
+              </div>
+            </section>
+            {notice !== undefined ? <p className="oss-warn" role="status" data-os-optics-start-notice={notice}>{t(notice)}</p> : null}
+            <ul className="oss-actions" aria-label={t('act.heading')}>
+              <ActionRow id="open" title={t('act.open')} hint={t('act.openHint')} expanded={panel === 'projects'} onClick={() => { toggle('projects') }}>
+                <ProjectsPanel controls={controls} />
+              </ActionRow>
+              <ActionRow id="import" title={t('act.import')} hint={t('act.importHint')} expanded={panel === 'import'} onClick={() => { toggle('import') }}>
+                <ImportSection controls={controls} />
+              </ActionRow>
+              <ActionRow id="new" title={t('act.new')} hint={t('act.newHint')} onClick={() => { draft('new') }} />
+            </ul>
+            <details className="oss-more">
+              <summary>{t('act.more')}</summary>
+              <div className="oss-row oss-wrap">
+                <button type="button" className="osw-reset" data-os-optics-entry="prescription" onClick={() => { draft('prescription') }}>{t('act.prescription')}</button>
+                <button type="button" className="osw-reset" data-os-optics-entry="analyze" onClick={() => { draft('analyze') }}>{t('act.analyze')}</button>
+              </div>
+              <p className="oss-note">{t('begin.draftNote')}</p>
+            </details>
           </div>
-          <TestResultView outcome={outcome} t={t} />
-          {ready
-            ? (
-              <details className="osw-start-change">
-                <summary>{t('model.change')}</summary>
-                <SetupGuide controls={controls} t={t} renderFactorySlot={renderFactorySlot} />
-              </details>
-            )
-            : <SetupGuide controls={controls} t={t} renderFactorySlot={renderFactorySlot} />}
-        </section>
-        <section className="osw-start-card" data-os-optics-begin-card="">
-          <h2>{t('begin.heading')}</h2>
-          <EntryPoints controls={controls} t={t} route={route} exampleCapable={exampleCapable} />
-        </section>
+          <aside className="oss-side">
+            <ModelCard controls={controls} route={route} panel={panel} renderFactorySlot={renderFactorySlot} />
+            <section className="oss-card oss-where" data-os-optics-where="">
+              {current !== undefined
+                ? (
+                  <>
+                    <p className="oss-strong">{fill(t('home.where'), { name: current.title })}</p>
+                    <p className="oss-path" title={current.path}>{current.path}</p>
+                  </>
+                )
+                : null}
+              <p className="oss-note">{t('home.returnHint')}</p>
+            </section>
+          </aside>
+        </div>
       </div>
     </section>
   )

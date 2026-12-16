@@ -14,9 +14,12 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ConnectionTestRequest } from '../connection-check.ts'
 import { cell, type Observable } from './observable.ts'
 import {
-  EXAMPLES_CAPABILITY, INITIAL_START, draftText, requestConnectionTest, routeViewOf, startVisible, withRoute,
-  type DraftKind, type StartState, type TestOutcome,
+  EXAMPLES_CAPABILITY, INITIAL_START, draftText, modelGroupsOf, requestConnectionTest, routeViewOf, startVisible, withRoute,
+  type DraftKind, type ModelGroup, type StartState, type TestOutcome,
 } from './onboarding.ts'
+import { createImportControls, importLang, requestDefaultModel, type ImportControls } from './import-client.ts'
+import type { DefaultModelAnswer } from '../import-contract.ts'
+import type { StartDict } from './start-locales.ts'
 import { AUTH_TIMEOUT_MS, PROBE_TIMEOUT_MAX_MS, type PoolEntry, type ViewerPool } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import type { WorkbenchDict } from './locales.ts'
@@ -39,6 +42,10 @@ export interface ProviderChoice {
 }
 
 export type DraftOutcome = 'drafted' | 'unavailable'
+/** Translate over the workbench and Start view dictionaries (one locale namespace). */
+export type StartT = (key: keyof WorkbenchDict | keyof StartDict) => string
+/** Which part of the Start view is unfolded. */
+export type StartPanel = 'none' | 'projects' | 'import' | 'model'
 export type ExampleOutcome = 'shown' | 'revealed' | 'unavailable'
 
 /** What the Start view and the provider-card button use. */
@@ -49,7 +56,29 @@ export interface OnboardingControls {
   readonly providers: Observable<readonly ProviderChoice[]>
   /** Display names of provider routes, by route id (from the catalog). */
   readonly routeNames: Observable<Readonly<Record<string, string>>>
+  /** Routes that can serve a model now, with their models (the model picker). */
+  readonly groups: Observable<readonly ModelGroup[]>
+  /** The unfolded part of the Start view. */
+  readonly panel: Observable<StartPanel>
+  /** The in-app import. */
+  readonly imports: ImportControls
+  /** Strings of the Start view (workbench and Start dictionaries). */
+  readonly t: StartT
+  /** The UI language as the launcher's message language. */
+  lang(): 'en' | 'zh-CN'
   setOpen(open: boolean): void
+  /** Show the Start view with one part unfolded (the import entry of other menus uses `import`). */
+  openPanel(panel: StartPanel): void
+  /** Make a model the default for new chats (the Host requires a passed test, or `confirm`). */
+  setDefault(provider: string, model: string, confirm?: boolean): Promise<DefaultModelAnswer>
+  /** Workspace directory of the focused Session (where the user is now). */
+  readonly focusedPath: Observable<string | undefined>
+  /** Open a conversation (a continued older one) in the workbench. */
+  openConversation(sessionId: string): boolean
+  /** Open a known project (Workspace) in the workbench. */
+  openProject(workspaceId: string): Promise<boolean>
+  /** Register a folder as a project and open it. */
+  openFolder(path: string): Promise<boolean>
   /** Re-read the model catalog now. */
   refresh(): void
   /** Test a route (empty: the default route); the Start view's result is kept in `test`. */
@@ -63,12 +92,16 @@ export interface OnboardingControls {
 }
 
 export interface OnboardingDeps {
-  readonly t: (key: keyof WorkbenchDict) => string
+  readonly t: StartT
+  /** The host's active locale. */
+  readonly locale?: () => string
   readonly pool: () => ViewerPool | undefined
   /** Workspace directory of the focused Session, if any. */
   readonly focusedWorkspacePath: () => string | undefined
   /** Keep the workbench shown through the host navigation an entry point starts. */
   readonly keepWorkbench: () => void
+  /** The focused Session's workspace directory, observed (defaults to a snapshot of `focusedWorkspacePath`). */
+  readonly focusedPath?: Observable<string | undefined>
   readonly fetcher?: typeof fetch
 }
 
@@ -89,7 +122,10 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
   const workspaces = cell<readonly WorkspaceChoice[]>([])
   const providers = cell<readonly ProviderChoice[]>([])
   const routeNames = cell<Readonly<Record<string, string>>>({})
+  const groups = cell<readonly ModelGroup[]>([])
+  const panel = cell<StartPanel>('none')
   const fetcher = deps.fetcher ?? ((input, init) => globalThis.fetch(input, init))
+  const imports = createImportControls(fetcher)
   let catalogNames: Readonly<Record<string, string>> = {}
   // A provider without a key may be absent from the catalog: fall back to the Models page's own display name.
   const publishNames = (): void => {
@@ -117,6 +153,7 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
         for (const group of response.value.groups) names[group.id] = group.name
         catalogNames = names
         publishNames()
+        groups.set(modelGroupsOf(response.value))
         start.update(s => withRoute(s, routeViewOf(response.value)))
       }, (error: unknown) => {
         if (mine === generation) start.update(s => withRoute(s, { state: 'error', message: String(error) }))
@@ -155,7 +192,13 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
     child.effect(() => child.workspaces.list.subscribe(read), 'os-optics: workspace choices')
   })
 
-  let navigation: Pick<UiWorkspace, 'startSession' | 'openWorkspace' | 'pickDirectory'> | undefined
+  let createWorkspace: ((input: { path: string }) => Promise<{ workspaceId: string }>) | undefined
+  ctx.inject(['workspaces'], (child) => {
+    createWorkspace = input => child.workspaces.create(input) as Promise<{ workspaceId: string }>
+    child.effect(() => () => { createWorkspace = undefined }, 'os-optics: project folders')
+  })
+
+  let navigation: Pick<UiWorkspace, 'startSession' | 'openWorkspace' | 'pickDirectory' | 'openSession'> | undefined
   ctx.inject(['uiWorkspace'], (child) => {
     navigation = child.uiWorkspace
     child.effect(() => () => { navigation = undefined }, 'os-optics: onboarding navigation')
@@ -170,16 +213,68 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
     return id !== undefined && workspaces.getSnapshot().some(w => w.workspaceId === id) ? id as WorkspaceId : undefined
   }
 
+  const openProject = async (workspaceId: string): Promise<boolean> => {
+    const target = known(workspaceId)
+    if (target === undefined || navigation === undefined) return false
+    deps.keepWorkbench()
+    try {
+      await navigation.openWorkspace(target)
+    } catch {
+      return false
+    }
+    start.update(s => ({ ...s, open: false }))
+    return true
+  }
+
   return {
     start,
     test,
     workspaces,
     providers,
     routeNames,
+    groups,
+    panel,
+    imports,
+    t: deps.t,
+    lang: () => importLang(deps.locale?.() ?? 'en'),
     setOpen: (open) => {
       // The default can change outside the events read above (the composer's model menu saves it): re-read on open.
-      if (open) refreshNow()
+      if (open) { refreshNow(); void imports.refresh() }
       start.update(s => (s.open === open ? s : { ...s, open }))
+    },
+    openPanel: (next) => {
+      panel.set(next)
+      refreshNow()
+      void imports.refresh()
+      start.update(s => (s.open === true ? s : { ...s, open: true }))
+    },
+    setDefault: async (provider, model, confirm = false) => {
+      const answer = await requestDefaultModel(fetcher, { provider, model, ...(confirm ? { confirm: true } : {}) })
+      if (answer.ok) refreshNow()
+      return answer
+    },
+    focusedPath: deps.focusedPath ?? cell<string | undefined>(deps.focusedWorkspacePath()),
+    openConversation: (sessionId) => {
+      if (navigation === undefined) return false
+      deps.keepWorkbench()
+      navigation.openSession(sessionId as Parameters<UiWorkspace['openSession']>[0])
+      start.update(s => ({ ...s, open: false }))
+      return true
+    },
+    openProject,
+    openFolder: async (path) => {
+      if (createWorkspace === undefined) return false
+      let created: { workspaceId: string }
+      try {
+        created = await createWorkspace({ path })
+      } catch {
+        return false
+      }
+      // The list may not carry the new Workspace yet: wait for it briefly so navigation knows it.
+      for (let i = 0; i < 20 && !workspaces.getSnapshot().some(w => w.workspaceId === created.workspaceId); i++) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      return openProject(created.workspaceId)
     },
     refresh: () => { refreshNow() },
     testConnection: async (request = {}, { record = true } = {}) => {
@@ -197,6 +292,15 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
       return 'drafted'
     },
     pickFolder: async () => {
+      // Desktop: the window's own folder chooser (the same bridge the runtime's native picker uses).
+      const desktop = (globalThis as { __DSH_DIRECTORY_PICKER__?: { pick?: () => Promise<string | null> } }).__DSH_DIRECTORY_PICKER__
+      if (typeof desktop?.pick === 'function') {
+        try {
+          return await desktop.pick()
+        } catch {
+          // Fall back to the Host's chooser.
+        }
+      }
       if (navigation === undefined) return 'unavailable'
       try {
         return await navigation.pickDirectory()

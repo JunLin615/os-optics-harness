@@ -21,6 +21,7 @@
   let context = null
   let authed = false
   let challengeSeq = 0
+  let keepLayout = false
   const held = []
 
   // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
@@ -53,6 +54,9 @@
       case 'os-optics.locale':
         // os-optics-kit#163: the Viewer UI language.
         return data.locale === 'en' || data.locale === 'zh-CN' ? { ok: true } : { ok: false, reason: 'invalid-locale' }
+      case 'os-optics.layout':
+        // Contract C4: only a page that announced `layout` takes it (the Kit's Live page).
+        return capabilities.includes('layout') && (data.layout === 'workspace' || data.layout === 'presentation') ? { ok: true } : { ok: false, reason: 'invalid-layout' }
       case 'os-optics.example.show':
         // Proposed (not yet in the Kit): show a bundled example; only for a page that announced `examples`.
         return capabilities.includes('examples') && optionalString(data.case) ? { ok: true } : { ok: false, reason: 'invalid-example' }
@@ -105,6 +109,12 @@
     } else if (data.type === 'os-optics.locale') {
       $('locale').textContent = data.locale
       document.body.dataset.locale = data.locale
+    } else if (data.type === 'os-optics.layout') {
+      // `keepLayout(true)`: like an older Kit or one keeping its own choice, the page takes the message but keeps its layout.
+      if (!keepLayout) {
+        $('layout').textContent = data.layout
+        document.body.dataset.layout = data.layout
+      }
     } else if (data.type === 'os-optics.example.show') {
       document.body.dataset.example = data.case ?? 'default'
     }
@@ -149,6 +159,18 @@
       if (message === undefined || parentOrigin === null) return false
       window.parent.postMessage(message, parentOrigin)
       report({ kind: 'released', message })
+      return true
+    },
+    // Contract C4: keep the page's own layout whatever the host posts (true), or take it again (false).
+    keepLayout: (keep) => { keepLayout = keep === true; return keepLayout },
+    // A later `ready` of this document (as after a renewed authentication), naming the layout it shows, as the Kit does.
+    announce: () => {
+      if (!authed || parentOrigin === null) return false
+      const ready = { type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }
+      const shown = document.body.dataset.layout
+      if (capabilities.includes('layout') && (shown === 'workspace' || shown === 'presentation')) ready.layout = shown
+      window.parent.postMessage(ready, parentOrigin)
+      report({ kind: 'ready-posted', targetOrigin: parentOrigin, layout: ready.layout ?? null })
       return true
     },
     // Protocol violation on purpose: a well-formed selection posted to `top` instead of `parent`.

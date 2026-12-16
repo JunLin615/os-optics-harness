@@ -2,6 +2,36 @@
  * Workbench stylesheet. The conversation occurrence keeps one fixed DOM
  * position in every presentation; docked, floating and minimized differ
  * only by attributes and these rules, so React never remounts the composer.
+ *
+ * Host visual coordination (contract C4). The workbench uses the DeepSeek Harness design tokens the host publishes
+ * on `body` (ui-theme `design-platform.css`, `base.css`, `gradient-shadow-text.css`; ui-primitives `Button`,
+ * `SegmentedControl`; ui-conversation `ConversationRoot` header), read at dsh 0.3.0-rc.2. The Kit's embedded
+ * workspace layout mirrors these values in its own served CSS file; the fallbacks below are the light-theme values.
+ *
+ * | Role | Host token | Light | Dark |
+ * | --- | --- | --- | --- |
+ * | Page base | --dsw-alias-bg-base | rgb(255 255 255) | rgb(21 21 23) |
+ * | Surface (toolbar, panels) | --dsw-alias-bg-layer-1 | rgb(255 255 255) | rgb(35 35 36) |
+ * | Raised surface | --dsw-alias-bg-layer-2 | rgb(255 255 255) | rgb(44 44 46) |
+ * | Toolbar and panel rule | --dsw-alias-border-l3, 0.5px | rgba(0 0 0 / .12) | rgba(255 255 255 / .16) |
+ * | Control outline | --dsw-alias-border-l3, inset 0.5px | as above | as above |
+ * | Text primary / secondary / tertiary | --dsw-alias-label-primary / -secondary / -tertiary | rgb(15 17 21) / rgb(97 102 107) / rgb(129 133 140) | rgb(249 250 251) / rgb(207 211 214) / rgb(173 178 184) |
+ * | Hover / pressed fill | --dsw-alias-interactive-bg-hover / -active | rgba(38 49 72 / .06) / .1 | rgba(255 255 255 / .08) / .14 |
+ * | Accent (state) | --dsw-alias-state-business-primary | rgb(65 118 230) | rgb(65 118 230) |
+ *
+ * | Metric | Host value | Source |
+ * | --- | --- | --- |
+ * | Toolbar height | 50px: 10px block padding around a 30px row | ConversationRoot `.header` / `.titleRow` |
+ * | Toolbar inline padding | 20px | ConversationRoot `.header` |
+ * | Compact control | 28px high, 0 10px padding, radius 8px (--dsw-radius-sm), 12px/18px | Button `.sm` |
+ * | Segmented control | track 2px padding, radius 10px, items radius 8px, selected item on bg-layer-1 | SegmentedControl |
+ * | Radii | 4 / 8 / 12 / 16 / 20px (--dsw-radius-xs/sm/md/lg/xl) | base.css |
+ * | Type | 14px/20px title (500), 13px/20px body (--dsw-font-xs-13), 12px/18px controls (--dsw-font-xxs-12), 11px/14px caption | gradient-shadow-text.css |
+ * | Spacing | 4px grid: 4, 8, 12, 16, 20px; 8px between controls, 12px between groups | ConversationRoot, Button |
+ * | Font | --dsw-font-family | base.css |
+ *
+ * The header never truncates its own words: below the widths named in the container queries a control shows its
+ * icon (its text stays the accessible name and tooltip), and what still does not fit wraps to a second row.
  */
 import { DOCK_SEPARATOR_WIDTH } from './layout.ts'
 
@@ -14,6 +44,8 @@ export const WORKBENCH_CSS = `
   --osw-label: var(--dsw-alias-label-primary, #1b1d21);
   --osw-label-2: var(--dsw-alias-label-secondary, #555b66);
   --osw-label-3: var(--dsw-alias-label-tertiary, #80858f);
+  /* The host's toolbar and control rule (0.5px). */
+  --osw-rule: var(--dsw-alias-border-l3, rgba(0,0,0,.12));
   position: relative;
   display: flex;
   flex-direction: column;
@@ -26,43 +58,120 @@ export const WORKBENCH_CSS = `
   background: var(--osw-base);
   color: var(--osw-label);
 }
+[data-os-optics-workbench] { container: osw / inline-size; }
 [data-os-optics-workbench] *, [data-os-optics-workbench] *::before, [data-os-optics-workbench] *::after { box-sizing: border-box; }
 .osw-header {
-  display: flex; align-items: center; gap: 12px; flex: none;
-  min-height: 44px; padding: 6px 12px 6px calc(12px + var(--dsh-frame-leading-clearance, 0px));
-  border-bottom: 1px solid var(--osw-border); background: var(--osw-surface);
+  position: relative; z-index: 3;
+  display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; row-gap: 6px; flex: none;
+  min-height: 50px; padding: 10px 20px 10px calc(20px + var(--dsh-frame-leading-clearance, 0px));
+  border-bottom: 0.5px solid var(--osw-rule); background: var(--osw-surface);
+  font-family: var(--dsw-font-family, inherit); font-size: 13px; line-height: 20px;
 }
-.osw-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.osw-brand-name { font-weight: 600; font-size: 14px; white-space: nowrap; }
-.osw-brand-sub { font-size: 12px; color: var(--osw-label-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.osw-hgroup { display: flex; align-items: center; gap: 8px; }
+.osw-hlead { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; gap: 12px; }
+/* Fills the row between the lead and the tools; never narrower than its content, so it wraps instead of clipping. */
+.osw-hstatus { flex: 1 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+.osw-htools { flex: none; margin-left: auto; }
+.osw-brand { display: flex; align-items: center; gap: 8px; flex: none; color: var(--osw-label); }
+.osw-brand > svg { flex: none; }
+.osw-brand-name { font-weight: 500; font-size: 14px; line-height: 20px; white-space: nowrap; }
+.osw-brand-sub { display: none; font-size: 12px; line-height: 18px; color: var(--osw-label-3); white-space: nowrap; }
 .osw-spacer { flex: 1; }
+.osw-hicon { flex: none; display: block; }
 .osw-badge {
-  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--osw-label-2);
-  padding: 2px 8px; border-radius: 999px; border: 1px solid var(--osw-border); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 18px; color: var(--osw-label-2);
+  height: 24px; padding: 0 8px; border-radius: 999px; box-shadow: inset 0 0 0 0.5px var(--osw-rule); white-space: nowrap; flex: none;
 }
 .osw-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--osw-label-3); flex: none; }
 [data-os-optics-viewer-badge="connected"] .osw-dot, [data-os-optics-run-status="finished"] .osw-dot { background: var(--dsw-alias-state-success-primary, #2e9d5b); }
-[data-os-optics-viewer-badge="connecting"] .osw-dot, [data-os-optics-run-status="running"] .osw-dot { background: var(--dsw-alias-state-business-primary, #3b6fd8); }
+[data-os-optics-viewer-badge="connecting"] .osw-dot, [data-os-optics-run-status="running"] .osw-dot { background: var(--dsw-alias-state-business-primary, #4176e6); }
 [data-os-optics-viewer-badge="disconnected"] .osw-dot, [data-os-optics-viewer-badge="refused"] .osw-dot,
 [data-os-optics-run-status="failed"] .osw-dot { background: var(--dsw-alias-state-error-primary, #d64545); }
-[data-os-optics-run-status="needs-input"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #d98a00); }
-.osw-context { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
-.osw-layout-reason { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+[data-os-optics-run-status="needs-input"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #f59e0b); }
+/* A connected Viewer needs no words: its state is the dot, the tooltip and the accessible name (diagnostics in About). */
+.osw-header [data-os-optics-viewer-badge="connected"] { width: 24px; padding: 0; justify-content: center; }
+.osw-header [data-os-optics-viewer-badge="connected"] .osw-badge-text { display: none; }
+/* Names and ids are shown whole: an item wider than the whole row breaks inside its words instead of being cut. */
+.osw-context {
+  font-size: 13px; line-height: 20px; color: var(--osw-label-2); flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere;
+}
+.osw-header .osw-layout-reason { color: var(--osw-label-2); }
+.osw-header .osw-layout-reason[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); color: var(--osw-label); }
+/* The agent's whole reason, on demand: below the toolbar, over the stage, never resizing the header. */
+.osw-reason-panel {
+  position: absolute; top: calc(100% + 6px); right: 12px; z-index: 20;
+  width: min(48ch, calc(100% - 24px)); padding: 10px 14px; border-radius: 10px;
+  border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label);
+  box-shadow: 0 12px 32px rgba(0,0,0,.18); font-size: 12px; line-height: 18px;
+}
+.osw-reason-title { margin: 0 0 4px; color: var(--osw-label-3); }
+.osw-reason-text { margin: 0; overflow-wrap: anywhere; }
+.osw-selection {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; min-height: 24px; padding: 3px 8px; border-radius: 8px;
+  font-size: 12px; line-height: 18px; color: var(--osw-label-2); background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06));
+}
+.osw-selection-label { display: none; white-space: nowrap; }
+.osw-selection-value { min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--osw-label); overflow-wrap: anywhere; }
+.osw-hbtn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; box-sizing: border-box;
+  height: 28px; padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm, 8px);
+  box-shadow: inset 0 0 0 0.5px var(--osw-rule); background: transparent; color: var(--osw-label);
+  font: inherit; font-size: 12px; line-height: 18px; white-space: nowrap; cursor: pointer;
+}
+.osw-hbtn-icon { width: 28px; padding: 0; }
+.osw-hbtn-icon .osw-btn-text { display: none; }
+.osw-hbtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
+.osw-hbtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); }
+.osw-hbtn:focus-visible, .osw-modes button:focus-visible, .osw-design select:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: 1px; }
+.osw-follow[data-held="true"] { box-shadow: inset 0 0 0 1px var(--osw-accent); }
 .osw-follow, .osw-reset { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; white-space: nowrap; }
-.osw-follow[data-held="true"] { border-color: var(--dsw-alias-interactive-fg, #3b6fd8); }
+.osw-header .osw-follow { padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm, 8px); }
 .osw-follow:hover, .osw-reset:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
-.osw-selection { font-size: 12px; color: var(--osw-label-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
-.osw-design { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--osw-label); flex: none; white-space: nowrap; }
-.osw-design select { font: inherit; font-size: 12px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; }
+.osw-design { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 18px; color: var(--osw-label-2); flex: none; white-space: nowrap; }
+.osw-design-label { display: none; }
+.osw-design select {
+  font: inherit; font-size: 12px; line-height: 18px; height: 28px; padding: 0 6px; border-radius: var(--dsw-radius-sm, 8px);
+  border: 0; box-shadow: inset 0 0 0 0.5px var(--osw-rule); background: transparent; color: var(--osw-label); cursor: pointer;
+}
+.osw-design select option { background: var(--osw-surface); color: var(--osw-label); }
 .osw-design select:disabled { cursor: default; opacity: .7; }
-.osw-modes { display: inline-flex; border: 1px solid var(--osw-border); border-radius: 8px; overflow: hidden; flex: none; }
-.osw-modes button, .osw-iconbtn, .osw-pill button {
+.osw-modes { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 10px; background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); flex: none; }
+.osw-modes button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; box-sizing: border-box;
+  height: 24px; min-width: 28px; padding: 0 6px; border: 0; border-radius: var(--dsw-radius-sm, 8px);
+  font: inherit; font-size: 12px; line-height: 18px; color: var(--osw-label-2); background: transparent; cursor: pointer; white-space: nowrap;
+}
+.osw-modes .osw-btn-text { display: none; }
+.osw-modes button[aria-pressed="true"] { background: var(--dsw-alias-bg-layer-1, #fff); color: var(--osw-label); box-shadow: 0 0 0 0.5px var(--osw-rule), 0 1px 2px rgba(0,0,0,.08); }
+.osw-modes button:hover:not([aria-pressed="true"]) { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
+.osw-iconbtn, .osw-pill button {
   font: inherit; font-size: 12px; color: var(--osw-label-2); background: transparent; border: 0;
   padding: 4px 10px; cursor: pointer;
 }
-.osw-modes button + button { border-left: 1px solid var(--osw-border); }
-.osw-modes button[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(59,111,216,.12)); color: var(--osw-label); }
-.osw-modes button:hover, .osw-iconbtn:hover, .osw-pill button:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
+.osw-iconbtn:hover, .osw-pill button:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
+/* Priority showing: words come back as the workbench gets wider (the container is the whole workbench). */
+@container osw (min-width: 1080px) {
+  .osw-design-label { display: inline; }
+}
+@container osw (min-width: 1240px) {
+  .osw-htools > .osw-hbtn-icon { width: auto; padding: 0 10px; }
+  .osw-htools > .osw-hbtn-icon .osw-btn-text { display: inline; }
+}
+@container osw (min-width: 1400px) {
+  .osw-modes button { padding: 0 10px; }
+  .osw-modes .osw-btn-text { display: inline; }
+  .osw-selection-label { display: inline; }
+}
+@container osw (min-width: 1560px) {
+  .osw-brand-sub { display: inline; }
+  .osw-header [data-os-optics-viewer-badge="connected"] { width: auto; padding: 0 8px; }
+  .osw-header [data-os-optics-viewer-badge="connected"] .osw-badge-text { display: inline; }
+}
+/* Narrow workbench: the agent's reason control keeps its icon; its name, tooltip and panel carry the words. */
+@container osw (max-width: 1079px) {
+  .osw-header .osw-layout-reason { width: 28px; padding: 0; }
+  .osw-header .osw-layout-reason .osw-btn-text { display: none; }
+}
 
 .osw-stage {
   position: relative; flex: 1; min-height: 0; min-width: 0;
@@ -122,7 +231,7 @@ export const WORKBENCH_CSS = `
 [data-presentation="floating"] .osw-corner { display: block; }
 .osw-corner:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: -2px; }
 .osw-about {
-  position: absolute; top: calc(var(--dsh-frame-top-clearance, 0px) + 50px); right: 12px; z-index: 20;
+  position: absolute; top: calc(100% + 6px); right: 12px; z-index: 20;
   width: min(360px, calc(100% - 24px)); padding: 14px 16px; border-radius: 10px;
   border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label);
   box-shadow: 0 12px 32px rgba(0,0,0,.18); font-size: 12px;
@@ -213,6 +322,10 @@ export const WORKBENCH_CSS = `
 .osw-card-test { margin-top: 8px; color: var(--osw-label); font-size: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 0; }
 .osw-card-test > .osw-test-result { align-self: stretch; }
 .osw-card-test .osw-reset { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; }
+/* Settings -> General -> version row (the runtime's row metrics: 16px block padding, 14px/22px). */
+.osw-version-row { display: flex; flex-direction: column; gap: 2px; padding: 16px 0; overflow-wrap: anywhere; }
+.osw-version-primary { color: var(--dsw-alias-label-primary, #0f1115); font-size: 14px; line-height: 22px; }
+.osw-version-secondary { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; }
 /* A mode change the agent asked for fades in; with reduced motion it simply happens. */
 @keyframes osw-layout-in { from { opacity: .4; } to { opacity: 1; } }
 @media (prefers-reduced-motion: no-preference) {

@@ -42,16 +42,28 @@ import {
 } from './Workbench.tsx'
 import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-settings-models/client'
-import { installOnboarding, type OnboardingControls } from './onboarding-controller.ts'
+import { installOnboarding, type OnboardingControls, type StartPanel, type StartT } from './onboarding-controller.ts'
 import { PI_AI_CARD_KEY, startVisible, type StartState, type TestOutcome } from './onboarding.ts'
 import { ProviderCardTest } from './StartView.tsx'
+import { ImportMenuRow, ImportSettingsSection } from './ImportView.tsx'
 import type { ConnectionTestRequest } from '../connection-check.ts'
+import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
+import { startEn, startZh, type StartDict } from './start-locales.ts'
+import { START_CSS } from './start-styles.ts'
+import { registerBrand } from './brand.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    'osOptics.workbench': keyof WorkbenchDict
+    'osOptics.workbench': keyof WorkbenchDict | keyof StartDict
   }
 }
+
+/** Brand slot priority: below the official brand occupant's 0, so OS Optics renders whether or not a profile turns it off. */
+const BRAND_PRIORITY = -1
+/** Settings page of the in-app import (Settings → Older OS Optics). */
+const IMPORT_SECTION_ID = 'os-optics-import'
+/** The import's row in the sidebar's More menu. */
+const IMPORT_MENU_ID = 'os-optics-import'
 
 /** Main-panel key and sidebar list id (they must match). */
 export const PANEL_ID = 'os-optics'
@@ -129,6 +141,10 @@ export interface OsOpticsWorkbenchApi {
   setStartOpen(open: boolean): void
   /** Run Test connection (empty request: the default route), as the Start view's button does. */
   testConnection(request?: ConnectionTestRequest): Promise<TestOutcome>
+  /** Show the Start view with one part unfolded (`import`: the in-app import of an older OS Optics folder). */
+  openStartPanel(panel: StartPanel): void
+  /** The in-app import's status as last read from the Host (undefined before the first read). */
+  importStatus(): ImportStatusView | undefined
 }
 
 declare global {
@@ -166,13 +182,15 @@ function writeLayoutStorage(key: string, value: string): void {
  */
 export function apply(ctx: Context): void {
   const version = typeof __OS_OPTICS_WORKBENCH_VERSION__ === 'string' ? __OS_OPTICS_WORKBENCH_VERSION__ : 'dev'
-  ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'os-optics: locale')
-  const t = ctx.locale.bind(NS) as (key: keyof WorkbenchDict) => string
+  // The workbench's and the Start view's strings share one namespace (separate source files per lane).
+  ctx.effect(() => ctx.locale.register(NS, { en: { ...en, ...startEn }, zh: { ...zh, ...startZh } }), 'os-optics: locale')
+  const tStart = ctx.locale.bind(NS) as StartT
+  const t = tStart as (key: keyof WorkbenchDict) => string
 
   ctx.effect(() => {
     const style = document.createElement('style')
     style.dataset.plugin = '@os-optics/dsh-plugin-os-optics'
-    style.textContent = WORKBENCH_CSS
+    style.textContent = `${WORKBENCH_CSS}\n${START_CSS}`
     document.head.appendChild(style)
     return () => { style.remove() }
   }, 'os-optics: styles')
@@ -263,8 +281,15 @@ export function apply(ctx: Context): void {
   // ---- Start view: model route readiness, Test connection, drafts, example ----
   // An entry point navigates the host to a Workspace Session; the workbench, where the user chose it, stays shown.
   let holdWorkbenchUntil = 0
+  // The Start view's "Open now" follows the focused Session's workspace.
+  const focusedPath = cell<string | undefined>(undefined)
+  ctx.effect(() => focus.subscribe(() => { focusedPath.set(focus.getSnapshot().target?.workspacePath) }), 'os-optics: focused workspace')
+  // OS Optics identity in the runtime's own surfaces (composer text, version row, default workspace name).
+  const brand = registerBrand(ctx)
   const onboarding: OnboardingControls = installOnboarding(ctx, {
-    t,
+    t: tStart,
+    locale: hostLocale,
+    focusedPath,
     pool: () => pool,
     focusedWorkspacePath: () => focus.getSnapshot().target?.workspacePath,
     keepWorkbench: () => {
@@ -358,6 +383,8 @@ export function apply(ctx: Context): void {
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
     publishPool: (next) => { pool = next },
     onboarding,
+    workspaceTitles: brand.workspaceTitles,
+    product: brand.product,
   }
 
   const diagnostics = (): string => {
@@ -443,6 +470,11 @@ export function apply(ctx: Context): void {
     },
     setStartOpen: (open) => { onboarding.setOpen(open) },
     testConnection: request => onboarding.testConnection(request),
+    openStartPanel: (panel) => { onboarding.openPanel(panel) },
+    importStatus: () => {
+      const s = onboarding.imports.status.getSnapshot()
+      return s.state === 'ready' ? s.view : undefined
+    },
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)
@@ -558,13 +590,56 @@ export function apply(ctx: Context): void {
     return () => { off(); disposeCards(); cardKeys = '' }
   }, 'os-optics: provider card test')
 
-  // ---- Brand: OS Optics in the runtime's brand slots (the profile turns the official DeepSeek brand row off) ----
-  ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({ name: 'sidebar.brand.mark' }, OsOpticsBrandMark))
+  // ---- In-app import: the Start view shows itself for a pending request or a result not seen yet ----
+  ctx.effect(() => {
+    let shownFor: string | undefined
+    const off = onboarding.imports.status.subscribe(() => {
+      const s = onboarding.imports.status.getSnapshot()
+      if (s.state !== 'ready') return
+      const key = unseenImportKey(s.view, k => onboarding.imports.seen(k))
+      if (key === undefined || key === shownFor) return
+      shownFor = key
+      onboarding.openPanel('import')
+    })
+    void onboarding.imports.refresh()
+    return off
+  }, 'os-optics: import status')
+
+  // Settings → "Older OS Optics": the same import panel, reachable from the runtime's own Settings.
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section',
+    id: IMPORT_SECTION_ID,
+    order: 90,
+    label: () => tStart('settings.nav'),
+    inject: () => ({ controls: onboarding }),
+  }, ImportSettingsSection))
+
+  // The sidebar's More menu (beside the workbench's own row): "Import from an older OS Optics folder…" opens the
+  // workbench with its Start view on the import.
+  ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
+    name: 'sidebar.panellist.actions',
+    id: IMPORT_MENU_ID,
+    order: 900,
+    inject: () => ({
+      label: () => tStart('menu.import'),
+      open: () => {
+        if (ctx.layout.panelInfo.getSnapshot().activePanelId !== PANEL_ID) ctx.layout.selectPanel(PANEL_ID as MainPanelId)
+        onboarding.openPanel('import')
+      },
+    }),
+  }, ImportMenuRow))
+
+  // ---- Brand: OS Optics in the runtime's brand slots ----
+  // These are single slots. The desktop profile turns the official DeepSeek brand row off, but a profile that keeps it
+  // (the web profile, `dsh web` with this plugin) has its occupant at priority 0, and a second registration there
+  // throws and stops the whole plugin. Shadowing at a lower priority (lowest renders) works in both.
+  ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({ name: 'sidebar.brand.mark', priority: BRAND_PRIORITY }, OsOpticsBrandMark))
   ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({
     name: 'sidebar.brand.name',
+    priority: BRAND_PRIORITY,
     inject: () => ({ t }),
   }, OsOpticsBrandName))
-  ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({ name: 'conversation.hero.brand.mark' }, OsOpticsBrandMark))
+  ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({ name: 'conversation.hero.brand.mark', priority: BRAND_PRIORITY }, OsOpticsBrandMark))
 
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',

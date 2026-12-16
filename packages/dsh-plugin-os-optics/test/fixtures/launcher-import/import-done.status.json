@@ -1,0 +1,9 @@
+{
+ "schema": "os-optics-agent.import-status",
+ "v": 1,
+ "action": "import",
+ "state": "done",
+ "import_id": "1",
+ "error": null,
+ "finished_at": "20261216-031914"
+}

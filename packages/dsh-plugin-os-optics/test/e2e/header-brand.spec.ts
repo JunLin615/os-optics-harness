@@ -1,0 +1,519 @@
+/**
+ * The workbench header and the plugin's identity in the runtime's own surfaces, against the real runtime:
+ *
+ * - the header keeps every word whole and every control usable (named, at least 24px, inside the window, not
+ *   overlapping) at desktop and laptop widths, at device scale factors 1.5 and 2, in English and Chinese, light and
+ *   dark, with the sidebar as the runtime lays it out;
+ * - the Viewer layout control (contract C4): workspace layout by default, presentation by choice, kept per workspace
+ *   across a reload, and offered only to a Viewer that announced `layout`;
+ * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics and the runtime it
+ *   is built on, and the default workspace is named in the user's language while a title the user chose stays.
+ *
+ * Full-window screenshots go to OS_OPTICS_HO_EVIDENCE when set, else to the test's output folder.
+ */
+import { test, expect, type Browser, type Page } from '@playwright/test'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { openWorkbench, startRuntime, submitBrief, viewerDocument, type Runtime } from './support.ts'
+import { brandEn, brandZh } from '../../src/client/brand-locales.ts'
+import { en as wbEn, zh as wbZh } from '../../src/client/locales.ts'
+import { EVENTS_PATH, LAYOUT_REASON_MAX } from '../../src/client/layout-events.ts'
+import { DEFAULT_WORKSPACE_TITLES } from '../../src/client/brand-logic.ts'
+import { DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY } from '../../src/client/viewer-layout.ts'
+
+const PRODUCT_VERSION = '1.1.0-rc.1'
+
+function shotPath(name: string, fallback: string): string {
+  const dir = process.env.OS_OPTICS_HO_EVIDENCE ?? fallback
+  mkdirSync(dir, { recursive: true })
+  return join(dir, `${name}.png`)
+}
+
+interface Size { readonly width: number; readonly height: number; readonly scale: number }
+/** A desktop window, a laptop, a narrow window, and 1920x1080 / 2560x1440-class screens at 150% and 200%. */
+const SIZES: readonly Size[] = [
+  { width: 1280, height: 792, scale: 1 },
+  { width: 1024, height: 700, scale: 1 },
+  { width: 900, height: 700, scale: 1 },
+  { width: 1280, height: 720, scale: 1.5 },
+  { width: 1280, height: 720, scale: 2 },
+  { width: 960, height: 540, scale: 2 },
+]
+
+async function newPage(browser: Browser, options: { locale?: string; colorScheme?: 'light' | 'dark'; size?: Size } = {}): Promise<Page> {
+  const size = options.size ?? SIZES[0]!
+  const context = await browser.newContext({
+    locale: options.locale ?? 'en-US', colorScheme: options.colorScheme ?? 'light',
+    viewport: { width: size.width, height: size.height }, deviceScaleFactor: size.scale,
+  })
+  return await context.newPage()
+}
+
+/** Wait until the visible Viewer authenticated and announced these capabilities. */
+async function viewerAnnounced(page: Page, capability: string): Promise<void> {
+  await expect.poll(() => page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.viewer()?.state), { timeout: 30_000 }).toBe('connected')
+  await expect.poll(() => page.evaluate(() => (globalThis.__OS_OPTICS_WORKBENCH__!.viewer()?.pool as { visible: boolean; capabilities?: string[] }[] | undefined)
+    ?.find(e => e.visible)?.capabilities ?? []), { timeout: 30_000 }).toContain(capability)
+}
+
+/**
+ * Everything wrong with the header as laid out now: clipped or ellipsized text, a control without a name or smaller
+ * than 24px, anything outside the header or the window, overlapping items, text under 11px, and a brand mark that
+ * shrank. An empty list is a header a user can read and operate.
+ */
+async function headerProblems(page: Page): Promise<string[]> {
+  return await page.evaluate(() => {
+    const problems: string[] = []
+    const header = document.querySelector<HTMLElement>('[data-os-optics-header]')
+    if (header === null) return ['no header']
+    const hr = header.getBoundingClientRect()
+    const vw = document.documentElement.clientWidth
+    const label = (el: Element) => `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}${el.textContent?.trim() ? ` "${el.textContent.trim().slice(0, 30)}"` : ''}`
+    const visible = (el: Element) => {
+      const r = el.getBoundingClientRect()
+      const cs = getComputedStyle(el)
+      return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'
+    }
+    const all = [...header.querySelectorAll('*')].filter(visible).filter(el => !el.closest('[data-os-optics-about-panel]'))
+    for (const el of all) {
+      const r = el.getBoundingClientRect()
+      const cs = getComputedStyle(el)
+      if (r.left < hr.left - 0.5 || r.right > hr.right + 0.5 || r.top < hr.top - 0.5 || r.bottom > hr.bottom + 0.5) problems.push(`outside the header: ${label(el)}`)
+      if (r.left < -0.5 || r.right > vw + 0.5) problems.push(`outside the window: ${label(el)}`)
+      if (el instanceof HTMLElement && el.scrollWidth > el.clientWidth + 1 && (cs.overflowX !== 'visible' || cs.textOverflow === 'ellipsis')) problems.push(`clipped: ${label(el)}`)
+      if (cs.textOverflow === 'ellipsis' && el instanceof HTMLElement && el.scrollWidth > el.clientWidth) problems.push(`ellipsized: ${label(el)}`)
+      const ownText = [...el.childNodes].some(n => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim() !== '')
+      if (ownText && parseFloat(cs.fontSize) < 11) problems.push(`text under 11px: ${label(el)}`)
+    }
+    const controls = all.filter(el => el.matches('button, select, a[href], [role="button"]'))
+    for (const el of controls) {
+      const r = el.getBoundingClientRect()
+      const labelled = el.id !== '' ? document.querySelector(`label[for="${el.id}"]`)?.textContent?.trim() : undefined
+      const name = el.getAttribute('aria-label')?.trim() || (el.getAttribute('aria-labelledby') ? 'labelledby' : '') || labelled
+        || [...el.querySelectorAll('*')].concat(el).filter(visible).map(e => [...e.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent).join('')).join('').trim()
+      if (!name) problems.push(`control without a name: ${label(el)}`)
+      if (r.width < 24 || r.height < 24) problems.push(`control under 24px (${Math.round(r.width)}x${Math.round(r.height)}): ${label(el)}`)
+    }
+    // Items a user reads or presses must not overlap: controls, the brand, the workspace, the selection, the badge.
+    const items = all.filter(el => el.matches('button, select, .osw-brand, [data-os-optics-context], .osw-selection, .osw-badge, .osw-layout-reason, .osw-design-label'))
+      .filter((el, _, list) => !list.some(other => other !== el && other.contains(el)))
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i]!.getBoundingClientRect()
+        const b = items[j]!.getBoundingClientRect()
+        const w = Math.min(a.right, b.right) - Math.max(a.left, b.left)
+        const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+        if (w > 0.5 && h > 0.5) problems.push(`overlap: ${label(items[i]!)} / ${label(items[j]!)}`)
+      }
+    }
+    const mark = header.querySelector('.osw-brand > svg')
+    const name = header.querySelector('.osw-brand-name')
+    if (mark === null || mark.getBoundingClientRect().width < 16 || mark.getBoundingClientRect().height < 16) problems.push('the brand mark shrank')
+    if (name === null || !visible(name)) problems.push('the product name is hidden')
+    return problems
+  })
+}
+
+/** Whether the text is cut: the element or an ancestor that clips it (within the composer) is narrower than its text. */
+async function textCut(page: Page, selector: string): Promise<boolean> {
+  return await page.locator(selector).evaluate((el) => {
+    for (let node: Element | null = el, depth = 0; node !== null && depth < 6; node = node.parentElement, depth++) {
+      const cs = getComputedStyle(node)
+      const clips = cs.overflowX !== 'visible' || cs.textOverflow === 'ellipsis' || cs.webkitLineClamp !== 'none'
+      if (clips && node instanceof HTMLElement && (node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1)) return true
+    }
+    return false
+  })
+}
+
+async function headerRows(page: Page): Promise<number> {
+  return await page.evaluate(() => {
+    // Groups whose vertical centres lie within half a control of each other share a row.
+    const centres = [...document.querySelectorAll('[data-os-optics-header] > .osw-hgroup')]
+      .map(g => { const r = g.getBoundingClientRect(); return r.top + r.height / 2 }).sort((a, b) => a - b)
+    let rows = 0
+    let last = -Infinity
+    for (const c of centres) { if (c - last > 14) rows++; last = c }
+    return rows
+  })
+}
+
+
+/** The agent's longest kind of reason (just under the follower's cap, so it is shown whole), per UI language. */
+const LONG_REASON: Readonly<Record<'en-US' | 'zh-CN', string>> = {
+  'en-US': 'Docking the chat beside the Viewer so the spot diagram, the ray fan and both expander variants stay in view while I compare their 780 nm spot sizes with your 50 mm length budget.',
+  'zh-CN': '把对话停靠在查看器旁边，这样在对比两片式和三片式扩束方案在 780 nm 下的光斑尺寸与 50 mm 总长预算时，点列图、光线扇形图和两个方案都能同时看到；你随时可以改回浮动或最小化。',
+}
+let eventSeq = 0
+/** Append one fresh agent `ui.layout` event to the workspace's events file (the follower tails it). */
+function writeAgentLayout(rt: Runtime, reason: string): void {
+  mkdirSync(join(rt.workspace, '.os-optics'), { recursive: true })
+  const line = { type: 'ui.layout', seq: ++eventSeq, t: new Date().toISOString(), chat_mode: 'docked', source: 'agent', ttl_s: 3600, reason }
+  appendFileSync(join(rt.workspace, EVENTS_PATH), `${JSON.stringify(line)}\n`)
+}
+
+test.describe('header and Viewer layout', () => {
+  let rt: Runtime
+  test.beforeAll(async () => {
+    rt = await startRuntime('header-brand', { env: { OS_OPTICS_VERSION: PRODUCT_VERSION } })
+    // A Viewer like the Kit's Live page: it echoes selections with their context and takes the layout.
+    await rt.restartViewer({ capabilities: ['context', LAYOUT_CAPABILITY] })
+    rt.writeViewerEndpoint()
+  })
+  test.afterAll(async () => { await rt?.stop() })
+
+  for (const [locale, colorScheme] of [['en-US', 'light'], ['zh-CN', 'light'], ['en-US', 'dark'], ['zh-CN', 'dark']] as const) {
+    test(`every header word is whole and every control usable (${locale}, ${colorScheme})`, async ({ browser }, info) => {
+      test.setTimeout(420_000)
+      const reason = LONG_REASON[locale]
+      const words = locale === 'zh-CN' ? wbZh : wbEn
+      expect([...reason].length).toBeLessThan(LAYOUT_REASON_MAX)
+      // The agent laid the chat out and said why: every page below replays this event (it stays fresh for an hour).
+      writeAgentLayout(rt, reason)
+      for (const size of SIZES) {
+        const page = await newPage(browser, { locale, colorScheme, size })
+        await openWorkbench(page, rt)
+        await viewerAnnounced(page, LAYOUT_CAPABILITY)
+        // The longest state the header has: a selection from the Viewer and the layout control.
+        expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.selectNode('lens-group/L1-front-doublet'))).toBe(true)
+        await expect(page.locator('[data-os-optics-selection]')).toHaveCount(1)
+        await expect(page.locator('[data-os-optics-viewer-layout]')).toBeVisible()
+        await page.evaluate(() => document.fonts.ready)
+        const tag = `header-${locale}-${colorScheme}-${size.width}x${size.height}@${size.scale}x`
+        await page.screenshot({ path: shotPath(tag, info.outputDir), fullPage: false })
+        expect(await headerProblems(page), tag).toEqual([])
+        // At a desktop window with the sidebar open the header is one toolbar row, as the runtime's own.
+        if (size.width >= 1280) expect(await headerRows(page), tag).toBe(1)
+
+        // The agent's reason: one short control in the toolbar, the whole text on demand below it.
+        const reasonButton = page.locator('[data-os-optics-layout-reason]')
+        await expect(reasonButton).toBeVisible({ timeout: 30_000 })
+        expect(await reasonButton.getAttribute('aria-label')).toContain(reason)
+        expect(await headerProblems(page), `${tag} reason`).toEqual([])
+        if (size.width >= 1280) expect(await headerRows(page), `${tag} reason`).toBe(1)
+        await reasonButton.click()
+        const panel = page.locator('[data-os-optics-layout-reason-panel]')
+        await expect(panel).toBeVisible()
+        await expect(panel.locator('.osw-reason-text')).toHaveText(reason)
+        const [panelBox, headerBox] = await Promise.all([panel.boundingBox(), page.locator('[data-os-optics-header]').boundingBox()])
+        expect(panelBox!.y, `${tag} reason panel below the header`).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height - 1)
+        expect(panelBox!.x).toBeGreaterThanOrEqual(0)
+        expect(panelBox!.x + panelBox!.width).toBeLessThanOrEqual(size.width)
+        expect(panelBox!.y + panelBox!.height).toBeLessThanOrEqual(size.height)
+        await page.screenshot({ path: shotPath(`${tag}-reason`, info.outputDir), fullPage: false })
+        await reasonButton.press('Escape')
+        await expect(panel).toHaveCount(0)
+
+        // The user chose the presentation: the agent is paused and "Follow agent" takes the reason's place.
+        await page.locator('[data-os-optics-mode-button="docked"]').click()
+        await expect(page.locator('[data-os-optics-follow-agent]')).toBeVisible()
+        await expect(page.locator('[data-os-optics-follow-agent]')).toHaveText(words['layout.follow'])
+        await expect(reasonButton).toHaveCount(0)
+        expect(await headerProblems(page), `${tag} follow`).toEqual([])
+        if (size.width >= 1280) expect(await headerRows(page), `${tag} follow`).toBe(1)
+        await page.screenshot({ path: shotPath(`${tag}-follow`, info.outputDir), fullPage: false })
+        await page.context().close()
+      }
+    })
+  }
+
+  test('the About panel opens below the header and inside the window', async ({ browser }, info) => {
+    for (const locale of ['en-US', 'zh-CN']) {
+      const page = await newPage(browser, { locale, size: SIZES[2] })
+      await openWorkbench(page, rt)
+      await page.locator('[data-os-optics-about]').click()
+      const panel = page.locator('[data-os-optics-about-panel]')
+      await expect(panel).toBeVisible()
+      await expect(panel.locator('[data-os-optics-about-fact]').first()).toBeVisible()
+      const [box, header] = await Promise.all([panel.boundingBox(), page.locator('[data-os-optics-header]').boundingBox()])
+      expect(box!.y).toBeGreaterThanOrEqual(header!.y + header!.height - 1)
+      expect(box!.x).toBeGreaterThanOrEqual(0)
+      expect(box!.x + box!.width).toBeLessThanOrEqual(SIZES[2]!.width)
+      await page.screenshot({ path: shotPath(`about-${locale}-900x700`, info.outputDir) })
+      await page.context().close()
+    }
+  })
+
+  test('the Viewer opens in the workspace layout; presentation is the user\'s choice, kept across a reload', async ({ browser }, info) => {
+    const layoutsSent = () => rt.viewer.reports()
+      .filter(r => r.kind === 'received' && (r.message as { type?: string }).type === 'os-optics.layout')
+      .map(r => (r.message as { layout: string }).layout)
+    const viewerLayout = async (page: Page) => await (await viewerDocument(page)).evaluate(() => document.body.dataset.layout ?? null)
+    const page = await newPage(browser)
+    await openWorkbench(page, rt)
+    await viewerAnnounced(page, LAYOUT_CAPABILITY)
+    const toggle = page.locator('[data-os-optics-viewer-layout]')
+    await expect(toggle).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect.poll(() => viewerLayout(page)).toBe(DEFAULT_VIEWER_LAYOUT)
+    expect(layoutsSent().at(-1)).toBe(DEFAULT_VIEWER_LAYOUT)
+
+    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(() => viewerLayout(page)).toBe('presentation')
+    expect(layoutsSent().at(-1)).toBe('presentation')
+    await page.screenshot({ path: shotPath('layout-presentation-1280x792', info.outputDir) })
+
+    // A reload (a new Viewer connection) restores the choice for this workspace.
+    const before = layoutsSent().length
+    await page.reload()
+    await openWorkbench(page, rt)
+    await viewerAnnounced(page, LAYOUT_CAPABILITY)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(() => viewerLayout(page)).toBe('presentation')
+    expect(layoutsSent().slice(before)).not.toContain(DEFAULT_VIEWER_LAYOUT)
+
+    // Back to the workspace layout; the next reload opens there again.
+    await toggle.click()
+    await expect.poll(() => viewerLayout(page)).toBe(DEFAULT_VIEWER_LAYOUT)
+    await page.reload()
+    await openWorkbench(page, rt)
+    await viewerAnnounced(page, LAYOUT_CAPABILITY)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect.poll(() => viewerLayout(page)).toBe(DEFAULT_VIEWER_LAYOUT)
+    await page.context().close()
+  })
+
+  test('a Viewer that keeps its own layout is shown as it is, and a press sends the choice again', async ({ browser }, info) => {
+    const layoutsSent = () => rt.viewer.reports()
+      .filter(r => r.kind === 'received' && (r.message as { type?: string }).type === 'os-optics.layout')
+      .map(r => (r.message as { layout: string }).layout)
+    const page = await newPage(browser)
+    await openWorkbench(page, rt)
+    await viewerAnnounced(page, LAYOUT_CAPABILITY)
+    const toggle = page.locator('[data-os-optics-viewer-layout]')
+    const frame = await viewerDocument(page)
+    const stub = (call: 'keep' | 'take' | 'announce') => frame.evaluate((c) => {
+      const s = (window as unknown as { __osViewerStub: { keepLayout(k: boolean): boolean; announce(): boolean } }).__osViewerStub
+      return c === 'announce' ? s.announce() : s.keepLayout(c === 'keep')
+    }, call)
+    const shown = () => frame.evaluate(() => document.body.dataset.layout ?? null)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect.poll(shown).toBe(DEFAULT_VIEWER_LAYOUT)
+
+    // An older Kit, or one keeping its own choice: it takes the message and stays as it was.
+    await stub('keep')
+    await toggle.click()
+    await expect.poll(() => layoutsSent().at(-1)).toBe('presentation')
+    expect(await shown()).toBe(DEFAULT_VIEWER_LAYOUT)
+    // Until the Viewer says otherwise the toggle shows the choice; its next ready names its own layout.
+    expect(await stub('announce')).toBe(true)
+    await expect(toggle).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(toggle).toHaveAttribute('data-os-optics-viewer-layout-kept', 'viewer')
+    await page.screenshot({ path: shotPath('layout-viewer-kept-1280x792', info.outputDir) })
+
+    // The Viewer takes layouts again: a press sends the choice again, though it was stored already.
+    await stub('take')
+    const before = layoutsSent().length
+    await toggle.click()
+    await expect.poll(() => layoutsSent().length).toBeGreaterThan(before)
+    expect(layoutsSent().at(-1)).toBe('presentation')
+    await expect.poll(shown).toBe('presentation')
+    expect(await stub('announce')).toBe(true)
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect(toggle).not.toHaveAttribute('data-os-optics-viewer-layout-kept', /./)
+    await page.context().close()
+  })
+
+  test('a Viewer that did not announce the layout gets no control and no message', async ({ browser }) => {
+    await rt.restartViewer({ capabilities: ['context'] })
+    rt.writeViewerEndpoint()
+    try {
+      const before = rt.viewer.reports().length
+      const page = await newPage(browser)
+      await openWorkbench(page, rt)
+      await viewerAnnounced(page, 'context')
+      await expect(page.locator('[data-os-optics-viewer-layout]')).toHaveCount(0)
+      expect(rt.viewer.reports().slice(before).filter(r => (r.message as { type?: string } | undefined)?.type === 'os-optics.layout')).toEqual([])
+      expect(rt.viewer.reports().slice(before).filter(r => r.kind === 'rejected')).toEqual([])
+      expect(await headerProblems(page)).toEqual([])
+      await page.context().close()
+    } finally {
+      await rt.restartViewer({ capabilities: ['context', LAYOUT_CAPABILITY] })
+      rt.writeViewerEndpoint()
+    }
+  })
+
+  test('the composer speaks about optics in the user\'s language, before and after the first turn', async ({ browser }, info) => {
+    test.setTimeout(240_000)
+    const selector = '[data-os-optics-chat] [data-os-optics-placeholder]'
+    for (const [locale, dict, size] of [['en-US', brandEn, SIZES[0]!], ['zh-CN', brandZh, SIZES[2]!]] as const) {
+      const page = await newPage(browser, { locale, size })
+      await openWorkbench(page, rt)
+      const placeholder = page.locator(selector)
+      await expect(placeholder).toHaveAttribute('data-os-optics-placeholder', 'start')
+      await expect(placeholder).toHaveText(dict['placeholder.start'])
+      expect(await textCut(page, selector)).toBe(false)
+      await page.screenshot({ path: shotPath(`composer-start-${locale}-${size.width}x${size.height}`, info.outputDir) })
+      await submitBrief(page, 'Lay out a 2x beam expander for 780 nm.')
+      await expect(placeholder).toHaveAttribute('data-os-optics-placeholder', 'continue', { timeout: 60_000 })
+      await expect(placeholder).toHaveText(dict['placeholder.continue'])
+      // The composer of a Session with turns shows one line: the text fits it whole.
+      expect(await textCut(page, selector)).toBe(false)
+      await page.screenshot({ path: shotPath(`composer-continue-${locale}-${size.width}x${size.height}`, info.outputDir) })
+      await page.context().close()
+    }
+  })
+
+  test('plan mode keeps the runtime\'s own composer text', async ({ browser }, info) => {
+    const selector = '[data-os-optics-chat] [data-os-optics-placeholder]'
+    const page = await newPage(browser)
+    await openWorkbench(page, rt)
+    const placeholder = page.locator(selector)
+    await expect(placeholder).toHaveAttribute('data-os-optics-placeholder', 'start')
+    // The runtime's own command: typed, picked from the command list, and run.
+    await submitBrief(page, '/plan')
+    await page.keyboard.press('Enter')
+    await expect(placeholder).toHaveAttribute('data-os-optics-placeholder', 'plan')
+    const text = (await placeholder.textContent())?.trim() ?? ''
+    expect(text).not.toBe('')
+    expect([brandEn['placeholder.start'], brandEn['placeholder.continue']]).not.toContain(text)
+    await page.screenshot({ path: shotPath('composer-plan-en-US', info.outputDir) })
+    await page.context().close()
+  })
+
+  test('Settings names the product version and the runtime it is built on', async ({ browser }, info) => {
+    for (const [locale, dict] of [['en-US', brandEn], ['zh-CN', brandZh]] as const) {
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const page = await newPage(browser, { locale, colorScheme })
+        await openWorkbench(page, rt, { viewer: 'any' })
+        // Settings is the first entry of the sidebar's account menu (signed out here).
+        await page.locator('button[data-signed-out]').click()
+        await page.getByRole('menuitem').first().click()
+        const row = page.locator('[data-os-optics-version-row]')
+        await expect(row).toHaveAttribute('data-os-optics-version-row', 'ready')
+        await expect(row.locator('[data-os-optics-product-version]')).toHaveText(dict['version.product'].replace('{version}', PRODUCT_VERSION))
+        const runtime = await row.locator('[data-os-optics-runtime-version]').getAttribute('data-os-optics-runtime-version')
+        expect(runtime).toMatch(/^\d+\.\d+\.\d+/)
+        await expect(row.locator('[data-os-optics-runtime-version]')).toHaveText(dict['version.runtime'].replace('{version}', runtime!))
+        // One version row: the runtime's own is shadowed, not shown beside it.
+        await expect(row).toHaveCount(1)
+        expect(await row.evaluate(el => el.parentElement?.parentElement?.querySelectorAll('[data-os-optics-version-row]').length)).toBe(1)
+        await row.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: shotPath(`settings-version-${locale}-${colorScheme}`, info.outputDir) })
+        await page.context().close()
+      }
+    }
+  })
+})
+
+test.describe('default workspace name', () => {
+  let rt: Runtime
+  let dataDir: string
+  test.beforeAll(async () => {
+    // The launcher's data folder: its `workspace` is the default workspace (here a link to the run's workspace, so
+    // the folder is matched as the registry stores it).
+    const base = resolve(process.env.OS_OPTICS_WB_RUNTIME_DIR || join(import.meta.dirname, '../../.e2e-runtime'))
+    mkdirSync(base, { recursive: true })
+    dataDir = mkdtempSync(join(base, 'oso-data-'))
+    rt = await startRuntime('default-workspace', { env: { OS_OPTICS_VERSION: PRODUCT_VERSION, OS_OPTICS_DATA: dataDir } })
+    symlinkSync(rt.workspace, join(dataDir, 'workspace'))
+  })
+  test.afterAll(async () => {
+    await rt?.stop()
+    if (dataDir !== undefined) rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  /** Every place the runtime prints the title (sidebar, composer's workspace picker) besides the header. */
+  const shown = (page: Page, title: string) => page.getByText(title, { exact: true })
+  const context = (page: Page) => page.locator('[data-os-optics-context]')
+
+  test('the runtime\'s folder name becomes the product name in the user\'s language; the user\'s own title stays', async ({ browser }, info) => {
+    const id = rt.registration.workspace.workspaceId
+    let page = await newPage(browser)
+    await openWorkbench(page, rt)
+    await expect(context(page)).toContainText(DEFAULT_WORKSPACE_TITLES.en)
+    await expect.poll(() => shown(page, DEFAULT_WORKSPACE_TITLES.en).count()).toBeGreaterThan(1)
+    await expect(shown(page, 'workspace')).toHaveCount(0)
+    await page.screenshot({ path: shotPath('default-workspace-en-US', info.outputDir) })
+    await page.context().close()
+
+    page = await newPage(browser, { locale: 'zh-CN' })
+    await openWorkbench(page, rt)
+    await expect(context(page)).toContainText(DEFAULT_WORKSPACE_TITLES['zh-CN'])
+    await expect.poll(() => shown(page, DEFAULT_WORKSPACE_TITLES['zh-CN']).count()).toBeGreaterThan(1)
+    await page.screenshot({ path: shotPath('default-workspace-zh-CN', info.outputDir) })
+
+    // The user names it: the plugin never renames it again, in either language.
+    await rt.api('workspace', 'rename', { workspaceId: id, title: 'Interferometer bench' })
+    await expect(context(page)).toContainText('Interferometer bench')
+    await page.reload()
+    await openWorkbench(page, rt)
+    await page.waitForTimeout(1500)
+    await expect(context(page)).toContainText('Interferometer bench')
+    await page.context().close()
+    page = await newPage(browser)
+    await openWorkbench(page, rt)
+    await page.waitForTimeout(1500)
+    await expect(context(page)).toContainText('Interferometer bench')
+    await page.context().close()
+  })
+})
+
+test.describe('default workspace name with two clients at once', () => {
+  let rt: Runtime
+  let dataDir: string
+  test.beforeAll(async () => {
+    const base = resolve(process.env.OS_OPTICS_WB_RUNTIME_DIR || join(import.meta.dirname, '../../.e2e-runtime'))
+    mkdirSync(base, { recursive: true })
+    dataDir = mkdtempSync(join(base, 'oso-data-'))
+    rt = await startRuntime('default-workspace-two', { env: { OS_OPTICS_VERSION: PRODUCT_VERSION, OS_OPTICS_DATA: dataDir } })
+    symlinkSync(rt.workspace, join(dataDir, 'workspace'))
+  })
+  test.afterAll(async () => {
+    await rt?.stop()
+    if (dataDir !== undefined) rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  test('an English and a Chinese window open together: each renames at most once and the name then stays', async ({ browser }, info) => {
+    test.setTimeout(180_000)
+    const a = await newPage(browser, { locale: 'en-US' })
+    const b = await newPage(browser, { locale: 'zh-CN' })
+    // Every request a page makes that names the rename command.
+    const renames: string[] = []
+    for (const [name, page] of [['en', a], ['zh', b]] as const) {
+      page.on('request', (r) => { if (/workspace[./]rename|"rename"|\brename\b/i.test(`${r.url()} ${r.postData() ?? ''}`)) renames.push(name) })
+      page.on('websocket', ws => ws.on('framesent', (f) => { if (typeof f.payload === 'string' && /rename/i.test(f.payload)) renames.push(`${name}-ws`) }))
+    }
+    await Promise.all([openWorkbench(a, rt), openWorkbench(b, rt)])
+    // Watch both windows for ten seconds: the title each shows (the registry's, as the sidebar shows it).
+    const seen: Record<'en' | 'zh', string[]> = { en: [], zh: [] }
+    for (let i = 0; i < 40; i++) {
+      for (const [name, page] of [['en', a], ['zh', b]] as const) {
+        const title = (await page.locator('[data-os-optics-context]').textContent())?.trim() ?? ''
+        if (seen[name].at(-1) !== title) seen[name].push(title)
+      }
+      await a.waitForTimeout(250)
+    }
+    const final = seen.en.at(-1)!
+    expect(Object.values(DEFAULT_WORKSPACE_TITLES)).toContain(final)
+    expect(seen.zh.at(-1), 'both windows end on the same name').toBe(final)
+    // The runtime's title was replaced (the count below is not empty because nothing was seen)...
+    expect(renames.length, JSON.stringify(renames)).toBeGreaterThanOrEqual(1)
+    // ...with at most one rename per window (the runtime's own title, or the window's start), never back and forth.
+    expect(renames.filter(r => r.startsWith('en')).length, JSON.stringify(renames).slice(0, 300)).toBeLessThanOrEqual(1)
+    expect(renames.filter(r => r.startsWith('zh')).length, JSON.stringify(renames).slice(0, 300)).toBeLessThanOrEqual(1)
+    for (const name of ['en', 'zh'] as const) expect(seen[name].length, JSON.stringify(seen)).toBeLessThanOrEqual(3)
+    console.log('two clients:', JSON.stringify({ seen, renames }))
+    await a.screenshot({ path: shotPath('default-workspace-two-clients-en-US', info.outputDir) })
+    await b.screenshot({ path: shotPath('default-workspace-two-clients-zh-CN', info.outputDir) })
+
+    // The Chinese window's user chooses English in Settings (an explicit language switch, kept by the Host).
+    const before = renames.length
+    await b.locator('button[data-signed-out]').click()
+    await b.getByRole('menuitem').first().click()
+    await b.locator('button[aria-haspopup="menu"]').filter({ hasText: /中文/ }).click()
+    await b.getByRole('menu').getByText('English', { exact: true }).click()
+    await expect(a.locator('[data-os-optics-context]')).toContainText(DEFAULT_WORKSPACE_TITLES.en, { timeout: 15_000 })
+    await a.waitForTimeout(4000)
+    const afterSwitch = renames.slice(before)
+    // One rename for the switch (by the window that switched, or by none if the name already matched), then quiet.
+    expect(afterSwitch.length, JSON.stringify(afterSwitch)).toBeLessThanOrEqual(1)
+    await expect(a.locator('[data-os-optics-context]')).toContainText(DEFAULT_WORKSPACE_TITLES.en)
+    await b.screenshot({ path: shotPath('default-workspace-two-clients-switched-to-en', info.outputDir) })
+    console.log('after the switch:', JSON.stringify(afterSwitch))
+    await a.context().close()
+    await b.context().close()
+  })
+})

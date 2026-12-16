@@ -276,8 +276,13 @@ export interface ConnectionHostContext {
  * Register the check's Fetch route while the connection and model services run.
  * @param ctx - the plugin's Host context.
  * @param env - the Host environment.
+ * @param onResult - told every result (the default-model route remembers passes).
  */
-export function installConnectionTest(ctx: ConnectionHostContext, env: Readonly<Record<string, string | undefined>> = process.env): void {
+export function installConnectionTest(
+  ctx: ConnectionHostContext,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  onResult: (result: ConnectionTestResult) => void = () => undefined,
+): void {
   ctx.inject(['connection', 'llm', 'settings'], (child) => {
     let inFlight = 0
     const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
@@ -298,7 +303,10 @@ export function installConnectionTest(ctx: ConnectionHostContext, env: Readonly<
           if (inFlight >= MAX_IN_FLIGHT) return json(429, { error: 'too many connection tests at once' })
           inFlight++
           try {
-            return json(200, await runConnectionTest({ llm: child.llm, settings: child.settings, env }, parsed.request))
+            const result = await runConnectionTest({ llm: child.llm, settings: child.settings, env }, parsed.request)
+            // "Use for new chats" accepts a model whose test passed here (see default-model.ts).
+            onResult(result)
+            return json(200, result)
           } finally {
             inFlight--
           }

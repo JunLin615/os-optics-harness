@@ -10,6 +10,8 @@
  *   workbench -> Viewer  os-optics.insets         {top, right, bottom, left}
  *   workbench -> Viewer  os-optics.theme          {theme: 'light' | 'dark'}
  *   workbench -> Viewer  os-optics.locale         {locale: 'en' | 'zh-CN'}   (os-optics-kit#163)
+ *   workbench -> Viewer  os-optics.layout         {layout: 'workspace' | 'presentation'}   (only to a Viewer whose
+ *                                                 `ready` listed the `layout` capability; see viewer-layout.ts)
  *   Viewer -> workbench  os-optics.selection      {instance_id, page, node_id?, case?, attempt?, stream?, auto?}
  *
  * Inbound messages are accepted only from the framed window at the exact
@@ -25,9 +27,13 @@
  * `capabilities: ["examples"]` accepts `os-optics.example.show {case?}` and shows
  * one of its bundled, catalog-free example designs without any model call and
  * without writing to the workspace (no `case`: the Viewer's own default example).
+ *
+ * Layout (contract C4): a Viewer whose `ready` lists `capabilities: ["layout"]` accepts `os-optics.layout` after the
+ * proof and may echo its active layout as `ready.layout`; an unknown echo is ignored, never refused.
  */
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { validInstanceId } from './viewer-endpoint.ts'
+import { isViewerLayout, type ViewerLayout, type ViewerLayoutMessage } from './viewer-layout.ts'
 
 /** What a selection says besides its node id (Kit live and audit pages). */
 export interface SelectionDetail {
@@ -47,6 +53,8 @@ export type ViewerInbound =
     readonly page: string | undefined
     /** Fixture extension: `context` means the Viewer echoes `context_id` in every selection. */
     readonly capabilities: readonly string[]
+    /** The layout the Viewer says it shows (C4 echo), when it says one this workbench knows. */
+    readonly layout?: ViewerLayout
   }
   | {
     readonly type: 'os-optics.selection'
@@ -65,6 +73,7 @@ export type ViewerOutbound =
   | { readonly type: 'os-optics.locale'; readonly v: 1; readonly locale: ViewerLocale }
   | ViewerContextMessage
   | { readonly type: 'os-optics.example.show'; readonly v: 1; readonly case?: string }
+  | ViewerLayoutMessage
 
 /**
  * UI languages the Kit Viewer understands in `os-optics.locale`; it ignores
@@ -212,7 +221,8 @@ export function acceptViewerMessage(
         || !capabilities.every(c => typeof c === 'string' && CAPABILITY.test(c)))) {
         return { ok: false, reason: 'bad-field' }
       }
-      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, page, capabilities: (capabilities ?? []) as string[] } }
+      const layout = isViewerLayout(record.layout) ? { layout: record.layout } : {}
+      return { ok: true, message: { type: 'os-optics.ready', instanceId: instance, page, capabilities: (capabilities ?? []) as string[], ...layout } }
     }
     default: {
       const nodeId = record.node_id

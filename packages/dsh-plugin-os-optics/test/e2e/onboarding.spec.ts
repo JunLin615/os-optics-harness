@@ -1,9 +1,11 @@
 /**
  * The Start view against the real runtime: it shows itself without a usable
- * model route, Test connection reports each failure class in the user's
- * language (from the Host route, through the real runtime's model stack and
- * the loopback mock's connection probes), the entry points leave unsent
- * drafts only, and the example needs no model call.
+ * model route, the model picker tests a model and makes it the default for new
+ * chats without a chat, Test connection reports each failure class in the
+ * user's language (from the Host route, through the real runtime's model stack
+ * and the loopback mock's connection probes), the entry points leave unsent
+ * drafts only, and the example needs no model call. Model routes are the
+ * loopback mock's fixtures, never a real provider.
  */
 import { test, expect, type Browser, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
@@ -12,6 +14,7 @@ import { MOCK_LATE_KEY_REF, openWorkbench, startRuntime, type Runtime } from './
 import { en, zh, type WorkbenchDict } from '../../src/client/locales.ts'
 import { CHECK_TOOL, FAILURE_CLASSES, type FailureClass } from '../../src/connection-check.ts'
 import { draftText } from '../../src/client/onboarding.ts'
+import { startEn, startZh, type StartDict } from '../../src/client/start-locales.ts'
 
 /** The Host check's per-step limit in these runs, and a probe that answers well after it. */
 const STEP_TIMEOUT_MS = 2000
@@ -36,6 +39,7 @@ function shotPath(name: string, fallback: string): string {
 }
 
 const tr = (dict: WorkbenchDict, key: keyof WorkbenchDict): string => dict[key]
+const ts = (dict: StartDict, key: keyof StartDict): string => dict[key]
 
 async function startPage(browser: Browser, rt: Runtime, options: { locale?: string; colorScheme?: 'light' | 'dark' } = {}): Promise<Page> {
   const context = await browser.newContext({ locale: options.locale ?? 'en-US', colorScheme: options.colorScheme ?? 'light', viewport: { width: 1400, height: 900 } })
@@ -58,31 +62,37 @@ test.describe('without a usable model route', () => {
   test.beforeAll(async () => { rt = await startRuntime('onboarding-keyless', { modelRoute: 'keyless' }) })
   test.afterAll(async () => { await rt?.stop() })
 
-  test('the Start view shows itself, names the missing key, and stays for the user once a key is saved', async ({ browser }) => {
+  test('the Start view shows itself, says no model is connected, and stays for the user once a key is saved', async ({ browser }) => {
     const page = await startPage(browser, rt)
     const start = page.locator('[data-os-optics-start]')
     await expect(start).toBeVisible()
     await expect(start).toHaveAttribute('data-os-optics-route', 'none')
     await expect(page.locator('[data-os-optics-start-toggle]')).toHaveAttribute('aria-pressed', 'true')
+    await expect(start.locator('[data-os-optics-model-status]')).toHaveAttribute('data-os-optics-model-status', 'none')
+    await expect(start.locator('[data-os-optics-model-status]')).toHaveText(ts(startEn, 'mdl.none'))
+    // Progressive: the setup and the upstream Models page unfold only on demand.
+    await expect(start.locator('[data-os-optics-model-setup]')).toHaveCount(0)
+    await start.locator('[data-os-optics-model-setup-toggle]').click()
+    await expect(start.locator('[data-os-optics-model-picker-empty]')).toHaveText(ts(startEn, 'pick.none'))
+    await expect(page.locator('[data-os-optics-models-embed]')).toHaveCount(0)
+    await start.locator('[data-os-optics-models-advanced] > summary').click()
     // The upstream Models page is embedded, not a copy of it.
     await expect(page.locator('[data-os-optics-models-embed]')).not.toBeEmpty()
     await expect(page.locator('[data-os-optics-models-unavailable]')).toHaveCount(0)
-
-    await page.locator('.osw-start-actions [data-os-optics-test-connection]').click()
-    const result = page.locator('.osw-start-actions + .osw-test-result')
-    await expect(result).toHaveAttribute('data-os-optics-test-state', 'failed')
-    await expect(result).toHaveAttribute('data-os-optics-test-class', 'missing-key')
-    await expect(result.locator('.osw-test-title')).toHaveText(tr(en, 'test.fail.missing-key'))
-    await expect(result.locator('.osw-test-hint')).toHaveText(tr(en, 'test.hint.missing-key'))
 
     // The user saves a key (as the Models page does): the route becomes usable and the view stays put.
     const secret = `late-${Date.now().toString(36)}-not-shown`
     await rt.api('credentials', 'set', undefined, { args: { ref: MOCK_LATE_KEY_REF, value: secret } })
     await expect(start).toHaveAttribute('data-os-optics-route', 'ready', { timeout: 30_000 })
     await expect(start).toBeVisible()
-    await page.locator('.osw-start-actions [data-os-optics-test-connection]').click()
-    await expect(result).toHaveAttribute('data-os-optics-test-state', 'ok')
+    const picker = start.locator('[data-os-optics-model-picker]')
+    await expect(picker).toBeVisible()
+    await start.locator('[data-os-optics-model-picker-wrap] [data-os-optics-test-connection]').click()
+    const result = start.locator('[data-os-optics-model-picker-wrap] .osw-test-result')
+    await expect(result).toHaveAttribute('data-os-optics-test-state', 'ok', { timeout: 30_000 })
     await expect(result.locator('.osw-test-title')).toHaveText(tr(en, 'test.ok'))
+    // The chosen model is already the default: nothing to switch.
+    await expect(start.locator('[data-os-optics-use-model]')).toHaveCount(0)
     expect(await page.content(), 'no secret reaches the page').not.toContain(secret)
     const outcome = await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.start().test)
     expect(JSON.stringify(outcome)).not.toContain(secret)
@@ -112,49 +122,53 @@ test.describe('default model unusable while another route works', () => {
     const start = page.locator('[data-os-optics-start]')
     await expect(start).toBeVisible()
     await expect(start).toHaveAttribute('data-os-optics-route', 'unusable')
-    await expect(start.locator('[data-os-optics-route-unusable]')).toHaveText(tr(zh, 'model.unusable'))
-    await expect(start.locator('.osw-start-ok')).toHaveCount(0)
-    await page.screenshot({ path: shotPath('start-default-unusable-zh-dark', testInfo.outputDir) })
+    const status = start.locator('[data-os-optics-model-status]')
+    await expect(status).toHaveAttribute('data-os-optics-model-status', 'unusable')
+    await expect(status).toContainText('deepseek-flash')
+    expect(await status.textContent()).not.toBe(ts(startZh, 'mdl.ready'))
+    await page.screenshot({ path: shotPath('start-default-unusable-zh-dark', testInfo.outputDir), fullPage: true })
     await page.context().close()
   })
 
-  test('the Start view shows itself, does not say ready, and turns ready once a working model is chosen', async ({ browser }, testInfo) => {
+  test('the Start view shows itself, does not say ready, and turns ready once a tested model is used for new chats', async ({ browser }, testInfo) => {
     const page = await startPage(browser, rt)
     const start = page.locator('[data-os-optics-start]')
     await expect(start).toBeVisible()
     await expect(start).toHaveAttribute('data-os-optics-route', 'unusable')
     await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-os-optics-start-visible', 'true')
-    // Not "Model ready": the warning, the default named by its display name, and what works now.
-    await expect(start.locator('.osw-start-ok')).toHaveCount(0)
-    await expect(start.locator('[data-os-optics-route-unusable]')).toHaveText(tr(en, 'model.unusable'))
-    const label = await start.locator('[data-os-optics-route-label]').textContent()
+    // Not "ready": the status names the default by its display name, and says it cannot be used.
+    const status = start.locator('[data-os-optics-model-status]')
+    await expect(status).toHaveAttribute('data-os-optics-model-status', 'unusable')
+    const label = await status.textContent()
     expect(label).toContain('deepseek-flash')
-    expect(label).not.toMatch(/^deepseek-official/)
-    await expect(start.locator('[data-os-optics-route-working]')).toHaveText('Probe ok')
-    await expect(start.locator('[data-os-optics-make-default]')).toHaveText(tr(en, 'setup.makeDefault'))
+    expect(label).not.toContain('deepseek-official')
     const state = await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.start())
     expect(state.visible).toBe(true)
     expect(state.state.route).toMatchObject({ state: 'unusable', provider: 'deepseek-official', routable: ['probe-ok'] })
 
-    // Test connection checks the same default and agrees.
-    await page.locator('.osw-start-actions [data-os-optics-test-connection]').click()
-    const result = page.locator('.osw-start-actions + .osw-test-result')
-    await expect(result).toHaveAttribute('data-os-optics-test-class', 'missing-key', { timeout: 30_000 })
-    await page.screenshot({ path: shotPath('start-default-unusable-en-light', testInfo.outputDir) })
-
-    // The fix the view names: open a session and pick the working model in the chat box's model menu.
-    const sessionId = await page.locator('[data-os-optics-workbench]').getAttribute('data-session-id')
-    await page.locator('[data-os-optics-entry="new"]').click()
-    await expect(start).toHaveCount(0)
-    const trigger = page.locator('[data-os-optics-chat] button[aria-haspopup="menu"][aria-label^="Select model"]')
-    await trigger.click()
-    await page.locator('[data-model-menu] [role="menuitemradio"]:has([data-provider-id="probe-ok"])').first().click()
-    await expect.poll(async () => (await rt.api('models', 'catalog'))?.default?.provider, { timeout: 30_000 }).toBe('probe-ok')
-    await page.locator('[data-os-optics-start-toggle]').click()
-    await expect(start).toHaveAttribute('data-os-optics-route', 'ready', { timeout: 30_000 })
-    await expect(start.locator('.osw-start-ok [data-os-optics-route-label]')).toContainText('Probe ok')
-    await page.locator('.osw-start-actions [data-os-optics-test-connection]').click()
+    // The picker lists what works now (the catalog's routes), starting on it since the default is not listed.
+    await start.locator('[data-os-optics-model-setup-toggle]').click()
+    const catalog = await rt.api('models', 'catalog')
+    const working = catalog.groups.find((g: { id: string }) => g.id === 'probe-ok')
+    const picker = start.locator('[data-os-optics-model-picker]')
+    await expect(picker.locator('optgroup')).toHaveCount(catalog.groups.length)
+    await expect(picker.locator('optgroup').first()).toHaveAttribute('label', working.name)
+    // "Use for new chats" waits for a passed test.
+    const use = start.locator('[data-os-optics-use-model]')
+    await expect(use).toBeDisabled()
+    await start.locator('[data-os-optics-model-picker-wrap] [data-os-optics-test-connection]').click()
+    const result = start.locator('[data-os-optics-model-picker-wrap] .osw-test-result')
     await expect(result).toHaveAttribute('data-os-optics-test-state', 'ok', { timeout: 30_000 })
+    await expect(use).toBeEnabled()
+    await page.screenshot({ path: shotPath('start-picker-tested-en-light', testInfo.outputDir), fullPage: true })
+    const sessionId = await page.locator('[data-os-optics-workbench]').getAttribute('data-session-id')
+    await use.click()
+    await expect(start.locator('[data-os-optics-use-model-result]')).toHaveAttribute('data-os-optics-use-model-result', 'used')
+    await expect.poll(async () => (await rt.api('models', 'catalog'))?.default, { timeout: 30_000 })
+      .toMatchObject({ provider: 'probe-ok', model: working.models[0].id })
+    await expect(start).toHaveAttribute('data-os-optics-route', 'ready', { timeout: 30_000 })
+    await expect(status).toContainText(working.name)
+    await expect(use).toHaveCount(0)
 
     // A later load with a working default does not show it by itself.
     await page.reload()
@@ -182,7 +196,8 @@ test.describe('Test connection failure classes', () => {
       // A usable route: the view stays closed until the user opens it.
       await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-os-optics-start-visible', 'false')
       await page.locator('[data-os-optics-start-toggle]').click()
-      await page.locator('.osw-start-change > summary').click()
+      await page.locator('[data-os-optics-model-setup-toggle]').click()
+      await page.locator('[data-os-optics-models-advanced] > summary').click()
       for (const [probe, expected] of Object.entries(PROBE_CLASSES)) {
         const card = page.locator(`[data-os-optics-card-test="probe-${probe}"]`)
         await card.scrollIntoViewIfNeeded()
@@ -240,13 +255,14 @@ test.describe('entry points', () => {
     await expect(composer).toContainText(firstLine(draftText('new', t)))
 
     await open()
+    await page.locator('.oss-more > summary').click()
     await page.locator('[data-os-optics-entry="analyze"]').click()
     await expect(composer).toContainText(firstLine(draftText('analyze', t)))
     // `append`: the earlier draft is kept.
     await expect(composer).toContainText(firstLine(draftText('new', t)))
 
     await open()
-    await page.locator('[data-os-optics-entry="open"]').click()
+    await page.locator('.oss-more > summary').click()
     await page.locator('[data-os-optics-entry="prescription"]').click()
     await expect(composer).toContainText(firstLine(draftText('prescription', t)))
 
@@ -258,9 +274,10 @@ test.describe('entry points', () => {
     // Example, without the Viewer capability: the entry says it only shows the Viewer (the workspace's starter design).
     await open()
     const exampleEntry = page.locator('[data-os-optics-entry="example"]')
+    const exampleCard = page.locator('[data-os-optics-begin-card]')
     await expect(exampleEntry).toHaveAttribute('data-os-optics-example-mode', 'viewer')
-    await expect(exampleEntry.locator('.osw-choice-title')).toHaveText(t('begin.viewer'))
-    await expect(exampleEntry.locator('.osw-choice-hint')).toHaveText(t('begin.viewerHint'))
+    await expect(exampleCard.locator('h2')).toHaveText(startEn['example.viewerHeading'])
+    await expect(exampleEntry).toHaveText(startEn['example.viewerButton'])
     await exampleEntry.click()
     await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
     expect(rt.viewer.reports().some(r => (r.message as { type?: string } | undefined)?.type === 'os-optics.example.show')).toBe(false)
@@ -272,8 +289,8 @@ test.describe('entry points', () => {
     await expect.poll(() => page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.viewer()?.pool.find(e => e.visible)?.capabilities)).toContain('examples')
     await open()
     await expect(exampleEntry).toHaveAttribute('data-os-optics-example-mode', 'example')
-    await expect(exampleEntry.locator('.osw-choice-title')).toHaveText(t('begin.example'))
-    await expect(exampleEntry.locator('.osw-choice-hint')).toHaveText(t('begin.exampleHint'))
+    await expect(exampleCard.locator('h2')).toHaveText(startEn['example.heading'])
+    await expect(exampleEntry).toHaveText(startEn['example.button'])
     await exampleEntry.click()
     await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
     await expect.poll(() => rt.viewer.reports().filter(r => r.kind === 'received' && (r.message as { type?: string }).type === 'os-optics.example.show').length).toBe(1)
@@ -281,29 +298,4 @@ test.describe('entry points', () => {
     expect(turnRequests(rt)).toEqual([])
     await page.context().close()
   })
-})
-
-test.describe('first start screenshots', () => {
-  let rt: Runtime
-  test.beforeAll(async () => { rt = await startRuntime('onboarding-first-start', { modelRoute: false }) })
-  test.afterAll(async () => { await rt?.stop() })
-
-  for (const [locale, dict, tag] of [['en-US', en, 'en'], ['zh-CN', zh, 'zh']] as const) {
-    for (const colorScheme of ['light', 'dark'] as const) {
-      test(`Start view, ${tag}, ${colorScheme}`, async ({ browser }, testInfo) => {
-        const page = await startPage(browser, rt, { locale, colorScheme })
-        const start = page.locator('[data-os-optics-start]')
-        await expect(start).toBeVisible()
-        await expect(start.locator('h1')).toHaveText(tr(dict, 'start.title'))
-        await expect(page.locator('[data-os-optics-start-toggle]')).toHaveText(tr(dict, 'start.open'))
-        await page.screenshot({ path: shotPath(`start-${tag}-${colorScheme}`, testInfo.outputDir) })
-        await page.locator('[data-os-optics-setup-choice="local"]').click()
-        await page.locator('[data-os-optics-local-guide]').scrollIntoViewIfNeeded()
-        await page.screenshot({ path: shotPath(`start-local-${tag}-${colorScheme}`, testInfo.outputDir) })
-        await page.locator('[data-os-optics-begin-card]').scrollIntoViewIfNeeded()
-        await page.screenshot({ path: shotPath(`start-begin-${tag}-${colorScheme}`, testInfo.outputDir) })
-        await page.context().close()
-      })
-    }
-  }
 })

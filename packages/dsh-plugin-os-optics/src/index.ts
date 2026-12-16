@@ -8,7 +8,8 @@
  * While that mode is autonomous, the runtime guard (`autonomy-guard.ts`) denies the blocking question tool to every
  * agent, so no design waits on a human answer; the user can still send instructions at any time. The workbench's
  * "Test connection" runs on the Host (`connection-test.ts`), where the route's stored key lives, behind one exact
- * route on the runtime's authenticated `/api` channel.
+ * route on the runtime's authenticated `/api` channel. Beside it: "Use for new chats" (`default-model.ts`) and the
+ * in-app import of an older OS Optics folder (`import-routes.ts`: request, status, continuation, undo).
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
@@ -18,6 +19,9 @@ import {
 } from './design-mode.ts'
 import { installAutonomyGuard, type GuardContext } from './autonomy-guard.ts'
 import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
+import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
+import { installImport, type ImportHostContext } from './import-routes.ts'
+import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -90,7 +94,14 @@ export function apply(ctx: HostContext, config: HostConfig): void {
     provider = new ProjectSkillProvider(ctx.logger, control)
     return provider
   })
-  installConnectionTest(ctx as unknown as ConnectionHostContext)
+  // "Use for new chats" (Start view) sets the default model only after Test connection passed for it here.
+  const passes = new RecentPasses()
+  installConnectionTest(ctx as unknown as ConnectionHostContext, process.env, (result) => { passes.record(result) })
+  installDefaultModel(ctx as unknown as DefaultModelHostContext, passes)
+  // In-app import of an older OS Optics folder: request, status, continuation of older conversations, undo.
+  installImport(ctx as unknown as ImportHostContext, process.env)
+  // Product identity (name, version, runtime, default workspace) for the client's brand surfaces.
+  installProductInfo(ctx as unknown as ProductInfoHostContext, process.env)
   installAutonomyGuard(ctx as unknown as GuardContext, {
     synced: () => designMode?.current,
     saved: () => normalizeMode(config.designMode.get()),

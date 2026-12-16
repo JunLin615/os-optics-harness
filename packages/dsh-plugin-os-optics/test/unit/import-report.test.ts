@@ -1,0 +1,144 @@
+/**
+ * The result panel's reading of what the OS Optics launcher actually writes (test/fixtures/launcher-import: copies of
+ * the launcher's own in-app import scenario). Every expectation is derived from the launcher's file itself, so the
+ * test says how each launcher field reaches the panel, not which names a fixture happens to hold.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  REJECTED_REL, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
+  unseenImportKey,
+} from '../../src/import-contract.ts'
+import { statusView } from '../../src/import-files.ts'
+
+const FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'launcher-import')
+const fixture = (name: string): any => JSON.parse(readFileSync(join(FIXTURES, name), 'utf8'))
+const isModelRecord = (k: string): boolean => k.startsWith('llm-pi-ai/')
+const sorted = (xs: readonly string[]): string[] => [...xs].sort()
+
+test('keys: a kept reference or record is a conflict (this folder kept), never "already here"; sign-ins are listed once', () => {
+  const raw = fixture('import-done.report.json')
+  const c = raw.credentials
+  const s = summarizeReport(raw)
+  assert.ok(c.kept_refs.length > 0, 'the scenario has a key both folders set differently')
+  for (const name of c.kept_refs) {
+    assert.ok(s.credentials.conflicts.includes(name), `${name} is a conflict`)
+    assert.ok(!s.credentials.identical.includes(name), `${name} is not "already here"`)
+  }
+  assert.deepEqual(sorted(s.credentials.added), sorted([...c.added_refs, ...c.added_records.filter(isModelRecord)]))
+  const signIns = c.added_records.filter((k: string) => !isModelRecord(k))
+  assert.ok(signIns.length > 0, 'the scenario carries a sign-in')
+  assert.deepEqual(sorted(s.signIns.added), sorted(signIns))
+  const keyNames = [...s.credentials.added, ...s.credentials.identical, ...s.credentials.conflicts]
+  for (const name of signIns) assert.ok(!keyNames.includes(name), `${name} shows as a sign-in only`)
+  // Installation records (this machine's own) are not the import's and are not shown.
+  for (const name of c.installation_records) assert.ok(![...keyNames, ...s.signIns.added].includes(name))
+  // A repeated import: everything already here, the conflict still a conflict.
+  const again = summarizeReport({ credentials: { identical_refs: ['A'], kept_refs: ['B'], identical_records: ['llm-pi-ai/x', 'mcp-oauth/y'] } })
+  assert.deepEqual([again.credentials.identical, again.credentials.conflicts, again.signIns.identical], [['A', 'llm-pi-ai/x'], ['B'], ['mcp-oauth/y']])
+})
+
+test('each route keeps three key states: resolves, missing, or no key needed', () => {
+  const raw = fixture('import-done.report.json')
+  const s = summarizeReport(raw)
+  assert.deepEqual(s.credentials.routes, raw.credentials.routes.map((r: any) => ({ route: r.route, resolves: r.resolves })))
+  const keyless = raw.credentials.routes.filter((r: any) => r.api_key_env === null && r.resolves === null)
+  assert.ok(keyless.length > 0, 'the scenario has a keyless route')
+  for (const r of keyless) assert.equal(s.credentials.routes.find(x => x.route === r.route)?.resolves, null, 'a keyless route is not "missing"')
+  assert.deepEqual(summarizeReport({ credentials: { routes: [{ route: 'r', resolves: false }] } }).credentials.routes, [{ route: 'r', resolves: false }])
+})
+
+test('settings that differ are listed with where the older values were saved; route and default-model conflicts stay in the models part', () => {
+  const dir = '/data/oso/i/1'
+  const resolve = (rel: string): string => `${dir}/${rel}`
+  const merged = fixture('import-done.report.json')
+  const s = summarizeReport(merged, undefined, resolve)
+  assert.equal(merged.providers.status, 'merged')
+  const others = merged.settings.conflicts.filter((id: string) => id !== 'llm-pi-ai' && id !== 'agent-default-model')
+  assert.ok(others.length > 0)
+  assert.deepEqual(s.settingsConflicts, others.map((id: string) => ({ id, saved: resolve(merged.settings.saved) })))
+  // The route-level conflicts and the default model are in the models part, with the same saved copy.
+  assert.deepEqual(s.providers.conflicts, merged.providers.routes.filter((r: any) => r.result === 'conflict-kept-this-folder').map((r: any) => r.id))
+  assert.deepEqual(s.providers.added, merged.providers.routes.filter((r: any) => r.result === 'added').map((r: any) => r.id))
+  assert.equal(s.providers.saved, resolve(merged.providers.saved))
+  assert.deepEqual(s.defaultModel, { kept: merged.default_model.kept, older: merged.default_model.older, olderUsable: merged.default_model.older_usable })
+  // Not merged route by route (no helper): the models part says so and every conflicting entry is listed as a setting.
+  const entry = fixture('import-entry-level.report.json')
+  const e = summarizeReport(entry, undefined, resolve)
+  assert.notEqual(entry.providers.status, 'merged')
+  assert.equal(e.providers.status, entry.providers.status)
+  assert.deepEqual(e.settingsConflicts.map(x => x.id), entry.settings.conflicts)
+  assert.ok(e.settingsConflicts.every(x => x.saved === resolve(entry.settings.saved)))
+  assert.equal(e.defaultModel, undefined)
+  // Whole files saved aside are listed too.
+  assert.deepEqual(s.fileConflicts.paths, merged.conflicts)
+})
+
+test('Live history, private skills, attachments and the design tree are read from the launcher\'s shapes', () => {
+  const raw = fixture('import-done.report.json')
+  const s = summarizeReport(raw)
+  assert.deepEqual(s.live, { added: raw.live.added, identical: raw.live.identical, conflicts: raw.live.conflicts })
+  assert.ok(s.live!.added.length > 0)
+  assert.equal(s.skills.added.length, raw.skills.added.length)
+  for (const [i, path] of raw.skills.added.entries()) assert.ok(path.endsWith(`/${s.skills.added[i]}`), 'a skill by its folder name')
+  assert.deepEqual(s.attachments, raw.attachments)
+  assert.equal(s.tree, raw.tree)
+  assert.equal(s.files, raw.files.length)
+  assert.equal(s.carryConversations, raw.carry_conversations)
+  assert.deepEqual(s.sessions.map(x => [x.id, x.title, x.messages]), raw.sessions.map((x: any) => [x.id, x.title, x.messages]))
+  assert.equal(reportWorkspace(raw), raw.workspace_list.workspace)
+  // Missing parts read as empty, never as an error.
+  const empty = summarizeReport(undefined)
+  assert.deepEqual([empty.sessions, empty.skills.added, empty.attachments.added, empty.live, empty.carryConversations], [[], [], 0, undefined, false])
+  assert.equal(summarizeReport('junk', { carry_conversations: true }).carryConversations, true)
+})
+
+test('an undo after continuation: the files it kept are read with where their replaced copies are; a refused undo is read apart', () => {
+  const status = fixture('undo-after-continuation.status.json')
+  const parsed = parseStatus(status)!
+  assert.equal(parsed.state, 'rolled-back')
+  assert.ok(status.kept_changed.length > 0)
+  assert.deepEqual(parsed.kept_changed, status.kept_changed.map((k: any) => ({ path: k.path, aside: k.aside })))
+  assert.deepEqual([parsed.restored, parsed.removed], [status.restored, status.removed])
+  const refused = fixture('undo-refused.rollback-status.json')
+  assert.deepEqual(parseRollbackRefusal(refused), { error: refused.error, finishedAt: refused.finished_at })
+  assert.equal(parseRollbackRefusal(fixture('import-done.status.json')), undefined, 'an import status is not a refusal')
+})
+
+test('the status view of a real import folder, and what the client shows by itself', (t) => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'oso-report-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const data = join(root, 'data')
+  const dir = join(data, 'oso', 'i', '1')
+  mkdirSync(dir, { recursive: true })
+  for (const f of ['report', 'status', 'request']) copyFileSync(join(FIXTURES, `import-done.${f}.json`), join(dir, `${f}.json`))
+  const env = { dataDir: data, shell: 'desktop' as const }
+  const view = statusView(env, true)
+  const latest = view.latest!
+  assert.equal(latest.state, 'done')
+  assert.equal(latest.canRollback, true)
+  assert.equal(latest.report?.settingsConflicts[0]?.saved?.startsWith(dir), true, 'saved paths point into this import\'s folder')
+  // Nothing seen yet: the result opens by itself once, then not again.
+  const seen = new Set<string>()
+  assert.equal(unseenImportKey(view, k => seen.has(k)), resultKey(latest))
+  seen.add(resultKey(latest))
+  assert.equal(unseenImportKey(view, k => seen.has(k)), undefined)
+  // A refused undo of the same import is new (its own key), and so is a request the launcher set aside.
+  copyFileSync(join(FIXTURES, 'undo-refused.rollback-status.json'), join(dir, 'rollback-status.json'))
+  const refusedView = statusView(env, true)
+  assert.ok(refusedView.latest?.rollbackRefused !== undefined)
+  assert.equal(unseenImportKey(refusedView, k => seen.has(k)), refusalKey(refusedView.latest!))
+  seen.add(refusalKey(refusedView.latest!)!)
+  mkdirSync(join(data, 'oso', 'run'), { recursive: true })
+  writeFileSync(join(data, ...REJECTED_REL.split('/')), JSON.stringify({ action: 'bogus', requested_at: '2026-12-16T00:00:00Z' }))
+  const rejectedView = statusView(env, true)
+  assert.equal(unseenImportKey(rejectedView, k => seen.has(k)), rejectedKey(rejectedView))
+  // The undo, written into the same import folder later, is a new result.
+  copyFileSync(join(FIXTURES, 'undo-after-continuation.status.json'), join(dir, 'status.json'))
+  const undone = statusView(env, true).latest!
+  assert.notEqual(resultKey(undone), resultKey(latest))
+  assert.ok(undone.keptChanged.every(k => k.aside?.startsWith(dir)), 'the replaced copies are named where they are')
+})
