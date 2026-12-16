@@ -36,10 +36,10 @@ index 151d9c7b04033fc0090c6b487c7d85981ca1e9e1..48ffb6fc0bd5197faf031e7ba6703e1c
  Function un.CleanRegistration
    ${If} ${isUpdated}
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 0202a55340312614ed9547befb825dec76840130..69c49fcdea14c31f99d06c90ba424850335dcad4 100644
+index f84b1f6281f7a18f5a4428edf9e9584f27a84db5..01b345fcb8d4b087a74c49620264d754823de6af 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
-@@ -121,7 +121,7 @@ export function createElectronBuilderConfig(
+@@ -153,7 +153,7 @@ export function createElectronBuilderConfig(
    const packaged = resolveDesktopBuildCommit(env)
    return {
      appId,

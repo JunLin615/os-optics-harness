@@ -46,6 +46,10 @@ const hostile = {
   CODEX_HOME: join(home, '.codex'),
   PYTHONPATH: join(home, 'hostile-pythonpath'),
   PYTHONHOME: join(home, 'hostile-pythonhome'),
+  // Left by a portable OS Optics run (launch.sh exports OSO_ROOT) or a user profile: must not steer the installed app.
+  OSO_ROOT: join(home, 'portable', 'OSO-0.9.0-linux-x64'),
+  OSO_DATA_DIR: join(home, 'portable', 'OSO-0.9.0-linux-x64', 'data'),
+  OSO_LAN_ONLY: '1',
 }
 const environment = {
   PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -260,7 +264,8 @@ try {
     walk(Menu.getApplicationMenu())
     return {
       name: app.getName(), userData: app.getPath('userData'), dshHome: process.env.DSH_HOME, agentsHome: process.env.DSH_AGENTS_HOME,
-      dshProtocolClient: app.isDefaultProtocolClient('dsh'), menuLabels: labels,
+      dshProtocolClient: app.isDefaultProtocolClient('dsh'), menuLabels: labels, version: app.getVersion(),
+      payloadVersion: JSON.parse(require('node:fs').readFileSync(require('node:path').join(process.resourcesPath, ${JSON.stringify(product.payloadResource)}, 'build-info.json'), 'utf8')).version,
       windowTitles: BrowserWindow.getAllWindows().map(window => window.getTitle()), dark: nativeTheme.shouldUseDarkColors,
     }
   })()`)
@@ -272,6 +277,11 @@ try {
   check('dsh:// is not handled by the app', identity.dshProtocolClient === false)
   check('no dsh command item and no update check in the menu', !identity.menuLabels.some(label => /dsh command|check for updates/i.test(label)), identity.menuLabels)
   check('every window title names the product', identity.windowTitles.every(value => value === product.productName || value.endsWith(` — ${product.productName}`)), identity.windowTitles)
+  // The app is the product's version (its payload's), not the bundled runtime's.
+  check('the app reports the OS Optics product version', identity.version === identity.payloadVersion, { app: identity.version, payload: identity.payloadVersion })
+  const bridge = await main.evaluate(() => ({ updates: typeof window.dshDesktop?.updates, channels: typeof window.dshDesktop?.updates?.channels }))
+  observations.updateBridge = bridge
+  check('no update feed, so no update-channel bridge (no channel row, toast or nightly unlock)', bridge.updates === 'object' && bridge.channels === 'undefined', bridge)
 
   // The Host runs with the supervisor's environment, not the parent's or the login shell's.
   const all = processes()
@@ -282,6 +292,10 @@ try {
     OSO_DESKTOP_PATCH_FILES: host.environ.OSO_DESKTOP_PATCH_FILES }
   observations.supervisor = supervisor?.cmdline
   check('supervisor runs the bundled launcher isolated (-I -B)', supervisor !== undefined && supervisor.cmdline.includes('-I') && supervisor.cmdline.includes('-B'), supervisor?.cmdline)
+  const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => /^OSO_/i.test(name) || name === 'ELECTRON_RUN_AS_NODE')
+  check('supervisor inherits no OSO_* variable from the parent', supervisor !== undefined && inheritedOso.length === 0, inheritedOso)
+  check('the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', ['OSO_ROOT', 'OSO_DATA_DIR']
+    .every(name => supervisor?.environ[name] !== hostile[name] && host?.environ[name] !== hostile[name]), { host: { OSO_ROOT: host?.environ.OSO_ROOT, OSO_DATA_DIR: host?.environ.OSO_DATA_DIR } })
   check('Host DSH_HOME is the app\'s', host?.environ.DSH_HOME === identity.dshHome, observations.host)
   for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
     check(`Host ${name} is inside the OS Optics data folder`, host !== undefined && host.environ[name] !== hostile[name]
@@ -290,6 +304,7 @@ try {
   for (const name of ['PYTHONPATH', 'PYTHONHOME']) check(`Host has no parent ${name}`, host !== undefined && host.environ[name] !== hostile[name], host?.environ[name])
   const overlays = JSON.parse(host?.environ.OSO_DESKTOP_PATCH_FILES ?? '[]')
   check('Host received the composition overlays including the desktop layer', overlays.some(path => path.endsWith('os-optics-desktop.patch.yml')), overlays)
+  check('the parent\'s OSO_LAN_ONLY does not switch the overlays', !overlays.some(path => /lan-only/u.test(path)), overlays)
 
   // Theme follows the DSH appearance setting of OS Optics' own profile (the parent's DSH has "dark"). The app's own
   // signals are checked: the client's theme source and palette on the document (ui-layout's theme presenter) and

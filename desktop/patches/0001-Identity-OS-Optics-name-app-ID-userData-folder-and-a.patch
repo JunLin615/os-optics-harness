@@ -5,15 +5,108 @@ Subject: [PATCH 01/11] Identity: OS Optics name, app ID, userData folder and
  artifact names
 
 ---
- apps/desktop/scripts/desktop-build-paths.mjs  |  9 ++++---
- .../scripts/electron-builder-config.mjs       | 23 +++++++++++-----
- apps/desktop/scripts/package-macos.ts         |  3 ++-
- apps/desktop/scripts/package-target.ts        |  8 +++---
- apps/desktop/src/main.ts                      |  6 +++--
- apps/desktop/src/oso-identity.ts              | 26 +++++++++++++++++++
- 6 files changed, 60 insertions(+), 15 deletions(-)
+ apps/desktop/installer/extract-report.h       |  3 +-
+ apps/desktop/installer/restart-banner.h       |  3 +-
+ apps/desktop/installer/restart-status.h       |  3 +-
+ apps/desktop/installer/uninstall-report.h     |  5 +-
+ apps/desktop/scripts/desktop-build-paths.mjs  |  9 ++-
+ .../scripts/electron-builder-config.mjs       | 66 ++++++++++++++++---
+ apps/desktop/scripts/package-macos.ts         |  3 +-
+ apps/desktop/scripts/package-target.ts        |  8 ++-
+ apps/desktop/src/main.ts                      |  6 +-
+ apps/desktop/src/oso-identity.ts              | 26 ++++++++
+ 10 files changed, 109 insertions(+), 23 deletions(-)
  create mode 100644 apps/desktop/src/oso-identity.ts
 
+diff --git a/apps/desktop/installer/extract-report.h b/apps/desktop/installer/extract-report.h
+index cdfbbad22b339d208f548b8542c432ad2efa7492..f051c60c6ffd0c1625b5b357d129f26ba682b7cc 100644
+--- a/apps/desktop/installer/extract-report.h
++++ b/apps/desktop/installer/extract-report.h
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <string>
+ #include <vector>
++#include "oso-product.h"
+ 
+ namespace extract_report {
+ 
+@@ -114,7 +115,7 @@ inline std::wstring Headline(int code, const std::wstring& output, const std::ws
+ 
+ inline std::wstring Compose(int code, const std::wstring& archive, const std::wstring& destination, const std::wstring& output,
+                             const std::wstring& timestamp, const std::wstring& windowsVersion) {
+-    std::wstring report = L"DeepSeek Harness installer: extraction failed\r\n";
++    std::wstring report = OSO_PRODUCT_NAME L" installer: extraction failed\r\n";
+     report += L"Time: " + timestamp + L"\r\n";
+     report += L"Result: " + DescribeResult(code) + L"\r\n";
+     report += L"Archive: " + archive + L"\r\n";
+diff --git a/apps/desktop/installer/restart-banner.h b/apps/desktop/installer/restart-banner.h
+index e9d403b514cbb1c501cf152811a0b161fe21a16a..867d8f7ab54ecd9947376a19e3dba305f1315b96 100644
+--- a/apps/desktop/installer/restart-banner.h
++++ b/apps/desktop/installer/restart-banner.h
+@@ -2,6 +2,7 @@
+ #include <algorithm>
+ #include <new>
+ #include "restart-text.h"
++#include "oso-product.h"
+ namespace restart_banner {
+ constexpr wchar_t stateKey[] = L"HarnessInstaller.RestartBanner";
+ constexpr int iconId = 0xffff, titleId = 76, bodyId = 1030;
+@@ -113,7 +114,7 @@ static void InstallerStyleRestartBanner(HWND window, LPCWSTR text,
+         (outer.top + outer.bottom - newHeight) / 2, newWidth, newHeight, SWP_NOACTIVATE | SWP_NOZORDER);
+     const HWND title = GetDlgItem(window, restart_banner::titleId);
+     SetWindowLongPtrW(title, GWL_STYLE, (GetWindowLongPtrW(title, GWL_STYLE) & ~SS_TYPEMASK) | SS_LEFT | SS_NOPREFIX);
+-    SetWindowTextW(title, L"DeepSeek Harness");
++    SetWindowTextW(title, OSO_PRODUCT_NAME);
+     SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(state->titleFont), FALSE);
+     SetWindowPos(title, nullptr, padding + iconSize + gap, (height - textHeight) / 2,
+         width - 2 * padding - gap - iconSize, titleHeight, SWP_NOZORDER | SWP_SHOWWINDOW);
+diff --git a/apps/desktop/installer/restart-status.h b/apps/desktop/installer/restart-status.h
+index d19ea79921ed5b81d1495ac7f057d005a4f43fd7..9d9184462bfb6b51bcb01123995a3dcaba52632f 100644
+--- a/apps/desktop/installer/restart-status.h
++++ b/apps/desktop/installer/restart-status.h
+@@ -3,6 +3,7 @@
+ #include <memory>
+ #include <string>
+ #include "restart-banner.h"
++#include "oso-product.h"
+ 
+ namespace restart_status {
+ struct Launch {
+@@ -122,7 +123,7 @@ extern "C" void CALLBACK ShowRestartStatusW(HWND, HINSTANCE instance, LPWSTR raw
+     layout.dialog.cy = 50;
+     HWND window = CreateDialogIndirectParamW(instance, &layout.dialog, nullptr, restart_status::Dialog, 0);
+     if (!window) return;
+-    SetWindowTextW(window, L"DeepSeek Harness");
++    SetWindowTextW(window, OSO_PRODUCT_NAME);
+     const DWORD style = WS_CHILD | WS_VISIBLE;
+     HWND image = CreateWindowW(L"STATIC", L"", style | SS_ICON, 0,0,0,0, window,
+         reinterpret_cast<HMENU>(restart_banner::iconId), instance, nullptr);
+diff --git a/apps/desktop/installer/uninstall-report.h b/apps/desktop/installer/uninstall-report.h
+index 32c685593d41bb8766461daab15a7d801990470d..117c48ce25c1897a7dc73e35d293664f7a4992c4 100644
+--- a/apps/desktop/installer/uninstall-report.h
++++ b/apps/desktop/installer/uninstall-report.h
+@@ -3,10 +3,11 @@
+ #include <commdlg.h>
+ #include "uninstall-data.h"
+ #include "extract-report.h"
++#include "oso-product.h"
+ 
+ namespace uninstall_report {
+ struct Session {
+-    std::wstring text = L"DeepSeek Harness uninstall report\r\n";
++    std::wstring text = OSO_PRODUCT_NAME L" uninstall report\r\n";
+     std::wstring path;
+     bool issues = false;
+     bool mainBlocked = false;
+@@ -58,7 +59,7 @@ inline UINT Width(HWND parent) {
+ }
+ inline bool Save(HWND parent, Session& session, LPCWSTR caption, LPCWSTR failed) {
+     for (;;) {
+-        WCHAR filename[32768] = L"DeepSeek-Harness-uninstall-report.txt";
++        WCHAR filename[32768] = OSO_PRODUCT_FILE_STEM L"-uninstall-report.txt";
+         OPENFILENAMEW picker{};
+         picker.lStructSize = sizeof(picker);
+         picker.hwndOwner = parent;
 diff --git a/apps/desktop/scripts/desktop-build-paths.mjs b/apps/desktop/scripts/desktop-build-paths.mjs
 index ee631a782b1e34b0834f23d7bae501dd02642356..7864f871822358aac7c741a0d95c984b9d2bd467 100644
 --- a/apps/desktop/scripts/desktop-build-paths.mjs
@@ -45,20 +138,49 @@ index ee631a782b1e34b0834f23d7bae501dd02642356..7864f871822358aac7c741a0d95c984b
  
  /**
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec76840130 100644
+index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f27a84db5 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
-@@ -39,6 +39,9 @@ import {
+@@ -39,6 +39,38 @@ import {
    writeMacOSAppUpdateConfig,
  } from './macos-app-update-config.mjs'
  
 +/** OS Optics identity (desktop/product.json of os-optics-harness, written here by the patch series). */
 +export const OSO_PRODUCT = JSON.parse(readFileSync(fileURLToPath(new URL('../oso-product.json', import.meta.url)), 'utf8'))
 +
++/**
++ * The NSIS installer's and uninstaller's own strings, naming the product instead of DeepSeek Harness. (The native
++ * installer helper takes the name from the generated installer/oso-product.h.)
++ * @param {{ strings: Record<string, string>, uninstaller: Record<string, string> }[]} locales - readInstallerLocales().
++ * @returns {typeof locales} The same languages with the product name.
++ */
++export function osoInstallerLocales(locales) {
++  const rename = dictionary => Object.fromEntries(Object.entries(dictionary)
++    .map(([key, text]) => [key, text.replaceAll('DeepSeek Harness', OSO_PRODUCT.productName)]))
++  return locales.map(locale => ({ ...locale, strings: rename(locale.strings), uninstaller: rename(locale.uninstaller) }))
++}
++
++/**
++ * The OS Optics product version the packaged app reports (os-optics-harness desktop/scripts/build.mjs passes its
++ * --version as OSO_DESKTOP_VERSION). It is the app's own version: app.getVersion(), the About panel, the installer's
++ * DisplayVersion, Info.plist and the AppImage metadata follow it. The bundled DeepSeek Harness runtime keeps its
++ * own version (apps/desktop/package.json, DSH_CLIENT_VERSION, the plugin's engines.dsh).
++ * @param {NodeJS.ProcessEnv} env - Packaging environment.
++ * @returns {string} Semantic version.
++ */
++export function osoDesktopVersion(env) {
++  const version = env.OSO_DESKTOP_VERSION
++  if (version === undefined || version === '') throw new Error('OS Optics desktop: OSO_DESKTOP_VERSION must name the OS Optics product version')
++  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(version)) {
++    throw new Error(`OS Optics desktop: OSO_DESKTOP_VERSION ${JSON.stringify(version)} is not a semantic version`)
++  }
++  return version
++}
++
  /**
   * Create electron-builder configuration from one release environment.
   * @param {NodeJS.ProcessEnv} env - Packaging environment.
-@@ -53,7 +56,8 @@ export function createElectronBuilderConfig(
+@@ -53,7 +85,8 @@ export function createElectronBuilderConfig(
    hostArch = process.arch,
    preparedRuntime = undefined,
  ) {
@@ -68,7 +190,17 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec
    const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM
    const resolvedPlatform = targetPlatform ?? hostPlatform
    const resolvedArch = env.DSH_DESKTOP_TARGET_ARCH ?? hostArch
-@@ -119,17 +123,20 @@ export function createElectronBuilderConfig(
+@@ -113,23 +146,34 @@ export function createElectronBuilderConfig(
+   // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
+   // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
+   const productVersion = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version
+-  const buildVersion = resolveDesktopBuildVersion(env, productVersion)
++  // OS Optics: the upstream build version (which must extend the runtime version) is still validated, but the app
++  // reports the OS Optics product version; productVersion stays the runtime version the bundled dsh is checked against.
++  resolveDesktopBuildVersion(env, productVersion)
++  const osoVersion = osoDesktopVersion(env)
+   const packaged = resolveDesktopBuildCommit(env)
+   return {
      appId,
      protocols: [{ name: 'DeepSeek Harness', schemes: ['dsh'] }],
      extraMetadata: {
@@ -78,8 +210,14 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec
        dshDesktopAppId: appId,
        dshDesktopUpdateChannel: update?.channel ?? resolveDesktopUpdateChannel(env),
        ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),
-       ...buildVersion === productVersion ? {} : { version: buildVersion },
+-      ...buildVersion === productVersion ? {} : { version: buildVersion },
        ...packaged === undefined ? {} : { dshBuildCommit: packaged.commit, dshBuildDirty: packaged.dirty },
++      // OS Optics: the native identity follows the product, not the upstream package.json (DeepSeek's author,
++      // description and runtime version): NSIS DisplayVersion/Publisher, the exe's version resources, Info.plist
++      // and the AppImage desktop entry read these.
++      version: osoVersion,
++      author: { name: OSO_PRODUCT.publisher },
++      description: OSO_PRODUCT.description,
      },
 -    productName: 'DeepSeek Harness',
 +    productName: OSO_PRODUCT.productName,
@@ -92,7 +230,16 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec
      directories: { output: output.directory },
      asar: true,
      electronDist: buildPaths.electron,
-@@ -162,6 +169,7 @@ export function createElectronBuilderConfig(
+@@ -141,7 +185,7 @@ export function createElectronBuilderConfig(
+         '-OutputDirectory', join(buildPaths.root, 'installer-ui')], {
+         env: scrubWindowsSigningEnvironment(env), windowsHide: true,
+       })
+-      await writeFile(join(buildPaths.root, 'installer-ui', 'strings.nsh'), renderInstallerStrings(readInstallerLocales()), 'utf8')
++      await writeFile(join(buildPaths.root, 'installer-ui', 'strings.nsh'), renderInstallerStrings(osoInstallerLocales(readInstallerLocales())), 'utf8')
+       if (windowsSigner !== undefined) {
+         await windowsSigner({ path: join(buildPaths.root, 'installer-ui', 'window-frame.dll'), hash: 'sha256', isNest: false })
+       }
+@@ -162,6 +206,7 @@ export function createElectronBuilderConfig(
        'native/shared-texture/win-delay-load.LICENSE',
        'renderer/**/*',
        'package.json',
@@ -100,7 +247,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec
        '!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map',
        '!node_modules/**/*.tsbuildinfo',
        { from: buildPaths.dsh, to: 'dsh', filter: ['**/*'] },
-@@ -172,6 +180,9 @@ export function createElectronBuilderConfig(
+@@ -172,6 +217,9 @@ export function createElectronBuilderConfig(
      extraResources: [
        { from: buildPaths.runtime, to: 'runtime' },
        { from: fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)), to: 'icon.png' },
@@ -110,7 +257,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec
        // Windows tray bitmaps; macOS keeps the Dock and ships no menu bar icon.
        ...(packagesWindows ? [{ from: fileURLToPath(new URL('../resources/tray-windows.ico', import.meta.url)), to: 'tray.ico' }] : []),
      ],
-@@ -181,7 +192,7 @@ export function createElectronBuilderConfig(
+@@ -181,7 +229,7 @@ export function createElectronBuilderConfig(
        // macOS matches the application locale against this bundle, not Electron Framework resources.
        extendInfo: {
          CFBundleLocalizations: ['en', 'zh_CN', 'ja', 'es', 'fr', 'de', 'ru', 'pt'],
@@ -119,7 +266,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..0202a55340312614ed9547befb825dec
        },
        // Ad-hoc signing keeps the modified Electron executable runnable without a Developer ID.
        identity: unsigned ? '-' : macOSSigning?.signingIdentity,
-@@ -267,7 +278,7 @@ export function createElectronBuilderConfig(
+@@ -267,7 +315,7 @@ export function createElectronBuilderConfig(
      // The static AppImage runtime avoids libfuse2. Recheck first launch as a regular user after upgrades.
      ...(resolvedPlatform === 'linux' ? { toolsets: { appimage: '1.0.3' } } : {}),
      linux: {
@@ -150,7 +297,7 @@ index 23087c72e6f324e3625db6410773d30619bb0a24..833eed99c70775cec7d01593519ab80e
    const zipApp = join(root, 'zip', basename(appPath))
    const dmgApp = join(root, 'dmg', basename(appPath))
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 0142f9d7458ce122debbc3feb37e514b49d188eb..ce4b7b13e907b569588e410d5d0c8f2f1cf61176 100644
+index 0142f9d7458ce122debbc3feb37e514b49d188eb..927e29494f328df6a6d8aafeeaf753680c8e339b 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -28,6 +28,8 @@ import { nativeBuildEnvironment } from './native-package-builds.mjs'
@@ -167,7 +314,7 @@ index 0142f9d7458ce122debbc3feb37e514b49d188eb..ce4b7b13e907b569588e410d5d0c8f2f
      const paths = desktopTargetBuildPaths(target.name, environment)
      const output = desktopArtifactOutput(paths, invocation)
 -    const filename = `deepseek-harness-${buildVersion}-mac-${target.arch}${output.suffix}.dmg`
-+    const filename = `${(JSON.parse(readFileSync(join(APP_ROOT, 'oso-product.json'), 'utf8')) as { artifactPrefix: string }).artifactPrefix}-${buildVersion}-mac-${target.arch}${output.suffix}.dmg`
++    const filename = `${(JSON.parse(readFileSync(join(APP_ROOT, 'oso-product.json'), 'utf8')) as { artifactPrefix: string }).artifactPrefix}-${environment.OSO_DESKTOP_VERSION ?? buildVersion}-mac-${target.arch}${output.suffix}.dmg`
      console.log(`DMG: ${join(output.directory, filename)}`)
    }
  }

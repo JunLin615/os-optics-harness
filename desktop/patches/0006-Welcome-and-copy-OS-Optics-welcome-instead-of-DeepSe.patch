@@ -5,14 +5,14 @@ Subject: [PATCH 06/11] Welcome and copy: OS Optics welcome instead of DeepSeek
  sign-in, product name in every language, no desktop analytics
 
 ---
- apps/desktop/renderer/welcome.css       | 26 ++++++++++
- apps/desktop/src/client/WelcomePage.tsx |  6 ++-
- apps/desktop/src/locale.ts              |  8 +--
- apps/desktop/src/main.ts                |  9 ++--
- apps/desktop/src/oso-locale.ts          | 67 +++++++++++++++++++++++++
+ apps/desktop/renderer/welcome.css       | 26 +++++++++
+ apps/desktop/src/client/WelcomePage.tsx |  6 +-
+ apps/desktop/src/locale.ts              |  8 ++-
+ apps/desktop/src/main.ts                | 13 +++--
+ apps/desktop/src/oso-locale.ts          | 76 +++++++++++++++++++++++++
  apps/desktop/src/welcome-backend.ts     |  3 +-
  apps/desktop/tsconfig.client.json       |  4 +-
- 7 files changed, 113 insertions(+), 10 deletions(-)
+ 7 files changed, 125 insertions(+), 11 deletions(-)
  create mode 100644 apps/desktop/src/oso-locale.ts
 
 diff --git a/apps/desktop/renderer/welcome.css b/apps/desktop/renderer/welcome.css
@@ -102,10 +102,21 @@ index ea261784b1cb11fb0ba97bacf20273b73a88e7ce..20e7a04c8981255d90e3354a94077e48
  
  /**
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 2ca17cc22c6e6dc355a4a46646cd6f56e901f2f7..569fc8be672a1804b4b8bc35a5decc9c22afe29e 100644
+index cc8eb481f97bf0721874b1d76796255d41e5bed8..48414c2d77ffd8d2716d9c0936b2ee6f295e6284 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -602,11 +602,14 @@ async function main(): Promise<void> {
+@@ -554,7 +554,9 @@ async function main(): Promise<void> {
+   // chrome and its content never mix languages.
+   const showAbout = async (): Promise<void> => {
+     await ordinaryMessageBox({ type: 'info', title: locale.messages.aboutMenu, message: locale.messages.aboutProduct,
+-      detail: formatDesktopMessage(locale.messages.aboutVersion, { version: app.getVersion() }),
++      // OS Optics: the product version, then the DeepSeek Harness runtime it is built on with that runtime's version.
++      detail: `${formatDesktopMessage(locale.messages.aboutVersion, { version: app.getVersion() })}\n`
++        + formatDesktopMessage(locale.messages.osoBuiltOnVersion, { version: readBundledDshVersion() }),
+       buttons: [locale.messages.updateAcknowledge], cancelId: 0 })
+   }
+   const commandManager = new DesktopCommandManager({
+@@ -653,11 +655,14 @@ async function main(): Promise<void> {
          // OS Optics: the first window opens in the launcher's workspace, where the Viewer runs.
          await registerOsoWorkspace(ready.url, cookie, oso.ready.workspace)
            .catch((error: unknown) => { console.warn('OS Optics desktop: workspace registration failed', error) })
@@ -122,7 +133,7 @@ index 2ca17cc22c6e6dc355a4a46646cd6f56e901f2f7..569fc8be672a1804b4b8bc35a5decc9c
            if (quitting) return
            if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
            const attempt = state.attempt
-@@ -647,7 +650,7 @@ async function main(): Promise<void> {
+@@ -698,7 +703,7 @@ async function main(): Promise<void> {
              const state = await accountBackend.state()
              if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
            }).catch(() => undefined)
@@ -133,10 +144,10 @@ index 2ca17cc22c6e6dc355a4a46646cd6f56e901f2f7..569fc8be672a1804b4b8bc35a5decc9c
          analyticsEnabled = false
 diff --git a/apps/desktop/src/oso-locale.ts b/apps/desktop/src/oso-locale.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4464a4fe6bb7e5f23b0a513cbf41709e306a7ea2
+index 0000000000000000000000000000000000000000..bed8a117d24281ab2e954c4ffd6bfb8cc4c13f06
 --- /dev/null
 +++ b/apps/desktop/src/oso-locale.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,76 @@
 +/**
 + * OS Optics copy over the upstream Desktop dictionaries.
 + *
@@ -153,6 +164,8 @@ index 0000000000000000000000000000000000000000..4464a4fe6bb7e5f23b0a513cbf41709e
 +export interface OsoWelcomeMessages {
 +  readonly osoGetStarted: string
 +  readonly osoBuiltOn: string
++  /** About dialog line naming the runtime and its version ({version}). */
++  readonly osoBuiltOnVersion: string
 +}
 +
 +/** Messages every OS Optics Desktop locale supplies. */
@@ -161,7 +174,7 @@ index 0000000000000000000000000000000000000000..4464a4fe6bb7e5f23b0a513cbf41709e
 +const UPSTREAM_PRODUCT = 'DeepSeek Harness'
 +
 +type WelcomeCopy = Pick<OsoDesktopMessages, 'welcomeTaglineBefore' | 'welcomeTaglineAfter' | 'welcomeDescription'
-+  | 'welcomeContinueFailed' | 'osoGetStarted' | 'osoBuiltOn'>
++  | 'welcomeContinueFailed' | 'osoGetStarted' | 'osoBuiltOn' | 'osoBuiltOnVersion' | 'welcomeKeyDescription' | 'startupAddressInUse'>
 +
 +const welcome: Readonly<Record<'en' | 'zh', WelcomeCopy>> = {
 +  en: {
@@ -171,6 +184,10 @@ index 0000000000000000000000000000000000000000..4464a4fe6bb7e5f23b0a513cbf41709e
 +    welcomeContinueFailed: 'OS Optics could not open the workspace. Please try again.',
 +    osoGetStarted: 'Get started',
 +    osoBuiltOn: OSO_PRODUCT_DATA.attribution,
++    osoBuiltOnVersion: `${OSO_PRODUCT_DATA.attribution} {version}`,
++    // Upstream names its DeepSeek sign-in and other DSH instances; OS Optics has neither in these places.
++    welcomeKeyDescription: 'Choose a model in Settings to start.',
++    startupAddressInUse: 'Another program, or another copy of OS Optics, is using what OS Optics needs to start. Quit it, then start OS Optics again.',
 +  },
 +  zh: {
 +    welcomeTaglineBefore: '欢迎使用 ',
@@ -179,6 +196,9 @@ index 0000000000000000000000000000000000000000..4464a4fe6bb7e5f23b0a513cbf41709e
 +    welcomeContinueFailed: 'OS Optics 无法打开工作区，请重试。',
 +    osoGetStarted: '开始使用',
 +    osoBuiltOn: '基于 DeepSeek Harness 构建',
++    osoBuiltOnVersion: '基于 DeepSeek Harness {version} 构建',
++    welcomeKeyDescription: '在设置中选择模型即可开始。',
++    startupAddressInUse: '另一个程序或另一个 OS Optics 正在占用 OS Optics 启动所需的资源。请退出它，然后重新启动 OS Optics。',
 +  },
 +}
 +

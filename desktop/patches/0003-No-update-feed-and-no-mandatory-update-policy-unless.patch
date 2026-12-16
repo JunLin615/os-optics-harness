@@ -9,9 +9,14 @@ Subject: [PATCH 03/11] No update feed and no mandatory-update policy unless an
  .../scripts/electron-builder-config.mjs       |  8 +--
  apps/desktop/scripts/oso-updates.mjs          | 54 +++++++++++++++++++
  apps/desktop/scripts/package-target.ts        |  3 +-
- apps/desktop/src/main.ts                      |  5 +-
- 5 files changed, 67 insertions(+), 14 deletions(-)
+ apps/desktop/src/ipc.ts                       |  3 +-
+ apps/desktop/src/main.ts                      | 15 +++++-
+ apps/desktop/src/oso-update-flag.ts           | 28 ++++++++++
+ apps/desktop/src/preload-app.ts               | 26 +++++----
+ apps/desktop/tests/preload-app.spec.ts        | 34 ++++++++----
+ 9 files changed, 147 insertions(+), 35 deletions(-)
  create mode 100644 apps/desktop/scripts/oso-updates.mjs
+ create mode 100644 apps/desktop/src/oso-update-flag.ts
 
 diff --git a/apps/desktop/scripts/desktop-package-environment.mjs b/apps/desktop/scripts/desktop-package-environment.mjs
 index 48a66b457ab4e0d8c327f9bef8434d3fdbbe6fbe..b81fee2493794c14477506e7a5426c3e76727b7b 100644
@@ -39,7 +44,7 @@ index 48a66b457ab4e0d8c327f9bef8434d3fdbbe6fbe..b81fee2493794c14477506e7a5426c3e
      if (!options.prepareOnly) createWindowsTokenSigner({
        certificateFile: environment.DSH_DESKTOP_WINDOWS_CER_FILE,
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 69c49fcdea14c31f99d06c90ba424850335dcad4..a6df1b04b5b52145a33eefaaca4f4378bb0a0f4b 100644
+index 01b345fcb8d4b087a74c49620264d754823de6af..57941cbc503fccd984aa6574ce0824bba9e44b19 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
 @@ -27,7 +27,7 @@ import {
@@ -51,7 +56,7 @@ index 69c49fcdea14c31f99d06c90ba424850335dcad4..a6df1b04b5b52145a33eefaaca4f4378
  import { desktopArtifactOutput, desktopTargetBuildPaths, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
  import { installWindowsDirectoryInstaller } from './windows-directory-installer.mjs'
  import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
-@@ -72,7 +72,9 @@ export function createElectronBuilderConfig(
+@@ -101,7 +101,9 @@ export function createElectronBuilderConfig(
    if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
    const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
    const packagesWindows = resolvedPlatform === 'win32'
@@ -62,7 +67,7 @@ index 69c49fcdea14c31f99d06c90ba424850335dcad4..a6df1b04b5b52145a33eefaaca4f4378
    if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
    const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
    if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
-@@ -112,7 +114,7 @@ export function createElectronBuilderConfig(
+@@ -141,7 +143,7 @@ export function createElectronBuilderConfig(
    if (windowsSigner !== undefined) {
      installWindowsNsisBootstrapSigner({ sign: windowsSigner })
    }
@@ -132,7 +137,7 @@ index 0000000000000000000000000000000000000000..38dbd0f6bc8d2bdad49ecc3221527417
 +  return resolveDesktopPolicyEnvironment(env)
 +}
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index ce4b7b13e907b569588e410d5d0c8f2f1cf61176..5d3058d820b4db492fed6be3cc8ae67268e2c541 100644
+index 927e29494f328df6a6d8aafeeaf753680c8e339b..43fde1eeedb7df1782a13a0a836a77f7b7a317ef 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -352,7 +352,8 @@ async function main(): Promise<void> {
@@ -145,33 +150,222 @@ index ce4b7b13e907b569588e410d5d0c8f2f1cf61176..5d3058d820b4db492fed6be3cc8ae672
      ? localUnsignedPackageEnvironment()
      : loadDesktopPackageEnvironment(target.platform, process.env, APP_ROOT, {
        unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
+diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
+index d763e90fb3a2203cfb54aeee19cf51977b0dd1b2..a998397c5edd032afdf36812e52fc67c262883eb 100644
+--- a/apps/desktop/src/ipc.ts
++++ b/apps/desktop/src/ipc.ts
+@@ -113,7 +113,8 @@ export interface DshDesktopProductApi {
+    */
+   readonly textures: SharedTextureClientExport
+   readonly updates: {
+-    readonly channels: DesktopChannelBridge
++    /** Absent in an OS Optics build without an update feed (oso-update-flag.ts). */
++    readonly channels?: DesktopChannelBridge
+     status(): Promise<DesktopUpdatePresentation>
+     open(): Promise<void>
+     subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..c18f3a50bc648ed1924c21dea42b558c3e8beee6 100644
+index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -10,6 +10,7 @@ import { isDesktopUpdateChannel } from './settings-file.ts'
+@@ -10,6 +10,8 @@ import { isDesktopUpdateChannel } from './settings-file.ts'
  import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
  import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
  import { access, readFile, writeFile } from 'node:fs/promises'
 +import { existsSync } from 'node:fs'
++import { OSO_UPDATES_ARGUMENT } from './oso-update-flag.ts'
  import { join } from 'node:path'
  import { fileURLToPath } from 'node:url'
  import {
-@@ -1243,6 +1244,7 @@ async function main(): Promise<void> {
+@@ -267,6 +269,11 @@ function platformLoginUrl(authorizeUrl: string): string {
+   return url.href
+ }
+ 
++/** OS Optics: whether this build has an update feed (an updater configuration exists only for an OS Optics feed). */
++function osoUpdatesConfigured(): boolean {
++  return app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml'))
++}
++
+ function createWindow(preload: string, show = false, primary = false): BrowserWindow {
+   const window = new BrowserWindow({
+     width: 1280,
+@@ -302,6 +309,8 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+       webSecurity: true,
+       webviewTag: primary,
+       devTools: true,
++      // OS Optics: the preload offers the update-channel bridge only to a build with an update feed.
++      additionalArguments: osoUpdatesConfigured() ? [OSO_UPDATES_ARGUMENT] : [],
+     },
+   })
+   window.webContents.setWindowOpenHandler(({ url }) => {
+@@ -1243,6 +1252,7 @@ async function main(): Promise<void> {
      updates.dispose()
    })
  
-+  const osoUpdatesAvailable = app.isPackaged && existsSync(join(process.resourcesPath, 'app-update.yml'))
++  const osoUpdatesAvailable = osoUpdatesConfigured()
    const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
      : join(process.resourcesPath, 'icon.png')
    app.setAboutPanelOptions({
-@@ -1299,7 +1301,8 @@ async function main(): Promise<void> {
+@@ -1299,7 +1309,10 @@ async function main(): Promise<void> {
      shortcuts.settingsMenuItem(currentDesktopLocale().messages.settingsMenu,
        enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
      { type: 'separator' },
 -    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
 +    // OS Optics: a build without an update feed (no app-update.yml) offers no update check.
-+    ...osoUpdatesAvailable ? [{ label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } }] : [],
++    ...osoUpdatesAvailable
++      ? [{ label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } }]
++      : [],
      // OS Optics offers no "Manage dsh Command": the dsh command belongs to DeepSeek Harness.
      { type: 'separator' },
      ...development ? [
+diff --git a/apps/desktop/src/oso-update-flag.ts b/apps/desktop/src/oso-update-flag.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bcd73ad4240635f1a8623959bc18c802d8f0e4b
+--- /dev/null
++++ b/apps/desktop/src/oso-update-flag.ts
+@@ -0,0 +1,28 @@
++/**
++ * Whether this OS Optics build has an update feed, as the renderer learns it (OS Optics patch series, see
++ * os-optics-harness desktop/README.md). Main adds the argument to every window it creates only when the packaged
++ * app carries an updater configuration (resources/app-update.yml, written only for an OS Optics feed). Without it
++ * the preload exposes no update-channel bridge, so the client shows no channel row, no channel toast and no hidden
++ * nightly unlock on the version row. Dependency-free: the sandboxed preload imports it.
++ */
++
++/** Renderer command-line argument of a build with an update feed. */
++export const OSO_UPDATES_ARGUMENT = '--oso-updates-available'
++
++/**
++ * @param argv - The renderer's process.argv.
++ * @returns Whether the window belongs to a build with an update feed.
++ */
++export function osoUpdatesAvailableIn(argv: readonly string[]): boolean {
++  return argv.includes(OSO_UPDATES_ARGUMENT)
++}
++
++/**
++ * The update-channel bridge of one window, or undefined in a build without an update feed.
++ * @param argv - The renderer's process.argv.
++ * @param create - Builds the bridge (IPC calls to main).
++ * @returns The bridge when the build has an update feed.
++ */
++export function osoUpdateChannels<Bridge>(argv: readonly string[], create: () => Bridge): Bridge | undefined {
++  return osoUpdatesAvailableIn(argv) ? create() : undefined
++}
+diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
+index 89f2b18c162bda793694bdebf230d1e0089fb2cc..96553f8f26e98b7c22e38238189d46a9983bc33b 100644
+--- a/apps/desktop/src/preload-app.ts
++++ b/apps/desktop/src/preload-app.ts
+@@ -1,7 +1,7 @@
+ import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
+ /** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
+ 
+-import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
++import type { DesktopChannelBridge, DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
+ import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
+ import { contextBridge, ipcRenderer, webUtils } from 'electron'
+ import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
+@@ -13,8 +13,20 @@ import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
+ import { createDesktopBrowserBridge } from './preload-browser.ts'
+ import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
+ import { createSharedTextureClientExport } from './shared-texture/preload.ts'
++import { osoUpdateChannels } from './oso-update-flag.ts'
+ 
+ function createProductApi(): DshDesktopProductApi {
++  // OS Optics: a build without an update feed has no channel bridge (oso-update-flag.ts).
++  const updateChannels = osoUpdateChannels(process.argv, (): DesktopChannelBridge => ({
++    get: () => ipcRenderer.invoke(DESKTOP_IPC.updatesChannelGet) as Promise<DesktopChannelState>,
++    set: channel => ipcRenderer.invoke(DESKTOP_IPC.updatesChannelSet, channel) as Promise<DesktopChannelChangeResult>,
++    unlockNightly: () => ipcRenderer.invoke(DESKTOP_IPC.updatesChannelUnlock) as Promise<DesktopChannelChangeResult>,
++    subscribe(listener) {
++      const handle = (_event: Electron.IpcRendererEvent, state: DesktopChannelState): void => { listener(state) }
++      ipcRenderer.on(DESKTOP_IPC.updatesChannelChanged, handle)
++      return () => { ipcRenderer.off(DESKTOP_IPC.updatesChannelChanged, handle) }
++    },
++  }))
+   return {
+     protocolVersion: 1,
+     fileActions: {
+@@ -68,16 +80,8 @@ function createProductApi(): DshDesktopProductApi {
+     },
+     textures: createSharedTextureClientExport(ipcRenderer),
+     updates: {
+-      channels: {
+-        get: () => ipcRenderer.invoke(DESKTOP_IPC.updatesChannelGet) as Promise<DesktopChannelState>,
+-        set: channel => ipcRenderer.invoke(DESKTOP_IPC.updatesChannelSet, channel) as Promise<DesktopChannelChangeResult>,
+-        unlockNightly: () => ipcRenderer.invoke(DESKTOP_IPC.updatesChannelUnlock) as Promise<DesktopChannelChangeResult>,
+-        subscribe(listener) {
+-          const handle = (_event: Electron.IpcRendererEvent, state: DesktopChannelState): void => { listener(state) }
+-          ipcRenderer.on(DESKTOP_IPC.updatesChannelChanged, handle)
+-          return () => { ipcRenderer.off(DESKTOP_IPC.updatesChannelChanged, handle) }
+-        },
+-      },
++      // OS Optics: the update-channel bridge exists only in a build with an update feed (oso-update-flag.ts).
++      ...updateChannels === undefined ? {} : { channels: updateChannels },
+       status: () => ipcRenderer.invoke(DESKTOP_IPC.updatesStatus) as Promise<DesktopUpdatePresentation>,
+       open: () => ipcRenderer.invoke(DESKTOP_IPC.updatesOpen) as Promise<void>,
+       subscribe(listener) {
+diff --git a/apps/desktop/tests/preload-app.spec.ts b/apps/desktop/tests/preload-app.spec.ts
+index e216554b568e3d96224f84894dfdd4076bd8b141..4500822f0047d13c8a59cfcf5196518014ec0670 100644
+--- a/apps/desktop/tests/preload-app.spec.ts
++++ b/apps/desktop/tests/preload-app.spec.ts
+@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+ import { installMandatoryUpdateOverlay } from '../src/preload-mandatory-overlay.ts'
+ import { syncWindowsAppearance } from '../src/preload-windows.ts'
+ import { DESKTOP_IPC, type DshDesktopProductApi } from '../src/ipc.ts'
++import { OSO_UPDATES_ARGUMENT } from '../src/oso-update-flag.ts'
+ 
+ const electron = vi.hoisted(() => ({
+   contextBridge: { exposeInMainWorld: vi.fn() },
+@@ -314,15 +315,32 @@ it.each(['dsh-app://app/?next', 'dsh-app://app/#part', 'https://example.com/'])(
+ })
+ 
+ 
+-it('exposes channel choices and scoped subscriptions without exposing updater objects', async () => {
++/** OS Optics: the channel bridge of a window main marked as belonging to a build with an update feed. */
++async function updateChannels(url: string): Promise<NonNullable<DshDesktopProductApi['updates']['channels']>> {
++  vi.stubGlobal('process', { ...process, isMainFrame: true, argv: [...process.argv, OSO_UPDATES_ARGUMENT] })
++  vi.stubGlobal('location', new URL(url))
++  await import('../src/preload-app.ts')
++  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
++  if (api.updates.channels === undefined) throw new Error('no update-channel bridge')
++  return api.updates.channels
++}
++
++it('OS Optics: a build without an update feed exposes no update-channel bridge, only update status', async () => {
+   vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
+   await import('../src/preload-app.ts')
+   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+-  await api.updates.channels.get()
+-  await api.updates.channels.set('stable')
++  expect(api.updates.channels).toBeUndefined()
++  expect(typeof api.updates.status).toBe('function')
++  expect(electron.ipcRenderer.on.mock.calls.some(([channel]) => channel === DESKTOP_IPC.updatesChannelChanged)).toBe(false)
++})
++
++it('exposes channel choices and scoped subscriptions without exposing updater objects', async () => {
++  const channels = await updateChannels('dsh-app://app/index.html')
++  await channels.get()
++  await channels.set('stable')
+   expect(electron.ipcRenderer.invoke.mock.calls).toEqual([[DESKTOP_IPC.updatesChannelGet], [DESKTOP_IPC.updatesChannelSet, 'stable']])
+   const listener = vi.fn()
+-  const dispose = api.updates.channels.subscribe(listener)
++  const dispose = channels.subscribe(listener)
+   const handler = electron.ipcRenderer.on.mock.calls.find(([channel]) => channel === DESKTOP_IPC.updatesChannelChanged)?.[1] as
+     (event: unknown, state: unknown) => void
+   const state = { channel: 'stable', unlocked: false, changing: false }
+@@ -334,11 +352,9 @@ it('exposes channel choices and scoped subscriptions without exposing updater ob
+ 
+ 
+ it('exposes nightly confirmation separately from public channel selection', async () => {
+-  vi.stubGlobal('location', new URL('dsh-app://app/'))
+-  await import('../src/preload-app.ts')
+-  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+-  await api.updates.channels.set('develop')
+-  await api.updates.channels.unlockNightly()
++  const channels = await updateChannels('dsh-app://app/')
++  await channels.set('develop')
++  await channels.unlockNightly()
+   expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
+     [DESKTOP_IPC.updatesChannelSet, 'develop'], [DESKTOP_IPC.updatesChannelUnlock],
+   ])

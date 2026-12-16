@@ -20,6 +20,12 @@
  * exists): its version and SHA256SUMS are not checked, the artifact is named `OSO-<version>-<target>-interim…` and
  * the build info says interim. Release builds never pass it.
  *
+ * A payload that is not release grade (build-info.json release_grade is not true: the Agent's --dev bundle) makes a
+ * development app named `OSO-<version>-dev-<target>…`, recorded as `dev: true` (lib/targets.mjs desktopArtifact): no
+ * app built in a dev run, a desktop candidate or a selected platform alike, can be taken for a release artifact.
+ * The packager gets the product version as OSO_DESKTOP_VERSION: the app's own version (app.getVersion(), installer,
+ * Info.plist, AppImage metadata) is the product's; the bundled DeepSeek Harness runtime keeps its own.
+ *
  * Only unsigned builds are wired: signing, notarization and an OS Optics update feed need credentials and a
  * release decision this repository does not have. Each target builds on its own OS (the upstream Windows packager
  * runs PowerShell and NSIS, macOS needs hdiutil/codesign); the Linux AppImage is a build and behaviour smoke and is
@@ -37,7 +43,8 @@ import { checkPinTree, requireConsistentPin } from './lib/pin.mjs'
 import {
   packagedPayloadDirectories, payloadProblems, payloadRecord, readPayload, skippedNameProblems, sumsProblems, verifyPayloadSums,
 } from './lib/payload.mjs'
-import { artifactName, requireTarget } from './lib/targets.mjs'
+import { packagerEnvironment } from './lib/packager.mjs'
+import { desktopArtifact, requireTarget } from './lib/targets.mjs'
 import { exportUpstream } from './lib/upstream.mjs'
 import { deepestRelativePath, windowsBudgetProblem, windowsPathBudget } from './lib/windows-paths.mjs'
 import { withWorkDirectory } from './lib/work.mjs'
@@ -95,6 +102,7 @@ let payload
 try { payload = readPayload(payloadDirectory) } catch (error) { fail(`--payload: ${error.message}`, 2) }
 const problems = payloadProblems(payload, { version: values.version, target: values.target, interim })
 if (problems.length > 0) fail(`--payload ${payloadDirectory}:\n  ${problems.join('\n  ')}`, 2)
+const { artifact, dev } = desktopArtifact(product, values.version, values.target, payload, { interim })
 let sums
 if (!interim) {
   console.log(`desktop build: checking ${payloadDirectory} against its SHA256SUMS`)
@@ -122,19 +130,7 @@ try {
     console.log(`desktop build: applied ${applied.patches.length} patches and ${applied.brand_files} brand files to ${pin.tag}`)
 
     const pnpm = pinnedPnpm(pin.pnpm)
-    const environment = {
-      ...process.env,
-      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0',
-      // The export has no .git; keep the upstream build scripts from reading an enclosing checkout.
-      GIT_CEILING_DIRECTORIES: work,
-      // Client artifacts embed the upstream commit they were built from, and the OS Optics product title.
-      DSH_CLIENT_COMMIT_HASH: pin.commit,
-      // The packaged app records the upstream commit, marked modified because the OS Optics series is applied.
-      DSH_DESKTOP_BUILD_COMMIT: pin.commit,
-      DSH_DESKTOP_BUILD_DIRTY: '1',
-      DSH_CLIENT_TITLE: product.productName,
-      OSO_DESKTOP_PAYLOAD: payloadDirectory,
-    }
+    const environment = packagerEnvironment(process.env, { work, pin, product, payload: payloadDirectory, version: values.version })
     run(pnpm.command, [...pnpm.prefix, 'install', '--frozen-lockfile'], { cwd: tree, env: environment })
     run(pnpm.command, [...pnpm.prefix, '--dir', join(tree, 'apps', 'desktop'), 'exec', 'tsx', 'scripts/package-target.ts', target.upstream, '--unsigned'],
       { cwd: tree, env: environment })
@@ -163,7 +159,6 @@ try {
       if (problem !== undefined) throw new Error(problem)
     }
     mkdirSync(out, { recursive: true })
-    const artifact = artifactName(product.artifactPrefix, values.version, values.target, { interim })
     copyFileSync(join(artifacts, built[0]), join(out, artifact))
     const info = {
       schema: BUILD_INFO_SCHEMA,
@@ -173,6 +168,8 @@ try {
       target: values.target,
       unsigned: true,
       interim_payload: interim,
+      // A development payload (not release grade) makes a development app: OSO-<version>-dev-<target>….
+      dev,
       upstream: { repository: pin.repository, tag: pin.tag, commit: pin.commit },
       electron: pin.electron,
       app_id: product.appId,
@@ -183,7 +180,7 @@ try {
       patches: applied.patches,
     }
     writeFileSync(join(out, 'desktop-build-info.json'), `${JSON.stringify(info, null, 2)}\n`)
-    console.log(`desktop build: ${join(out, artifact)} sha256 ${info.sha256}${interim ? ' (interim payload)' : ''}`)
+    console.log(`desktop build: ${join(out, artifact)} sha256 ${info.sha256}${interim ? ' (interim payload)' : dev ? ' (development payload)' : ''}`)
   })
 } catch (error) {
   console.error(`desktop build: ${error instanceof Error ? error.message : String(error)}`)

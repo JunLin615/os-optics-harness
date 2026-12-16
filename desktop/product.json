@@ -8,6 +8,8 @@
   "executableName": "os-optics",
   "artifactPrefix": "OSO",
   "attribution": "Built on DeepSeek Harness",
+  "publisher": "OpenSci",
+  "description": "Design, simulate and review optical systems with an agent, on your own computer.",
   "copyright": "Copyright (c) OpenSci and the OS Optics contributors. Built on DeepSeek Harness (MIT, Copyright (c) 2026 DeepSeek).",
   "icon": "../packages/dsh-plugin-os-optics/icon.svg",
   "rendererOrigin": "dsh-app://app",

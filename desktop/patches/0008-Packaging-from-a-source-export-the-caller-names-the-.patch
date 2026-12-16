@@ -9,7 +9,7 @@ Subject: [PATCH 08/11] Packaging from a source export: the caller names the
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 5d3058d820b4db492fed6be3cc8ae67268e2c541..d097751f83126c80883a19f6378e7218aaccee78 100644
+index 43fde1eeedb7df1782a13a0a836a77f7b7a317ef..9bccbae1e1a004bbf5e5a2699ae1de532919e20e 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -370,7 +370,9 @@ async function main(): Promise<void> {

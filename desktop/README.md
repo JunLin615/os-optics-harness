@@ -34,12 +34,12 @@ hard-coded in the patches: they come from `product.json` through the generated f
 
 | # | Patch | What and why |
 | --- | --- | --- |
-| 1 | Identity | Product name "OS Optics", app ID `io.github.junlin615.osoptics`, the package name `os-optics-desktop` in the built app, userData folder "OS Optics", artifact names `OSO-…`, and the executable name. It also copies DeepSeek Harness's `LICENSE` and `THIRD_PARTY_NOTICES.md` into `resources/licenses/`. The About panel carries the "Built on DeepSeek Harness" copyright line. The package-name change also stops the NSIS uninstaller's `%APPDATA%\<package name>` cleanup from deleting DeepSeek Harness Desktop's data. |
+| 1 | Identity | Product name "OS Optics", app ID `io.github.junlin615.osoptics`, the package name `os-optics-desktop` in the built app, userData folder "OS Optics", artifact names `OSO-…`, and the executable name. The app's version, author (publisher) and description are the product's: `OSO_DESKTOP_VERSION` (`build.mjs --version`), `product.json` `publisher` and `description` (see "Version and native identity"). It also copies DeepSeek Harness's `LICENSE` and `THIRD_PARTY_NOTICES.md` into `resources/licenses/`. The About panel carries the "Built on DeepSeek Harness" copyright line. The package-name change also stops the NSIS uninstaller's `%APPDATA%\<package name>` cleanup from deleting DeepSeek Harness Desktop's data. |
 | 2 | No `dsh://`, no dsh command | Removes the `protocols` entry, `setAsDefaultProtocolClient('dsh')` and its `open-url` handler, and the "Manage dsh Command…" menu item. Renames the uninstaller's registry keys so it never touches DeepSeek Harness Desktop's `Software\DeepSeekHarness\Command` or `Software\Classes\dsh`. |
-| 3 | No update feed, no mandatory-update policy | `scripts/oso-updates.mjs`: a build has an update feed only when an OS Optics HTTPS feed is configured (`product.json` `updateFeed`, or `OSO_DESKTOP_UPDATE_FEED` for one build). `*.deepseek.com` is refused. There is no mandatory-update policy without such a feed and an explicit policy origin. Signed and unsigned builds follow the same rule. Unsigned builds on every platform, Windows included, use the local unsigned package environment, so the upstream requirement for a policy origin is gone. "Check for Updates" is shown only when the app has an update configuration. |
+| 3 | No update feed, no mandatory-update policy | `scripts/oso-updates.mjs`: a build has an update feed only when an OS Optics HTTPS feed is configured (`product.json` `updateFeed`, or `OSO_DESKTOP_UPDATE_FEED` for one build). `*.deepseek.com` is refused. There is no mandatory-update policy without such a feed and an explicit policy origin. Signed and unsigned builds follow the same rule. Unsigned builds on every platform, Windows included, use the local unsigned package environment, so the upstream requirement for a policy origin is gone. "Check for Updates" is shown only when the app has an update configuration, and only then does the window's preload offer the update-channel bridge (`src/oso-update-flag.ts`): without a feed there is no channel row in Settings, no channel toast and no hidden nightly unlock on the version row. |
 | 4 | Remote configuration off | The desktop Host bundle inserts `@deepseek-ai/dsh-remote-config` enabled upstream; the patch inserts it disabled. The composition's desktop layer disables it too. |
-| 5 | Desktop supervisor | See "Runtime" below. `src/oso-supervisor.ts`, `main.ts` wiring, the Host's `patchFiles` from `OSO_DESKTOP_PATCH_FILES`, and the payload as an `extraResources` entry in `resources/<payloadResource>` (`product.json`). |
-| 6 | Welcome and copy | The upstream welcome window (same frame, CSS and IPC) shows OS Optics: the OS Optics wordmark, "Welcome to OS Optics", a description that wraps inside the fixed 600×700 window, **Get started** and "Built on DeepSeek Harness". It has no DeepSeek sign-in and no DeepSeek API-key page; models are configured in Settings. Every localized string that names the upstream product names OS Optics (`src/oso-locale.ts`; welcome copy in English and Chinese, English welcome copy for the other six languages). The welcome check tolerates the disabled DeepSeek account service. The shell sends no product analytics. |
+| 5 | Desktop supervisor | See "Runtime" below. `src/oso-supervisor.ts`, `main.ts` wiring (including `OSO_DESKTOP_RELAUNCH`), the Host's `patchFiles` from `OSO_DESKTOP_PATCH_FILES`, and the payload as an `extraResources` entry in `resources/<payloadResource>` (`product.json`). |
+| 6 | Welcome and copy | The upstream welcome window (same frame, CSS and IPC) shows OS Optics: the OS Optics wordmark, "Welcome to OS Optics", a description that wraps inside the fixed 600×700 window, **Get started** and "Built on DeepSeek Harness". It has no DeepSeek sign-in and no DeepSeek API-key page; models are configured in Settings. Every localized string that names the upstream product names OS Optics (`src/oso-locale.ts`; welcome copy in English and Chinese, English welcome copy for the other six languages). The startup error for a busy address no longer names "DSH" or `dsh web`, and the About dialog shows the OS Optics version and "Built on DeepSeek Harness <runtime version>". The welcome check tolerates the disabled DeepSeek account service. The shell sends no product analytics. |
 | 7 | Product title in local builds | The `local` client profile keeps `DSH_CLIENT_TITLE`, so the window title and the client chrome say "OS Optics" instead of "DSH Local Build". |
 | 8 | Build from a source export | The packager accepts the upstream commit from `DSH_DESKTOP_BUILD_COMMIT`, because the build tree is a `git archive` export, not a checkout. |
 | 9 | No outside requests from the shell | On Windows and Linux, Chromium's spell checker downloads Hunspell dictionaries from Google; the patch turns it off there. macOS uses the system spell checker. The Linux smoke found this request. |
@@ -50,6 +50,7 @@ Generated at apply time from `product.json`, so the patches carry no product val
 
 - `apps/desktop/oso-product.json`;
 - `apps/desktop/src/oso-product.ts`;
+- `apps/desktop/installer/oso-product.h` (the name the Windows installer's native helper shows);
 - `packages/client/ui-primitives/src/client/OsoMark.tsx` (the icon as React, basic SVG shapes only);
 - the name fields of `apps/web/public/manifest.webmanifest`.
 
@@ -68,7 +69,25 @@ Electron main runs the bundled launcher as the desktop supervisor:
 On Windows it runs `python.exe`. The payload is `resources/<payloadResource>` (`payload`), or `OSO_DESKTOP_PAYLOAD` for an
 unpackaged run.
 
-1. Main reads `OSO_DESKTOP_READY <json>` (an `OSO_DESKTOP_ERROR` line is shown as the startup error).
+The supervisor starts with the login-shell environment minus every `OSO_*` variable and `ELECTRON_RUN_AS_NODE`
+(`osoSupervisorEnvironment`): an `OSO_ROOT` or `OSO_DATA_DIR` left by a portable run or a user profile never points the
+installed app at another bundle or data folder, and an inherited `OSO_LAN_ONLY` or `OSO_LAN_MODEL_HOSTS` never
+switches its overlays. Those two variables are for the portable bundle only; the desktop app reads the same settings
+from files in its data folder (`%LOCALAPPDATA%\OS Optics`, `~/Library/Application Support/OS Optics`, or
+`$XDG_DATA_HOME/os-optics`): an empty file `oso/lan-only` for LAN-only mode, and `oso/lan-model-hosts.txt` (one host
+per line) for the LAN model hosts.
+
+Machine lines are `<KIND> <json>` with ASCII-only JSON (the launcher escapes every other character as `\uXXXX`, a
+surrogate pair outside the BMP), so they read the same under any Windows code page or locale; Chinese paths, Latin-1
+names and emoji arrive exactly. Other output and unknown kinds are ignored.
+
+1. Main reads `OSO_DESKTOP_READY <json>` (an `OSO_DESKTOP_ERROR` line is shown as the startup error). The start
+   fails after 180 s without it, counted from the start and again from each `OSO_DESKTOP_IMPORTING {"action",
+   "elapsed_s"}` line: the launcher prints one at once and then every few seconds while it imports from an older folder
+   (or undoes an import) before it is ready, so a long import keeps the start alive and the app never stops the
+   supervisor in the middle of one. While those lines arrive, a small window says "Importing from the older folder…"
+   ("Undoing the import…"; Chinese for a Chinese app), since nothing else is on screen yet; it is a script-free page
+   and closing it only hides it.
 2. Main applies `ready.env` after the login-shell import, so a user's `DSH_*`, `PYTHON*`, `CLAUDE_CONFIG_DIR` or
    `CODEX_HOME` cannot override it.
 3. Main sets `DSH_HOME` and `DSH_AGENTS_HOME` before the desktop paths are resolved.
@@ -77,11 +96,21 @@ unpackaged run.
    This is skipped when the installed tarball's hash is unchanged.
 6. Main registers `ready.workspace` before the window boots.
 7. On quit, main closes the supervisor's stdin; if the supervisor has not exited after a grace period, main sends
-   SIGTERM, then SIGKILL.
+   SIGTERM, then SIGKILL. The app's `will-quit` holds the exit until the supervisor has gone (at most 10 s,
+   `createOsoWillQuitHandler`), then calls `app.exit`, so the instance a relaunch starts normally finds the earlier
+   supervisor gone instead of waiting for it (the launcher still tolerates a late one: it waits, then defers).
+8. `OSO_DESKTOP_RELAUNCH {"reason": …}` (an in-app import or its undo waits for the next start, before the Host runs):
+   main takes its normal quit decision first, which asks only when tasks would be interrupted. Approved: `app.relaunch()`
+   and quit. Cancelled: nothing happens, and the request stays for the next start. The relaunch is scheduled only after
+   approval because Electron cannot withdraw one. A Linux AppImage runs from a FUSE mount that disappears when it
+   exits, so it restarts from the AppImage file itself (`APPIMAGE`, with the same arguments; `osoRelaunchOptions`);
+   an extracted AppImage and the Windows and macOS apps restart their own executable.
 
 Supervisor output is logged to `<userData>/logs/supervisor.log`, and plugin installation to
-`<userData>/logs/plugin-install.log`. The renderer origin stays `dsh-app://app` (standard, secure); the Kit accepts
-`dsh-app:` as a parent origin.
+`<userData>/logs/plugin-install.log`. The renderer origin stays `dsh-app://app` (standard, secure), and the launcher
+gives the Viewer exactly that origin as its parent (`--parent-origin dsh-app://app`). The Kit admits only that exact
+origin as a frame ancestor: a sibling host (`dsh-app://shell`, `dsh-app://appx`, `dsh-app://app.evil`), a port, a
+path or another scheme is refused. It still accepts the scheme-only `dsh-app:` that older launchers pass.
 
 ## Building
 
@@ -103,22 +132,29 @@ node desktop/scripts/build.mjs --target <win-x64|darwin-arm64|darwin-x64|linux-x
      fresh extract of the archive (or the build folder before any smoke runs in it);
    - on `win-x64`, the Windows path budget (below).
 2. Checks the pin.
-2. Exports the tag (`git archive` of the pinned commit; it fails if the tag moved).
-3. Applies the series, the generated files and the brand.
-4. Runs `pnpm install --frozen-lockfile` with the tag's own pnpm (corepack, else npx).
-5. Runs the upstream packager for the target (`scripts/package-target.ts <target> --unsigned`), including the
-   upstream packaged-runtime smoke.
-6. On `win-x64`, checks the Windows path budget again over the unpacked app (`win-unpacked`).
-7. Copies the artifact to `<out>/OSO-<version>-<target>-setup.exe` (Windows, NSIS per-user),
+3. Exports the tag (`git archive` of the pinned commit; it fails if the tag moved).
+4. Applies the series, the generated files and the brand.
+5. Runs `pnpm install --frozen-lockfile` with the tag's own pnpm (corepack, else npx).
+6. Runs the upstream packager for the target (`scripts/package-target.ts <target> --unsigned`), including the
+   upstream packaged-runtime smoke, with `OSO_DESKTOP_PAYLOAD` and `OSO_DESKTOP_VERSION` (`--version`) in its
+   environment (`lib/packager.mjs`).
+7. On `win-x64`, checks the Windows path budget again over the unpacked app (`win-unpacked`).
+8. Copies the artifact to `<out>/OSO-<version>-<target>-setup.exe` (Windows, NSIS per-user),
    `OSO-<version>-<target>.dmg` (macOS) or `OSO-<version>-<target>.AppImage` (Linux, smoke only, not a release
-   target).
-8. Writes `<out>/desktop-build-info.json`:
+   target). A payload that is not release grade (its `build-info.json` `release_grade` is not `true`, as in the
+   Agent's `--dev` bundle `OSO-<version>-dev-<target>`) gives `OSO-<version>-dev-<target>…` (`lib/targets.mjs`
+   `desktopArtifact`). That holds for every build from such a payload, not only desktop candidates: a platform of
+   `release.desktop` built in a dev run (no tag, no `release_grade` input) is named `-dev` too, and the Agent's
+   `desktop-record` and `plan` expect that name there. No app of a dev run can carry a release name. There is no flag
+   for this: the payload decides.
+9. Writes `<out>/desktop-build-info.json`:
    - `schema` `os-optics-harness.desktop-build-info`;
    - upstream repository, tag and commit;
    - `electron`, `app_id`, `artifact` and `sha256`;
    - `payload`: the bundle's name, version, target, Agent and Harness commits, `release_grade`, the hashes of its
      `build-info.json`, `versions.lock.json` and `SHA256SUMS`, whether the files were verified, and `interim`;
-   - `interim_payload`, and `windows_paths` (the budget, `win-x64` only, else `null`);
+   - `interim_payload`, `dev` (built from a payload that is not release grade), and `windows_paths` (the budget,
+     `win-x64` only, else `null`);
    - plus product, version, target, `unsigned` and the applied patch hashes.
 
 The build works in a new folder `oso-desktop-build-XXXXXX` inside `--work` (default: the system temporary folder).
@@ -136,11 +172,45 @@ Constraints:
   decision this repository does not have.
 - **Each target builds on its own OS.** The upstream Windows packager runs PowerShell and NSIS; macOS needs
   `hdiutil` and `codesign`.
-- **The built app reports the upstream version.** It keeps `app.getVersion()` = the upstream Harness version, which
-  upstream requires to extend the runtime version. The OS Optics version appears in the artifact name and the build
-  info.
+- **The built app reports the product version** (see "Version and native identity").
 - **The payload is included as checked, not trimmed.** The whole portable bundle is about 2.8 GB unpacked; the Linux
   AppImage is about 1 GB.
+
+### Version and native identity
+
+The app's own identity is the OS Optics product's, independent of the DeepSeek Harness runtime it bundles:
+
+- `build.mjs` passes `--version` (which must equal the payload's version) to the packager as `OSO_DESKTOP_VERSION`.
+  Patch 1 sets `extraMetadata.version` from it, and `extraMetadata.author.name` and `description` from `product.json`
+  (`publisher`, `description`). The upstream `apps/desktop/package.json` keeps DeepSeek's author, description and the
+  runtime version for the runtime's own checks.
+- What follows the product: `app.getVersion()` (About panel and dialog), the packaged `package.json` in `app.asar`,
+  the NSIS `DisplayVersion`, `Publisher` and uninstaller name (`productName`), the installer's and uninstaller's own
+  texts in every language (`osoInstallerLocales`) and its native helper's window titles and reports
+  (`installer/oso-product.h`), the Windows executable's version resources, macOS `CFBundleShortVersionString` and the dmg title, and the AppImage desktop entry (`Comment`,
+  `X-AppImage-Version`).
+- What stays the runtime's: `DSH_CLIENT_VERSION`, the bundled runtime's own release version (checked against
+  `apps/desktop/package.json`), the upstream build version, and the workbench plugin's `engines.dsh`. The About dialog
+  names both ("Built on DeepSeek Harness <runtime version>").
+- Two product versions build from one runtime with nothing but the version changed (`test/build-config.test.mjs`).
+  Linux was built and its packaged metadata inspected; Windows and macOS metadata are configured the same way but
+  not built here.
+
+### Line endings and Git settings
+
+The build and the tests do not depend on a contributor's Git configuration:
+
+- The root `.gitattributes` keeps every text file LF in every checkout (`* text=auto eol=lf`), never converts patches
+  (`*.patch -text -whitespace`) and marks images binary. A clone made before it existed keeps its old line ends until
+  it is checked out again (`git rm --cached -r -q . && git reset --hard`, or a fresh clone); the scripts work either way.
+- Every git call in the desktop scripts passes `-c core.autocrlf=false -c core.eol=lf -c core.safecrlf=false
+  -c core.attributesFile=` (`lib/git.mjs`): `git apply` outside a repository and `git archive` would otherwise
+  convert what they write.
+- Patches are fed to `git apply` as LF bytes, and text brand files (the SVGs and the product icon) are hashed and
+  copied as LF bytes, so a CRLF checkout applies the same series to the same tree and the brand record still matches.
+
+Checked on Linux by cloning with `core.autocrlf=true` (through `GIT_CONFIG_*` for that process only): the tests pass,
+and a checkout with every patch and SVG in CRLF produces a byte-identical applied tree.
 
 ### Windows path budget
 
@@ -193,7 +263,12 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 
 ## Tests, CI and the smoke
 
-- `cd desktop && npm test`. The pin, apply-mechanics, brand-record and `build.mjs` argument tests run anywhere.
+- `cd desktop && npm test`. The pin, apply-mechanics, line-ending, brand-record, artifact-name and `build.mjs` argument
+  tests run anywhere. The supervisor tests (`test/supervisor.test.mjs`: inherited environment, ASCII machine lines
+  with CJK, Latin-1 and non-BMP text, `OSO_DESKTOP_RELAUNCH` and its quit decision, `OSO_DESKTOP_IMPORTING` and the
+  start deadline, the import notice, the bounded `will-quit` wait, real child processes) read
+  `src/oso-supervisor.ts` from patch 5 and run it with Node's type stripping (Node 22.18+); with a Python 3 on `PATH`
+  the machine lines come from Python's own `json.dumps(..., ensure_ascii=True)`.
   Tests that need the applied tree run when `OSO_DESKTOP_TREE=<applied tree>` is set, after
   `pnpm install --frozen-lockfile --ignore-scripts --filter @deepseek-ai/dsh-desktop` for the builder-config tests.
   Set `OSO_DESKTOP_UPSTREAM_GIT=<clone>` for the upstream-brand comparison, and `OSO_DESKTOP_REQUIRE_TREE=1` to turn
@@ -233,6 +308,9 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 | Pin consistency, series applies to the pinned tag, generated identity, no protocol, no feed, no policy | CI (`desktop.yml`) and `npm test` |
 | Payload checks (version, target, lock, `SHA256SUMS`, interim label), work-folder cleanup, Windows path budget arithmetic | `npm test`; payload checks also on a fresh 1.0.0 extract by hand |
 | No upstream brand image survives | `npm test` with the tree and the upstream clone (CI) |
+| Native identity follows the product (version, publisher, description), two versions on one runtime, no update-channel bridge without a feed | `npm test` with the tree (configuration); a Linux AppImage built and its packaged `package.json` and desktop entry inspected by hand |
+| Supervisor environment, ASCII machine lines, relaunch request and its quit decision | `npm test` (from the series, no tree needed) |
+| Build and tests independent of Git line-ending settings | `npm test` (`GIT_CONFIG_*` simulation); a `core.autocrlf=true` clone by hand |
 | Linux build and behaviour | Linux build plus smoke, run by hand, not in CI (about 7 minutes on 16 CPUs, 1 GB artifact) |
 | Windows NSIS per-user installer, macOS dmg | Wired (`build.mjs` targets, upstream packager) but **not built or run**: needs those hosts. The Agent release workflow is the first place they build. |
 | Signing, notarization, SmartScreen and Gatekeeper, coexistence with a real DeepSeek Harness Desktop | Not verified |

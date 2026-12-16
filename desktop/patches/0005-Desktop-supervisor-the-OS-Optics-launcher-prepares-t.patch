@@ -7,9 +7,9 @@ Subject: [PATCH 05/11] Desktop supervisor: the OS Optics launcher prepares the
 ---
  apps/desktop-host/src/index.ts                |  18 +-
  .../scripts/electron-builder-config.mjs       |  14 +
- apps/desktop/src/main.ts                      |  42 ++-
- apps/desktop/src/oso-supervisor.ts            | 303 ++++++++++++++++++
- 4 files changed, 368 insertions(+), 9 deletions(-)
+ apps/desktop/src/main.ts                      |  96 ++-
+ apps/desktop/src/oso-supervisor.ts            | 605 ++++++++++++++++++
+ 4 files changed, 724 insertions(+), 9 deletions(-)
  create mode 100644 apps/desktop/src/oso-supervisor.ts
 
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
@@ -49,12 +49,12 @@ index 5e6fea219f86a02b2e44031bb485ff73187f24ca..cd90c01d40f22b8642692527be0a8193
      ...(pnpm === undefined ? {} : {
        packageManager: {
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index a6df1b04b5b52145a33eefaaca4f4378bb0a0f4b..0ad415848e56ae5f958c870d7517a67e50c7e4db 100644
+index 57941cbc503fccd984aa6574ce0824bba9e44b19..06db6a38f8f70ee7c2e3a9afa9f5f6cd252660ae 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
-@@ -42,6 +42,17 @@ import {
- /** OS Optics identity (desktop/product.json of os-optics-harness, written here by the patch series). */
- export const OSO_PRODUCT = JSON.parse(readFileSync(fileURLToPath(new URL('../oso-product.json', import.meta.url)), 'utf8'))
+@@ -71,6 +71,17 @@ export function osoDesktopVersion(env) {
+   return version
+ }
  
 +/**
 + * The OS Optics bundle the app carries (OSO_DESKTOP_PAYLOAD, set by os-optics-harness desktop/scripts/build.mjs).
@@ -70,7 +70,7 @@ index a6df1b04b5b52145a33eefaaca4f4378bb0a0f4b..0ad415848e56ae5f958c870d7517a67e
  /**
   * Create electron-builder configuration from one release environment.
   * @param {NodeJS.ProcessEnv} env - Packaging environment.
-@@ -181,6 +192,9 @@ export function createElectronBuilderConfig(
+@@ -218,6 +229,9 @@ export function createElectronBuilderConfig(
      asarUnpack: unpack,
      extraResources: [
        { from: buildPaths.runtime, to: 'runtime' },
@@ -81,18 +81,21 @@ index a6df1b04b5b52145a33eefaaca4f4378bb0a0f4b..0ad415848e56ae5f958c870d7517a67e
        // OS Optics: DeepSeek Harness's MIT license and third-party notices travel with the app it is built on.
        { from: fileURLToPath(new URL('../../../LICENSE', import.meta.url)), to: 'licenses/DeepSeek-Harness-LICENSE.txt' },
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index c18f3a50bc648ed1924c21dea42b558c3e8beee6..2ca17cc22c6e6dc355a4a46646cd6f56e901f2f7 100644
+index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..cc8eb481f97bf0721874b1d76796255d41e5bed8 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -61,6 +61,7 @@ import { DesktopUpdateSchedule, resolveDesktopUpdateScheduleConfig } from './upd
+@@ -62,6 +62,10 @@ import { DesktopUpdateSchedule, resolveDesktopUpdateScheduleConfig } from './upd
  import { desktopUpdateErrorSummary, presentDesktopUpdate } from './update-presentation.ts'
  import { desktopErrorState } from './startup-error.ts'
  import { readDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig } from './login-shell-environment.ts'
-+import { installOsoPlugin, osoHostEnvironment, osoPayloadDirectory, OsoSupervisor, registerOsoWorkspace } from './oso-supervisor.ts'
++import {
++  createOsoRelaunchHandler, createOsoWillQuitHandler, installOsoPlugin, osoHostEnvironment, osoImportNotice,
++  osoImportNoticeUrl, osoPayloadDirectory, osoRelaunchOptions, OsoSupervisor, registerOsoWorkspace, type OsoImportProgress,
++} from './oso-supervisor.ts'
  import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
  import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
  import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
-@@ -394,13 +395,6 @@ async function main(): Promise<void> {
+@@ -402,13 +406,6 @@ async function main(): Promise<void> {
    const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
    const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
    const resources = runtimeResources()
@@ -106,17 +109,57 @@ index c18f3a50bc648ed1924c21dea42b558c3e8beee6..2ca17cc22c6e6dc355a4a46646cd6f56
    // Dock and Finder launches inherit only launchd's environment; every Host shares one login-shell read.
    const loginShellRead = new AbortController()
    // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
-@@ -411,8 +405,34 @@ async function main(): Promise<void> {
+@@ -419,8 +416,74 @@ async function main(): Promise<void> {
      for (const failure of result.failures) console.warn(`desktop login shell: ${failure.shell} failed (${failure.reason})`)
      return result.environment
    })
 +  // OS Optics: the bundled launcher derives the Host environment from the login-shell environment, prepares the
 +  // per-user data folder and runs the Kit Viewer (oso-supervisor.ts). Its DSH_HOME and DSH_AGENTS_HOME replace any
 +  // the user's environment carries before this process resolves a path under them.
++  // An import from an older folder (or its undo, requested in the app) runs in the launcher before it is ready; while
++  // its progress lines arrive, a small window says so, since nothing else is on screen yet. Closing it only hides it.
++  let importNotice: BrowserWindow | undefined
++  let importNoticeShown = false
++  // Without a window-all-closed listener Electron quits when its last window closes; the app's own listener comes
++  // later, so this one keeps the start going once the notice closes.
++  const keepStarting = (): void => {}
++  const showImportNotice = (progress: OsoImportProgress): void => {
++    if (importNoticeShown) return
++    importNoticeShown = true
++    const notice = osoImportNotice(currentDesktopLocale().id, progress.action)
++    app.on('window-all-closed', keepStarting)
++    const window = new BrowserWindow({
++      width: 460, height: 150, useContentSize: true, resizable: false, minimizable: false, maximizable: false,
++      fullscreenable: false, show: false, title: notice.title, autoHideMenuBar: true,
++      backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1d21' : '#ffffff',
++      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, javascript: false, spellcheck: false, devTools: false },
++    })
++    importNotice = window
++    window.removeMenu()
++    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
++    window.webContents.on('will-navigate', (event) => { event.preventDefault() })
++    window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show() })
++    window.once('closed', () => {
++      importNotice = undefined
++      // window-all-closed follows 'closed' synchronously; the guard goes after it.
++      setImmediate(() => { app.off('window-all-closed', keepStarting) })
++    })
++    void window.loadURL(osoImportNoticeUrl(notice, nativeTheme.shouldUseDarkColors)).catch((error: unknown) => { console.warn(error) })
++  }
 +  const oso = await OsoSupervisor.start(osoPayloadDirectory(app.isPackaged, process.resourcesPath, process.env), await loginShell, {
 +    parentOrigin: OSO_PRODUCT.rendererOrigin, logDirectory: app.getPath('logs'),
-+  })
-+  app.on('will-quit', () => { void oso.stop() })
++    onImporting: (progress) => {
++      console.info(`OS Optics desktop: launcher progress: ${progress.action}, ${String(progress.elapsedSeconds ?? 0)} s`)
++      showImportNotice(progress)
++    },
++  }).finally(() => { if (importNotice !== undefined && !importNotice.isDestroyed()) importNotice.destroy() })
++  // The app exits only once the supervisor has stopped (bounded), so a restarted app (an in-app import's relaunch)
++  // normally finds the earlier supervisor gone.
++  app.on('will-quit', createOsoWillQuitHandler({
++    stop: () => oso.stop(),
++    exit: () => { app.exit(0) },
++    log: (message) => { console.warn(message) },
++  }))
 +  for (const name of ['DSH_HOME', 'DSH_AGENTS_HOME'] as const) {
 +    const value = oso.ready.env[name]
 +    if (value === undefined || value === '') throw new Error(`OS Optics desktop: the launcher set no ${name}`)
@@ -142,7 +185,7 @@ index c18f3a50bc648ed1924c21dea42b558c3e8beee6..2ca17cc22c6e6dc355a4a46646cd6f56
    let quitting = false
    let startup: Promise<void> | undefined
    let workspaceRecovery: Promise<void> | undefined
-@@ -579,6 +599,9 @@ async function main(): Promise<void> {
+@@ -587,6 +650,9 @@ async function main(): Promise<void> {
          if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
          injections = ready.injections
          welcomeBackend = connectDesktopWelcome(ready.url, cookie)
@@ -152,7 +195,7 @@ index c18f3a50bc648ed1924c21dea42b558c3e8beee6..2ca17cc22c6e6dc355a4a46646cd6f56
          analyticsEnabled = await welcomeBackend.analyticsEnabled().catch(() => false)
          if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
          stopAccount?.()
-@@ -717,6 +740,7 @@ async function main(): Promise<void> {
+@@ -725,6 +791,7 @@ async function main(): Promise<void> {
        await navigateMain(applicationUrl)
        await backend.start(async () => {
          await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
@@ -160,7 +203,7 @@ index c18f3a50bc648ed1924c21dea42b558c3e8beee6..2ca17cc22c6e6dc355a4a46646cd6f56
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -1619,6 +1643,8 @@ async function main(): Promise<void> {
+@@ -1629,6 +1696,8 @@ async function main(): Promise<void> {
        }),
        platformView.dispose(),
        disposeFileDrag(),
@@ -169,12 +212,30 @@ index c18f3a50bc648ed1924c21dea42b558c3e8beee6..2ca17cc22c6e6dc355a4a46646cd6f56
      ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
        .then(() => { app.quit() })
    }
+@@ -1655,6 +1724,17 @@ async function main(): Promise<void> {
+       if (!enteredWorkspace && !recovery.active) void showWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
+     }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) finishQuit() })
+   })
++  // OS Optics: the launcher asks for a restart when an in-app import (or its undo) is waiting; it runs at the next
++  // start, before the Host. The restart takes the normal quit decision (running tasks are confirmed); cancelling it
++  // changes nothing and the request waits for the next start.
++  oso.onRelaunch(createOsoRelaunchHandler({
++    isQuitting: () => quitting || shellInstallerOwnsQuit,
++    confirm: () => sessionEnding ? Promise.resolve(false) : quitConfirmation.confirm(),
++    // An AppImage restarts from its file, not from its mount (gone after exit).
++    relaunch: () => { app.relaunch(osoRelaunchOptions(process.platform, process.env, process.execPath, process.argv)) },
++    quit: () => { quitWithoutConfirmation() },
++    log: (message) => { console.info(message) },
++  }))
+ 
+   mainWindow = createMainWindow()
+   if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
 diff --git a/apps/desktop/src/oso-supervisor.ts b/apps/desktop/src/oso-supervisor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee4e561882
+index 0000000000000000000000000000000000000000..155bb7f872978bfd1579993f0a0829a40fc4434e
 --- /dev/null
 +++ b/apps/desktop/src/oso-supervisor.ts
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,605 @@
 +/**
 + * OS Optics desktop supervisor (OS Optics patch series, see os-optics-harness desktop/README.md).
 + *
@@ -188,6 +249,17 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 + * desktop profile, the workbench plugin's package and the workspace. The app gives the Host exactly that environment,
 + * passes the overlays to it, installs the plugin into its profile and registers the workspace. The supervisor keeps
 + * the Viewer running until its stdin closes, which the app does when it quits.
++ *
++ * Protocol: every machine line is `<KIND> <json>` where the JSON is ASCII only (the launcher escapes every other
++ * character as \uXXXX, a surrogate pair for characters outside the BMP), so the line survives any console code page
++ * or locale the supervisor runs under; JSON.parse restores the exact text. Kinds: OSO_DESKTOP_READY,
++ * OSO_DESKTOP_ERROR, OSO_DESKTOP_VIEWER, OSO_DESKTOP_RELAUNCH (the launcher asks the app to restart, for an
++ * import or its undo that runs at the next start before the Host) and OSO_DESKTOP_IMPORTING (before ready: that
++ * import or undo is running; the launcher repeats it every few seconds, and the start deadline counts from the last
++ * one). Other lines and unknown kinds are ignored.
++ *
++ * Erasable TypeScript only (no parameter properties or enums), so the desktop unit tests run this module with Node's
++ * type stripping.
 + */
 +import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 +import { createHash, randomUUID } from 'node:crypto'
@@ -216,11 +288,39 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 +
 +/** A supervisor that reported OSO_DESKTOP_ERROR, exited early or never became ready. */
 +export class OsoSupervisorError extends Error {
-+  constructor(message: string, readonly code: string, readonly what?: string, readonly hint?: string) {
++  readonly code: string
++  readonly what: string | undefined
++  readonly hint: string | undefined
++
++  constructor(message: string, code: string, what?: string, hint?: string) {
 +    super(message)
 +    this.name = 'OsoSupervisorError'
++    this.code = code
++    this.what = what
++    this.hint = hint
 +  }
 +}
++
++/** The launcher's OSO_DESKTOP_RELAUNCH request: restart the app so the launcher can act before the Host starts. */
++export interface OsoRelaunchRequest {
++  /** Why (`import` or `rollback` today); shown in the log only. */
++  readonly reason: string
++}
++
++/**
++ * The launcher's OSO_DESKTOP_IMPORTING line: before it is ready, an import from an older folder (or its undo) is
++ * running. It comes at once and then every few seconds while the work lasts, so the app knows the start is alive.
++ */
++export interface OsoImportProgress {
++  /** `import` or `rollback` (the undo of an import). */
++  readonly action: string
++  /** Seconds since the work began, when the line says. */
++  readonly elapsedSeconds: number | undefined
++}
++
++/** Every machine line kind the app understands. */
++export const OSO_LINE_KINDS = ['OSO_DESKTOP_READY', 'OSO_DESKTOP_ERROR', 'OSO_DESKTOP_VIEWER', 'OSO_DESKTOP_RELAUNCH',
++  'OSO_DESKTOP_IMPORTING'] as const
 +
 +/**
 + * The OS Optics bundle the app carries: resources/<payloadResource> when packaged, OSO_DESKTOP_PAYLOAD for an
@@ -244,40 +344,68 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 + * @param parentOrigin - The app's renderer origin, which the Viewer must admit.
 + * @returns Executable and arguments.
 + */
-+export function osoSupervisorCommand(payload: string, platform: NodeJS.Platform, parentOrigin: string): { command: string; args: string[] } {
++export function osoSupervisorCommand(payload: string, platform: NodeJS.Platform, parentOrigin: string):
++{ command: string; args: string[] } {
 +  const command = platform === 'win32' ? join(payload, 'runtime', 'python', 'python.exe') : join(payload, 'runtime', 'python', 'bin', 'python3')
 +  // -I: no user site or PYTHON* variables; -B: Python writes no bytecode into the installed payload.
 +  return { command, args: ['-I', '-B', join(payload, 'app', 'launcher', 'oso_launcher.py'), '--desktop-supervisor', '--parent-origin', parentOrigin] }
 +}
 +
 +/**
-+ * The environment the supervisor starts with: the login-shell environment without the Electron Node-mode switch.
-+ * The launcher derives the Host environment from it, replacing every variable it owns.
++ * The environment the supervisor starts with: the login-shell environment without the Electron Node-mode switch and
++ * without any inherited OS Optics variable. OSO_* variables steer the portable launcher (OSO_ROOT names the bundle,
++ * OSO_DATA_DIR the data folder, OSO_LAN_ONLY the overlays, ...); a value a portable run or a user profile left in
++ * the environment must never redirect the installed app to another bundle or folder. The app's payload alone
++ * decides, and the launcher sets what the Host needs in its ready line. Names compare case-insensitively, as
++ * Windows environment names do.
 + * @param environment - Login-shell environment.
 + * @returns Copy for the supervisor.
 + */
 +export function osoSupervisorEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-+  const copy = { ...environment }
-+  delete copy.ELECTRON_RUN_AS_NODE
++  const copy: NodeJS.ProcessEnv = {}
++  for (const [name, value] of Object.entries(environment)) {
++    const upper = name.toUpperCase()
++    if (upper.startsWith('OSO_') || upper === 'ELECTRON_RUN_AS_NODE') continue
++    copy[name] = value
++  }
 +  return copy
 +}
++
++/** One parsed supervisor line. */
++export type OsoSupervisorLine =
++  | { kind: 'ready'; ready: OsoDesktopReady }
++  | { kind: 'error'; error: OsoSupervisorError }
++  | { kind: 'viewer'; viewer: Record<string, unknown> }
++  | { kind: 'relaunch'; relaunch: OsoRelaunchRequest }
++  | { kind: 'importing'; importing: OsoImportProgress }
 +
 +/**
 + * Parse one supervisor stdout line.
 + * @param line - Text without the line break.
-+ * @returns The ready payload, an error, a Viewer update, or undefined for any other line.
++ * @returns The ready payload, an error, a Viewer update, a relaunch request, import progress, or undefined for any
++ * other line.
 + */
-+export function parseOsoSupervisorLine(line: string):
-+  | { kind: 'ready'; ready: OsoDesktopReady }
-+  | { kind: 'error'; error: OsoSupervisorError }
-+  | { kind: 'viewer'; viewer: Record<string, unknown> }
-+  | undefined {
++export function parseOsoSupervisorLine(line: string): OsoSupervisorLine | undefined {
 +  const space = line.indexOf(' ')
 +  const kind = space < 0 ? line : line.slice(0, space)
-+  if (kind !== 'OSO_DESKTOP_READY' && kind !== 'OSO_DESKTOP_ERROR' && kind !== 'OSO_DESKTOP_VIEWER') return undefined
++  if (!(OSO_LINE_KINDS as readonly string[]).includes(kind)) return undefined
 +  const value: unknown = JSON.parse(line.slice(space + 1))
 +  if (typeof value !== 'object' || value === null) throw new Error(`OS Optics desktop: ${kind} carries no object`)
 +  const record = value as Record<string, unknown>
++  if (kind === 'OSO_DESKTOP_IMPORTING') {
++    // Only a sign of life: an unexpected field value must never fail the start of a running import (the app would
++    // then stop the supervisor in the middle of it), so missing or odd fields fall back.
++    const action = typeof record.action === 'string' && record.action !== '' ? record.action : 'import'
++    const elapsed = record.elapsed_s
++    const elapsedSeconds = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined
++    return { kind: 'importing', importing: { action, elapsedSeconds } }
++  }
++  if (kind === 'OSO_DESKTOP_RELAUNCH') {
++    if (typeof record.reason !== 'string' || record.reason === '') {
++      throw new Error('OS Optics desktop: OSO_DESKTOP_RELAUNCH names no reason')
++    }
++    return { kind: 'relaunch', relaunch: { reason: record.reason } }
++  }
 +  if (kind === 'OSO_DESKTOP_ERROR') {
 +    const what = typeof record.what === 'string' && record.what !== '' ? record.what : undefined
 +    const hint = typeof record.hint === 'string' && record.hint !== '' ? record.hint : undefined
@@ -312,17 +440,227 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 +  return { ...ready.env, ...extra, [OSO_PATCH_FILES_ENV]: JSON.stringify(ready.patch_files) }
 +}
 +
++/** What Electron's app.relaunch needs to start this app again; undefined: the running executable as it is. */
++export interface OsoRelaunchOptions {
++  readonly execPath: string
++  readonly args: string[]
++}
++
++/**
++ * How to start this app again. A Linux AppImage runs from a FUSE mount (APPDIR, under /tmp/.mount_*) that is gone
++ * once the app exits, so its own executable path cannot restart it: the new instance starts the AppImage file itself
++ * (APPIMAGE, set by the AppImage runtime) with the same arguments. Elsewhere, and for an extracted or unpackaged
++ * Linux app (its executable is not inside APPDIR, whatever an inherited APPIMAGE says), Electron's default is right.
++ * @param platform - process.platform.
++ * @param environment - process.env.
++ * @param execPath - process.execPath.
++ * @param argv - process.argv (the executable first).
++ * @returns Options for app.relaunch, or undefined for its default.
++ */
++export function osoRelaunchOptions(platform: NodeJS.Platform, environment: NodeJS.ProcessEnv, execPath: string,
++  argv: readonly string[]): OsoRelaunchOptions | undefined {
++  if (platform !== 'linux') return undefined
++  const appImage = environment.APPIMAGE
++  const appDirectory = environment.APPDIR?.replace(/\/+$/u, '')
++  if (!appImage?.startsWith('/') || !appDirectory?.startsWith('/')) return undefined
++  if (!execPath.startsWith(`${appDirectory}/`)) return undefined
++  return { execPath: appImage, args: argv.slice(1) }
++}
++
++/** What became of one relaunch request. */
++export type OsoRelaunchOutcome = 'relaunching' | 'cancelled' | 'ignored'
++
++/** What the app does with a relaunch request (main.ts wires it to its quit path). */
++export interface OsoRelaunchActions {
++  /** Whether the app is already quitting (a relaunch request then changes nothing). */
++  readonly isQuitting: () => boolean
++  /** The app's own quit decision: asks only when tasks would be interrupted; false when the user cancels. */
++  readonly confirm: () => Promise<boolean>
++  /** Schedule the start of a new instance after this one exits (Electron app.relaunch). */
++  readonly relaunch: () => void
++  /** Quit without asking again (the decision was just made). */
++  readonly quit: () => void
++  readonly log?: (message: string) => void
++}
++
++/**
++ * Map relaunch requests to the app's normal quit decision. The confirmation comes first and the relaunch is
++ * scheduled only after approval: Electron's relaunch cannot be withdrawn, so scheduling it before a cancelled quit
++ * would restart the app at some later, unrelated quit. A cancelled quit leaves everything as it was; the launcher's
++ * request file stays and is honoured at the next start. Requests that arrive while a decision is open join it.
++ * @param actions - The app's quit collaborators.
++ * @returns Handler for OsoSupervisor.onRelaunch, resolving to what happened.
++ */
++export function createOsoRelaunchHandler(actions: OsoRelaunchActions): (request: OsoRelaunchRequest) => Promise<OsoRelaunchOutcome> {
++  let open: Promise<OsoRelaunchOutcome> | undefined
++  return (request) => {
++    if (actions.isQuitting()) return Promise.resolve('ignored')
++    if (open !== undefined) return open
++    actions.log?.(`OS Optics desktop: the launcher asks for a restart (${request.reason})`)
++    const decision = actions.confirm().then((approved) => {
++      if (actions.isQuitting()) return 'ignored' as const
++      if (!approved) {
++        actions.log?.('OS Optics desktop: restart cancelled; the request stays for the next start')
++        return 'cancelled' as const
++      }
++      actions.relaunch()
++      actions.quit()
++      return 'relaunching' as const
++    }).finally(() => { open = undefined })
++    open = decision
++    return decision
++  }
++}
++
++/** What a will-quit handler needs: the supervisor's stop and the app's final exit. */
++export interface OsoQuitActions {
++  /** Stop the supervisor (OsoSupervisor.stop: stdin closed, then SIGTERM, then kill); resolves once it has gone. */
++  readonly stop: () => Promise<void>
++  /** End the app without emitting will-quit again (Electron app.exit). */
++  readonly exit: () => void
++  /** Longest wait for the stop before the app exits anyway. */
++  readonly timeoutMs?: number
++  readonly log?: (message: string) => void
++}
++
++/** Default bound of the will-quit wait: the supervisor's own stop escalates to SIGKILL within about 8 s. */
++export const OSO_QUIT_WAIT_MS = 10_000
++
++/**
++ * The app's will-quit listener: hold the quit until the supervisor has stopped (bounded), then exit. A restarted
++ * app (the relaunch of an in-app import) then normally finds the data folder free: the earlier supervisor has gone
++ * before the new instance starts, instead of the new one waiting for it. The relaunch Electron scheduled still
++ * happens, because app.exit ends the app like a quit. Repeated quits while the stop runs are held as well and join
++ * it; the app exits once.
++ * @param actions - Stop, exit, bound and log.
++ * @returns Listener for app.on('will-quit').
++ */
++export function createOsoWillQuitHandler(actions: OsoQuitActions): (event: { preventDefault: () => void }) => void {
++  let stopping: Promise<void> | undefined
++  let exited = false
++  return (event) => {
++    if (exited) return
++    event.preventDefault()
++    if (stopping !== undefined) return
++    const timeoutMs = actions.timeoutMs ?? OSO_QUIT_WAIT_MS
++    let timer: ReturnType<typeof setTimeout> | undefined
++    const bound = new Promise<void>((resolve) => {
++      timer = setTimeout(() => {
++        actions.log?.(`OS Optics desktop: the supervisor did not stop within ${String(timeoutMs)} ms; quitting anyway`)
++        resolve()
++      }, timeoutMs)
++    })
++    let stop: Promise<void>
++    try { stop = actions.stop() } catch (error) { stop = Promise.reject(error) }
++    stopping = Promise.race([
++      stop.catch((error: unknown) => { actions.log?.(`OS Optics desktop: stopping the supervisor failed: ${String(error)}`) }),
++      bound,
++    ]).then(() => {
++      clearTimeout(timer)
++      exited = true
++      actions.exit()
++    })
++  }
++}
++
++/** Startup notice while the launcher imports (OSO_DESKTOP_IMPORTING), in the app's language. */
++export interface OsoImportNotice {
++  /** BCP 47 language of the text. */
++  readonly lang: 'en' | 'zh-CN'
++  readonly title: string
++  readonly detail: string
++}
++
++const IMPORT_NOTICES: Readonly<Record<'en' | 'zh-CN', Readonly<Record<'import' | 'rollback', OsoImportNotice>>>> = {
++  en: {
++    import: { lang: 'en', title: 'Importing from the older folder…', detail: 'OS Optics opens when the import is done. The older folder is only read.' },
++    rollback: { lang: 'en', title: 'Undoing the import…', detail: 'OS Optics opens when this is done.' },
++  },
++  'zh-CN': {
++    import: { lang: 'zh-CN', title: '正在从旧文件夹导入…', detail: '导入完成后 OS Optics 会自动打开。旧文件夹只会被读取。' },
++    rollback: { lang: 'zh-CN', title: '正在撤销导入…', detail: '完成后 OS Optics 会自动打开。' },
++  },
++}
++
++/**
++ * @param localeId - The app's language (resolveDesktopLocale id, for example `zh-CN` or `en`).
++ * @param action - The progress line's action.
++ * @returns Chinese text for a Chinese app, English otherwise; the undo has its own words.
++ */
++export function osoImportNotice(localeId: string, action: string): OsoImportNotice {
++  const language = localeId.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
++  return IMPORT_NOTICES[language][action === 'rollback' ? 'rollback' : 'import']
++}
++
++function escapeHtml(text: string): string {
++  return text.replace(/[&<>"']/gu, character => `&#${String(character.charCodeAt(0))};`)
++}
++
++/**
++ * The notice as a self-contained page (no script, no request: its CSP allows inline style only), for a small window
++ * the app shows while nothing else is on screen yet.
++ * @param notice - osoImportNotice.
++ * @param dark - Whether the system uses a dark theme.
++ * @returns A data: URL.
++ */
++export function osoImportNoticeUrl(notice: OsoImportNotice, dark: boolean): string {
++  const [background, text, muted, track, bar] = dark
++    ? ['#1b1d21', '#f3f4f6', '#a8adb7', '#30343b', '#6ea8fe']
++    : ['#ffffff', '#111318', '#5b6170', '#e6e8ec', '#2563eb']
++  const page = `<!doctype html><html lang="${notice.lang}"><head><meta charset="utf-8">`
++    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
++    + `<title>${escapeHtml(notice.title)}</title><style>`
++    + `html,body{margin:0;height:100%;background:${background};color:${text};`
++    + 'font:14px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif}'
++    + 'main{box-sizing:border-box;height:100%;padding:22px 24px;display:flex;flex-direction:column;justify-content:center;gap:10px}'
++    + 'h1{margin:0;font-size:16px;font-weight:600}'
++    + `p{margin:0;color:${muted}}`
++    + `.bar{position:relative;height:4px;border-radius:2px;background:${track};overflow:hidden}`
++    + `.bar::after{content:"";position:absolute;inset:0 auto 0 0;width:35%;border-radius:2px;background:${bar};`
++    + 'animation:move 1.4s ease-in-out infinite}'
++    + '@keyframes move{from{transform:translateX(-100%)}to{transform:translateX(290%)}}'
++    + '@media (prefers-reduced-motion:reduce){.bar::after{animation:none;width:100%;opacity:.5}}'
++    + `</style></head><body><main role="status"><h1>${escapeHtml(notice.title)}</h1><div class="bar"></div>`
++    + `<p>${escapeHtml(notice.detail)}</p></main></body></html>`
++  return `data:text/html;charset=utf-8,${encodeURIComponent(page)}`
++}
++
 +/** A running supervisor: its ready payload and the way to stop it. */
 +export class OsoSupervisor {
++  readonly ready: OsoDesktopReady
++  private readonly child: ChildProcessWithoutNullStreams
 +  private stopping: Promise<void> | undefined
++  private relaunchListener: ((request: OsoRelaunchRequest) => void) | undefined
++  private pendingRelaunch: OsoRelaunchRequest | undefined
 +
-+  private constructor(private readonly child: ChildProcessWithoutNullStreams, readonly ready: OsoDesktopReady) {}
++  private constructor(child: ChildProcessWithoutNullStreams, ready: OsoDesktopReady) {
++    this.child = child
++    this.ready = ready
++  }
++
++  /**
++   * Receive the launcher's relaunch requests (OSO_DESKTOP_RELAUNCH). A request that arrived before a listener was
++   * set is delivered to it at once.
++   * @param listener - Called once per request line.
++   */
++  onRelaunch(listener: (request: OsoRelaunchRequest) => void): void {
++    this.relaunchListener = listener
++    const pending = this.pendingRelaunch
++    this.pendingRelaunch = undefined
++    if (pending !== undefined) listener(pending)
++  }
++
++  private deliverRelaunch(request: OsoRelaunchRequest): void {
++    if (this.relaunchListener === undefined) this.pendingRelaunch = request
++    else this.relaunchListener(request)
++  }
 +
 +  /**
 +   * Start the supervisor and wait for its ready line.
 +   * @param payload - OS Optics bundle directory.
 +   * @param environment - Login-shell environment.
-+   * @param options - Renderer origin, log folder, deadline, platform.
++   * @param options - Renderer origin, log folder, deadline (counted from the start and again from each import
++   * progress line), platform, and a listener for import progress before ready.
 +   * @returns The running supervisor.
 +   */
 +  static start(payload: string, environment: NodeJS.ProcessEnv, options: {
@@ -330,6 +668,7 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 +    readonly logDirectory: string
 +    readonly timeoutMs?: number
 +    readonly platform?: NodeJS.Platform
++    readonly onImporting?: (progress: OsoImportProgress) => void
 +  }): Promise<OsoSupervisor> {
 +    const { command, args } = osoSupervisorCommand(payload, options.platform ?? process.platform, options.parentOrigin)
 +    if (!existsSync(command)) {
@@ -345,9 +684,19 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 +    return new Promise((resolve, reject) => {
 +      let settled = false
 +      let buffer = ''
-+      const timer = setTimeout(() => {
-+        fail(new OsoSupervisorError('OS Optics desktop: the launcher did not become ready in time', 'SUPERVISOR_TIMEOUT'))
-+      }, options.timeoutMs ?? 180_000)
++      let supervisor: OsoSupervisor | undefined
++      let early: OsoRelaunchRequest | undefined
++      const timeoutMs = options.timeoutMs ?? 180_000
++      let timer: ReturnType<typeof setTimeout> | undefined
++      // The deadline counts from the start and again from each import progress line: an import from an older folder
++      // may take longer than any fixed deadline, and stopping the supervisor in the middle of it would undo it.
++      const arm = (): void => {
++        clearTimeout(timer)
++        timer = setTimeout(() => {
++          fail(new OsoSupervisorError('OS Optics desktop: the launcher did not become ready in time', 'SUPERVISOR_TIMEOUT'))
++        }, timeoutMs)
++      }
++      arm()
 +      const fail = (error: OsoSupervisorError): void => {
 +        if (settled) return
 +        settled = true
@@ -368,18 +717,32 @@ index 0000000000000000000000000000000000000000..cca08d0ba4910b774c2df437cf8b88ee
 +        while ((newline = buffer.indexOf('\n')) >= 0) {
 +          const line = buffer.slice(0, newline).replace(/\r$/u, '')
 +          buffer = buffer.slice(newline + 1)
-+          let parsed: ReturnType<typeof parseOsoSupervisorLine>
++          let parsed: OsoSupervisorLine | undefined
 +          try { parsed = parseOsoSupervisorLine(line) } catch (error) {
-+            fail(new OsoSupervisorError(error instanceof Error ? error.message : String(error), 'SUPERVISOR_PROTOCOL'))
-+            return
++            const message = error instanceof Error ? error.message : String(error)
++            // Before ready this is a failed start; afterwards one bad line is logged and the app keeps running.
++            log.write(`${message}: ${line.slice(0, 2000)}\n`)
++            fail(new OsoSupervisorError(message, 'SUPERVISOR_PROTOCOL'))
++            continue
 +          }
 +          if (parsed === undefined) continue
 +          log.write(`${parsed.kind === 'ready' ? 'OSO_DESKTOP_READY' : line.slice(0, 2000)}\n`)
 +          if (parsed.kind === 'error') fail(parsed.error)
-+          else if (parsed.kind === 'ready' && !settled) {
++          else if (parsed.kind === 'importing') {
++            if (settled) continue
++            arm()
++            try { options.onImporting?.(parsed.importing) } catch (error) {
++              log.write(`import progress listener failed: ${error instanceof Error ? error.message : String(error)}\n`)
++            }
++          } else if (parsed.kind === 'relaunch') {
++            if (supervisor === undefined) early = parsed.relaunch
++            else supervisor.deliverRelaunch(parsed.relaunch)
++          } else if (parsed.kind === 'ready' && !settled) {
 +            settled = true
 +            clearTimeout(timer)
-+            resolve(new OsoSupervisor(child, parsed.ready))
++            supervisor = new OsoSupervisor(child, parsed.ready)
++            if (early !== undefined) supervisor.deliverRelaunch(early)
++            resolve(supervisor)
 +          }
 +        }
 +      })
