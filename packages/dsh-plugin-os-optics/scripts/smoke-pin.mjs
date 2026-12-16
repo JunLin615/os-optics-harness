@@ -11,6 +11,9 @@
 //   (d) Desktop origin: the runtime still treats dsh-app://app/ as the Desktop app origin; prints the stub's frame-ancestors
 //   (e) the build's external module table == the shell's platform module table; the versions the shell provides,
 //       with each @types/* devDependency on the same major; lib/client.js (if built) requires only those modules
+//   (f) progress updates (src/progress-updates.ts): the pinned runtime still lacks upstream progress-updates (else FAIL:
+//       drop the backport), its order 100 sits right after the persona prefix, a reply without a tool call still
+//       ends the turn, and the preset registry and prompt assembly still expose what the section text reads
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -259,6 +262,100 @@ await guarded('e', 'client requires', async () => {
   const bad = specs.filter(s => !allowed.has(s))
   record('e', 'lib/client.js requires only platform modules (+ dsh.client.external)', bad.length === 0 && dynamic.length === 0,
     `requires: ${specs.join(', ') || '(none)'}${bad.length ? `; NOT ALLOWED: ${bad.join(', ')}` : ''}${dynamic.length ? `; non-literal require: ${dynamic.join(' | ')}` : ''}`)
+})
+
+// ---------- (f) progress updates ----------
+/** Keys and numeric values of the object literal assigned to `name` in a TypeScript source file. */
+function objectLiteralNumbers(file, name) {
+  const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ES2022, true)
+  let found
+  const visit = node => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer) {
+      let init = node.initializer
+      while (ts.isAsExpression(init) || ts.isSatisfiesExpression?.(init) || ts.isParenthesizedExpression(init)) init = init.expression
+      if (ts.isObjectLiteralExpression(init)) {
+        found = new Map()
+        for (const p of init.properties) {
+          if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) continue
+          const v = p.initializer
+          const value = ts.isNumericLiteral(v) ? Number(v.text)
+            : ts.isPrefixUnaryExpression(v) && v.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(v.operand) ? -Number(v.operand.text)
+              : NaN
+          found.set(p.name.text, value)
+        }
+      }
+    }
+    if (!found) ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  if (!found) throw new Error(`${name} not found in ${file}`)
+  return found
+}
+
+/** Whether `agent.ts` still returns `{ kind: 'completed' }` when a reply has no tool calls (`toolCalls.length === 0`). */
+function completesWithoutToolCalls(file) {
+  const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ES2022, true)
+  let hit = false
+  const returnsCompleted = node => {
+    let ok = false
+    const walk = n => {
+      if (ts.isReturnStatement(n) && n.expression && ts.isObjectLiteralExpression(n.expression)) {
+        ok ||= n.expression.properties.some(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === 'kind'
+          && ts.isStringLiteralLike(p.initializer) && p.initializer.text === 'completed')
+      }
+      if (!ok) ts.forEachChild(n, walk)
+    }
+    walk(node)
+    return ok
+  }
+  const visit = node => {
+    if (ts.isIfStatement(node) && ts.isBinaryExpression(node.expression)
+      && node.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+      && ts.isPropertyAccessExpression(node.expression.left) && node.expression.left.name.text === 'length'
+      && ts.isIdentifier(node.expression.left.expression) && node.expression.left.expression.text === 'toolCalls'
+      && ts.isNumericLiteral(node.expression.right) && node.expression.right.text === '0'
+      && returnsCompleted(node.thenStatement)) hit = true
+    if (!hit) ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return hit
+}
+
+await guarded('f', 'progress updates', async () => {
+  const { ORDER, SECTION } = await import(pathToFileURL(join(PKG_DIR, 'src/progress-updates.ts')).href)
+  const ordersFile = join(pkgDir('@deepseek-ai/dsh-system-prompt'), 'src/index.ts')
+  const orders = objectLiteralNumbers(ordersFile, 'SECTION_ORDERS')
+  // Upstream adds BEHAVIOR_PROGRESS_UPDATES, the package and a `standard` preset row together (merge e5327f90c57f).
+  let packaged = false
+  try { requireFromPkg.resolve('@deepseek-ai/dsh-progress-updates/package.json'); packaged = true } catch { /* absent */ }
+  const presetsDir = join(pkgDir('@deepseek-ai/dsh-web-app'), 'presets')
+  const mounted = readdirSync(presetsDir).filter(f => f.endsWith('.yml') && readFileSync(join(presetsDir, f), 'utf8').includes('dsh-progress-updates'))
+  const upstream = [
+    ...orders.has('BEHAVIOR_PROGRESS_UPDATES') ? [`SECTION_ORDERS.BEHAVIOR_PROGRESS_UPDATES = ${orders.get('BEHAVIOR_PROGRESS_UPDATES')}`] : [],
+    ...packaged ? ['@deepseek-ai/dsh-progress-updates is installed'] : [],
+    ...mounted.length > 0 ? [`dsh-web-app presets mount it: ${mounted.join(', ')}`] : [],
+  ]
+  record('f', 'the pinned runtime has no upstream progress-updates (the backport is still needed)', upstream.length === 0,
+    upstream.length === 0
+      ? `no BEHAVIOR_PROGRESS_UPDATES order, no @deepseek-ai/dsh-progress-updates, no preset row; ${SECTION} comes from src/progress-updates.ts`
+      : `upstream progress-updates available: drop the backport (src/progress-updates.ts, NOTICE.md) and decide where the continuation sentence goes. ${upstream.join('; ')}`)
+  const prefix = orders.get('DEPLOYMENT_PERSONA_PREFIX')
+  const next = Math.min(...[...orders.values()].filter(v => v > prefix))
+  record('f', `order ${ORDER} sits right after the persona prefix`, prefix < ORDER && ORDER < next,
+    `DEPLOYMENT_PERSONA_PREFIX ${prefix}, next central order ${next}`)
+
+  const loop = join(pkgDir('@deepseek-ai/dsh-agent-loop'), 'src/agent.ts')
+  record('f', 'a reply without a tool call still ends the turn (why the continuation sentence exists)', completesWithoutToolCalls(loop),
+    `${loop.slice(loop.indexOf('@deepseek-ai/'))}: if (toolCalls.length === 0) return { kind: 'completed' }`)
+
+  const presetRegistry = await import(pathToFileURL(join(pkgDir('@deepseek-ai/dsh-agent-preset-registry'), 'lib/index.js')).href)
+  record('f', 'AgentPresetRegistry.composedPreset(ctx) exists', typeof presetRegistry.AgentPresetRegistry?.prototype?.composedPreset === 'function',
+    `typeof ${typeof presetRegistry.AgentPresetRegistry?.prototype?.composedPreset}`)
+  const agentPkg = await import(pathToFileURL(join(pkgDir('@deepseek-ai/dsh-agent'), 'lib/index.js')).href)
+  const probe = { session: {} }
+  const assembled = agentPkg.assembleContextFor?.(probe)
+  record('f', 'prompt assembly for an agent carries the agent (assembleContextFor)', assembled?.agent === probe,
+    `assembleContextFor(agent) keys: ${assembled === undefined ? '(missing)' : Object.keys(assembled).join(', ')}`)
 })
 
 // ---------- report ----------

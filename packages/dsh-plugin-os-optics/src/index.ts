@@ -9,7 +9,8 @@
  * agent, so no design waits on a human answer; the user can still send instructions at any time. The workbench's
  * "Test connection" runs on the Host (`connection-test.ts`), where the route's stored key lives, behind one exact
  * route on the runtime's authenticated `/api` channel. Beside it: "Use for new chats" (`default-model.ts`) and the
- * in-app import of an older OS Optics folder (`import-routes.ts`: request, status, continuation, undo).
+ * in-app import of an older OS Optics folder (`import-routes.ts`: request, status, continuation, undo). The agent the
+ * user talks to is asked for short progress updates while it works (`progress-updates.ts`, a backport of DSH's own).
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
@@ -22,6 +23,7 @@ import { installConnectionTest, type ConnectionHostContext } from './connection-
 import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
 import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
+import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -102,6 +104,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   installImport(ctx as unknown as ImportHostContext, process.env)
   // Product identity (name, version, runtime, default workspace) for the client's brand surfaces.
   installProductInfo(ctx as unknown as ProductInfoHostContext, process.env)
+  // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
+  installProgressUpdates(ctx as unknown as ProgressHostContext)
   installAutonomyGuard(ctx as unknown as GuardContext, {
     synced: () => designMode?.current,
     saved: () => normalizeMode(config.designMode.get()),

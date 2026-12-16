@@ -107,13 +107,16 @@ The mock is stateless and picks a scenario from the first user message that cont
 | `workflow-ask` (negative control) | `workflow {meta, script}` whose one `agent()` child runs the `ask-user` scenario | `MOCK-FINAL: workflow finished` |
 | `server-error` (negative control) | none: every model request answers HTTP 500, so the turn ends `error` | none |
 | `truncated` (negative control) | none: the first answer is final text with `finish_reason: length`, so the turn ends `max-tokens` | `MOCK-TRUNCATED: the answer was cut` |
+| `progress-update` | `todo_write` (as `harmless-tool`), with the reply text `PROGRESS-UPDATE: …` in the same reply | `MOCK-FINAL: progress scenario complete.` |
+| `progress-staff`, `progress-commander`, `progress-secretary`, `progress-helper` | `subagent` once, with `agent_preset` `os-optics-staff`, `-commander`, `-secretary` or none; the child prompt names `staff-child` (and so on) and runs `harmless-tool` | `MOCK-FINAL: <word> reported.` |
+| `progress-split` (negative control) | none at first: the first answer is the update text alone; only a later reply would call `todo_write` | `MOCK-FINAL: progress split scenario complete.` |
 
 Two optional markers apply to any scenario:
 
 - `[os-optics-mock-delay:<ms>]` delays the final answer by up to 60 s, so tasks overlap.
 - `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text, so overlapping tasks can be told apart.
 
-Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text`.
+Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text` (and `update` when the reply carries one). Chat requests also carry `systemFacts()`: `progressCount` and `progressAt` (the progress guidance in the system text), `personaAt`, `planAt`, `systemMessages`, `workspaceInstructions` (occurrences of `WORKSPACE_MARKER`, a line a test may put in the workspace's `AGENTS.md`) and `brief` (the first user message with a scenario marker).
 
 The `classification` values are `tool-call`, `final`, `title`, `models`, `http-error` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.
 

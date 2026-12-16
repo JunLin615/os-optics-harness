@@ -10,6 +10,9 @@
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
 //   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
 //   `finish_reason` (`noTool`, `finish`); a `once` scenario calls its tool only until the first tool result.
+//   An `update` scenario writes that text in the same reply as its tool call (a progress update); with `split` it
+//   sends the update alone first, and the tool call only in a later reply.
+//   Each chat request is logged with `systemFacts()`: where the progress-update guidance sits in the system prompt.
 // GET /v1/models answers an OpenAI model list.
 //
 // Connection probes (the workbench's "Test connection"): a base URL `<origin>/probe/<name>/v1` answers every request
@@ -101,7 +104,42 @@ export const SCENARIOS = Object.freeze({
   'server-error': { http: 500, final: 'unused' },
   // NEGATIVE CONTROL: the answer is cut off (`finish_reason: length`), so the turn ends `max-tokens`.
   truncated: { noTool: true, finish: 'length', final: 'MOCK-TRUNCATED: the answer was cut' },
+  // Progress updates (src/progress-updates.ts): an update in the same reply as the tool call, then the final answer.
+  'progress-update': {
+    tool: 'todo_write',
+    args: { todos: [{ content: 'Record the OS Optics brief', status: 'completed' }] },
+    update: 'PROGRESS-UPDATE: I read the brief; next I record it as a task.',
+    final: 'MOCK-FINAL: progress scenario complete.',
+  },
+  // The caller delegates one point to a team role or to a helper on its own preset; the child runs harmless-tool.
+  'progress-staff': progressDelegation('staff-child', 'os-optics-staff'),
+  'progress-commander': progressDelegation('commander-child', 'os-optics-commander'),
+  'progress-secretary': progressDelegation('secretary-child', 'os-optics-secretary'),
+  'progress-helper': progressDelegation('helper-child'),
+  // NEGATIVE CONTROL: the update is sent alone, without a tool call; the runtime ends the turn there, so the tool
+  // (offered only in a later reply) never runs.
+  'progress-split': {
+    tool: 'todo_write',
+    args: { todos: [{ content: 'Record the OS Optics brief', status: 'completed' }] },
+    update: 'PROGRESS-UPDATE: I read the brief; next I record it as a task.',
+    split: true,
+    final: 'MOCK-FINAL: progress split scenario complete.',
+  },
 })
+
+/** A `subagent` call whose child prompt names `word` (to find its requests) and, if given, an agent preset. */
+function progressDelegation(word, agentPreset) {
+  return {
+    tool: 'subagent',
+    args: {
+      description: `Delegate to ${word}`,
+      prompt: `[os-optics-mock:harmless-tool] ${word}: judge one point and report.`,
+      ...(agentPreset === undefined ? {} : { agent_preset: agentPreset }),
+    },
+    final: `MOCK-FINAL: ${word} reported.`,
+    once: true,
+  }
+}
 
 function contentText(c) {
   if (typeof c === 'string') return c
@@ -144,6 +182,10 @@ export function classify(body) {
   }
   const s = SCENARIOS[scenario]
   if (s.http !== undefined) return { classification: 'http-error', scenario, status: s.http, lastRole, toolResult }
+  // `split`: the first reply is the update alone (no tool call).
+  if (s.split === true && !messages.some(m => m?.role === 'assistant')) {
+    return { classification: 'final', scenario, text: s.update, lastRole, toolResult, delayMs: 0, finish: 'stop' }
+  }
   // `once`: after its first tool result the scenario only answers, so a later turn (a helper's completion notice)
   // does not start the tool again.
   if (lastRole === 'tool' || s.noTool === true || (s.once === true && messages.some(m => m?.role === 'tool'))) {
@@ -163,7 +205,36 @@ export function classify(body) {
     const text = tag === null ? s.final : `${s.final} [task ${tag}]`
     return { classification: 'final', scenario, text, lastRole, toolResult, delayMs, finish: s.finish ?? 'stop' }
   }
-  return { classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult }
+  return {
+    classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult,
+    ...(s.update === undefined || s.split === true ? {} : { update: s.update }),
+  }
+}
+
+/** The first words of the progress-update guidance (src/progress-updates.ts UPSTREAM_TEXT). */
+export const PROGRESS_SENTENCE = 'Send the user a 1–2 sentence update before starting'
+/** A line a test may put in the workspace's AGENTS.md, to count how often the workspace instructions reach a request. */
+export const WORKSPACE_MARKER = 'OS-OPTICS-MOCK-WORKSPACE-INSTRUCTIONS'
+
+/**
+ * Prompt facts of one chat request, logged with it: how often the progress guidance occurs in the system text and
+ * where (against the persona and the plan-mode section), how many system messages there are, how often the
+ * workspace marker occurs in the whole request, and the first user message that carries a scenario marker.
+ */
+export function systemFacts(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const systemMessages = messages.filter(m => m?.role === 'system' || m?.role === 'developer')
+  const system = systemMessages.map(m => contentText(m.content)).join('\n')
+  const all = messages.map(m => contentText(m?.content)).join('\n')
+  return {
+    progressCount: system.split(PROGRESS_SENTENCE).length - 1,
+    progressAt: system.indexOf(PROGRESS_SENTENCE),
+    personaAt: system.search(/powered by the .* model/),
+    planAt: system.indexOf('The following instructions apply only while plan mode is active'),
+    systemMessages: systemMessages.length,
+    workspaceInstructions: all.split(WORKSPACE_MARKER).length - 1,
+    brief: contentText(messages.find(m => m?.role === 'user' && MARKER.test(contentText(m.content)))?.content).slice(0, 200),
+  }
 }
 
 /**
@@ -196,9 +267,12 @@ function usageChunk(id) {
 function textFrames(id, text, finish = 'stop') {
   return [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: text }), chunk(id, {}, finish), usageChunk(id)]
 }
-function toolFrames(id, callId, name, args) {
+function toolFrames(id, callId, name, args, update) {
+  // An update streams as reply text before the tool call, in the same reply.
+  const lead = update === undefined ? [] : [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: update })]
   return [
-    chunk(id, { role: 'assistant', content: null, tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: '' } }] }),
+    ...lead,
+    chunk(id, { ...(update === undefined ? { role: 'assistant', content: null } : {}), tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: '' } }] }),
     chunk(id, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(args) } }] }),
     chunk(id, {}, 'tool_calls'),
     usageChunk(id),
@@ -305,18 +379,20 @@ export async function startMockModel({ logFile } = {}) {
           return
         }
         const frames = c.classification === 'tool-call'
-          ? toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs)
+          ? toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs, c.update)
           : textFrames(id, c.text, c.finish)
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
           ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
+          ...(c.update === undefined ? {} : { update: c.update }),
+          ...systemFacts(body),
           ...(c.delayMs > 0 ? { delayMs: c.delayMs } : {}),
         })
         if (body?.stream === false) {
           // Non-streaming caller (never observed from dsh): answer the same decision as a whole completion.
           const message = c.classification === 'tool-call'
-            ? { role: 'assistant', content: null, tool_calls: [{ id: `call_os_optics_${n}`, type: 'function', function: { name: c.toolName, arguments: JSON.stringify(c.toolArgs) } }] }
+            ? { role: 'assistant', content: c.update ?? null, tool_calls: [{ id: `call_os_optics_${n}`, type: 'function', function: { name: c.toolName, arguments: JSON.stringify(c.toolArgs) } }] }
             : { role: 'assistant', content: c.text }
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ id, object: 'chat.completion', created, model: MOCK_MODEL_ID,

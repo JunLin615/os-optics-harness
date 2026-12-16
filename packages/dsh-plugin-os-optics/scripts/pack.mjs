@@ -9,7 +9,9 @@ import { fileURLToPath } from 'node:url'
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DIST = join(PKG_DIR, 'dist')
 const REQUIRED_BUILD = ['lib/index.js', 'lib/client.js']
-const REQUIRED_IN_TARBALL = ['package.json', 'lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'locale/en.json', 'icon.svg']
+// NOTICE.md carries the license of the adapted upstream code in lib/index.js (src/progress-updates.ts); the build
+// strips source comments, so the tarball must not ship without it.
+const REQUIRED_IN_TARBALL = ['package.json', 'lib/index.js', 'lib/client.js', 'cordis.patch.yml', 'locale/en.json', 'icon.svg', 'NOTICE.md']
 
 function fail(message) {
   console.error(`pack: ${message}`)
