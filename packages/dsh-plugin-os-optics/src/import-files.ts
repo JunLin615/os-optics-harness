@@ -4,7 +4,7 @@
  *
  * The older folder is only ever read here (a few directory listings and `versions.lock.json`); no credential file is
  * opened. Everything the plugin writes lives in this OS Optics' own data folder: the request under `oso/run/`, and
- * `continued.json` plus its journal under `oso/i/<n>/`.
+ * `continued.json` plus its journal (and after an undo `undo-tidy.json`, `undo-models.json`) under `oso/i/<n>/`.
  */
 import { randomUUID } from 'node:crypto'
 import {
@@ -14,7 +14,8 @@ import {
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import {
   CONTINUED_FILE, IMPORT_ID, IMPORTS_REL, JOURNAL_FILE, REJECTED_REL, REQUEST_REL, REQUEST_SCHEMA, ROLLBACK_STATUS_FILE,
-  SESSION_ID, TIDY_FILE, WORKSPACE_LIST_REL, isRollbackRefusal, parseRollbackRefusal, parseStatus, reportWorkspace, summarizeReport,
+  SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, isRollbackRefusal, parseRollbackRefusal, parseStatus, parseUndoModels,
+  reportWorkspace, summarizeReport,
   type ContinuationState, type ImportLang, type ImportRequestFile, type ImportStatusFile, type ImportStatusView,
   type LatestImport, type PreflightResult, type Shell,
 } from './import-contract.ts'
@@ -479,6 +480,15 @@ export function readContinued(dir: string): Record<string, string> {
   return Object.fromEntries(Object.entries(raw).filter(([k, v]) => SESSION_ID.test(k) && typeof v === 'string' && SESSION_ID.test(v))) as Record<string, string>
 }
 
+/**
+ * Whether an undone import still has its kept continued conversations to look at (once): their model may be on a
+ * route the undo removed (`undo-models.json` records what was found and done).
+ */
+export function needsModelRepair(record: Pick<ImportRecord, 'dir' | 'status'> | undefined): boolean {
+  return record?.status?.action === 'rollback' && record.status.state === 'rolled-back'
+    && !existsSync(join(record.dir, UNDO_MODELS_FILE)) && Object.keys(readContinued(record.dir)).length > 0
+}
+
 export function writeContinued(dir: string, continued: Record<string, string>): void {
   writeJsonAtomic(join(dir, CONTINUED_FILE), continued)
 }
@@ -562,6 +572,7 @@ export function statusView(env: ImportEnv, canContinue: boolean, startedAt: numb
     }
     const refusal = parseRollbackRefusal(readJson(join(dir, ROLLBACK_STATUS_FILE)))
     const tidy = readJson(join(dir, TIDY_FILE)) as { removed?: unknown } | undefined
+    const undoModels = needsModelRepair(record) ? { state: 'pending' as const } : parseUndoModels(readJson(join(dir, UNDO_MODELS_FILE)))
     const status = record.status
     latest = {
       importId: record.id,
@@ -580,6 +591,7 @@ export function statusView(env: ImportEnv, canContinue: boolean, startedAt: numb
       canRollback: canUndo(status, record.id, undoable),
       ...(refusal === undefined ? {} : { rollbackRefused: refusal }),
       ...(Array.isArray(tidy?.removed) ? { tidied: tidy.removed.filter((x): x is string => typeof x === 'string') } : {}),
+      ...(undoModels === undefined || status.state !== 'rolled-back' ? {} : { undoModels }),
     }
   }
   const requestedAt = pending === undefined ? undefined : pendingRequestedAt(env.dataDir, pending)

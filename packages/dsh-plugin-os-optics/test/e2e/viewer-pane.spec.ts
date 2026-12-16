@@ -5,7 +5,8 @@
  * - a project with no Viewer says what makes one appear and offers the way back to the OS Optics workspace;
  * - the OS Optics workspace's Viewer that stops after it was shown reads as restarting (the launcher restarts it), not as
  *   never started; a project's Viewer that stops is restarted by nobody, so its pane never says restarting;
- * - a Viewer that does not prove itself in time is explained without its code (the code only behind a disclosure);
+ * - a Viewer that does not prove itself in time is explained without its code (the code only behind a disclosure); in a
+ *   project the pane keeps the way back home through the pool's retries, at home it says it keeps retrying and what helps;
  * - a download the visible, authenticated Viewer asks for is saved from the workbench page, once, with its name and
  *   bytes; a Viewer that did not announce `download` gets nothing saved.
  */
@@ -155,6 +156,79 @@ test.describe('the Viewer pane', () => {
       expect(await overlayText(page).innerText()).not.toContain('auth-timeout')
       await page.screenshot({ path: shotPath(`viewer-pane-auth-timeout-${tag}`, testInfo.outputDir) })
       await page.context().close()
+    }
+  })
+
+  test('a Viewer refused in a project leads back home through every retry; at home the pane says it keeps retrying', async ({ browser }, testInfo) => {
+    test.setTimeout(300_000)
+    for (const [locale, dict, scheme, tag] of [['en-US', en, 'light', 'en-light'], ['zh-CN', zh, 'dark', 'zh-dark']] as const) {
+      // A project whose Viewer runs but never proves itself to this window, as a Viewer started for another window
+      // (its frame-ancestors name another origin) does: the stub keeps its proof (every frame of this browser).
+      const bench = await (rt as unknown as { addWorkspace(o: { name: string }): Promise<{ workspaceId: string; endpointFile: string; viewer: { stop(): Promise<void> } }> })
+        .addWorkspace({ name: `refused-${tag}` })
+      const page = await newPage(browser, { locale, colorScheme: scheme, init: 'window.__osViewerStubHoldProof = true' })
+      await openWorkbench(page, rt, { viewer: 'any' })
+      const { sessionId } = await rt.api('session', 'create', { workspaceId: bench.workspaceId })
+      await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: 'Hello.' }] })
+      await rt.waitForTrace(sessionId, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+      const row = page.locator(`[data-row-key="workspace:${bench.workspaceId}"]`)
+      await expect(row).toBeVisible({ timeout: 30_000 })
+      if (await row.getAttribute('aria-expanded') === 'false') await row.click()
+      await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+      await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
+      await expect(viewerState(page)).toHaveAttribute('data-os-optics-viewer-state', 'refused', { timeout: 30_000 })
+      // Record what the pane says from now on, at every change (the pool goes refused, connecting, refused ...).
+      await page.evaluate(() => {
+        const w = window as unknown as { __paneLog: { state: string; text: string; home: boolean; retry: string | null }[] }
+        w.__paneLog = []
+        const pane = document.querySelector('[data-os-optics-viewer-state]')!
+        const record = (): void => {
+          w.__paneLog.push({
+            state: pane.getAttribute('data-os-optics-viewer-state') ?? '',
+            text: pane.querySelector('[data-os-optics-viewer-text]')?.textContent ?? '',
+            home: pane.querySelector('[data-os-optics-viewer-home]') !== null,
+            retry: pane.querySelector('[data-os-optics-viewer-retry]')?.getAttribute('data-os-optics-viewer-retry') ?? null,
+          })
+        }
+        record()
+        new MutationObserver(record).observe(pane, { subtree: true, childList: true, attributes: true, characterData: true })
+      })
+      const home = page.locator('[data-os-optics-viewer-home]')
+      await expect(home).toHaveText(dict['viewer.backHome'])
+      await expect(overlayText(page)).toHaveText(dict['refusal.auth-timeout'])
+      await expect(page.locator('[data-os-optics-viewer-retry]')).toHaveText(dict['viewer.retryWaiting'].replace('{n}', '1'))
+      await expect(page.locator('[data-os-optics-viewer-hint]'), 'the way back home is the action here').toHaveCount(0)
+      const code = page.locator('[data-os-optics-refusal-code]')
+      await expect(code).toHaveAttribute('data-os-optics-refusal-code', 'auth-timeout')
+      await expect(code, 'the code is folded away').toBeHidden()
+      await page.screenshot({ path: shotPath(`viewer-pane-refused-project-${tag}`, testInfo.outputDir) })
+      // The pool tries again (connecting) and is refused again: the pane keeps its sentence and the way home throughout.
+      await expect(page.locator('[data-os-optics-viewer-retry]')).toHaveAttribute('data-os-optics-viewer-retry', '2', { timeout: 60_000 })
+      await expect(viewerState(page)).toHaveAttribute('data-os-optics-viewer-state', 'refused', { timeout: 30_000 })
+      const log = await page.evaluate(() => (window as unknown as { __paneLog: { state: string; text: string; home: boolean; retry: string | null }[] }).__paneLog)
+      expect(log.some(e => e.state === 'connecting'), 'a retry happened while recording').toBe(true)
+      for (const entry of log) {
+        expect(entry.text, `${entry.state}: the sentence stays`).toBe(dict['refusal.auth-timeout'])
+        expect(entry.home, `${entry.state}: the way home stays`).toBe(true)
+        expect(entry.retry, `${entry.state}: the retry status stays`).not.toBeNull()
+      }
+      await page.screenshot({ path: shotPath(`viewer-pane-refused-project-retry-${tag}`, testInfo.outputDir) })
+
+      // Back home: the OS Optics workspace's Viewer refuses too here (same browser flag). No way home is offered (it is
+      // home); the pane says it keeps retrying and what helps when it does not.
+      await home.click()
+      await expect(page.locator('[data-os-optics-workbench]')).not.toHaveAttribute('data-session-id', sessionId)
+      await expect(viewerState(page)).toHaveAttribute('data-os-optics-viewer-state', 'refused', { timeout: 30_000 })
+      await expect(overlayText(page)).toHaveText(dict['refusal.auth-timeout'])
+      await expect(page.locator('[data-os-optics-viewer-retry]')).toBeVisible()
+      await expect(page.locator('[data-os-optics-viewer-hint]')).toHaveText(dict['viewer.retryHint'])
+      await expect(page.locator('[data-os-optics-viewer-home]')).toHaveCount(0)
+      await expect(page.locator('[data-os-optics-refusal-code]')).toBeHidden()
+      await page.screenshot({ path: shotPath(`viewer-pane-refused-home-${tag}`, testInfo.outputDir) })
+      await page.context().close()
+      // This project's Viewer is done: later tests open the newest workspace first and must find no Viewer there.
+      await bench.viewer.stop()
+      rmSync(bench.endpointFile, { force: true })
     }
   })
 

@@ -35,6 +35,11 @@ export const ROLLBACK_STATUS_FILE = 'rollback-status.json'
 export const REJECTED_REL = 'oso/run/import-request.rejected.json'
 /** After an undo: which workspace entries from the older folder the plugin Host removed from the list. */
 export const TIDY_FILE = 'undo-tidy.json'
+/**
+ * After an undo: the kept continued conversations whose model was on a route the undo removed, and what the plugin
+ * Host did about each (set it to the model for new chats, or left the choice to the user). Written once per undo.
+ */
+export const UNDO_MODELS_FILE = 'undo-models.json'
 /** The runtime's workspace list, relative to the data folder. */
 export const WORKSPACE_LIST_REL = 'dsh/storages/workspace.json'
 
@@ -230,6 +235,41 @@ export interface LatestImport {
   readonly rollbackRefused?: { readonly error: ImportError | null; readonly finishedAt?: string }
   /** After an undo: workspace entries from the older folder with no conversation left, removed from the list. */
   readonly tidied?: readonly string[]
+  /**
+   * After an undo: kept continued conversations whose model the undo removed (`pending` until the plugin Host has
+   * looked at them, once the session runtime is up).
+   */
+  readonly undoModels?: UndoModels
+}
+
+/** A kept continued conversation whose model was on a route the undo removed. */
+export interface UndoModelRepair {
+  /** The older conversation it continues, and the continued one (the one the user opens). */
+  readonly original: string
+  readonly child: string
+  /** The model it used. */
+  readonly from: ModelRef
+  /** `set`: it now uses `to`, the model for new chats; `choose`: no usable model for new chats, the user picks one. */
+  readonly state: 'set' | 'choose'
+  readonly to?: ModelRef
+}
+
+export type UndoModels = { readonly state: 'pending' } | { readonly state: 'done'; readonly conversations: readonly UndoModelRepair[] }
+
+/** `undo-models.json` as the plugin Host writes it (entries that do not read are left out). */
+export function parseUndoModels(raw: unknown): UndoModels | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.conversations)) return undefined
+  const conversations = raw.conversations.flatMap((c): UndoModelRepair[] => {
+    if (!isRecord(c)) return []
+    const original = str(c.original)
+    const child = str(c.child)
+    const from = model(c.from)
+    const to = model(c.to)
+    const state = c.state === 'set' && to !== undefined ? 'set' : c.state === 'choose' ? 'choose' : undefined
+    if (original === undefined || child === undefined || !SESSION_ID.test(child) || from === undefined || state === undefined) return []
+    return [{ original, child, from, state, ...(state === 'set' ? { to: to! } : {}) }]
+  })
+  return { state: 'done', conversations }
 }
 
 export interface ImportStatusView {

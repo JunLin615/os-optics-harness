@@ -72,7 +72,7 @@ export interface ImportControls {
 }
 
 const SEEN_KEY = 'osOptics.import.seen'
-/** How often the status is re-read while an older conversation is still being carried over. */
+/** How often the status is re-read while the Host is still working on an import's conversations. */
 const PENDING_POLL_MS = 1500
 /** And for how long at most. */
 const PENDING_POLL_LIMIT = 80
@@ -89,7 +89,9 @@ export function createImportControls(fetcher: Fetcher, storage: Pick<Storage, 'g
       return
     }
     status.set({ state: 'ready', view })
-    const pending = Object.values(view.latest?.continuation ?? {}).some(c => c.state === 'pending')
+    // Re-read while an older conversation is still being carried over, or, after an undo, until the Host has looked at
+    // the models of the kept continued conversations.
+    const pending = Object.values(view.latest?.continuation ?? {}).some(c => c.state === 'pending') || view.latest?.undoModels?.state === 'pending'
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
     if (pending && view.canContinue && polls < PENDING_POLL_LIMIT) {

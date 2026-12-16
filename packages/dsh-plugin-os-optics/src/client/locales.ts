@@ -31,6 +31,9 @@ export const en = {
   'viewer.restarting': 'The 3D Viewer stopped and is restarting. Your design comes back here in a moment.',
   'viewer.saveNotMade': 'A file from the 3D Viewer was not saved. Save it again in a moment.',
   'viewer.backHome': 'Back to OS Optics workspace',
+  'viewer.retryWaiting': 'Tries so far: {n}. OS Optics keeps trying by itself.',
+  'viewer.retryingNow': 'Trying again now (try {n})…',
+  'viewer.retryHint': 'If this does not change within a minute, quit OS Optics and start it again; that starts this Viewer afresh.',
   'viewer.details': 'Details for support',
   'viewer.refused': 'The Viewer endpoint was refused',
   'viewer.connecting': 'Connecting to the Viewer…',
@@ -61,7 +64,7 @@ export const en = {
   'refusal.navigation-blocked': 'The Viewer tried to open a page outside its own address and was stopped.',
   'refusal.boundary-unavailable': 'The Viewer could not be isolated safely in this window, so it was not loaded.',
   'refusal.host-origin': 'The Viewer address is the same as this app, so it cannot be embedded safely.',
-  'refusal.auth-timeout': 'The 3D Viewer did not open in this window in time. It may still be starting, or it did not accept this window. Trying again…',
+  'refusal.auth-timeout': 'The 3D Viewer did not open in this window in time. It may still be starting, or it did not accept this window.',
   'refusal.auth-failed': 'The Viewer could not prove it is the one this workspace started.',
   'layout.follow': 'Follow agent',
   'layout.followHint': 'You chose the chat presentation, so layout requests from the agent are paused. Click to follow them again.',
@@ -125,7 +128,7 @@ export const en = {
   'test.fail.not-configured': 'This provider is not set up.',
   'test.hint.not-configured': 'Open its card under Models and complete it.',
   'test.fail.missing-key': 'The API key is missing.',
-  'test.hint.missing-key': 'Paste the key into the provider card under Models and save. A local server without keys still needs a placeholder such as "unused".',
+  'test.hint.missing-key': 'Paste the key into the provider card under Models and press Apply. A local server without keys still needs a placeholder such as "unused".',
   'test.fail.auth': 'The API key was rejected.',
   'test.hint.auth': 'Check that the key is complete and still valid, then paste it again and save.',
   'test.fail.unknown-model': 'The server does not know this model name.',
@@ -153,18 +156,9 @@ export const en = {
   'choice.gatewayHint': 'Your IT team runs an OpenAI-compatible endpoint.',
   'choice.local': 'This computer or LAN',
   'choice.localHint': 'Ollama, vLLM or SGLang on your own hardware.',
-  'cloud.step1': 'DeepSeek: paste your API key into the DeepSeek API card under Models below and save.',
-  'cloud.step2': 'Another provider: press Add model provider, choose Third-party model provider, pick the provider and paste its key.',
-  'cloud.step3': 'Press Test connection.',
   'cloud.providers': 'Providers this runtime can set up',
-  'gateway.step1': 'Under Models below, press Add model provider and choose Custom model API.',
-  'gateway.step2': 'Provider ID: a short name of your choice. Base URL: the address IT gave you (it often ends in /v1). API protocol: the one IT names, usually OpenAI Chat Completions.',
-  'gateway.step3': 'Paste the gateway key, press Fetch available models, pick the model and save. Then press Test connection.',
-  'gateway.proxy': 'Behind a proxy? OS Optics uses the HTTPS_PROXY and NO_PROXY settings it was started with.',
   'local.server': 'Server',
   'local.step1': 'Start the server first and load the model.',
-  'local.step2': 'Under Models below, press Add model provider, choose Custom model API and enter these values:',
-  'local.step3': 'Save, then press Test connection.',
   'local.lan': 'Server on another computer in your network? Put that computer’s address in place of the address in Base URL.',
   'local.field.route': 'Provider ID',
   'local.field.endpoint': 'Base URL',
@@ -231,6 +225,9 @@ export const zh: WorkbenchDict = {
   'viewer.restarting': '3D 查看器已停止，正在重新启动。你的设计稍后会回到这里。',
   'viewer.saveNotMade': '来自 3D 查看器的一个文件没有保存。请稍后再保存一次。',
   'viewer.backHome': '返回 OS Optics 工作区',
+  'viewer.retryWaiting': '已尝试 {n} 次。OS Optics 会继续自动重试。',
+  'viewer.retryingNow': '正在再次尝试（第 {n} 次）…',
+  'viewer.retryHint': '如果一分钟内仍无变化，请退出 OS Optics 并重新启动，这会重新启动此查看器。',
   'viewer.details': '供技术支持参考的详情',
   'viewer.refused': '查看器端点被拒绝',
   'viewer.connecting': '正在连接查看器…',
@@ -261,7 +258,7 @@ export const zh: WorkbenchDict = {
   'refusal.navigation-blocked': '查看器试图打开其地址以外的页面，已被阻止。',
   'refusal.boundary-unavailable': '无法在此窗口中安全隔离查看器，因此未加载。',
   'refusal.host-origin': '查看器地址与本应用相同，无法安全嵌入。',
-  'refusal.auth-timeout': '3D 查看器未能及时在此窗口中打开。它可能仍在启动，或未接受此窗口。正在重试…',
+  'refusal.auth-timeout': '3D 查看器未能及时在此窗口中打开。它可能仍在启动，或未接受此窗口。',
   'refusal.auth-failed': '查看器无法证明它就是此工作区启动的查看器。',
   'layout.follow': '跟随助手',
   'layout.followHint': '你已手动选择对话呈现方式，助手的布局请求已暂停。点击后重新跟随。',
@@ -325,7 +322,7 @@ export const zh: WorkbenchDict = {
   'test.fail.not-configured': '此提供商尚未设置。',
   'test.hint.not-configured': '请在“模型”中打开它的卡片并填写完整。',
   'test.fail.missing-key': '缺少 API 密钥。',
-  'test.hint.missing-key': '请把密钥粘贴到“模型”中对应提供商的卡片里并保存。不校验密钥的本地服务器也需要一个占位值，例如 "unused"。',
+  'test.hint.missing-key': '请把密钥粘贴到“模型”中对应提供商的卡片里，然后点击“保存”。不校验密钥的本地服务器也需要一个占位值，例如 "unused"。',
   'test.fail.auth': 'API 密钥被拒绝。',
   'test.hint.auth': '请确认密钥完整且仍然有效，然后重新粘贴并保存。',
   'test.fail.unknown-model': '服务器不认识这个模型名称。',
@@ -353,18 +350,9 @@ export const zh: WorkbenchDict = {
   'choice.gatewayHint': '公司 IT 提供的 OpenAI 兼容端点。',
   'choice.local': '本机或局域网',
   'choice.localHint': '在自己的硬件上运行 Ollama、vLLM 或 SGLang。',
-  'cloud.step1': 'DeepSeek：把 API 密钥粘贴到下面“模型”中的 DeepSeek API 卡片并保存。',
-  'cloud.step2': '其他提供商：点击“添加模型提供商”，选择“第三方模型提供商”，选中提供商并粘贴它的密钥。',
-  'cloud.step3': '点击“测试连接”。',
   'cloud.providers': '此运行环境可设置的提供商',
-  'gateway.step1': '在下面的“模型”中点击“添加模型提供商”，选择“自定义模型 API”。',
-  'gateway.step2': 'Provider ID：自己取一个简短的名称。API 地址：IT 给你的地址（通常以 /v1 结尾）。API 协议：按 IT 的说明，一般是 OpenAI Chat Completions。',
-  'gateway.step3': '粘贴网关密钥，点击“获取可用模型”，选择模型并保存，然后点击“测试连接”。',
-  'gateway.proxy': '需要代理？OS Optics 使用启动时的 HTTPS_PROXY 和 NO_PROXY 设置。',
   'local.server': '服务器',
   'local.step1': '先启动服务器并加载模型。',
-  'local.step2': '在下面的“模型”中点击“添加模型提供商”，选择“自定义模型 API”，填写以下内容：',
-  'local.step3': '保存，然后点击“测试连接”。',
   'local.lan': '服务器在局域网的另一台电脑上？把“API 地址”中的地址换成那台电脑的地址。',
   'local.field.route': 'Provider ID',
   'local.field.endpoint': 'API 地址',
@@ -488,4 +476,88 @@ export function viewerOverlayKey(state: ViewerState, restarting: boolean, elsewh
   if (restarting) return 'viewer.restarting'
   if ((state === 'no-endpoint' || state === 'disconnected') && elsewhere) return 'viewer.no-endpoint-project'
   return OVERLAY_TEXT[state]
+}
+
+/**
+ * Refusals the pool keeps trying again by itself: a Viewer that did not prove itself (in time) is reloaded with a
+ * backoff while it answers (viewer-pool.ts, `decide` 'unverified'), so the pane goes refused, connecting, refused ...
+ * Every other refusal holds until the endpoint file changes.
+ */
+export const RETRIED_REFUSALS: ReadonlySet<string> = new Set<PoolRefusal>(['auth-timeout', 'auth-failed'])
+
+/** What the pane remembers of one workspace's Viewer since it was last connected: the last refusal and how many. */
+export interface RefusalTrack {
+  readonly state: ViewerState
+  readonly reason?: string
+  /** Refusals in a row (each entry into `refused` counts once). */
+  readonly tries: number
+}
+
+/**
+ * The next track after the pool's state changed (or did not). A refusal counts when the state enters `refused`; the
+ * reconnection the pool tries after it (`connecting`) keeps the count; connected, or any other state, clears it.
+ * Calling it again with the same state changes nothing, so a re-render does not count twice.
+ * @param prev - the track so far.
+ * @param state - pool state now.
+ * @param reason - the refusal code now (state `refused`).
+ * @returns the new track.
+ */
+export function trackRefusal(prev: RefusalTrack | undefined, state: ViewerState, reason: string | undefined): RefusalTrack {
+  if (state === 'refused') {
+    const tries = (prev?.tries ?? 0) + (prev?.state === 'refused' ? 0 : 1)
+    const why = reason ?? prev?.reason
+    return { state, tries, ...(why === undefined ? {} : { reason: why }) }
+  }
+  if (state === 'connecting' && prev !== undefined && prev.tries > 0) return { ...prev, state }
+  return { state, tries: 0 }
+}
+
+/** What the Viewer pane shows: its sentence, a retry status, the way back home, and the code for support. */
+export interface PaneView {
+  /** The sentence (undefined: nothing over the Viewer). */
+  readonly text?: keyof WorkbenchDict
+  /** A retry in progress or awaited, with its count (`n`). */
+  readonly retry?: { readonly key: 'viewer.retryingNow' | 'viewer.retryWaiting'; readonly n: number }
+  /** What to do when retrying does not help (the OS Optics workspace only: another place has its way back home). */
+  readonly hint?: 'viewer.retryHint'
+  /** Offer "Back to OS Optics workspace". */
+  readonly offerHome: boolean
+  /** The refusal code, folded away for support. */
+  readonly code?: string
+}
+
+/**
+ * The pane for a Viewer state. A refused Viewer keeps its sentence through the reconnection the pool tries after it
+ * (instead of flipping to "Connecting" and back every few seconds), with a retry status for the refusals the pool
+ * retries. Outside the OS Optics workspace the pane always offers the way back there, as for a project without a
+ * Viewer; in the OS Optics workspace a Viewer that keeps refusing gets a hint instead (quit and start again).
+ * @param state - pool state.
+ * @param reason - the pool's refusal code (state `refused`).
+ * @param track - from trackRefusal for the focused workspace.
+ * @param restarting - from viewerRestarting.
+ * @param elsewhere - the focused workspace is known not to be the OS Optics workspace.
+ * @param home - the focused workspace is the OS Optics workspace.
+ * @returns what the pane shows.
+ */
+export function viewerPane(
+  state: ViewerState, reason: string | undefined, track: RefusalTrack | undefined, restarting: boolean, elsewhere: boolean, home = false,
+): PaneView {
+  if (state === 'connected') return { offerHome: false }
+  const retrying = state === 'connecting' && track !== undefined && track.tries > 0 && track.reason !== undefined
+  if (state === 'refused' || retrying) {
+    const code = state === 'refused' ? reason ?? track?.reason : track!.reason!
+    const retried = code !== undefined && RETRIED_REFUSALS.has(code)
+    const tries = track?.tries ?? 1
+    return {
+      text: refusalTextKey(code),
+      ...(retried ? { retry: state === 'connecting' ? { key: 'viewer.retryingNow' as const, n: tries + 1 } : { key: 'viewer.retryWaiting' as const, n: Math.max(1, tries) } } : {}),
+      ...(retried && home && !elsewhere ? { hint: 'viewer.retryHint' as const } : {}),
+      offerHome: elsewhere,
+      ...(code === undefined ? {} : { code }),
+    }
+  }
+  return {
+    text: viewerOverlayKey(state, restarting, elsewhere),
+    offerHome: elsewhere && (state === 'no-endpoint' || state === 'disconnected'),
+  }
 }

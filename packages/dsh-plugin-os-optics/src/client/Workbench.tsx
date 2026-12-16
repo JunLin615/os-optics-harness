@@ -24,7 +24,7 @@ import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './vi
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
-import { refusalTextKey, viewerOverlayKey, viewerRestarting, VIEWER_RESTART_GRACE_MS, type WorkbenchDict } from './locales.ts'
+import { trackRefusal, viewerPane, viewerRestarting, VIEWER_RESTART_GRACE_MS, type RefusalTrack, type WorkbenchDict } from './locales.ts'
 import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mode.ts'
 import type { OnboardingControls } from './onboarding-controller.ts'
 import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
@@ -409,7 +409,13 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
       data-os-optics-start-visible={showStart ? 'true' : 'false'}
       style={style}
     >
-      <header className="osw-header" data-os-optics-header="">
+      <header
+        className="osw-header"
+        data-os-optics-header=""
+        // A header popover (About, the agent's reason) hangs over the stage: the header layer then rises above the Start
+        // view and every stage overlay (styles.ts, "Layers").
+        data-os-optics-popover={aboutOpen || (showReason && reasonOpen) ? 'open' : undefined}
+      >
         <div className="osw-hgroup osw-hlead">
           <div className="osw-brand" data-os-optics-brand="" title={t('product.workbench')}>
             <OsOpticsMark size={22} />
@@ -848,14 +854,17 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
     const timer = setTimeout(() => { setExpired(n => n + 1) }, Math.max(0, lost + VIEWER_RESTART_GRACE_MS - Date.now()) + 50)
     return () => { clearTimeout(timer) }
   }, [restarting, lost])
-  const refusal = state === 'refused' ? snapshot.refusal?.reason : undefined
+  // Refusals since this workspace's Viewer was last connected: the pool retries some by itself (refused, connecting,
+  // refused ...), and the pane says so steadily instead of flipping its sentence with every attempt.
+  const tracks = useRef(new Map<string, RefusalTrack>())
+  const previous = place === undefined ? undefined : tracks.current.get(place)
+  const track = trackRefusal(previous, state, state === 'refused' ? snapshot.refusal?.reason : undefined)
+  if (place !== undefined) tracks.current.set(place, track)
   // A refusal reads as a plain sentence; its raw code stays available for support, folded away.
-  const overlay = state === 'connected'
-    ? undefined
-    : state === 'refused'
-      ? t(refusalTextKey(refusal))
-      : t(viewerOverlayKey(state, restarting, elsewhere))
-  const offerHome = elsewhere && (state === 'no-endpoint' || state === 'disconnected')
+  const pane = viewerPane(state, snapshot.refusal?.reason, track, restarting, elsewhere, isHome)
+  const overlay = pane.text === undefined ? undefined : t(pane.text)
+  const refusal = pane.code
+  const offerHome = pane.offerHome
   // A save the user asked for that was not made (C8): said for a few seconds, then gone.
   const [noticeShown, setNoticeShown] = useState(false)
   const notMade = useRef(snapshot.savesNotMade)
@@ -882,6 +891,14 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
       <p className="osw-save-notice" role="status" data-os-optics-save-notice="" hidden={!noticeShown}>{noticeShown ? t('viewer.saveNotMade') : ''}</p>
       <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
         <span className="osw-overlay-text" data-os-optics-viewer-text="">{overlay}</span>
+        {pane.retry !== undefined
+          ? (
+            <span className="osw-overlay-status" role="status" data-os-optics-viewer-retry={pane.retry.n} data-os-optics-viewer-retry-phase={pane.retry.key === 'viewer.retryingNow' ? 'now' : 'waiting'}>
+              {t(pane.retry.key).replace('{n}', String(pane.retry.n))}
+            </span>
+          )
+          : null}
+        {pane.hint !== undefined ? <span className="osw-overlay-hint" data-os-optics-viewer-hint="">{t(pane.hint)}</span> : null}
         {offerHome && homeRow !== undefined
           ? (
             <button type="button" className="osw-reset" data-os-optics-viewer-home="" onClick={() => { void onboarding.openProject(homeRow.workspaceId) }}>

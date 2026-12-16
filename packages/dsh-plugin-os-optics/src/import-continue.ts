@@ -26,10 +26,12 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  carriesConversations, importIds, importedWorkspace, latestRecord, readContinued, readImport, readJournal,
+  carriesConversations, importIds, importedWorkspace, latestRecord, needsModelRepair, readContinued, readImport, readJournal,
   writeContinued, writeJournal, writeJsonAtomic, type ImportRecord, type Journal,
 } from './import-files.ts'
-import { SESSION_ID, TIDY_FILE, WORKSPACE_LIST_REL, summarizeReport } from './import-contract.ts'
+import {
+  SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, summarizeReport, type UndoModelRepair,
+} from './import-contract.ts'
 
 /** The event fields the boundary rule reads. */
 export interface EventFace {
@@ -55,7 +57,17 @@ export interface ObservationFace {
   [Symbol.dispose](): void
 }
 
-export interface AgentFace { readonly session: unknown }
+/** A model choice as the runtime's Agent reads and records it. */
+export interface ModelSelectionFace { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: unknown }
+
+/**
+ * The live Agent of a conversation. `model` is the runtime's own Agent model (dsh-agent `Model`: `current()` reads the
+ * choice for the next step, `select()` records a new one in the conversation, as the chat box's model menu does).
+ */
+export interface AgentFace {
+  readonly session: unknown
+  readonly model?: { current(): ModelSelectionFace | undefined; select(selection: { provider: string; model: string; reasoningEffort?: unknown }): void }
+}
 
 export interface WorkspaceFace {
   readonly id: string
@@ -66,7 +78,9 @@ export interface WorkspaceFace {
 
 /** The session controller's resume, which gives the live Agent of a stored conversation. */
 export interface SessionControllerFace { resolveAgent(sessionId: string): Promise<{ agent: AgentFace } | { error: unknown }> }
-export interface AgentDefaultModelFace { currentSelection(): { provider?: string; model?: string; reasoningEffort?: unknown } }
+export interface AgentDefaultModelFace { currentSelection(): ModelSelectionFace }
+/** The model routes the runtime has registered now (llm registry). */
+export interface LlmFace { listProviders(): readonly { readonly id: string }[] }
 
 /** The Host services continuation uses (the real ones are injected; tests pass fakes). */
 export interface ContinueRuntime {
@@ -96,6 +110,8 @@ export interface ContinueRuntime {
   readonly sessionController?: () => Promise<SessionControllerFace | undefined>
   /** The default model for new conversations, resolved when it is used. */
   readonly agentDefaultModel?: () => AgentDefaultModelFace | undefined
+  /** The model routes, resolved when they are used (after an undo: which routes are gone). */
+  readonly llm?: () => LlmFace | undefined
   readonly warn?: (message: string) => void
 }
 
@@ -444,4 +460,50 @@ export async function tidyAfterUndo(rt: ContinueRuntime, dataDir: string, import
   }
   writeJsonAtomic(join(record.dir, TIDY_FILE), { removed, at: new Date().toISOString() })
   return { removed }
+}
+
+/**
+ * After an undo, once: the kept continued conversations (`continued.json` of the undone import) whose model is on a
+ * route the import had added and the undo removed would fail at their next message (the runtime has no adapter for
+ * it). Each one is recorded, and the result panel asks the user to choose a model in that conversation; the plugin
+ * does not change a conversation's model. A conversation on any other route is left alone. Recorded in `undo-models.json`, so it runs once;
+ * nothing is recorded while the session controller or the model routes are not up yet (it runs again on a later
+ * status read).
+ * @returns what was found and done, or undefined when it could not look yet (or there was nothing to do).
+ */
+export async function repairModelsAfterUndo(rt: ContinueRuntime, dataDir: string, importId: string): Promise<{ conversations: UndoModelRepair[] } | undefined> {
+  const record = readImport(dataDir, importId)
+  if (!needsModelRepair(record)) return undefined
+  const llm = rt.llm?.()
+  const controller = await rt.sessionController?.()
+  if (llm === undefined || controller === undefined) return undefined
+  const routes = new Set(llm.listProviders().map(p => p.id))
+  // The model routes are not registered yet: looked at again later rather than taking every route for removed.
+  if (routes.size === 0) return undefined
+  // The routes the import brought (route by route, or the older folder's default when it came with the whole profile).
+  const summary = summarizeReport(record.report, record.request)
+  const removed = new Set([...summary.providers.added, ...(summary.defaultModel?.older?.provider === undefined ? [] : [summary.defaultModel.older.provider])])
+  const conversations: UndoModelRepair[] = []
+  for (const [original, child] of Object.entries(readContinued(record.dir))) {
+    if (!(await exists(rt, child))) continue
+    let found: { agent: AgentFace } | { error: unknown }
+    try {
+      found = await controller.resolveAgent(child)
+    } catch (error) {
+      found = { error }
+    }
+    if ('error' in found) {
+      rt.warn?.(`os-optics import: could not look at the model of ${child} after the undo: ${String(found.error)}`)
+      continue
+    }
+    const model = found.agent.model
+    const current = model?.current()
+    if (model === undefined || current?.provider === undefined || current.model === undefined) continue
+    if (routes.has(current.provider) || !removed.has(current.provider)) continue
+    // Only recorded: the user chooses the model in that conversation (the chat box's model menu). Switching it here
+    // was not verified end to end, so the plugin does not change a conversation's model by itself.
+    conversations.push({ original, child, from: { provider: current.provider, model: current.model }, state: 'choose' })
+  }
+  writeJsonAtomic(join(record.dir, UNDO_MODELS_FILE), { conversations, at: new Date().toISOString() })
+  return { conversations }
 }

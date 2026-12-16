@@ -12,7 +12,8 @@
  *
  * After a finished import that carries conversations, the continuation runs once by itself when the session runtime
  * is up (the launcher imports before the Host starts); after an undo, the older folder's workspace entries that have no
- * conversation left are taken off the list once.
+ * conversation left are taken off the list once, and kept continued conversations whose model the undo removed are set
+ * to the model for new chats (or recorded for the user to choose) once.
  */
 import {
   IMPORT_CONTINUE_PATH, IMPORT_REQUEST_PATH, IMPORT_ROLLBACK_PATH, IMPORT_STATUS_PATH, IMPORT_ID, SESSION_ID,
@@ -23,9 +24,10 @@ import {
   type ImportEnv,
 } from './import-files.ts'
 import {
-  continueImport, needsContinuation, needsTidy, tidyAfterUndo,
-  type AgentDefaultModelFace, type ContinueRuntime, type SessionControllerFace,
+  continueImport, needsContinuation, needsTidy, repairModelsAfterUndo, tidyAfterUndo,
+  type AgentDefaultModelFace, type ContinueRuntime, type LlmFace, type SessionControllerFace,
 } from './import-continue.ts'
+import { needsModelRepair } from './import-files.ts'
 
 /**
  * How long a continuation waits for the session controller when a child needs its directory repaired. It starts
@@ -133,7 +135,8 @@ export class Continuer {
 
   /**
    * Once per import and Host process, when one is due: continue the older conversations of a finished import, or,
-   * after its undo, take the older folder's now empty workspace entries off the list.
+   * after its undo, take the older folder's now empty workspace entries off the list and look at the models of the
+   * kept continued conversations (again on a later call while the runtime was not ready to tell).
    */
   auto(): Promise<unknown> | undefined {
     const dataDir = this.env.dataDir
@@ -141,20 +144,31 @@ export class Continuer {
     const record = latestRecord(dataDir)
     if (record === undefined) return undefined
     const key = `${record.id}:${record.status?.action ?? ''}`
-    if (this.attempted.has(key)) return undefined
     if (needsContinuation(dataDir)) {
+      if (this.attempted.has(key)) return undefined
       this.attempted.add(key)
       return this.run((rt, dir) => continueImport(rt, dir, record.id)).catch((error: unknown) => {
         this.warn(`os-optics import: automatic continuation stopped: ${String(error)}`)
       })
     }
-    if (needsTidy(record)) {
-      this.attempted.add(key)
-      return this.run((rt, dir) => tidyAfterUndo(rt, dir, record.id)).catch((error: unknown) => {
+    const tasks: Promise<unknown>[] = []
+    if (needsTidy(record) && !this.attempted.has(`${key}:tidy`)) {
+      this.attempted.add(`${key}:tidy`)
+      tasks.push(this.run((rt, dir) => tidyAfterUndo(rt, dir, record.id)).catch((error: unknown) => {
         this.warn(`os-optics import: the workspace list was not tidied after the undo: ${String(error)}`)
-      })
+      }))
     }
-    return undefined
+    const models = `${key}:models`
+    if (needsModelRepair(record) && !this.attempted.has(models)) {
+      this.attempted.add(models)
+      tasks.push(this.run((rt, dir) => repairModelsAfterUndo(rt, dir, record.id)).then((done) => {
+        // Not ready to tell yet (no controller or no model routes): a later status read tries again.
+        if (done === undefined && needsModelRepair(record)) this.attempted.delete(models)
+      }, (error: unknown) => {
+        this.warn(`os-optics import: the models of the kept conversations were not checked after the undo: ${String(error)}`)
+      }))
+    }
+    return tasks.length === 0 ? undefined : Promise.all(tasks)
   }
 }
 
@@ -173,11 +187,15 @@ export function installImport(ctx: ImportHostContext, env: Readonly<Record<strin
   // same services): each is tracked by its own inject and read when continuation uses it, never snapshotted.
   const late = new LateService<SessionControllerFace>()
   const defaultModel = new LateService<AgentDefaultModelFace>()
+  const llm = new LateService<LlmFace>()
   ctx.inject(['sessionController'], (child) => {
     child.effect(() => late.provide(child.sessionController as SessionControllerFace))
   })
   ctx.inject(['agentDefaultModel'], (child) => {
     child.effect(() => defaultModel.provide(child.agentDefaultModel as AgentDefaultModelFace))
+  })
+  ctx.inject(['llm'], (child) => {
+    child.effect(() => llm.provide(child.llm as LlmFace))
   })
 
   ctx.inject(['sessionQuery', 'agents', 'workspaceRegistry', 'workingDirectory'], (child) => {
@@ -189,6 +207,7 @@ export function installImport(ctx: ImportHostContext, env: Readonly<Record<strin
         workingDirectory: child.workingDirectory as ContinueRuntime['workingDirectory'],
         sessionController: () => late.wait(CONTROLLER_WAIT_MS),
         agentDefaultModel: () => defaultModel.current,
+        llm: () => llm.current,
         warn,
       })
       return () => { continuer.attach(undefined) }

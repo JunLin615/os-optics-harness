@@ -7,16 +7,17 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type {
-  ByOutcome, ContinuationState, ImportStatusView, KeptChanged, LatestImport, ModelRef, PreflightResult, RequestAnswer,
+  ByOutcome, ContinuationState, ImportStatusView, LatestImport, ModelRef, PreflightResult, RequestAnswer,
   ReportSummary,
 } from '../import-contract.ts'
 import {
-  HELPER_FAULT_STATUSES, WORKSPACE_LIST_REL, localizeOlderTitle, refusalKey, rejectedKey, resultKey,
+  HELPER_FAULT_STATUSES, localizeOlderTitle, refusalKey, rejectedKey, resultKey,
 } from '../import-contract.ts'
 import type { OnboardingControls, StartT } from './onboarding-controller.ts'
 import type { Observable } from './observable.ts'
 import type { StartDict } from './start-locales.ts'
-import { errorKey, fill } from './start-locales.ts'
+import { countedKey, errorKey, fill } from './start-locales.ts'
+import { keptChangedText, keptLiveText } from './undo-words.ts'
 import { TestResultView } from './TestResult.tsx'
 import { undoModelLine, type TestOutcome } from './onboarding.ts'
 
@@ -336,21 +337,6 @@ function OutcomeLines({ names, keys, kind }: {
   )
 }
 
-/** A file the launcher records by its path, in words: what it holds for the user (undefined: no plain name). */
-function keptName(t: StartT, path: string): string | undefined {
-  if (path === WORKSPACE_LIST_REL) return t('res.keptWorkspaceList')
-  if (/^dsh\/profiles\/[^/]+\/cordis\.patch\.yml$/.test(path) || path === 'oso/settings.json') return t('res.keptSettings')
-  if (/(^|\/)\.credentials\.yaml$/.test(path) || /(^|\/)\.env$/.test(path)) return t('res.keptCredentials')
-  return undefined
-}
-
-/** The files an undo left as they were, in words (the paths themselves only under Details). */
-function keptChangedText(t: StartT, kept: readonly KeptChanged[]): string {
-  const named = [...new Set(kept.flatMap(k => keptName(t, k.path) ?? []))]
-  const others = kept.filter(k => keptName(t, k.path) === undefined).length
-  return list([...named, ...(others > 0 ? [fill(t('res.keptOther'), { n: others })] : [])])
-}
-
 /** The parts of a finished import: conversations, models, settings, keys and sign-ins, tree, Live, skills. */
 function ReportParts({ latest, report, controls }: { latest: LatestImport; report: ReportSummary; controls: OnboardingControls }): ReactNode {
   const { t } = controls
@@ -373,7 +359,7 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
   const lang = controls.lang()
   return (
     <>
-      {report.files > 0 ? <p className="oss-note">{fill(t('res.files'), { n: report.files })}</p> : null}
+      {report.files > 0 ? <p className="oss-note">{fill(t(countedKey('res.files', report.files, lang)), { n: report.files })}</p> : null}
       <h4 className="oss-h4">{t('res.conv')}</h4>
       {report.sessions.length === 0
         ? <p className="oss-note">{t('res.convNone')}</p>
@@ -521,6 +507,45 @@ function UndoModel({ latest, controls }: { latest: LatestImport; controls: Onboa
   )
 }
 
+/**
+ * After an undo: the kept continued conversations whose model was on a route the undo removed, and what the plugin
+ * Host did (set to the model for new chats, or the user chooses one in each), with a way to open each.
+ */
+function UndoConversationModels({ latest, controls }: { latest: LatestImport; controls: OnboardingControls }): ReactNode {
+  const { t } = controls
+  const names = useObservable(controls.routeNames)
+  const undo = latest.undoModels
+  if (undo?.state !== 'done' || undo.conversations.length === 0) return null
+  const titleOf = (original: string): string => latest.report?.sessions.find(s => s.id === original)?.title ?? t('res.convUntitled')
+  const groups = (['set', 'choose'] as const)
+    .map(state => ({ state, rows: undo.conversations.filter(c => c.state === state) }))
+    .filter(g => g.rows.length > 0)
+  return (
+    <>
+      {groups.map(({ state, rows }) => {
+        const routes = list([...new Set(rows.map(r => names[r.from.provider] ?? r.from.provider))])
+        const to = rows.find(r => r.to !== undefined)?.to
+        const text = state === 'set'
+          ? fill(t('res.undoConvModelSet'), { routes, label: to === undefined ? '—' : label(names, to) })
+          : fill(t('res.undoConvModelChoose'), { routes })
+        return (
+          <div key={state} className={state === 'set' ? 'oss-note' : 'oss-warn'} role="status" data-os-optics-undo-conv-models={state}>
+            <p>{text}</p>
+            <ul className="oss-convs">
+              {rows.map(r => (
+                <li key={r.child} className="oss-conv" data-os-optics-undo-conv-model={r.child}>
+                  <span className="oss-conv-title">{titleOf(r.original)}</span>
+                  <button type="button" className="osw-reset" data-os-optics-undo-conv-open={r.child} onClick={() => { controls.openConversation(r.child) }}>{t('res.convOpen')}</button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
 /** The result of the latest import (or of its undo). */
 export function ImportResult({ latest, view, controls, onClose }: {
   latest: LatestImport; view: ImportStatusView; controls: OnboardingControls; onClose: () => void
@@ -537,6 +562,8 @@ export function ImportResult({ latest, view, controls, onClose }: {
     ? latest.importId
     : latest.action === 'import' && latest.state === 'failed' && view.undoable !== undefined ? view.undoable : undefined
   const continuedHere = Object.values(latest.continuation).filter((c): c is Extract<ContinuationState, { state: 'continued' }> => c.state === 'continued')
+  const keptLive = keptLiveText(t, latest.keptChanged, controls.lang())
+  const keptFiles = keptChangedText(t, latest.keptChanged, controls.lang())
   const continuedRows = (report?.sessions ?? []).flatMap((s) => {
     const c = latest.continuation[s.id]
     return c?.state === 'continued' ? [{ session: s, child: c.child }] : []
@@ -572,10 +599,12 @@ export function ImportResult({ latest, view, controls, onClose }: {
               ? <p className="oss-note">{fill(t('res.undoCounts'), { restored: latest.restored, removed: latest.removed })}</p>
               : null}
             <UndoModel latest={latest} controls={controls} />
+            <UndoConversationModels latest={latest} controls={controls} />
             {latest.keptChanged.length > 0
               ? (
                 <div data-os-optics-kept-changed="">
-                  <p className="oss-note">{fill(t('res.keptChanged'), { list: keptChangedText(t, latest.keptChanged) })}</p>
+                  {keptLive !== undefined ? <p className="oss-note" data-os-optics-kept-live="">{keptLive}</p> : null}
+                  {keptFiles !== undefined ? <p className="oss-note" data-os-optics-kept-files-text="">{fill(t('res.keptChanged'), { list: keptFiles })}</p> : null}
                   <details className="oss-details" data-os-optics-kept-files="">
                     <summary>{t('res.keptFiles')}</summary>
                     <ul className="oss-plain">{latest.keptChanged.map(k => <li key={k.path}><code>{k.path}</code></li>)}</ul>

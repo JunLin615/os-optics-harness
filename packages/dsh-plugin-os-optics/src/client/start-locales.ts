@@ -84,10 +84,10 @@ export const startEn = {
   'add.cloud3': 'Back here, pick the model, press Test, then Use for new chats.',
   'add.gateway1': 'Open Advanced model settings below, press Add model provider and choose Custom model API.',
   'add.gateway2': 'Provider ID: a short name of your choice. Base URL: the address IT gave you (it often ends in /v1). API protocol: the one IT names, usually OpenAI Chat Completions.',
-  'add.gateway3': 'Paste the gateway key, press Fetch available models, pick the model and save. Then test it here.',
+  'add.gateway3': 'Paste the gateway key, press Fetch available models, check the model and press Update list, then press Create provider. Then test it here.',
   'add.gatewayProxy': 'Behind a proxy? OS Optics uses the proxy settings it was started with; see Troubleshooting.',
   'add.local2': 'Open Advanced model settings below, press Add model provider, choose Custom model API and enter these values:',
-  'add.local3': 'Save, then pick the model here and press Test.',
+  'add.local3': 'Press Create provider, then pick the model here and press Test.',
   'adv.summary': 'Advanced model settings (all providers, keys and endpoints)',
   'test.plainHint.tls': 'Check the https address. A company gateway with its own certificate needs that certificate to be trusted on this computer.',
   'test.plainHint.proxy': 'Check the proxy this computer uses, and whether local and LAN addresses bypass it.',
@@ -154,12 +154,18 @@ export const startEn = {
   'res.undoStopped': 'The undo did not finish',
   'res.rolledBack': 'The import was undone',
   'res.from': 'From {source}',
-  'res.files': '{n} files placed in this OS Optics',
+  'res.files.one': '{n} file placed in this OS Optics',
+  'res.files.other': '{n} files placed in this OS Optics',
   'res.keptChanged': 'Changed after the import, so the undo left them as they are: {list}',
   'res.keptWorkspaceList': 'the workspace list',
   'res.keptSettings': 'your model and settings choices',
   'res.keptCredentials': 'your saved keys',
-  'res.keptOther': '{n} other files',
+  'res.keptOther.one': '{n} other file',
+  'res.keptOther.other': '{n} other files',
+  'res.keptLive.one': 'The Live design {list} stays as you left it, with your work since the import: it was kept because you continued it.',
+  'res.keptLive.other': 'The Live designs {list} stay as you left them, with your work since the import: they were kept because you continued them.',
+  'res.undoConvModelSet': 'Conversations you continued here ran on {routes}, which the undo removed. They now use {label}, the model for new chats:',
+  'res.undoConvModelChoose': 'Conversations you continued here ran on {routes}, which the undo removed. Open each one and choose a model in its chat box before you send:',
   'res.keptFiles': 'Which files',
   'res.undoModelRestored': 'New chats use {label} again, as before the import.',
   'res.undoModelCleared': 'New chats use the app\'s own default model again, as before the import.',
@@ -327,22 +333,22 @@ export const startZh: StartDict = {
   'pick.full': '已选：{label}',
 
   'add.heading': '添加模型',
-  'add.cloud': 'DeepSeek API 或其他服务商',
+  'add.cloud': 'DeepSeek API 或其他提供商',
   'add.cloudHint': '你有账户和 API 密钥。',
   'add.gateway': '公司网关',
   'add.gatewayHint': '你的 IT 团队提供兼容 OpenAI 的接口。',
   'add.local': '本机或局域网',
   'add.localHint': '在你自己的硬件上运行 Ollama、vLLM 或 SGLang。',
-  'add.cloud1': '打开下方的“高级模型设置”。DeepSeek：将 API 密钥粘贴到“DeepSeek API”卡片中，然后点击“应用”。',
-  'add.cloud2': '其他服务商：点击“添加模型服务商”，选择“第三方模型服务商”，选定服务商并粘贴其密钥。',
+  'add.cloud1': '打开下方的“高级模型设置”。DeepSeek：将 API 密钥粘贴到“DeepSeek API”卡片中，然后点击“保存”。',
+  'add.cloud2': '其他提供商：点击“添加模型提供商”，选择“第三方模型提供商”，选定提供商并粘贴其密钥。',
   'add.cloud3': '回到这里，选择模型，点击“测试”，再点击“用于新对话”。',
-  'add.gateway1': '打开下方的“高级模型设置”，点击“添加模型服务商”，选择“自定义模型 API”。',
-  'add.gateway2': '服务商 ID：自取的简短名称。Base URL：IT 提供的地址（通常以 /v1 结尾）。API 协议：IT 指定的协议，通常是 OpenAI Chat Completions。',
-  'add.gateway3': '粘贴网关密钥，点击“获取可用模型”，选择模型并保存。然后在这里测试。',
+  'add.gateway1': '打开下方的“高级模型设置”，点击“添加模型提供商”，选择“自定义模型 API”。',
+  'add.gateway2': 'Provider ID：自取的简短名称。API 地址：IT 提供的地址（通常以 /v1 结尾）。API 协议：IT 指定的协议，通常是 OpenAI Chat Completions。',
+  'add.gateway3': '粘贴网关密钥，点击“获取可用模型”，勾选模型并点击“更新列表”，然后点击“创建提供商”。之后在这里测试。',
   'add.gatewayProxy': '在代理之后？OS Optics 使用其启动时的代理设置，详见“故障排除”。',
-  'add.local2': '打开下方的“高级模型设置”，点击“添加模型服务商”，选择“自定义模型 API”，然后填写以下值：',
-  'add.local3': '保存后，在这里选择该模型并点击“测试”。',
-  'adv.summary': '高级模型设置（所有服务商、密钥和接口）',
+  'add.local2': '打开下方的“高级模型设置”，点击“添加模型提供商”，选择“自定义模型 API”，然后填写以下值：',
+  'add.local3': '点击“创建提供商”，然后在这里选择该模型并点击“测试”。',
+  'adv.summary': '高级模型设置（所有提供商、密钥和接口）',
   'test.plainHint.tls': '请检查 https 地址。如果公司网关使用自己的证书，需要让本机信任该证书。',
   'test.plainHint.proxy': '请检查本机使用的代理，以及本机和局域网地址是否绕过代理。',
   'test.technical': '技术提示',
@@ -408,12 +414,18 @@ export const startZh: StartDict = {
   'res.undoStopped': '撤销未完成',
   'res.rolledBack': '导入已撤销',
   'res.from': '来源：{source}',
-  'res.files': '已向本 OS Optics 放入 {n} 个文件',
+  'res.files.one': '已向本 OS Optics 放入 {n} 个文件',
+  'res.files.other': '已向本 OS Optics 放入 {n} 个文件',
   'res.keptChanged': '这些文件在导入后被修改过，因此撤销时保持原样：{list}',
   'res.keptWorkspaceList': '工作区列表',
   'res.keptSettings': '你的模型和设置选择',
   'res.keptCredentials': '你保存的密钥',
-  'res.keptOther': '其他 {n} 个文件',
+  'res.keptOther.one': '其他 {n} 个文件',
+  'res.keptOther.other': '其他 {n} 个文件',
+  'res.keptLive.one': 'Live 设计 {list} 按你离开时的样子保留，包括导入之后的工作：因为你继续使用了它，撤销没有删除它。',
+  'res.keptLive.other': 'Live 设计 {list} 按你离开时的样子保留，包括导入之后的工作：因为你继续使用了它们，撤销没有删除它们。',
+  'res.undoConvModelSet': '你在这里继续的对话原先使用 {routes}，撤销已将其删除。现在它们改用新对话的模型 {label}：',
+  'res.undoConvModelChoose': '你在这里继续的对话原先使用 {routes}，撤销已将其删除。请逐个打开，并在发送前于聊天框中选择一个模型：',
   'res.keptFiles': '具体文件',
   'res.undoModelRestored': '新对话重新使用 {label}，与导入之前相同。',
   'res.undoModelCleared': '新对话重新使用应用自带的默认模型，与导入之前相同。',
@@ -440,7 +452,7 @@ export const startZh: StartDict = {
   'res.convMessages': '{n} 条消息',
   'res.olderEntry': '侧栏中还列出了来自旧文件夹的 {list}，以便继续查看其中的对话。在那里开始的工作会写入旧文件夹：要接着进行某个对话，请使用上方的“打开”或“在这里继续”。',
   'res.olderEntryNoConv': '侧栏中还列出了来自旧文件夹的 {list}。在那里开始的工作会写入旧文件夹；请在本工作区中继续工作。',
-  'res.models': '模型和服务商',
+  'res.models': '模型和提供商',
   'res.modelsAdded': '从旧文件夹添加：{list}',
   'res.modelsIdentical': '已存在：{list}',
   'res.modelsConflicts': '两个文件夹中的设置不同，保留了本文件夹的设置：{list}',
@@ -524,6 +536,21 @@ export const PLAIN_TEST_HINT: Readonly<Partial<Record<string, keyof StartDict>>>
  */
 export function fill(template: string, vars: Readonly<Record<string, string | number>>): string {
   return template.replace(/\{([a-zA-Z]+)\}/g, (match, name: string) => (Object.hasOwn(vars, name) ? String(vars[name]) : match))
+}
+
+/** Strings that name a count, in a singular (`.one`) and a plural (`.other`) form. */
+export type CountedKey = 'res.files' | 'res.keptOther' | 'res.keptLive'
+
+/**
+ * The form of a counted string for `n` in the display language (English: one file, two files; Chinese has one form).
+ * @param base - the string.
+ * @param n - the count.
+ * @param lang - the display language.
+ * @returns the dictionary key.
+ */
+export function countedKey(base: CountedKey, n: number, lang: string): keyof StartDict {
+  // Chinese has one grammatical form, but the sentence still says 它 or 它们: exactly one takes the singular wording.
+  return `${base}.${n === 1 || new Intl.PluralRules(lang).select(n) === 'one' ? 'one' : 'other'}`
 }
 
 const KNOWN_ERRORS = new Set<string>(IMPORT_ERROR_CODES.map(code => `imp.err.${code}`))

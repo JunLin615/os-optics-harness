@@ -67,6 +67,16 @@ export const WORKBENCH_CSS = `
   border-bottom: 0.5px solid var(--osw-rule); background: var(--osw-surface);
   font-family: var(--dsw-font-family, inherit); font-size: 13px; line-height: 20px;
 }
+/*
+ * Layers. The header and the stage share one stacking context: the stage's own overlays stay below 40 (the Viewer
+ * overlay 1, the docked or floating chat 2, the save notice 3, the Start view 30). The header is a stacking context
+ * of its own (3), so its popovers (About, the agent's reason, 20 inside it) could never paint over the Start view:
+ * while one is open the header layer rises to 40, above all of them (and still below the host's own overlays, 65 and
+ * up). A modal dialog inside the workbench (the Start view's confirmations: a backdrop over the whole window) keeps
+ * the header below it.
+ */
+.osw-header[data-os-optics-popover="open"] { z-index: 40; }
+[data-os-optics-workbench]:has([aria-modal="true"]) .osw-header { z-index: 3; }
 .osw-hgroup { display: flex; align-items: center; gap: 8px; }
 .osw-hlead { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; gap: 12px; }
 /* Fills the row between the lead and the tools; never narrower than its content, so it wraps instead of clipping. */
@@ -194,6 +204,8 @@ export const WORKBENCH_CSS = `
 .osw-viewer-overlay[hidden] { display: none; }
 .osw-viewer-overlay { flex-direction: column; gap: 6px; }
 .osw-overlay-text { max-width: 520px; }
+.osw-overlay-status { max-width: 520px; font-size: 12px; color: var(--osw-label-2); }
+.osw-overlay-hint { max-width: 520px; font-size: 12px; color: var(--osw-label-3); }
 .osw-overlay-details { font-size: 11px; color: var(--osw-label-3); }
 .osw-overlay-details summary { cursor: pointer; }
 .osw-overlay-code { font-size: 11px; color: var(--osw-label-3); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
