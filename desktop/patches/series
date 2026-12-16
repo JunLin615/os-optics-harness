@@ -15,3 +15,4 @@
 0015-macOS-signing-leaves-the-OS-Optics-payload-as-verified.patch
 0016-macOS-Intel-smoke-gives-LibreOffice-time.patch
 0017-Windows-app-cast-helper-builds-as-C-20.patch
+0018-Windows-package-set-reads-manifests-beside-the-tarball.patch
