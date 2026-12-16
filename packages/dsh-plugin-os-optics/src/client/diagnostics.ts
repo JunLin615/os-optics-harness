@@ -20,6 +20,8 @@ export interface DiagnosticsInput {
   readonly presentation: string
   /** The workbench view: `presentation` (Command Center), `workspace` (Engineering View) or `chat` (Chat Only). */
   readonly view: string
+  /** What the main cell shows: `workbench` (the Conversation seat) or the key of a global page such as `plugins`. */
+  readonly panel?: string | undefined
   readonly layoutPinned: boolean
   readonly runStatus: string
   readonly workspacePath?: string | undefined
@@ -142,6 +144,7 @@ export function diagnosticsText(input: DiagnosticsInput): string {
     ['Theme', input.theme],
     ['Presentation', `${input.presentation}${input.layoutPinned ? ' (pinned)' : ''}`],
     ['View', input.view],
+    ['Panel', input.panel],
     ['Run status', input.runStatus],
     ['Workspace', input.workspacePath],
     ['Working directory', input.workingDirectory],

@@ -1,8 +1,10 @@
 /**
- * OS Optics workbench, browser half. Registers a root `main` panel and its
- * `sidebar.panellist` entry, declares one session-maybe child that inherits
- * the current main Session, and renders the shipped `conversation.content`
- * Factory there beside a same-page loopback Viewer iframe.
+ * OS Optics workbench, browser half. Registers the workbench as the
+ * Conversation seat (the root `main` slot's reserved `conversation` key, below
+ * the runtime's own conversation panel; see `workbench-seat.ts`), declares one
+ * session-maybe child that inherits the current main Session, and renders the
+ * shipped `conversation.content` Factory there beside a same-page loopback
+ * Viewer iframe.
  *
  * Everything else reaches the runtime through injected Cordis services; no
  * other Harness client package is imported at runtime.
@@ -21,7 +23,6 @@ import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
 import {
@@ -39,7 +40,7 @@ import { WORKBENCH_CSS } from './styles.ts'
 import { diagnosticsText } from './diagnostics.ts'
 import { layoutStorage, readViewerLayout } from './viewer-layout.ts'
 import {
-  OsOpticsBrandMark, OsOpticsBrandName, SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
+  OsOpticsBrandMark, OsOpticsBrandName, SESSION_SLOT, WorkbenchPanel, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
 } from './Workbench.tsx'
 import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
@@ -53,6 +54,7 @@ import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
 import { startEn, startZh, type StartDict } from './start-locales.ts'
 import { START_CSS } from './start-styles.ts'
 import { registerBrand } from './brand.tsx'
+import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -67,11 +69,6 @@ const IMPORT_SECTION_ID = 'os-optics-import'
 /** The import's row in the sidebar's More menu. */
 const IMPORT_MENU_ID = 'os-optics-import'
 
-/** Main-panel key and sidebar list id (they must match). */
-export const PANEL_ID = 'os-optics'
-
-/** How long a host navigation may take to settle before the workbench stops following it. */
-const NAVIGATION_SETTLE_MS = 2000
 /** Shadowing rank of the provider-card Test connection: above the default, so an adapter's own entry wins. */
 const CARD_PRIORITY = 100
 
@@ -281,8 +278,7 @@ export function apply(ctx: Context): void {
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
   // ---- Start view: model route readiness, Test connection, drafts, example ----
-  // An entry point navigates the host to a Workspace Session; the workbench, where the user chose it, stays shown.
-  let holdWorkbenchUntil = 0
+  // An entry point navigates the host to a Workspace Session, which lands on the workbench (the Conversation seat).
   // The Start view's "Open now" follows the focused Session's workspace.
   const focusedPath = cell<string | undefined>(undefined)
   ctx.effect(() => focus.subscribe(() => { focusedPath.set(focus.getSnapshot().target?.workspacePath) }), 'os-optics: focused workspace')
@@ -294,10 +290,7 @@ export function apply(ctx: Context): void {
     focusedPath,
     pool: () => pool,
     focusedWorkspacePath: () => focus.getSnapshot().target?.workspacePath,
-    keepWorkbench: () => {
-      holdWorkbenchUntil = Date.now() + NAVIGATION_SETTLE_MS
-      if (ctx.layout.panelInfo.getSnapshot().activePanelId === null) ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-    },
+    showWorkbench: () => { showWorkbench(ctx.layout) },
   })
 
   // ---- Events tail over the same Remote; read-only, never written back ----
@@ -403,6 +396,8 @@ export function apply(ctx: Context): void {
       presentation: layout.getSnapshot().mode,
       // The focused workspace's view, as the workbench reads it (Chat Only: no Viewer pool, so `not-mounted` below).
       view: readViewerLayout(layoutStorage(), target?.workspacePath),
+      // `workbench` on the Conversation seat; a global page's key (Plugins, Schedules) while one covers it.
+      panel: shownPanel(ctx.layout.panelInfo.getSnapshot().activePanelId),
       layoutPinned: follower.state.getSnapshot().pinned,
       runStatus: status,
       workspacePath: target?.workspacePath,
@@ -489,83 +484,17 @@ export function apply(ctx: Context): void {
   }, 'os-optics: api')
 
   // ---- Slots ----
-  let openedOnStart = false
+  // The workbench is the Conversation seat: it shadows the runtime's conversation panel under the reserved key, so
+  // every host navigation that shows a Session (startup, reload, a Session or history row, New session, a workspace,
+  // archive) lands here with no follower, timer or panel selection of ours. A global page the user opens (Plugins,
+  // Schedules) stays until the user picks a Session, the runtime's own rule.
   ctx.slots.inject('main', function* () {
-    yield ctx.slots.register({
-      name: 'main',
-      key: PANEL_ID,
-      children: { [SESSION_SLOT]: { kind: 'single', scope: 'session-maybe' } },
-      inject: () => ({ controls }),
-    }, WorkbenchPanel)
+    yield ctx.slots.register(workbenchMainEntry(SESSION_SLOT, () => ({ controls })), WorkbenchPanel)
     yield ctx.slots.register({
       name: SESSION_SLOT,
       inject: () => ({ controls }),
     }, WorkbenchSession)
-    // OS Optics opens on its workbench once per page load; later navigation is the user's.
-    if (!openedOnStart) {
-      openedOnStart = true
-      queueMicrotask(() => {
-        try {
-          if (ctx.layout.panelInfo.getSnapshot().activePanelId === null) ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-        } catch (error) {
-          console.warn('[os-optics] could not open the workbench panel', error)
-        }
-      })
-    }
   })
-  // ---- Follow host navigation ----
-  // Host session navigation (a session row, New session) moves the `mainView`
-  // retention to the target Session and then resets the main panel, which
-  // would hide (and unmount) the workbench. When the reset follows a change of
-  // the main Session in the same task, the workbench re-selects itself in the
-  // same notification, so it stays mounted and its Viewer iframes survive.
-  // Toggling the panel without a Session change is left to the user.
-  const mainSessionIds = (): string => Object.values(ctx.sessions.list.getSnapshot().byId)
-    .filter(row => (row.retainedBy.mainView ?? 0) > 0)
-    .map(row => row.id)
-    .sort()
-    .join(',')
-  ctx.effect(() => {
-    let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
-    let lastMain = mainSessionIds()
-    let mainChangedInTask = false
-    let pending: { shown: string | undefined; deadline: number } | undefined
-    const evaluatePending = (): void => {
-      if (pending === undefined) return
-      if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null || Date.now() > pending.deadline) {
-        pending = undefined
-        return
-      }
-      const main = mainSessionIds()
-      if (main === '' || main.includes(',') || main === pending.shown) return
-      pending = undefined
-      ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-    }
-    const offList = ctx.sessions.list.subscribe(() => {
-      const main = mainSessionIds()
-      if (main !== lastMain) {
-        lastMain = main
-        mainChangedInTask = true
-        setTimeout(() => { mainChangedInTask = false }, 0)
-      }
-      evaluatePending()
-    })
-    const offPanel = ctx.layout.panelInfo.subscribe(() => {
-      const next = ctx.layout.panelInfo.getSnapshot().activePanelId
-      const was = previousPanel
-      previousPanel = next
-      if (was !== PANEL_ID || next !== null) return
-      if (mainChangedInTask || Date.now() < holdWorkbenchUntil) {
-        previousPanel = PANEL_ID as MainPanelId
-        ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-        return
-      }
-      // The main Session may not be listed yet (a brand-new Session): decide once it is.
-      pending = { shown: focus.getSnapshot().target?.sessionId, deadline: Date.now() + NAVIGATION_SETTLE_MS }
-      queueMicrotask(evaluatePending)
-    })
-    return () => { offPanel(); offList() }
-  }, 'os-optics: follow host navigation')
 
   // ---- Test connection on the Models page's provider cards (Settings panel and the Start view alike) ----
   // The card extension is keyed by the serving adapter's namespace; one entry per namespace the runtime
@@ -619,8 +548,8 @@ export function apply(ctx: Context): void {
     inject: () => ({ controls: onboarding }),
   }, ImportSettingsSection))
 
-  // The sidebar's More menu (beside the workbench's own row): "Import from an older OS Optics folder…" opens the
-  // workbench with its Start view on the import.
+  // The sidebar's More menu: "Import from an older OS Optics folder…" shows the workbench (leaving a global page such
+  // as Plugins) with its Start view on the import.
   ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
     name: 'sidebar.panellist.actions',
     id: IMPORT_MENU_ID,
@@ -628,7 +557,7 @@ export function apply(ctx: Context): void {
     inject: () => ({
       label: () => tStart('menu.import'),
       open: () => {
-        if (ctx.layout.panelInfo.getSnapshot().activePanelId !== PANEL_ID) ctx.layout.selectPanel(PANEL_ID as MainPanelId)
+        showWorkbench(ctx.layout)
         onboarding.openPanel('import')
       },
     }),
@@ -645,12 +574,4 @@ export function apply(ctx: Context): void {
     inject: () => ({ t }),
   }, OsOpticsBrandName))
   ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({ name: 'conversation.hero.brand.mark', priority: BRAND_PRIORITY }, OsOpticsBrandMark))
-
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-    name: 'sidebar.panellist',
-    id: PANEL_ID,
-    order: -10,
-    label: () => t('panel.label'),
-  }, WorkbenchPanelIcon))
-
 }

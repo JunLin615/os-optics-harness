@@ -1,10 +1,16 @@
 /**
  * OS Optics workbench React surface.
  *
- * - The root `main` panel owns the window-level chrome: header, presentation
- *   controls, chat card geometry, run status and the Viewer iframe pool. It
- *   never remounts when the focused Session changes, so cached Viewers keep
- *   their documents (and WebGL state).
+ * - The root `main` occupant is the Conversation seat (the reserved
+ *   `conversation` key, shadowing the runtime's conversation panel; see
+ *   `workbench-seat.ts`), so every host navigation that shows a Session shows
+ *   it. It owns the window-level chrome: header, view switch (in every view),
+ *   presentation controls, chat card geometry, run status and the Viewer
+ *   iframe pool. It never remounts when the focused Session changes, so
+ *   cached Viewers keep their documents (and WebGL state); only a global page
+ *   (Plugins, Schedules) replaces it, and it mounts again when a Session is
+ *   picked. A view chosen while no Session is bound (no workspace) is kept in
+ *   component state only.
  * - Its session-maybe child follows the host's focused main Session and holds
  *   only the one embedded Conversation occurrence; it reports the focused
  *   Session and its run status up to the panel.
