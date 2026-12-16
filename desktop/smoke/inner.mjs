@@ -180,20 +180,22 @@ try {
       title: document.title,
       heading: document.querySelector('#welcome-heading')?.textContent,
       description: document.querySelector('#welcome-description')?.textContent,
-      attribution: document.querySelector('#oso-attribution')?.textContent,
+      runtimeFooter: document.querySelector('#oso-attribution') !== null,
+      body: document.body.innerText,
       signIn: document.querySelector('#sign-in') !== null,
       apiKeyButton: document.querySelector('#api-key') !== null,
       brandAlt: document.querySelector('img.brand')?.getAttribute('alt'),
     }))
     observations.welcome = text
-    check('welcome names OS Optics and attributes DeepSeek Harness, no DeepSeek sign-in',
-      text.title === product.productName && text.heading?.includes(product.productName) && text.attribution === product.attribution
-        && !text.signIn && !text.apiKeyButton && text.brandAlt === product.productName, text)
+    // The runtime is credited in the About dialog, Settings and the licence notices, not on the welcome.
+    check('welcome names OS Optics, no DeepSeek sign-in and no runtime footer',
+      text.title === product.productName && text.heading?.includes(product.productName) && !text.runtimeFooter
+        && !/DeepSeek|Harness|深度求索/u.test(text.body) && !text.signIn && !text.apiKeyButton && text.brandAlt === product.productName, text)
     // The welcome window has a fixed size: every visible part of it must lie inside the window, nothing scrolls sideways.
     const fit = await welcome.evaluate(() => {
       const width = document.documentElement.clientWidth
       const height = document.documentElement.clientHeight
-      const parts = ['img.brand', '#welcome-heading', '#welcome-description', '#get-started', '#oso-attribution']
+      const parts = ['img.brand', '#welcome-heading', '#welcome-description', '#get-started']
         .map(selector => [selector, document.querySelector(selector)?.getBoundingClientRect()])
         .filter(([, box]) => box !== undefined && box.width > 0)
         .map(([selector, box]) => ({ selector, left: Math.floor(box.left), right: Math.ceil(box.right), top: Math.floor(box.top), bottom: Math.ceil(box.bottom) }))
@@ -272,6 +274,10 @@ try {
   observations.main = identity
   check('main process app name is the product name', identity.name === product.productName, identity.name)
   check('userData is the OS Optics folder', identity.userData === join(environment.XDG_CONFIG_HOME, product.userDataName), identity.userData)
+  // Get started marks the welcome as seen, so the next start opens the workspace directly (series patch 19).
+  if (observations.welcome !== undefined) {
+    check('Get started marked the welcome as seen for later starts', existsSync(join(identity.userData, 'desktop', 'oso-welcome-seen')), identity.userData)
+  }
   check('DSH_HOME is OS Optics\' own, not the parent\'s', identity.dshHome !== hostile.DSH_HOME && identity.dshHome?.startsWith(environment.XDG_DATA_HOME), identity.dshHome)
   check('DSH_AGENTS_HOME is OS Optics\' own', identity.agentsHome !== hostile.DSH_AGENTS_HOME && identity.agentsHome?.startsWith(environment.XDG_DATA_HOME), identity.agentsHome)
   check('dsh:// is not handled by the app', identity.dshProtocolClient === false)

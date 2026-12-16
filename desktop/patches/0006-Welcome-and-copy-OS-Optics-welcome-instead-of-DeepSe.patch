@@ -5,39 +5,31 @@ Subject: [PATCH 06/13] Welcome and copy: OS Optics welcome instead of DeepSeek
  sign-in, product name in every language, no desktop analytics
 
 ---
- apps/desktop/renderer/welcome.css       | 26 +++++++++
- apps/desktop/src/client/WelcomePage.tsx |  6 +-
+ apps/desktop/renderer/welcome.css       | 18 ++++++
+ apps/desktop/src/client/WelcomePage.tsx |  5 +-
  apps/desktop/src/locale.ts              |  8 ++-
  apps/desktop/src/main.ts                | 13 +++--
- apps/desktop/src/oso-locale.ts          | 76 +++++++++++++++++++++++++
+ apps/desktop/src/oso-locale.ts          | 73 +++++++++++++++++++++++++
  apps/desktop/src/welcome-backend.ts     |  3 +-
  apps/desktop/tsconfig.client.json       |  4 +-
- 7 files changed, 125 insertions(+), 11 deletions(-)
+ 7 files changed, 113 insertions(+), 11 deletions(-)
  create mode 100644 apps/desktop/src/oso-locale.ts
 
 diff --git a/apps/desktop/renderer/welcome.css b/apps/desktop/renderer/welcome.css
-index 3b4da2defb30ff1db2cfaa8e4a1b00313bc40027..56ba9b9fe87a624ea0e8715978c7d263f51118d5 100644
+index 3b4da2defb30ff1db2cfaa8e4a1b00313bc40027..b1b91d318d8c4642eac8a6a6ab69ae72941792eb 100644
 --- a/apps/desktop/renderer/welcome.css
 +++ b/apps/desktop/renderer/welcome.css
-@@ -341,3 +341,29 @@ body {
+@@ -341,3 +341,21 @@ body {
  .actions .welcome-loading { color: inherit; }
  
  .auth-waiting .copy-link:disabled { cursor: default; }
 +
-+/* OS Optics: welcome entry error and upstream attribution under the primary action. */
++/* OS Optics: welcome entry error under the primary action. */
 +.oso-entry-error {
 +  margin: 0;
 +  color: var(--dsw-alias-label-primary);
 +  font-size: 14px;
 +  line-height: 22px;
-+  text-align: center;
-+}
-+
-+.oso-attribution {
-+  margin: 0;
-+  color: var(--dsw-alias-label-caption);
-+  font-size: 12px;
-+  line-height: 20px;
 +  text-align: center;
 +}
 +
@@ -50,10 +42,10 @@ index 3b4da2defb30ff1db2cfaa8e4a1b00313bc40027..56ba9b9fe87a624ea0e8715978c7d263
 +  white-space: normal;
 +}
 diff --git a/apps/desktop/src/client/WelcomePage.tsx b/apps/desktop/src/client/WelcomePage.tsx
-index 8698caaa45fdfa941a41d488f7d594327135f914..3b55713436530b54daaf16660699ba4ed264b6d0 100644
+index 8698caaa45fdfa941a41d488f7d594327135f914..12bd69febc512d054d6e885807b28a0ad734a003 100644
 --- a/apps/desktop/src/client/WelcomePage.tsx
 +++ b/apps/desktop/src/client/WelcomePage.tsx
-@@ -211,8 +211,10 @@ export function Welcome({ api }: { api: WelcomeApi }) {
+@@ -211,8 +211,9 @@ export function Welcome({ api }: { api: WelcomeApi }) {
            onClick={() => { void cancel() }}>{m.welcomeAuthCancel}</button>
        </div>
        <div id="entry-actions" className="actions" hidden={page !== 'entry'}>
@@ -62,7 +54,6 @@ index 8698caaa45fdfa941a41d488f7d594327135f914..3b55713436530b54daaf16660699ba4e
 +        {/* OS Optics: no DeepSeek sign-in or key page; models are configured in Settings. */}
 +        <button ref={keyButton} id="get-started" className="primary" type="button" disabled={busy} onClick={() => { void skip() }}>{m.osoGetStarted}</button>
 +        <p id="entry-error" className="oso-entry-error" role="alert" hidden={error === ''}>{error}</p>
-+        <p id="oso-attribution" className="oso-attribution">{m.osoBuiltOn}</p>
        </div>
        <div id="key-actions" className="actions" hidden={page !== 'key'}>
          <button id="save-key" className="primary" type="submit" form="key-form" disabled={busy || draft.trim() === ''}>{m.welcomeKeySave}</button>
@@ -144,17 +135,17 @@ index 113b3df03455823fb6625b9d954ce98b24fd2054..e64b60ba683e336d03ee665a1349039d
          analyticsEnabled = false
 diff --git a/apps/desktop/src/oso-locale.ts b/apps/desktop/src/oso-locale.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bed8a117d24281ab2e954c4ffd6bfb8cc4c13f06
+index 0000000000000000000000000000000000000000..81e96cea146addc9f885d400f1329cc5d703527c
 --- /dev/null
 +++ b/apps/desktop/src/oso-locale.ts
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,73 @@
 +/**
 + * OS Optics copy over the upstream Desktop dictionaries.
 + *
 + * Every upstream string that names the upstream product names OS Optics instead, and the
 + * welcome window describes OS Optics rather than a DeepSeek sign-in. Languages without
 + * OS Optics welcome copy use the English welcome copy; the rest of their strings stay
-+ * localized. The product name and attribution come from the generated `oso-product.ts`
++ * localized. The product name and the About line's attribution come from the generated `oso-product.ts`
 + * (written from desktop/product.json by the apply script).
 + */
 +import type { DesktopMessages } from './locale.ts'
@@ -163,7 +154,6 @@ index 0000000000000000000000000000000000000000..bed8a117d24281ab2e954c4ffd6bfb8c
 +/** Welcome strings OS Optics adds to the upstream key set. */
 +export interface OsoWelcomeMessages {
 +  readonly osoGetStarted: string
-+  readonly osoBuiltOn: string
 +  /** About dialog line naming the runtime and its version ({version}). */
 +  readonly osoBuiltOnVersion: string
 +}
@@ -174,7 +164,7 @@ index 0000000000000000000000000000000000000000..bed8a117d24281ab2e954c4ffd6bfb8c
 +const UPSTREAM_PRODUCT = 'DeepSeek Harness'
 +
 +type WelcomeCopy = Pick<OsoDesktopMessages, 'welcomeTaglineBefore' | 'welcomeTaglineAfter' | 'welcomeDescription'
-+  | 'welcomeContinueFailed' | 'osoGetStarted' | 'osoBuiltOn' | 'osoBuiltOnVersion' | 'welcomeKeyDescription' | 'startupAddressInUse'>
++  | 'welcomeContinueFailed' | 'osoGetStarted' | 'osoBuiltOnVersion' | 'welcomeKeyDescription' | 'startupAddressInUse'>
 +
 +const welcome: Readonly<Record<'en' | 'zh', WelcomeCopy>> = {
 +  en: {
@@ -183,7 +173,6 @@ index 0000000000000000000000000000000000000000..bed8a117d24281ab2e954c4ffd6bfb8c
 +    welcomeDescription: 'Design, simulate and review optical systems with an agent, on your own computer.',
 +    welcomeContinueFailed: 'OS Optics could not open the workspace. Please try again.',
 +    osoGetStarted: 'Get started',
-+    osoBuiltOn: OSO_PRODUCT_DATA.attribution,
 +    osoBuiltOnVersion: `${OSO_PRODUCT_DATA.attribution} {version}`,
 +    // Upstream names its DeepSeek sign-in and other DSH instances; OS Optics has neither in these places.
 +    welcomeKeyDescription: 'Choose a model in Settings to start.',
@@ -195,7 +184,6 @@ index 0000000000000000000000000000000000000000..bed8a117d24281ab2e954c4ffd6bfb8c
 +    welcomeDescription: '在你自己的电脑上，与智能体一起设计、仿真和审阅光学系统。',
 +    welcomeContinueFailed: 'OS Optics 无法打开工作区，请重试。',
 +    osoGetStarted: '开始使用',
-+    osoBuiltOn: '基于 DeepSeek Harness 构建',
 +    osoBuiltOnVersion: '基于 DeepSeek Harness {version} 构建',
 +    welcomeKeyDescription: '在设置中选择模型即可开始。',
 +    startupAddressInUse: '另一个程序或另一个 OS Optics 正在占用 OS Optics 启动所需的资源。请退出它，然后重新启动 OS Optics。',
