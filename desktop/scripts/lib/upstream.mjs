@@ -26,6 +26,21 @@ function sourceUrl(source) {
 }
 
 /**
+ * The tar that extracts the export.
+ * On Windows this is the system bsdtar by absolute path, whatever PATH holds: Git Bash's MSYS tar cannot create a
+ * symlink whose target comes later in the archive (the tag has `apps/desktop/.env.linux.example` before
+ * `apps/desktop/config/linux-packaging/test.env.example`) and fails with "Cannot create symlink". Elsewhere it is
+ * `tar` from PATH.
+ * @param {string} platform - `process.platform`.
+ * @param {Record<string, string | undefined>} env - environment holding `SystemRoot` on Windows.
+ * @returns {string} the tar executable.
+ */
+export function tarCommand(platform, env) {
+  if (platform !== 'win32') return 'tar'
+  return `${env.SystemRoot ?? 'C:\\Windows'}\\System32\\tar.exe`
+}
+
+/**
  * Export `pin.tag` into an empty directory.
  * @param pin - desktop/upstream.json.
  * @param into - empty or missing directory receiving the files.
@@ -34,6 +49,11 @@ function sourceUrl(source) {
 export function exportUpstream(pin, into, source = pin.repository) {
   if (!isAbsolute(into)) throw new Error('exportUpstream: target directory must be absolute')
   if (existsSync(into) && readdirSync(into).length > 0) throw new Error(`exportUpstream: ${into} is not empty`)
+  const tarExecutable = tarCommand(process.platform, process.env)
+  if (process.platform === 'win32' && !existsSync(tarExecutable)) {
+    throw new Error(`exportUpstream: the Windows system tar ${tarExecutable} does not exist`
+      + " (Git Bash's tar cannot extract the tag's symlinks)")
+  }
   mkdirSync(into, { recursive: true })
   const scratch = mkdtempSync(join(tmpdir(), 'oso-desktop-upstream-'))
   try {
@@ -46,9 +66,9 @@ export function exportUpstream(pin, into, source = pin.repository) {
     const archive = git(['--git-dir', scratch, 'archive', '--format=tar', pin.commit], { encoding: 'buffer' }).stdout
     // The target directory is tar's working directory, not a -C argument: Git Bash's GNU tar reads a Windows drive
     // path (`D:\...`) as a remote `host:file` and cannot open it. Member names stay relative to that directory.
-    const tar = spawnSync('tar', ['-x', '-f', '-'], { input: archive, cwd: into })
+    const tar = spawnSync(tarExecutable, ['-x', '-f', '-'], { input: archive, cwd: into })
     if (tar.error !== undefined) throw tar.error
-    if (tar.status !== 0) throw new Error(`tar failed: ${String(tar.stderr)}`)
+    if (tar.status !== 0) throw new Error(`${tarExecutable} failed: ${String(tar.stderr)}`)
     return { commit }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
