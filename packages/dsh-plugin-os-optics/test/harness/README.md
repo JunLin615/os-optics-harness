@@ -31,9 +31,10 @@ Resolves to a `Runtime` with these members.
 | `root` | Fresh directory created with `mkdtemp` under `$OS_OPTICS_WB_RUNTIME_DIR` or `PKG/.e2e-runtime` |
 | `dshHome` | `root/dsh-home` |
 | `workspace` | `root/workspace` |
-| `url` | The authenticated launch URL `http://127.0.0.1:<port>/?token=…` (use it with `page.goto`) |
+| `url` | The authenticated launch URL `http://127.0.0.1:<port>/?token=…` (use it with `page.goto`); a new one after `restart()` |
 | `origin` | The origin of `url` |
 | `cookie` | The `dsh-auth-…=…` cookie obtained from the token exchange |
+| `restart()` | Stops `dsh web` and starts it again on the same home, workspace, mock model and Viewer stub, as after an app restart: Sessions persist; `url`, `origin`, `cookie` and `api` follow the new process |
 | `version` | Output of `dsh --version`, checked to equal `engines.dsh` |
 | `registration` | `{ workspace: { workspaceId, path, … }, created }` returned by `workspace/create` |
 
@@ -107,6 +108,20 @@ The mock is stateless and picks a scenario from the first user message that cont
 | `workflow-ask` (negative control) | `workflow {meta, script}` whose one `agent()` child runs the `ask-user` scenario | `MOCK-FINAL: workflow finished` |
 | `server-error` (negative control) | none: every model request answers HTTP 500, so the turn ends `error` | none |
 | `truncated` (negative control) | none: the first answer is final text with `finish_reason: length`, so the turn ends `max-tokens` | `MOCK-TRUNCATED: the answer was cut` |
+
+Scripted runs: a user message containing `[os-optics-mock-script:<name>]` runs the multi-step script `<name>` from `SCRIPTS` (the last such message wins, so a later prompt starts a new script). Each answer after it makes the script's next tool call (counted by the assistant tool calls since that message, denied calls included); after the last step every answer is the script's final text. A step may delay its answer (`delayMs`) or answer HTTP 500 (`http`). The team-observer integration test (`test/integration/team-observer.test.ts`) uses them with a PATH shim `os-optics-kit` (`test/fixtures/kit-shim/`):
+
+| Script | Steps |
+| --- | --- |
+| `team-solo` | the lead commits branches `a` and `b`, runs an unmet optimisation and more manufacturing and criteria work, never delegates, then writes an UNREVIEWED outcome |
+| `team-simple` | one case run, then a NOT_REQUIRED outcome |
+| `team-opt-out` | two branches, then `team ledger add strategy` (continue alone), more work and a NOT_REQUIRED outcome |
+| `team-delegate` | `team init`, a commander for the Kit task `relay` (script `commander-slow`), the same brief again while it runs, then review `R1` through `subagent_fork`, through `subagent` without a preset, and through `subagent` with `os-optics-staff` (script `staff-review`) |
+| `commander-slow` | one Kit call answered after 8 s, so the commander is still running |
+| `staff-review` | reads the team journal before its first judgement, submits `R1 initial`, reads it again |
+| `team-restart-1` | two branches, a commander for the Kit task `relay` (script `commander-quick`) |
+| `team-restart-2` | the same commander brief again, then `send_message` to `commander`, and one more signal |
+| `team-child-fails` | a commander for the Kit task `relay` whose model answers HTTP 500 (script `helper-fails`) |
 
 Two optional markers apply to any scenario:
 
