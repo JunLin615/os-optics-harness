@@ -196,17 +196,22 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const status = focus.status
 
   // ---- View (owner decision): Command Center by default, Engineering View or Chat Only by choice, per workspace ----
-  // Only the user changes it (the header switch, or the same choice made in another window of this profile).
+  // Only the user changes it (the header switch, or the same Viewer layout chosen in another window of this profile;
+  // Chat Only chosen there releases that window's Viewer only, and this window's Chat Only is left only here).
   const workspacePath = focus.target?.workspacePath
   const [viewerLayout, setViewerLayoutState] = useState<{ readonly path: string | undefined; readonly layout: WorkbenchView }>(
     () => ({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) }))
   const activeLayout = viewerLayout.path === workspacePath ? viewerLayout.layout : readViewerLayout(layoutStorage(), workspacePath)
   useEffect(() => {
     setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
-    // Another window of this profile may choose for the same workspace.
+    // Another window of this profile may choose a Viewer layout for the same workspace; Chat Only there (or here) is
+    // that window's (this window's) own: it never closes or reopens the Viewer of another window.
     const onStorage = (event: StorageEvent): void => {
       if (event.key !== null && event.key !== VIEWER_LAYOUT_STORAGE_KEY) return
-      setViewerLayoutState({ path: workspacePath, layout: readViewerLayout(layoutStorage(), workspacePath) })
+      const next = readViewerLayout(layoutStorage(), workspacePath)
+      setViewerLayoutState(current => (current.path === workspacePath && (current.layout === 'chat' || next === 'chat')
+        ? current
+        : { path: workspacePath, layout: next }))
     }
     window.addEventListener('storage', onStorage)
     return () => { window.removeEventListener('storage', onStorage) }

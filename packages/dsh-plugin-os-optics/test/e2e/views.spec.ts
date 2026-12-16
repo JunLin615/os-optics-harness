@@ -409,6 +409,38 @@ test('back from Chat Only with the chat card floating: the new Viewer document g
   await page.context().close()
 })
 
+test('Chat Only in one window leaves another window of the same workspace its Viewer', async ({ browser }) => {
+  const a = await newPage(browser)
+  await openWorkbench(a, rt)
+  const b = await a.context().newPage()
+  await openWorkbench(b, rt)
+  await expectView(a, 'presentation')
+  await expectView(b, 'presentation')
+  const key = workspaceKey(rt.workspace)!
+  // Chat Only in window a: a releases its Viewer; b (same profile, same workspace) keeps its view and its one frame.
+  await button(a, 'chat').click()
+  await expectView(a, 'chat')
+  await expect.poll(async () => (await frameCounts(a)).dom).toBe(0)
+  await expect.poll(() => stored(b)).toEqual([[key, 'chat']])
+  await b.waitForTimeout(1_500)
+  await expectView(b, 'presentation')
+  expect((await frameCounts(b)).dom).toBe(1)
+  await expect(b.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-state', 'connected')
+  // A Viewer layout chosen in b does not end a's Chat Only ...
+  await button(b, 'workspace').click()
+  await expectView(b, 'workspace')
+  await expect.poll(() => stored(a)).toEqual([[key, 'workspace']])
+  await a.waitForTimeout(1_500)
+  await expectView(a, 'chat')
+  expect((await frameCounts(a)).dom).toBe(0)
+  // ... and a leaving Chat Only for a Viewer layout is followed by b, as Viewer layouts always were.
+  await button(a, 'presentation').click()
+  await expectView(a, 'presentation')
+  await expectView(b, 'presentation')
+  expect(await stored(a)).toEqual([])
+  await a.context().close()
+})
+
 test('another workspace keeps its own choice; the switch stays without a Viewer', async ({ browser }, info) => {
   const second = await rt.addWorkspace({ name: 'second' })
   viewers.push(second.viewer)
