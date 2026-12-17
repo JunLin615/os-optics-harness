@@ -14,7 +14,7 @@ Subject: [PATCH 21/22] Startup window: OS Optics shows at once and the same
  create mode 100644 apps/desktop/src/oso-startup.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de5864730580 100644
+index 56a21c45d0c267f594c8bf5303739f1a3db6a1bf..11bfc3d5b2d9d404cca83473950fec54f116ca58 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -74,6 +74,11 @@ import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
@@ -163,7 +163,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
    // The app exits only once the supervisor has stopped (bounded), so a restarted app (an in-app import's relaunch)
    // normally finds the earlier supervisor gone.
    app.on('will-quit', createOsoWillQuitHandler({
-@@ -575,7 +660,6 @@ async function main(): Promise<void> {
+@@ -573,7 +658,6 @@ async function main(): Promise<void> {
      messages: () => currentDesktopLocale().messages,
      show: ordinaryMessageBox,
    })
@@ -171,7 +171,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
    const applicationUrl = `${SCHEME}://app/`
    let hostUrl: string | undefined
    let hostCookie: string | undefined
-@@ -800,11 +884,15 @@ async function main(): Promise<void> {
+@@ -798,11 +882,15 @@ async function main(): Promise<void> {
  
    const reconcileBackend = (): Promise<void> => {
      startup ??= (async () => {
@@ -187,7 +187,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
        // The existing Web document resumes through the boot IPC response.
-@@ -821,6 +909,7 @@ async function main(): Promise<void> {
+@@ -819,6 +907,7 @@ async function main(): Promise<void> {
      && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
    const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), defaultChannel)
    const initialChannel = await channelSettings.load()
@@ -195,7 +195,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
    let configVersion: DesktopUpdateConfigVersion = initialChannel.kind === 'ready' ? initialChannel.configVersion : '0'
    channelState = {
      channel: initialChannel.kind === 'ready' ? initialChannel.channel : null,
-@@ -1016,6 +1105,14 @@ async function main(): Promise<void> {
+@@ -1014,6 +1103,14 @@ async function main(): Promise<void> {
        || !event.senderFrame.url.startsWith(`${SCHEME}://app/`)) return
      if (source !== 'light' && source !== 'dark' && source !== 'system') return
      nativeTheme.themeSource = source
@@ -210,7 +210,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
    })
    ipcMain.handle(DESKTOP_IPC.localeBootstrap, async (event) => {
      if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
-@@ -1502,7 +1599,8 @@ async function main(): Promise<void> {
+@@ -1500,7 +1597,8 @@ async function main(): Promise<void> {
      }
    }
    const createMainWindow = (): BrowserWindow => {
@@ -220,7 +220,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
      mainWindow = window
      browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
      shortcuts.attach(window)
-@@ -1511,6 +1609,9 @@ async function main(): Promise<void> {
+@@ -1509,6 +1607,9 @@ async function main(): Promise<void> {
      window.on('close', (event) => {
        if (quitting || shellInstallerOwnsQuit || sessionEnding) return
        event.preventDefault()
@@ -230,7 +230,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
        if (updateDialog.isOpen) { updateDialog.focus(); return }
        const hide = (): void => {
          if (!quitting && !shellInstallerOwnsQuit && !sessionEnding && !window.isDestroyed()) hideMainWindow(window)
-@@ -1567,6 +1668,8 @@ async function main(): Promise<void> {
+@@ -1565,6 +1666,8 @@ async function main(): Promise<void> {
      if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
      if (activate) window.show()
      else window.showInactive()
@@ -239,7 +239,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
      const wasInWorkspace = enteredWorkspace
      enteredWorkspace = true
      if (!wasInWorkspace) refreshApplicationMenu()
-@@ -1646,7 +1749,11 @@ async function main(): Promise<void> {
+@@ -1644,7 +1747,11 @@ async function main(): Promise<void> {
          else app.quit()
        })
        if (isQuitting() || recovery.active || enteredWorkspace) window.close()
@@ -252,7 +252,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
      })().finally(() => { openingWelcome = undefined })
      return openingWelcome
    }
-@@ -1655,6 +1762,7 @@ async function main(): Promise<void> {
+@@ -1653,6 +1760,7 @@ async function main(): Promise<void> {
      const state = await readWelcomeState()
      if (isQuitting() || backend.state.phase !== 'ready') return
      nativeTheme.themeSource = state.themePreference
@@ -260,7 +260,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
      locale = resolveDesktopStartupLocale(state.localePreference, systemLanguages)
      writeDesktopLocaleCache(app.getPath('userData'), locale.id)
      windowsLanguage = locale.id
-@@ -1679,7 +1787,8 @@ async function main(): Promise<void> {
+@@ -1677,7 +1785,8 @@ async function main(): Promise<void> {
        return
      }
      // Startup and sign-out select the visible window before activation may reveal the workspace.
@@ -270,7 +270,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
      if (window.isMinimized()) window.restore()
      window.show()
      window.focus()
-@@ -1719,6 +1828,8 @@ async function main(): Promise<void> {
+@@ -1717,6 +1826,8 @@ async function main(): Promise<void> {
      ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
        .then(() => { app.quit() })
    }
@@ -279,7 +279,7 @@ index d1aa00ede07883fba92c232275ec1b8d1ab7a64a..9fea04bd1bbf1f6cbdedac256ef3de58
    app.on('before-quit', (event) => {
      if (shellInstallerOwnsQuit) {
        shuttingDown = true
-@@ -1816,6 +1927,8 @@ async function main(): Promise<void> {
+@@ -1814,6 +1925,8 @@ async function main(): Promise<void> {
  const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
  
  if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {

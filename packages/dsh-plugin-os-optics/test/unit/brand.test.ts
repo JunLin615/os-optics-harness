@@ -13,9 +13,9 @@ import { headerEn, headerZh } from '../../src/client/workbench-locales.ts'
 import { en, zh } from '../../src/client/locales.ts'
 import { readProductInfo } from '../../src/client/product-client.ts'
 import {
-  PRODUCT_INFO_PATH, PRODUCT_INFO_ROUTE, PRODUCT_NAME, RUNTIME_NAME, parseProductInfo, productInfoOf, productVersion,
+  PRODUCT_INFO_PATH, PRODUCT_INFO_ROUTE, PRODUCT_NAME, parseProductInfo, productInfoOf, productVersion,
 } from '../../src/product-contract.ts'
-import { currentProductInfo, defaultWorkspaceOf, installProductInfo, pinnedRuntimeVersion } from '../../src/product-info.ts'
+import { currentProductInfo, defaultWorkspaceOf, installProductInfo } from '../../src/product-info.ts'
 
 const DEFAULT = '/home/u/OS Optics/data/workspace'
 const rows = (...r: [string, string, string][]): WorkspaceRow[] => r.map(([workspaceId, path, title]) => ({ workspaceId, path, title }))
@@ -161,7 +161,7 @@ test('brand and header strings: en and zh carry the same keys, none empty, and n
     assert.deepEqual(Object.keys(b).sort(), Object.keys(a).sort())
     for (const text of [...Object.values(a), ...Object.values(b)]) {
       assert.ok(text.trim() !== '')
-      assert.doesNotMatch(text, /\bDSH\b|DeepSeek(?! Harness)/, 'the runtime is named only as what the product is built on')
+      assert.doesNotMatch(text, /\bDSH\b|DeepSeek|Harness|Built on|基于|构建/, 'the product interface does not name the runtime')
     }
   }
   // The header strings are part of the workbench dictionary in both languages.
@@ -178,8 +178,8 @@ test('brand and header strings: en and zh carry the same keys, none empty, and n
     assert.notEqual(dict['placeholder.start'], dict['placeholder.continue'])
     assert.match(dict['version.product'], /\{version\}/)
   }
-  // Settings → General → Current version names OS Optics only: no "Built on DeepSeek Harness" line (#35); the runtime
-  // is attributed in About → Technical details, the desktop app's native About and the notices.
+  // Settings → General → Current version names OS Optics only: no "Built on DeepSeek Harness" line and no runtime
+  // version, as nowhere else in the product interface (the runtime's licence and notices ship with the app).
   for (const dict of [brandEn, brandZh]) {
     for (const [key, text] of Object.entries(dict)) {
       assert.doesNotMatch(text, /DeepSeek|Harness|Built on|构建/, `${key} does not promote the runtime`)
@@ -189,17 +189,17 @@ test('brand and header strings: en and zh carry the same keys, none empty, and n
   assert.deepEqual(new Set(Object.values(DEFAULT_WORKSPACE_TITLES)), new Set([brandEn['workspace.default'], brandZh['workspace.default']]))
 })
 
-test('product info: the launcher\'s version and data folder, the runtime the plugin is pinned to', () => {
+test('product info: the launcher\'s version and data folder, and nothing about the runtime', () => {
   const canonical = (d: string) => `${d}/workspace`
-  const info = productInfoOf({ OS_OPTICS_VERSION: '1.1.0-rc.1', OS_OPTICS_DATA: '/d' }, '0.3.0-rc.2', canonical)
+  const info = productInfoOf({ OS_OPTICS_VERSION: '1.1.0-rc.1', OS_OPTICS_DATA: '/d' }, canonical)
   assert.equal(info.name, PRODUCT_NAME)
   assert.equal(info.version, '1.1.0-rc.1')
-  assert.deepEqual(info.runtime, { name: RUNTIME_NAME, version: '0.3.0-rc.2' })
   assert.equal(info.defaultWorkspace, '/d/workspace')
+  assert.deepEqual(Object.keys(info).sort(), ['defaultWorkspace', 'name', 'schema', 'v', 'version'])
   assert.deepEqual(parseProductInfo(JSON.parse(JSON.stringify(info))), info, 'round-trips through JSON')
   // The import contract's name for the data folder is accepted too.
-  assert.equal(productInfoOf({ OS_OPTICS_DATA_DIR: '/e' }, null, canonical).defaultWorkspace, '/e/workspace')
-  const bare = productInfoOf({}, null, canonical)
+  assert.equal(productInfoOf({ OS_OPTICS_DATA_DIR: '/e' }, canonical).defaultWorkspace, '/e/workspace')
+  const bare = productInfoOf({}, canonical)
   assert.equal(bare.version, null, 'not started by the OS Optics launcher')
   assert.equal(bare.defaultWorkspace, null)
   for (const bad of ['', 'v1.0', '1.0', '1.0.0 ', '1.0.0\n', 'latest', '1.0.0-<b>']) assert.equal(productVersion(bad), null, JSON.stringify(bad))
@@ -207,20 +207,21 @@ test('product info: the launcher\'s version and data folder, the runtime the plu
 })
 
 test('the Host answer is checked before the client shows it', () => {
-  const ok = productInfoOf({ OS_OPTICS_VERSION: '1.1.0' }, '0.3.0-rc.2', d => d)
+  const ok = productInfoOf({ OS_OPTICS_VERSION: '1.1.0' }, d => d)
   assert.equal(parseProductInfo({ ...ok, schema: 'other' }), undefined)
   assert.equal(parseProductInfo({ ...ok, v: 2 }), undefined)
-  assert.equal(parseProductInfo({ ...ok, runtime: null }), undefined)
+  // An earlier Host's `runtime` is not taken over.
+  assert.deepEqual(parseProductInfo({ ...ok, runtime: { name: 'DeepSeek Harness', version: '0.3.0-rc.2' } }), ok)
   assert.equal(parseProductInfo([]), undefined)
   assert.equal(parseProductInfo({ ...ok, version: '<script>' })?.version, null)
   assert.equal(parseProductInfo({ ...ok, defaultWorkspace: 'a\0b' })?.defaultWorkspace, null)
 })
 
-test('the runtime version the Host reports is the plugin\'s own engines.dsh pin', () => {
+test('the Host answer names no runtime: not its name, not the plugin\'s engines.dsh pin', () => {
   const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { engines: { dsh: string } }
-  assert.equal(pinnedRuntimeVersion(), manifest.engines.dsh)
-  assert.equal(currentProductInfo({}).runtime.version, manifest.engines.dsh)
-  assert.equal(pinnedRuntimeVersion(new URL('file:///nonexistent/package.json')), null)
+  const answer = JSON.stringify(currentProductInfo({ OS_OPTICS_VERSION: '1.1.0-rc.1', OS_OPTICS_DATA: '/d' }))
+  assert.ok(!answer.includes(manifest.engines.dsh), answer)
+  assert.doesNotMatch(answer, /DeepSeek|Harness|runtime/i)
 })
 
 test('the default workspace is reported as the registry stores it: the real path when the folder exists', () => {

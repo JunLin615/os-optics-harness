@@ -4,7 +4,7 @@
  * version.
  */
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -43,14 +43,23 @@ test('identity, no URL scheme, no update feed and no policy on every platform (u
     assert.equal(config.extraMetadata.name, product.packageName, label)
     assert.equal(config.extraMetadata.dshDesktopAppId, product.appId, label)
     assert.ok(!config.extraMetadata.name.startsWith('@deepseek-ai/'), label)
-    assert.ok(config.copyright.includes(product.attribution), label)
+    // The executable's and installer's copyright is the product's own line: no runtime attribution, no runtime version
+    // (the runtime's licence and notices ship in resources/licenses, below).
+    assert.equal(config.copyright, product.copyright, label)
+    assert.doesNotMatch(config.copyright, /DeepSeek|Harness|Built on/u, label)
+    assert.ok(!config.copyright.includes(runtimeVersion()), label)
     assert.ok(config.artifactName.startsWith(`${product.artifactPrefix}-`), label)
     assert.equal(config.protocols, undefined, label)
     assert.equal(config.publish, null, label)
     assert.equal(config.extraMetadata.dshMandatoryUpdatePolicy, undefined, label)
     assert.ok(config.extraResources.some(entry => entry.from === env.OSO_DESKTOP_PAYLOAD && entry.to === product.payloadResource), label)
-    assert.ok(config.extraResources.some(entry => entry.to.startsWith('licenses/') && /LICENSE/.test(entry.to)), label)
-    assert.ok(config.extraResources.some(entry => entry.to.startsWith('licenses/') && /THIRD_PARTY/.test(entry.to)), label)
+    // The upstream licence and third-party notices still ship, from the tree's own files.
+    for (const [file, pattern] of [['LICENSE', /LICENSE/], ['THIRD_PARTY_NOTICES.md', /THIRD_PARTY/]]) {
+      const entry = config.extraResources.find(e => e.to.startsWith('licenses/') && pattern.test(e.to))
+      assert.ok(entry, `${label} ${file}`)
+      assert.equal(realpathSync(entry.from), realpathSync(join(appliedTree, file)), `${label} ${file}`)
+    }
+    assert.match(readFileSync(join(appliedTree, 'LICENSE'), 'utf8'), /MIT License[^]*Copyright \(c\) \d{4} DeepSeek/u, `${label} the MIT notice`)
     assert.ok(config.files.includes('oso-product.json'), label)
     assert.equal(config.linux.executableName, product.executableName, label)
     assert.equal(config.nsis.perMachine, false, label)

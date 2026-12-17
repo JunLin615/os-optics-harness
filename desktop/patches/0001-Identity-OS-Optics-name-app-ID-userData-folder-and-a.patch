@@ -14,8 +14,8 @@ Subject: [PATCH 01/13] Identity: OS Optics name, app ID, userData folder and
  apps/desktop/scripts/package-macos.ts         |  3 +-
  apps/desktop/scripts/package-target.ts        |  8 ++-
  apps/desktop/src/main.ts                      |  6 +-
- apps/desktop/src/oso-identity.ts              | 26 ++++++++
- 10 files changed, 109 insertions(+), 23 deletions(-)
+ apps/desktop/src/oso-identity.ts              | 25 +++++++
+ 10 files changed, 108 insertions(+), 23 deletions(-)
  create mode 100644 apps/desktop/src/oso-identity.ts
 
 diff --git a/apps/desktop/installer/extract-report.h b/apps/desktop/installer/extract-report.h
@@ -362,10 +362,10 @@ index ede9ee2cb1cda235cd9e0a8894ff04cd44bb5c68..8e06d747fb0c84295e7696d216e1ad6a
    // A custom application menu replaces Electron's default menu, so macOS needs
 diff --git a/apps/desktop/src/oso-identity.ts b/apps/desktop/src/oso-identity.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f2a7e6906f6695449ceab2803e4084096f36628f
+index 0000000000000000000000000000000000000000..473c01f85227bc1410dedf6df19791dceb02fa55
 --- /dev/null
 +++ b/apps/desktop/src/oso-identity.ts
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,25 @@
 +/**
 + * OS Optics identity (OS Optics patch series, see os-optics-harness desktop/README.md).
 + * main.ts imports this module first, so the application name, the Electron userData folder and the
@@ -382,7 +382,6 @@ index 0000000000000000000000000000000000000000..f2a7e6906f6695449ceab2803e408409
 +  readonly productName: string
 +  readonly appId: string
 +  readonly userDataName: string
-+  readonly attribution: string
 +  readonly copyright: string
 +  readonly rendererOrigin: string
 +}

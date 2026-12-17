@@ -11,8 +11,8 @@ export const brandEn = {
   /** Empty composer of a Session with a design under way. */
   'placeholder.continue': 'Ask about or change the design. / commands, @ files',
   /**
-   * Settings → General → version row. `{version}` is the OS Optics product version. The row names the product only;
-   * the runtime it is built on is named in About → Technical details, the desktop app's native About and the notices.
+   * Settings → General → version row. `{version}` is the OS Optics product version. The row names the product only,
+   * as the whole product interface does (the runtime's licence and notices ship with the app).
    */
   'version.product': 'OS Optics {version}',
   'version.development': 'OS Optics (development build)',

@@ -7,12 +7,13 @@
  * - the view switch: Command Center (the Viewer's `presentation` layout, contract C4) by default, Engineering View
  *   (`workspace`) by choice, kept per workspace across a reload; the layout is sent only to a Viewer that announced
  *   `layout`;
- * - About (#35): OS Optics, its version (pre-release suffix included) and the Viewer's status by default; the runtime it
- *   is built on, the plugin and Kit versions and the Viewer instance under "Technical details", collapsed until opened
- *   (keyboard too), in English and Chinese, light and dark, at a compact width; Copy diagnostics keeps its line keys;
+ * - About: OS Optics, its version (pre-release suffix included) and the Viewer's status by default; the plugin and Kit
+ *   versions and the Viewer instance under "Technical details", collapsed until opened (keyboard too), in English and
+ *   Chinese, light and dark, at a compact width; Copy diagnostics keeps its line keys. Neither the panel (collapsed or
+ *   expanded) nor the copied diagnostics names the runtime or shows the runtime's version;
  * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics only (no "Built on
- *   DeepSeek Harness" line, #35), and the default workspace is named in the user's language while a title the user
- *   chose stays.
+ *   DeepSeek Harness" line, no runtime version), and the default workspace is named in the user's language while a
+ *   title the user chose stays.
  *
  * Full-window screenshots go to OS_OPTICS_HO_EVIDENCE when set, else to the test's output folder.
  */
@@ -27,10 +28,16 @@ import { DEFAULT_WORKSPACE_TITLES } from '../../src/client/brand-logic.ts'
 import { DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY } from '../../src/client/viewer-layout.ts'
 
 const PRODUCT_VERSION = '1.1.0-rc.1'
-/** The plugin's manifest: its version and the runtime it is pinned to (`engines.dsh`), as About's details name them. */
+/** The plugin's manifest: its version (About's details) and the runtime it is pinned to (`engines.dsh`, never shown). */
 const MANIFEST = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string; engines: { dsh: string } }
-/** The Settings secondary line #35 removed, in both languages: it must not come back (negative regression). */
-const REMOVED_RUNTIME_PROMOTION = [/Built on DeepSeek Harness/i, /基于 DeepSeek Harness/]
+/** The runtime's product line, in both languages: the product interface must not show it (negative regression). */
+const REMOVED_RUNTIME_PROMOTION = [/DeepSeek Harness/i, /Built on/i, /基于[^\n]*构建/, /\bDSH\b/]
+
+/** What a user reads names no runtime: none of its product line and not its version (the plugin's `engines.dsh`). */
+function expectNoRuntime(text: string, tag: string): void {
+  for (const removed of REMOVED_RUNTIME_PROMOTION) expect(text, `${tag}: ${removed}`).not.toMatch(removed)
+  expect(text.includes(MANIFEST.engines.dsh), `${tag}: the runtime version ${MANIFEST.engines.dsh} is not shown\n${text}`).toBe(false)
+}
 /** The diagnostics line keys the Agent's GUI check parses (os-optics-agent `tools/oso_gui_check.py`). */
 const DIAGNOSTICS_KEYS = ['OS Optics workbench plugin', 'Host locale', 'Theme', 'Viewer state', 'Viewer instance', 'Kit version', 'Viewer page', 'Workspace']
 
@@ -304,11 +311,14 @@ test.describe('header and Viewer layout', () => {
         const toggle = details.locator('[data-os-optics-about-details-toggle]')
         await expect(toggle).toHaveText(words['about.details'])
         await expect(details).not.toHaveAttribute('open', /.*/)
-        for (const key of ['runtime-version', 'plugin-version', 'kit-version', 'viewer-instance']) {
+        for (const key of ['plugin-version', 'kit-version', 'viewer-instance']) {
           await expect(panel.locator(`[data-os-optics-about-fact="${key}"]`), `${tag} ${key} collapsed`).toBeHidden()
         }
-        // What a user reads before opening the details names no runtime product.
-        expect(await panel.innerText(), tag).not.toMatch(/DeepSeek|Harness/)
+        // What a user reads before opening the details: the OS Optics version, and no runtime name or version.
+        const collapsedText = await panel.innerText()
+        expect(collapsedText, tag).toContain(PRODUCT_VERSION)
+        expect(collapsedText, tag).toContain(words['about.productVersion'])
+        expectNoRuntime(collapsedText, `${tag} collapsed`)
         await assertPanelFits(page, size, tag)
         await page.screenshot({ path: shotPath(`${tag}-default`, info.outputDir) })
 
@@ -319,22 +329,26 @@ test.describe('header and Viewer layout', () => {
         await expect(toggle).toBeFocused()
         await page.keyboard.press('Enter')
         await expect(details).toHaveAttribute('open', '')
-        const runtimeFact = panel.locator('[data-os-optics-about-fact="runtime-version"]')
-        await expect(runtimeFact).toBeVisible()
-        // The runtime is still attributed, truthfully: its name and the version the plugin is pinned to (and runs on).
-        await expect(runtimeFact).toHaveText(`DeepSeek Harness ${MANIFEST.engines.dsh}`)
-        await expect(panel.locator('[data-os-optics-about-fact="plugin-version"]')).toHaveText(MANIFEST.version)
+        const pluginFact = panel.locator('[data-os-optics-about-fact="plugin-version"]')
+        await expect(pluginFact).toBeVisible()
+        await expect(pluginFact).toHaveText(MANIFEST.version)
         await expect(panel.locator('[data-os-optics-about-fact="kit-version"]')).toHaveText('fixture')
         await expect(panel.locator('[data-os-optics-about-fact="viewer-instance"]')).toHaveText(rt.viewer.instanceId)
-        for (const label of ['about.runtimeVersion', 'about.pluginVersion', 'about.kitVersion', 'about.viewerInstance'] as const) {
+        for (const label of ['about.pluginVersion', 'about.kitVersion', 'about.viewerInstance'] as const) {
           await expect(details.locator('dt', { hasText: words[label] }), `${tag} ${label}`).toBeVisible()
         }
+        // The technical details are exactly these three: no runtime row, under any name.
+        await expect(details.locator('dt')).toHaveCount(3)
+        // The whole expanded panel: the OS Optics version and the remaining facts, and no runtime name or version.
+        const expandedText = await panel.innerText()
+        for (const fact of [PRODUCT_VERSION, MANIFEST.version, 'fixture', rt.viewer.instanceId]) expect(expandedText, `${tag} ${fact}`).toContain(fact)
+        expectNoRuntime(expandedText, `${tag} expanded`)
         await assertPanelFits(page, size, tag)
         await page.screenshot({ path: shotPath(`${tag}-details`, info.outputDir) })
         // Space closes and opens it again; the focus stays on the toggle.
         await page.keyboard.press('Space')
         await expect(details).not.toHaveAttribute('open', /.*/)
-        await expect(runtimeFact).toBeHidden()
+        await expect(pluginFact).toBeHidden()
         await page.keyboard.press('Space')
         await expect(details).toHaveAttribute('open', '')
         await expect(toggle).toBeFocused()
@@ -355,6 +369,8 @@ test.describe('header and Viewer layout', () => {
         expect(copied).toMatch(/^Kit version: fixture$/m)
         expect(copied).toMatch(new RegExp(`^Host locale: ${locale.slice(0, 2)}`, 'm'))
         expect(copied).toMatch(new RegExp(`^Theme: ${colorScheme}$`, 'm'))
+        // The support summary names no runtime and no runtime version either.
+        expectNoRuntime(copied, `${tag} copied diagnostics`)
         // Still redacted: neither the launch token nor the Viewer's secret.
         const token = new URL(rt.url).searchParams.get('token')
         if (token !== null && token !== '') expect(copied).not.toContain(token)
@@ -525,7 +541,7 @@ test.describe('header and Viewer layout', () => {
     await page.context().close()
   })
 
-  test('Settings names the product version only: no "Built on DeepSeek Harness" line', async ({ browser }, info) => {
+  test('Settings names the product version only: no "Built on DeepSeek Harness" line, no runtime version', async ({ browser }, info) => {
     for (const [locale, dict] of [['en-US', brandEn], ['zh-CN', brandZh]] as const) {
       for (const colorScheme of ['light', 'dark'] as const) {
         const page = await newPage(browser, { locale, colorScheme })
@@ -536,11 +552,19 @@ test.describe('header and Viewer layout', () => {
         const row = page.locator('[data-os-optics-version-row]')
         await expect(row).toHaveAttribute('data-os-optics-version-row', 'ready')
         await expect(row.locator('[data-os-optics-product-version]')).toHaveText(dict['version.product'].replace('{version}', PRODUCT_VERSION))
-        // The whole row is the product version: the runtime is not promoted here (it is in About's technical details).
+        // The whole row is the product version (pre-release suffix included): no runtime name or version.
         await expect(row).toHaveText(dict['version.product'].replace('{version}', PRODUCT_VERSION))
         await expect(row.locator('[data-os-optics-runtime-version], .osw-version-secondary')).toHaveCount(0)
+        // The version row's group (Updates) names no runtime and shows no runtime version. The whole General page has no
+        // attribution line and no runtime version either; its other runtime rows (DeepSeek chat import, the DSH
+        // recommendation row) are the composition's, which this test runtime does not apply (the Agent's GUI check
+        // covers them in the shipped profiles).
+        const groupText = await row.evaluate(el => (el.parentElement?.parentElement as HTMLElement | null)?.innerText ?? '')
+        expect(groupText, `${locale} ${colorScheme}`).toContain(PRODUCT_VERSION)
+        expectNoRuntime(groupText, `Settings → General → Updates ${locale} ${colorScheme}`)
         const dialogText = await page.locator('[role="dialog"]').last().innerText()
-        for (const removed of REMOVED_RUNTIME_PROMOTION) expect(dialogText, `${locale} ${colorScheme}`).not.toMatch(removed)
+        for (const removed of [/Built on/i, /基于[^\n]*构建/]) expect(dialogText, `${locale} ${colorScheme}`).not.toMatch(removed)
+        expect(dialogText.includes(MANIFEST.engines.dsh), `${locale} ${colorScheme}: no runtime version in Settings → General`).toBe(false)
         // One version row: the runtime's own is shadowed, not shown beside it.
         await expect(row).toHaveCount(1)
         expect(await row.evaluate(el => el.parentElement?.parentElement?.querySelectorAll('[data-os-optics-version-row]').length)).toBe(1)

@@ -797,8 +797,8 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
 
 /**
  * About OS Optics: the product version and the visible Viewer's status, the support controls (Copy diagnostics,
- * Close), and "Technical details" (the runtime the product is built on, the plugin version, the Kit version and the
- * Viewer instance), collapsed until the user opens it (a native disclosure: Enter or Space on its summary).
+ * Close), and "Technical details" (the plugin version, the Kit version and the Viewer instance), collapsed until the
+ * user opens it (a native disclosure: Enter or Space on its summary). Nothing in it names the runtime.
  * Escape or Close dismisses the panel and returns focus to the About button.
  */
 function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClose }: {
