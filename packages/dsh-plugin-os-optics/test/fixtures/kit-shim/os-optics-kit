@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // PATH shim for `os-optics-kit` in the team-observer integration test (never a real Kit).
 // It appends its argv, working directory and the host-attested DSH_* identity to `.oso-shim/kit.jsonl` in the
-// working directory, keeps the few Kit team journal events the observer reads (`.os-optics/team/journal.jsonl`),
+// working directory, keeps the few Kit team journal events the observer reads (`.os-optics/team/journal.jsonl`, or
+// `.os-optics/designs/<id>/team/journal.jsonl` in the bound design's workspace, as the Kit does under DSH_OSO_DESIGN_*),
 // and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED. A marker file
 // `.oso-shim/refuse-review-start` in the working directory makes `team review start` refuse (stderr JSON, exit 4).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -13,12 +14,14 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key
 mkdirSync(join(cwd, '.oso-shim'), { recursive: true })
 appendFileSync(join(cwd, '.oso-shim', 'kit.jsonl'), JSON.stringify({ argv, cwd, env }) + '\n')
 
-const teamDir = join(cwd, '.os-optics', 'team')
+const design = env.DSH_OSO_DESIGN_ID
+const teamRel = design === undefined ? '.os-optics/team' : `.os-optics/designs/${design}/team`
+const teamDir = join(design === undefined ? cwd : (env.DSH_OSO_DESIGN_WORKSPACE ?? cwd), ...teamRel.split('/'))
 const journal = join(teamDir, 'journal.jsonl')
 const events = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).length : 0)
 const append = (event) => {
   mkdirSync(teamDir, { recursive: true })
-  const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID, ...(env.DSH_OSO_ROOT_SESSION_ID === undefined ? {} : { root: env.DSH_OSO_ROOT_SESSION_ID }) } }
+  const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID, ...(env.DSH_OSO_ROOT_SESSION_ID === undefined ? {} : { root: env.DSH_OSO_ROOT_SESSION_ID }), ...(design === undefined ? {} : { design }) } }
   appendFileSync(journal, JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, seq: events() + 1, ...event, ...actor }) + '\n')
 }
 const say = value => process.stdout.write(JSON.stringify(value) + '\n')
@@ -40,12 +43,12 @@ if (group === 'optimize') {
   const n = (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [])
     .filter(event => event.type === 'review' && event.action === 'start').length + 1
   const id = `R${n}`
-  append({ type: 'review', action: 'start', id, kind: rest[1] ?? 'optical', dir: `.os-optics/team/reviews/${id}` })
+  append({ type: 'review', action: 'start', id, kind: rest[1] ?? 'optical', dir: `${teamRel}/reviews/${id}` })
   // The prompt carries the mock's script marker, so a reviewer started with it verbatim runs `host-review` (R1) or
   // `host-review-rN`.
   const script = n === 1 ? 'host-review' : `host-review-r${n}`
-  say({ status: 'COMPLETED', id, path: `.os-optics/team/reviews/${id}/brief-initial.md`,
-        prompt: `Read .os-optics/team/reviews/${id}/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:${script}]` })
+  say({ status: 'COMPLETED', id, path: `${teamRel}/reviews/${id}/brief-initial.md`,
+        prompt: `Read ${teamRel}/reviews/${id}/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:${script}]` })
 } else if (group === 'team' && action === 'review' && rest[0] === 'submit') {
   append({ type: 'review', action: 'submit', id: rest[1], stage: rest[2] })
   say({ status: 'COMPLETED', id: rest[1], stage: rest[2] })

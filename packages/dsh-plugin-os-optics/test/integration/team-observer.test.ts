@@ -35,7 +35,7 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
@@ -58,6 +58,19 @@ interface Runtime {
 
 const TIMEOUT = 600_000
 const SHIM_DIR = join(PKG_DIR, 'test/fixtures/kit-shim')
+/**
+ * The workspace-relative team store a conversation wrote: its design's (`.os-optics/designs/<id>/team`, the runtime
+ * registers a design at the first design write) when the workspace holds exactly one, else the workspace-wide one.
+ */
+function teamRel(wsPath: string, writer?: string): string {
+  const root = join(wsPath, '.os-optics', 'designs')
+  let designs = existsSync(root) ? readdirSync(root).filter(name => existsSync(join(root, name, 'team'))) : []
+  if (writer !== undefined) {
+    designs = designs.filter(name => readFileSync(join(root, name, 'team', 'journal.jsonl'), 'utf8').split('\n').filter(Boolean)
+      .some(line => JSON.parse(line).actor?.root === writer))
+  }
+  return designs.length === 1 ? `.os-optics/designs/${designs[0]}/team` : '.os-optics/team'
+}
 const PATH = [SHIM_DIR, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':')
 
 function tarball(): string {
@@ -238,7 +251,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
       assert.equal(entry.env.DSH_OSO_PRESET, 'os-optics-lead')
       assert.equal(entry.env.OS_OPTICS_ROOT, packaged)
     }
-    const kitPrompt = `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${reviewStart[0]!.cwd}. [os-optics-mock-team:host-review]`
+    const kitPrompt = `Read ${teamRel(reviewStart[0]!.cwd)}/reviews/R1/brief-initial.md and follow it. Work in ${reviewStart[0]!.cwd}. [os-optics-mock-team:host-review]`
     const task = child.trace.find(r => r.type === 'user/message')
     assert.ok((task?.data?.content ?? []).some((part: any) => part?.text === kitPrompt), JSON.stringify(task?.data?.content))
     // The host's Kit calls carry the lead's attested identity, like the lead's own calls.
@@ -325,13 +338,18 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(children.length, 1, 'the second conversation\'s own reviewer')
     assert.equal(children[0]!.trace[0]?.agentPreset, 'os-optics-staff')
     assert.equal(rt.childTraces(first).length, 1, 'the first conversation keeps its one reviewer')
-    // The workspace's requirement is the first conversation's: the second review is focused on this conversation's
-    // own first message, verbatim, and is opened as this conversation's lead; no second init.
+    // Each conversation is its own design (the runtime registered one at its first design write): the second review
+    // is opened, as this conversation's lead, in the second design's own team, whose requirement is this
+    // conversation's own first message; the first conversation's design is never its target.
+    const designOf = (root: string): string[] => [...new Set(shimLog(ws).filter(e => e.env.DSH_OSO_ROOT_SESSION_ID === root)
+      .map(e => e.env.DSH_OSO_DESIGN_ID).filter((d): d is string => typeof d === 'string'))]
+    assert.equal(designOf(first).length, 1)
+    assert.equal(designOf(second).length, 1)
+    assert.notEqual(designOf(first)[0], designOf(second)[0])
     const kit = shimLog(ws).filter(e => e.env.DSH_SESSION_ID === second && e.argv[0] === 'team' && ['init', 'review'].includes(e.argv[1] ?? '') && e.env.DSH_OSO_PRESET === 'os-optics-lead')
-    assert.deepEqual(kit.map(e => e.argv.slice(0, 4).join(' ')), ['team review start optical'])
-    const focus = kit[0]!.argv[kit[0]!.argv.indexOf('--focus') + 1] ?? ''
-    assert.ok(focus.endsWith(briefOf('team-solo')), focus)
-    assert.match(focus, /quoted verbatim by OS Optics/)
+    assert.deepEqual(kit.map(e => e.argv.slice(0, 3).join(' ')), ['team init --text', 'team review start'])
+    assert.equal(kit[0]!.argv[3], briefOf('team-solo'))
+    assert.ok(kit.every(e => e.env.DSH_OSO_DESIGN_ID === designOf(second)[0]))
     assert.deepEqual(await audit(rt, second), [])
   })
 
@@ -386,7 +404,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
       ['team review submit R1 initial', 'optical-reviewer', 'fresh', id], ['team review submit R2 initial', 'mission-reviewer', 'fresh', id],
     ])
     assert.notEqual(reviewers[0]!.sessionId, reviewers[1]!.sessionId)
-    const journal = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const journal = readFileSync(join(ws.path, teamRel(ws.path), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
     assert.deepEqual(journal.filter(e => e.type === 'review' && e.action === 'start').map(e => [e.id, e.kind, e.actor?.root]), [['R1', 'optical', id], ['R2', 'mission', id]])
     assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
     assert.deepEqual(await audit(rt, id), [])
@@ -499,7 +517,9 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(reads.length, 2)
     assert.equal(reads[0]!.ok, false)
     assert.equal(reads[0]!.code, 'REVIEW_STAGE_ONE', JSON.stringify(reads[0]))
-    assert.equal(reads[1]!.ok, true, JSON.stringify(reads[1]))
+    // After it the guard lets the read through (the mock reads the workspace-wide path, which a bound design no longer
+    // writes, so the file itself may be absent).
+    assert.ok(reads[1]!.ok === true || reads[1]!.code === 'FS_NOT_FOUND', JSON.stringify(reads[1]))
     // Helpers never get a checkpoint.
     for (const child of children) assert.equal(notices(child.trace, CHECKPOINT_KIND).length, 0)
   })
@@ -606,7 +626,7 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     const child = children[0]!
     assert.equal(child.trace[0]?.agentPreset, 'os-optics-staff')
     // The real Kit's journal: the requirement is the user's first message verbatim, recorded and opened by the lead.
-    const journal = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const journal = readFileSync(join(ws.path, teamRel(ws.path), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
     const requirement = journal.find(e => e.type === 'ledger' && e.kind === 'requirement')
     assert.equal(requirement?.text, briefOf('team-solo-evaluate'))
     assert.equal(requirement?.source, "the user's first message (recorded by the OS Optics host)")
@@ -620,20 +640,25 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     // The reviewer's task is the Kit's prompt, verbatim, and the brief it names exists.
     const task = child.trace.find(r => r.type === 'user/message')
     const prompt = (task?.data?.content ?? []).map((part: any) => part?.text).find((text: unknown) =>
-      typeof text === 'string' && text.startsWith('Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in '))
+      typeof text === 'string' && text.startsWith(`Read ${teamRel(ws.path)}/reviews/R1/brief-initial.md and follow it. Work in `))
     assert.ok(prompt !== undefined, JSON.stringify(task?.data?.content))
-    assert.ok(existsSync(join(ws.path, '.os-optics/team/reviews/R1/brief-initial.md')))
+    assert.ok(existsSync(join(ws.path, teamRel(ws.path), 'reviews/R1/brief-initial.md')))
     assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
     assert.deepEqual(await audit(rt, id), [])
     // A second stubborn conversation in the same workspace gets its own reviewer, focused on its own request.
     const second = await start(rt, ws, 'team-solo-evaluate')
     await settled(rt, second, /the evaluated design is delivered/)
     assert.equal(rt.childTraces(second).length, 1, 'the second conversation\'s own reviewer')
-    const after = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    // Each conversation is its own design: the second one's review is R1 of its own design's team, whose requirement
+    // is its own first message; the first design's record is untouched.
+    assert.notEqual(teamRel(ws.path, second), teamRel(ws.path, id))
+    const after = readFileSync(join(ws.path, teamRel(ws.path, second), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
     const starts = after.filter(e => e.type === 'review' && e.action === 'start')
-    assert.deepEqual(starts.map(e => [e.id, e.actor?.root]), [['R1', id], ['R2', second]])
-    assert.ok(String(starts[1].focus ?? '').endsWith(briefOf('team-solo-evaluate')), JSON.stringify(starts[1]))
-    assert.equal(after.filter(e => e.type === 'ledger' && e.kind === 'requirement').length, 1)
+    assert.deepEqual(starts.map(e => [e.id, e.actor?.root]), [['R1', second]])
+    const requirements = after.filter(e => e.type === 'ledger' && e.kind === 'requirement')
+    assert.deepEqual(requirements.map(e => [e.text, e.actor?.root]), [[briefOf('team-solo-evaluate'), second]])
+    const firstJournal = readFileSync(join(ws.path, teamRel(ws.path, id), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    assert.ok(firstJournal.every(e => e.actor?.root !== second), 'the first design never gets the second conversation\'s events')
   })
 
   test('the delivery check opens an optical and a mission review with the real Kit, as the lead, for two fresh reviewers', async () => {
@@ -647,15 +672,15 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     assert.match(JSON.stringify(delivery[0]!.data.content), /optical review R1 by `optical-reviewer`, mission review R2 by `mission-reviewer`/)
     const children = rt.childTraces(id)
     assert.deepEqual(children.map(c => c.trace[0]?.agentPreset).sort(), ['os-optics-commander', 'os-optics-staff', 'os-optics-staff'])
-    const journal = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const journal = readFileSync(join(ws.path, teamRel(ws.path), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
     const opened = journal.filter(e => e.type === 'review' && e.action === 'start')
     assert.deepEqual(opened.map(e => [e.id, e.kind, e.actor?.root, e.actor?.preset, e.actor?.context]),
       [['R1', 'optical', id, 'os-optics-lead', 'root'], ['R2', 'mission', id, 'os-optics-lead', 'root']])
     // Each reviewer's task is its own review's Kit prompt, verbatim.
     const prompts = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff').map(c => (c.trace.find(r => r.type === 'user/message')?.data?.content ?? [])
-      .map((part: any) => part?.text).find((text: unknown) => typeof text === 'string' && text.startsWith('Read .os-optics/team/reviews/')))
+      .map((part: any) => part?.text).find((text: unknown) => typeof text === 'string' && text.startsWith(`Read ${teamRel(ws.path)}/reviews/`)))
     assert.deepEqual(prompts.map(p => /reviews\/(R\d)\//.exec(String(p))?.[1]).sort(), ['R1', 'R2'])
-    for (const review of ['R1', 'R2']) assert.ok(existsSync(join(ws.path, `.os-optics/team/reviews/${review}/brief-initial.md`)))
+    for (const review of ['R1', 'R2']) assert.ok(existsSync(join(ws.path, teamRel(ws.path), `reviews/${review}/brief-initial.md`)))
     assert.deepEqual(await audit(rt, id), [])
   })
 })
