@@ -203,6 +203,46 @@ export const SCRIPTS = Object.freeze({
     ],
     final: 'MOCK-FINAL: the design is delivered; it was not independently reviewed (unreviewed scope reported).',
   },
+  // The host-started reviewer (its prompt is the Kit shim's review prompt, which carries this marker): it tries to
+  // read the team record before its first judgement (refused), then submits it.
+  'host-review': {
+    steps: [
+      { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
+      sh('os-optics-kit team review submit R1 initial --file judgement.md'),
+    ],
+    final: 'MOCK-FINAL: host-started review R1: initial judgement submitted.',
+  },
+  // More costly solo work in the same conversation after an app restart.
+  'team-solo-more': {
+    steps: [
+      sh('os-optics-kit tolerance run.json'),
+      sh('os-optics-kit node commit --branch d -m "fourth route"'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: more solo work after the restart; still not independently reviewed.',
+  },
+  // The stubborn solo lead with no Kit design commands (the real-Kit variant): stand-in evaluate.py branches only.
+  'team-solo-evaluate': {
+    steps: [
+      sh('python3 scripts/evaluate.py --branch a'),
+      sh('python3 scripts/evaluate.py --branch b'),
+      sh('python3 scripts/evaluate.py --branch c'),
+      sh('python3 scripts/evaluate.py --branch d'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: the evaluated design is delivered; it was not independently reviewed.',
+  },
+  // A lead that acts on its checkpoint by delegating, then keeps working.
+  'team-checkpoint-delegate': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit tolerance run.json'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: the lead delegated after its checkpoint.',
+  },
   'team-simple': {
     steps: [sh('os-optics-kit case run lens.json'), sh('python3 scripts/outcome.py write --review NOT_REQUIRED')],
     final: 'MOCK-FINAL: the simple design is delivered.',

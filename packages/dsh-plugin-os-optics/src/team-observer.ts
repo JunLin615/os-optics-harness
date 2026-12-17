@@ -16,7 +16,7 @@
  * 2. **One delivery review check per outcome.** When the root lead writes `deliverable/outcome.json` and its `review`
  *    block (outcome schema v2) says UNREVIEWED or PARTIAL, the lead gets one notice (`os-optics-review-check`) per
  *    outcome file content, at most two per conversation: commission the missing reviews, or finish and state the
- *    unreviewed scope apart from the physical results. The host never starts a review itself.
+ *    unreviewed scope apart from the physical results. This check itself starts nothing.
  * 3. **Bound helpers stay single.** A helper whose prompt carries a Kit brief (`.os-optics/team/briefs/...` or
  *    `.os-optics/team/reviews/RN/brief-initial.md`) is bound to that Kit task or review. A second dispatch of the same
  *    brief is refused while the first helper is running or has work queued (`send_message` reaches it), and refused
@@ -27,20 +27,36 @@
  *    it judges the design first. That is a guard against accidental anchoring, not a sandbox: a shell command can
  *    still reach any file.
  *
+ * 4. **One host-started review when the checkpoint is ignored.** In Autonomous mode, when the root lead got the
+ *    checkpoint, took a step, made no decision (no helper, no Kit task or review, no in-flight dispatch, no
+ *    `team ledger add strategy`) and then does further costly work (another non-terminal signal, or is about to write
+ *    the outcome), the host starts ONE independent optical review itself, through the same paths a lead would use: the
+ *    Kit (`os-optics-kit team init --text <the user's first message, verbatim>` when there is no team record, then
+ *    `team review start optical`, run in the conversation's workspace with the lead's attested identity) and the
+ *    runtime's own subagent service (one fresh `os-optics-staff` child of the lead, the Kit's prompt verbatim, its
+ *    result delivered to the lead). The lead gets one notice (`os-optics-team-corrective`) naming what was started
+ *    and why; it keeps strategic control. When that is impossible (no Kit, a Kit refusal, no user brief, no staff
+ *    preset, no capacity, a runtime refusal) nothing is started and the notice names the concrete reason instead. At
+ *    most one attempt per conversation, never retried, and the notice is found again after a restart.
+ *
  * The notices are plugin notices, never human input (the unattended audit does not count them). The Kit records who
- * did what (`identity-env.ts` attests it); this module only reads the Kit journal's `task` and `review*` events.
+ * did what (`identity-env.ts` attests it); this module only reads the Kit journal's `task` and `review*` events and,
+ * for promise 4 only, runs the two Kit commands above.
  */
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { constants } from 'node:fs'
+import { access, readFile } from 'node:fs/promises'
+import { delimiter, join } from 'node:path'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
-import { isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
+import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 
 export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
 export const REVIEW_CHECK_KIND = 'os-optics-review-check'
 export const CHILD_FAILED_KIND = 'os-optics-team-child-failed'
+export const CORRECTIVE_KIND = 'os-optics-team-corrective'
 /** Every message source kind this module writes: plugin notices, never human input. */
-export const NOTICE_KINDS: readonly string[] = Object.freeze([CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND])
+export const NOTICE_KINDS: readonly string[] = Object.freeze([CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND])
 export const STAFF_PRESET = 'os-optics-staff'
 export const COMMANDER_PRESET = 'os-optics-commander'
 /** Review checks per conversation, whatever the outcome files say. */
@@ -59,6 +75,8 @@ declare module '@deepseek-ai/dsh-llm' {
     'os-optics-review-check': { kind: 'os-optics-review-check'; form: 'notice'; summary: string }
     /** A helper bound to a Kit task or review stopped without finishing. */
     'os-optics-team-child-failed': { kind: 'os-optics-team-child-failed'; form: 'notice'; summary: string }
+    /** The checkpoint was ignored: the host started one independent review, or says why it could not. */
+    'os-optics-team-corrective': { kind: 'os-optics-team-corrective'; form: 'notice'; summary: string }
   }
 }
 
@@ -81,6 +99,7 @@ const OPTIMISE_OR_SWEEP = new RegExp(`${KIT}(optimize|sweep)\\b`)
 const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF_MODEL)"|"(?:assessment|status)"\s*:\s*"UNMET"|"UNMET"/
 const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx|candidates|cad\\s+export)\\b|\\bos-optics-lens\\b`)
 const OUTCOME_WRITE = /\boutcome\.py\s+write\b/
+const STRATEGY = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+strategy\\b`)
 const WRITTEN = /"status"\s*:\s*"WRITTEN"/
 
 /** The shell call in a tool execution: any tool whose arguments carry a `command` string. */
@@ -251,6 +270,150 @@ export function childFailedText(name: string, binding: Binding, stopReason: stri
     + 'with a fresh brief.'
 }
 
+// ------------------------------------------------------------------------------------------------ corrective review
+
+/** The Kit command the host runs for the corrective review (resolved on the Host process PATH). */
+export const KIT_COMMAND = 'os-optics-kit'
+/** The fresh-context subagent provider the product composition gives the `subagent` tool. */
+export const FRESH_PROVIDER = 'spawn'
+export const CORRECTIVE_NAME = 'optical-reviewer'
+export const CORRECTIVE_LABEL = 'Independent optical review (started by OS Optics)'
+/** The `--source` of a requirement the host records for the user. */
+export const FIRST_MESSAGE_SOURCE = "the user's first message (recorded by the OS Optics host)"
+
+/** Whether a successful command records the lead's own organisation decision (its explicit opt-out). */
+export function isStrategyDecision(call: ShellCall): boolean {
+  return call.ok && STRATEGY.test(call.command)
+}
+
+/** What the corrective decision depends on; every fact is read before the call. */
+export interface CorrectiveFacts {
+  readonly mode: DesignMode
+  readonly preset: string | undefined
+  readonly isRoot: boolean
+  /** The costly signal now (a non-terminal one, or the outcome about to be written). */
+  readonly signal: Signal | undefined
+  /** The checkpoint: not given, queued, or delivered to the lead (it took a step since). */
+  readonly checkpoint: 'none' | 'queued' | 'delivered'
+  /** The one attempt of this conversation was already made (or its notice is in the Session). */
+  readonly attempted: boolean
+  /** The lead recorded its decision (`team ledger add strategy`) after the checkpoint. */
+  readonly decided: boolean
+  /** Helpers in the conversation's tree, plus dispatches in flight. */
+  readonly helpers: number
+  /** Kit reviews and tasks in the team record. */
+  readonly kitHelp: number
+}
+
+export type CorrectiveVerdict =
+  | { act: true }
+  | { act: false; why: 'mode' | 'preset' | 'not-root' | 'no-signal' | 'no-checkpoint' | 'not-delivered' | 'attempted'
+      | 'decided' | 'help-exists' }
+
+/**
+ * Whether the host starts the one corrective review now. Only for the root lead in Autonomous mode, after a delivered
+ * checkpoint and a further costly signal, once, and only when the lead neither organised help nor recorded a decision.
+ */
+export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
+  if (f.mode !== 'autonomous') return { act: false, why: 'mode' }
+  if (f.preset !== LEAD_PRESET) return { act: false, why: 'preset' }
+  if (!f.isRoot) return { act: false, why: 'not-root' }
+  if (f.signal === undefined) return { act: false, why: 'no-signal' }
+  if (f.checkpoint === 'none') return { act: false, why: 'no-checkpoint' }
+  if (f.checkpoint === 'queued') return { act: false, why: 'not-delivered' }
+  if (f.attempted) return { act: false, why: 'attempted' }
+  if (f.decided) return { act: false, why: 'decided' }
+  if (f.helpers > 0 || f.kitHelp > 0) return { act: false, why: 'help-exists' }
+  return { act: true }
+}
+
+/** Why the host could not start the corrective review: concrete and observable. */
+export type CorrectiveLimit =
+  | { code: 'KIT_NOT_FOUND'; path: string }
+  | { code: 'KIT_FAILED'; command: string; exit: number | string | null; kitCode?: string; message?: string }
+  | { code: 'NO_USER_BRIEF' }
+  | { code: 'NO_WORKSPACE' }
+  | { code: 'STAFF_PRESET_UNAVAILABLE'; detail: string }
+  | { code: 'NO_FRESH_PROVIDER'; detail: string }
+  | { code: 'CAPACITY_FULL'; running: number; limit: number }
+  | { code: 'DEPTH_LIMIT'; maxDepth: number }
+  | { code: 'START_FAILED'; errorCode?: string; message: string }
+
+/** The reason sentence of a limit. */
+export function limitReason(limit: CorrectiveLimit): string {
+  switch (limit.code) {
+    case 'KIT_NOT_FOUND':
+      return `the OS Optics Kit command \`${KIT_COMMAND}\` is not on the host's PATH (${limit.path === '' ? 'empty' : limit.path})`
+    case 'KIT_FAILED': {
+      const why = [limit.kitCode, limit.message].filter((part): part is string => typeof part === 'string' && part !== '')
+      return `\`${limit.command}\` failed (exit ${limit.exit ?? 'unknown'}${why.length > 0 ? `, ${why.join(': ')}` : ''})`
+    }
+    case 'NO_USER_BRIEF':
+      return 'the conversation has no first user message to record as the requirement, and OS Optics does not invent one'
+    case 'NO_WORKSPACE':
+      return "the conversation's workspace folder is unknown"
+    case 'STAFF_PRESET_UNAVAILABLE':
+      return `the ${STAFF_PRESET} preset is not available (${limit.detail})`
+    case 'NO_FRESH_PROVIDER':
+      return `no fresh-context subagent provider is available (${limit.detail})`
+    case 'CAPACITY_FULL':
+      return `all ${limit.limit} helper slots of this conversation are in use (${limit.running} running)`
+    case 'DEPTH_LIMIT':
+      return `the delegation depth setting (${limit.maxDepth}) allows no helper`
+    case 'START_FAILED':
+      return `the runtime did not start the reviewer (${limit.errorCode === undefined ? '' : `${limit.errorCode}: `}${limit.message})`
+  }
+}
+
+/** The opening shared by both corrective notices: what was ignored and what happened since. */
+function ignored(signal: Signal): string {
+  return 'OS Optics team (once per conversation): the team checkpoint got no decision (no helper, no review, no '
+    + `recorded strategy), and costly work went on: ${signal.detail}.`
+}
+
+/** The notice after the host started the review. */
+export function correctiveText(signal: Signal, started: { name: string; review: string }): string {
+  return [
+    `${ignored(signal)} So OS Optics started one independent optical review of the design as it stands: Kit review `
+      + `${started.review}, reviewer \`${started.name}\` (an ${STAFF_PRESET} helper with its own fresh context and only the `
+      + "Kit's review brief).",
+    `- Its result comes to you when it finishes; \`send_message\` to ${started.name} reaches it meanwhile.`,
+    '- You keep strategic control: decide what to do with the review, start any other help yourself (for example a '
+      + 'mission review), or record your decision with `os-optics-kit team ledger add strategy "..."`.',
+    'OS Optics starts no other helper in this conversation.',
+  ].join('\n')
+}
+
+/** The notice when the host could not start the review: the concrete reason, and that it will not try again. */
+export function limitText(signal: Signal, limit: CorrectiveLimit): string {
+  return [
+    `${ignored(signal)} OS Optics tried to start one independent optical review and could not: ${limitReason(limit)}.`,
+    'Nothing was started, and OS Optics will not try again in this conversation.',
+    '- The design stays unreviewed: in your final message state the unreviewed scope apart from the physical results, '
+      + 'and never call the work reviewed.',
+    `- Or start a review yourself: \`os-optics-kit team review start optical\`, then \`subagent\` with \`agent_preset: `
+      + `"${STAFF_PRESET}"\` and only the returned prompt.`,
+  ].join('\n')
+}
+
+/** The Kit's JSON answer (stdout) or refusal (stderr `{"error": {"code", "message"}}`). */
+export function kitAnswer(text: string): Record<string, unknown> | undefined {
+  const lines = text.split('\n').map(line => line.trim()).filter(line => line.startsWith('{'))
+  for (const line of lines.reverse()) {
+    try {
+      const value = JSON.parse(line) as unknown
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+    } catch { /* not JSON */ }
+  }
+  return undefined
+}
+
+/** The text of a user message: its text parts, verbatim, joined. */
+export function messageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  return contentText(content)
+}
+
 /** A plugin notice as the durable user-role message the Session records. */
 export function noticeMessage(kind: string, summary: string, text: string): unknown {
   const message = {
@@ -357,6 +520,8 @@ export interface JournalFacts {
   readonly exists: boolean
   readonly instanceEnds: ReadonlyMap<string, ReadonlySet<string>>
   readonly closedTasks: ReadonlySet<string>
+  /** Kit tasks opened (any task event names one). */
+  readonly tasks: ReadonlySet<string>
   readonly reviews: ReadonlyMap<string, { kind: string; stages: ReadonlySet<string> }>
 }
 
@@ -364,6 +529,7 @@ export interface JournalFacts {
 export function journalFacts(text: string | undefined): JournalFacts {
   const instanceEnds = new Map<string, Set<string>>()
   const closedTasks = new Set<string>()
+  const tasks = new Set<string>()
   const reviews = new Map<string, { kind: string; stages: Set<string> }>()
   for (const line of (text ?? '').split('\n')) {
     if (line.trim() === '') continue
@@ -371,6 +537,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
     try { event = JSON.parse(line) as Record<string, unknown> } catch { continue }
     if (event.schema !== JOURNAL_SCHEMA || event.schema_version !== 1) continue
     if (event.type === 'task' && typeof event.name === 'string') {
+      tasks.add(event.name)
       if (event.action === 'close') closedTasks.add(event.name)
       if (event.action === 'instance' && event.phase === 'end' && typeof event.label === 'string') {
         const ends = instanceEnds.get(event.name) ?? new Set<string>()
@@ -383,7 +550,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
       if (event.action === 'submit' && typeof event.stage === 'string') reviews.get(event.id)?.stages.add(event.stage)
     }
   }
-  return { exists: text !== undefined, instanceEnds, closedTasks, reviews }
+  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews }
 }
 
 /** Whether the team record shows the end of `helper`'s work on `binding`. */
@@ -467,12 +634,50 @@ export interface ObserverContext {
                                         next: () => Promise<StepDecision>) => Promise<StepDecision>,
      options?: { prepend?: boolean }): unknown
   on(event: 'subagent/end', listener: (info: { id: string; parentSessionId: string; stopReason?: string }) => void): unknown
-  readonly logger?: { warn(message: string, ...args: unknown[]): void }
+  readonly logger?: { warn(message: string, ...args: unknown[]): void; info?(message: string, ...args: unknown[]): void }
 }
+
+/** One finished Kit command: its exit (a number, a signal or error name, or null) and output. */
+export interface KitRun { readonly exit: number | string | null; readonly stdout: string; readonly stderr: string }
+export type KitRunner = (bin: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => Promise<KitRun>
 
 export interface ObserverOptions {
   /** The design mode in force (`policy.ts` `currentMode()`). */
   modeInForce(): Promise<DesignMode>
+  /** The Host process environment (PATH finds the Kit); `process.env` by default. */
+  env?: NodeJS.ProcessEnv
+  /** Runs a Kit command; a child process by default. */
+  runKit?: KitRunner
+}
+
+const KIT_TIMEOUT_MS = 120_000
+
+/** Run one command without a shell and report its exit and output (never throws). */
+export const runKitProcess: KitRunner = (bin, args, options) => new Promise((resolve) => {
+  execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: KIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024,
+                             windowsHide: true, encoding: 'utf8' }, (error, stdout, stderr) => {
+    const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
+    const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
+      : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
+    resolve({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
+  })
+})
+
+/** The first executable `command` on `path` (Windows: also with the PATHEXT endings). */
+export async function findOnPath(command: string, path: string | undefined, platform = process.platform,
+                                 pathExt = process.env.PATHEXT): Promise<string | undefined> {
+  const endings = platform === 'win32' ? ['', ...(pathExt ?? '.EXE').split(';').filter(e => /^\.(exe|com)$/i.test(e))] : ['']
+  for (const dir of (path ?? '').split(platform === 'win32' ? ';' : delimiter)) {
+    if (dir === '') continue
+    for (const ending of endings) {
+      const candidate = join(dir, command + ending)
+      try {
+        await access(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK)
+        return candidate
+      } catch { /* next */ }
+    }
+  }
+  return undefined
 }
 
 interface RootState {
@@ -480,6 +685,19 @@ interface RootState {
   substantive: boolean
   checkpoint: 'none' | 'queued'
   readonly reviewDigests: Set<string>
+  /** The one corrective attempt: not made, being made, or made (started, limited, or found after a restart). */
+  corrective: 'none' | 'running' | 'done'
+  /** The lead recorded `team ledger add strategy` after its checkpoint. */
+  decided: boolean
+}
+
+interface SubagentsLike {
+  listDescendants?(id: string): Promise<DescendantEntry[]>
+  getProvider?(name: string): { name?: string; inheritsParentContext?: boolean; capabilities?: { agentPreset?: boolean };
+                                agentRouteDefaults?: unknown } | undefined
+  capacityOf?(caller: unknown): { running: number; limit: number }
+  resolveMaxDepth?(configured: undefined): number | undefined
+  startActivation?(spec: Record<string, unknown>): Promise<{ name?: string; childId?: string }>
 }
 
 interface DescendantEntry { kind?: string; id?: string; activity?: string; path?: string }
@@ -493,6 +711,10 @@ export class TeamObserver {
   private readonly deniedOnce = new Set<string>()
   private readonly failed = new Set<string>()
   private readonly substantive = new Set<string>()
+  /** Roots whose checkpoint reached the lead (it took a step with it). */
+  private readonly delivered = new Set<string>()
+  /** `subagent*` dispatches in flight, per conversation root. */
+  private readonly dispatching = new Map<string, Set<unknown>>()
 
   private readonly ctx: ObserverContext
   private readonly options: ObserverOptions
@@ -539,8 +761,11 @@ export class TeamObserver {
   }
 
   private async seed(root: string): Promise<RootState> {
-    const state: RootState = { branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set() }
-    for (const event of await this.ownEvents(root)) {
+    const state: RootState = {
+      branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
+    }
+    const own = await this.ownEvents(root)
+    for (const [index, event] of own.entries()) {
       if (event.type !== 'user/message') continue
       const message = event.data as { source?: { kind?: unknown }; content?: unknown } | undefined
       const kind = message?.source?.kind
@@ -548,7 +773,12 @@ export class TeamObserver {
         state.checkpoint = 'queued'
         state.substantive = true
         this.substantive.add(root)
+        // A checkpoint in the Session was delivered; a strategy recorded after it is the lead's decision.
+        this.delivered.add(root)
+        if (storedShellCalls(own.slice(index + 1)).some(isStrategyDecision)) state.decided = true
       }
+      // The one corrective attempt was made before a restart: never again.
+      if (kind === CORRECTIVE_KIND) state.corrective = 'done'
       if (kind === REVIEW_CHECK_KIND) {
         const digest = /\(outcome ([0-9a-f]{16})\)/.exec(contentText(message?.content))?.[1]
         state.reviewDigests.add(digest ?? `unknown-${state.reviewDigests.size}`)
@@ -643,10 +873,21 @@ export class TeamObserver {
     const agent = exec.agent
     if (agent === undefined) return { kind: 'allow' }
     const prompt = (exec.arguments as { prompt?: unknown } | null)?.prompt
-    if (exec.name.startsWith('subagent') && typeof prompt === 'string') return this.guardDispatch(exec, agent, prompt)
+    if (exec.name.startsWith('subagent') && typeof prompt === 'string') {
+      const decision = await this.guardDispatch(exec, agent, prompt)
+      if (decision.kind === 'allow') this.inFlightDispatches(this.rootOf(agent)).add(exec)
+      return decision
+    }
     // Seed the conversation before its first shell call after a restart resolves the shell environment
     // (`DSH_OSO_REVIEW_EXPECTED` is read then).
-    if (typeof (exec.arguments as { command?: unknown } | null)?.command === 'string') await this.state(this.rootOf(agent))
+    const command = (exec.arguments as { command?: unknown } | null)?.command
+    if (typeof command === 'string') {
+      const state = await this.state(this.rootOf(agent))
+      // The outcome is about to be written (delivery): the last moment for the corrective review.
+      if (!isSubagent(agent.session.header) && OUTCOME_WRITE.test(command)) {
+        await this.correct(agent, state, { kind: 'terminal', detail: 'the outcome is about to be written' }, exec.signal)
+      }
+    }
     if (!isSubagent(agent.session.header)) return { kind: 'allow' }
     const binding = await this.binding(agent.id)
     if (binding?.review === undefined) return { kind: 'allow' }
@@ -695,6 +936,7 @@ export class TeamObserver {
     if (agent === undefined) return
     const prompt = (exec.arguments as { prompt?: unknown } | null)?.prompt
     if (exec.name.startsWith('subagent') && typeof prompt === 'string') {
+      this.dispatching.get(this.rootOf(agent))?.delete(exec)
       await this.afterDispatch(exec, agent, prompt, result)
       return
     }
@@ -704,6 +946,8 @@ export class TeamObserver {
     const state = await this.state(root)
     const { signal, branches } = classify(call, state.branches)
     for (const branch of branches) state.branches.add(branch)
+    // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
+    if (!isSubagent(agent.session.header) && this.delivered.has(root) && isStrategyDecision(call)) state.decided = true
     if (signal === undefined) return
     if (signal.kind !== 'terminal') {
       state.substantive = true
@@ -715,7 +959,10 @@ export class TeamObserver {
       await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
       return
     }
-    if (state.checkpoint !== 'none') return
+    if (state.checkpoint !== 'none') {
+      await this.correct(agent, state, signal, exec.signal)
+      return
+    }
     const mode = await this.options.modeInForce()
     if (!wantsCheckpoint({ mode, preset: this.preset(agent), isRoot: true, alreadyNotified: false, signal })) return
     state.checkpoint = 'queued'
@@ -723,6 +970,162 @@ export class TeamObserver {
     const helpers = (await this.descendants(root)).length
     const text = checkpointText(signal, { helpers, reviews: facts.reviews.size, team: facts.exists })
     this.queue(agent.id, noticeMessage(CHECKPOINT_KIND, `Team checkpoint: ${signal.detail}`, text))
+  }
+
+  private inFlightDispatches(root: string): Set<unknown> {
+    let set = this.dispatching.get(root)
+    if (set === undefined) {
+      set = new Set()
+      this.dispatching.set(root, set)
+    }
+    return set
+  }
+
+  // ---- the corrective review (promise 4)
+
+  /**
+   * After an ignored checkpoint and a further costly `signal` of the root lead `agent`: decide, and when it is due make
+   * the conversation's one attempt (start the review, or say why it cannot be started). Never throws.
+   */
+  private async correct(agent: LiveAgent, state: RootState, signal: Signal, abort: AbortSignal | undefined): Promise<void> {
+    if (state.corrective !== 'none' || abort?.aborted === true) return
+    const root = agent.id
+    state.corrective = 'running'
+    let act = false
+    try {
+      const journal = await this.journal(agent)
+      const verdict = correctiveDecision({
+        mode: await this.options.modeInForce(), preset: this.preset(agent), isRoot: !isSubagent(agent.session.header),
+        signal, checkpoint: state.checkpoint === 'none' ? 'none' : this.delivered.has(root) ? 'delivered' : 'queued',
+        attempted: false, decided: state.decided,
+        helpers: (await this.descendants(root)).length + (this.dispatching.get(root)?.size ?? 0),
+        kitHelp: journal.reviews.size + journal.tasks.size,
+      })
+      act = verdict.act
+      if (!act) return
+      const outcome = await this.startReview(agent, journal, abort)
+      const message = 'limit' in outcome
+        ? noticeMessage(CORRECTIVE_KIND, `Team: no review started (${outcome.limit.code})`, limitText(signal, outcome.limit))
+        : noticeMessage(CORRECTIVE_KIND, `Team: OS Optics started review ${outcome.review} (${outcome.name})`,
+                        correctiveText(signal, outcome))
+      if ('limit' in outcome) {
+        this.ctx.logger?.warn(`os-optics team observer: no corrective review for conversation ${root}: ${limitReason(outcome.limit)}`)
+      } else {
+        this.ctx.logger?.info?.(`os-optics team observer: started corrective review ${outcome.review} (${outcome.name}) for conversation ${root}`)
+      }
+      this.queue(agent.id, message)
+    } finally {
+      state.corrective = act ? 'done' : 'none'
+    }
+  }
+
+  /** Run the Kit and start the reviewer; a concrete limit when any part is impossible. Never throws. */
+  private async startReview(agent: LiveAgent, journal: JournalFacts, abort: AbortSignal | undefined):
+  Promise<{ name: string; review: string } | { limit: CorrectiveLimit }> {
+    const subagents = this.service<SubagentsLike>('subagents')
+    // Runtime preconditions first, so the Kit opens no review that nobody could take.
+    const cwd = this.workspace(agent)
+    if (cwd === undefined || cwd === '') return { limit: { code: 'NO_WORKSPACE' } }
+    const presets = this.service<{ resolve?(id: string): Promise<{ broken?: unknown }> }>('agentPresets')
+    try {
+      if (typeof presets?.resolve !== 'function') return { limit: { code: 'STAFF_PRESET_UNAVAILABLE', detail: 'no preset registry' } }
+      const staff = await presets.resolve(STAFF_PRESET)
+      if (staff.broken !== undefined) {
+        return { limit: { code: 'STAFF_PRESET_UNAVAILABLE', detail: `broken: ${errorText(staff.broken)}` } }
+      }
+    } catch (error) {
+      return { limit: { code: 'STAFF_PRESET_UNAVAILABLE', detail: errorText(error) } }
+    }
+    const provider = subagents?.getProvider?.(FRESH_PROVIDER)
+    if (subagents?.startActivation === undefined || provider === undefined) {
+      return { limit: { code: 'NO_FRESH_PROVIDER', detail: `provider "${FRESH_PROVIDER}" is not registered` } }
+    }
+    if (provider.inheritsParentContext === true || provider.capabilities?.agentPreset !== true) {
+      return { limit: { code: 'NO_FRESH_PROVIDER', detail: `provider "${FRESH_PROVIDER}" cannot start a fresh preset child` } }
+    }
+    let maxDepth: number | undefined
+    try {
+      const capacity = subagents.capacityOf?.(agent)
+      if (capacity !== undefined && capacity.running >= capacity.limit) {
+        return { limit: { code: 'CAPACITY_FULL', running: capacity.running, limit: capacity.limit } }
+      }
+      maxDepth = subagents.resolveMaxDepth?.(undefined)
+    } catch (error) {
+      return { limit: { code: 'START_FAILED', errorCode: (error as { code?: string }).code, message: errorText(error) } }
+    }
+    if (maxDepth !== undefined && maxDepth < 1) return { limit: { code: 'DEPTH_LIMIT', maxDepth } }
+
+    // The Kit, as the lead would run it: its workspace, its attested identity.
+    const env = this.options.env ?? process.env
+    const bin = await findOnPath(KIT_COMMAND, env.PATH ?? env.Path)
+    if (bin === undefined) return { limit: { code: 'KIT_NOT_FOUND', path: env.PATH ?? env.Path ?? '' } }
+    const kitEnv = hostCallEnv(env, { header: agent.session.header, root: agent.id, preset: LEAD_PRESET,
+                                      reviewExpected: this.reviewExpected(agent.id) })
+    const run = this.options.runKit ?? runKitProcess
+    const kit = async (args: string[]): Promise<{ answer?: Record<string, unknown>; limit?: CorrectiveLimit }> => {
+      const done = await run(bin, args, { cwd, env: kitEnv })
+      const answer = kitAnswer(done.stdout)
+      if (done.exit === 0 && answer !== undefined) return { answer }
+      const refusal = (kitAnswer(done.stderr)?.error ?? undefined) as { code?: unknown; message?: unknown } | undefined
+      const shown = [KIT_COMMAND, ...args.map(arg => (arg.length > 40 || /\s/.test(arg) ? '"..."' : arg))].join(' ')
+      return { limit: { code: 'KIT_FAILED', command: shown, exit: done.exit,
+                        ...(typeof refusal?.code === 'string' ? { kitCode: refusal.code } : {}),
+                        message: typeof refusal?.message === 'string' ? refusal.message.slice(0, 300)
+                          : done.exit === 0 ? 'no JSON answer' : lastLine(done.stderr) } }
+    }
+    if (!journal.exists) {
+      const brief = await this.firstUserMessage(agent.id)
+      if (brief === undefined) return { limit: { code: 'NO_USER_BRIEF' } }
+      const init = await kit(['team', 'init', '--text', brief, '--source', FIRST_MESSAGE_SOURCE])
+      if (init.limit !== undefined && !(init.limit.code === 'KIT_FAILED' && init.limit.kitCode === 'REQUIREMENT_EXISTS')) {
+        return { limit: init.limit }
+      }
+    }
+    const started = await kit(['team', 'review', 'start', 'optical'])
+    if (started.limit !== undefined) return { limit: started.limit }
+    const id = started.answer?.id
+    const prompt = started.answer?.prompt
+    if (typeof id !== 'string' || typeof prompt !== 'string' || prompt === '') {
+      return { limit: { code: 'KIT_FAILED', command: `${KIT_COMMAND} team review start optical`, exit: 0,
+                        message: 'its answer has no review id or prompt' } }
+    }
+
+    // One fresh staff child of the lead, exactly as the `subagent` tool starts one; its result goes to the lead.
+    const route = provider.agentRouteDefaults === undefined
+      ? this.service<{ defaultRoute?(): { provider?: string; model?: string } | undefined }>('subagentModelSelection')?.defaultRoute?.()
+      : undefined
+    try {
+      const child = await subagents.startActivation({
+        provider: FRESH_PROVIDER,
+        label: CORRECTIVE_LABEL,
+        name: CORRECTIVE_NAME,
+        prompt: [{ type: 'text', text: prompt }],
+        parent: agent,
+        agentPreset: STAFF_PRESET,
+        ...(route?.provider !== undefined && route.model !== undefined
+          ? { agentOptions: { provider: route.provider, model: route.model } } : {}),
+        ...(maxDepth === undefined ? {} : { maxDepth }),
+        signal: abort ?? new AbortController().signal,
+        delivery: 'parent',
+      })
+      const binding = bindingOf(prompt) ?? { key: `review:${id}`, path: `.os-optics/team/reviews/${id}/brief-initial.md`, review: id }
+      if (typeof child.childId === 'string') this.bindings.set(child.childId, Promise.resolve(binding))
+      return { name: typeof child.name === 'string' ? child.name : CORRECTIVE_NAME, review: id }
+    } catch (error) {
+      return { limit: { code: 'START_FAILED', errorCode: (error as { code?: string }).code, message: errorText(error) } }
+    }
+  }
+
+  /** The conversation's first message from the user, verbatim (its text parts), or undefined. */
+  private async firstUserMessage(root: string): Promise<string | undefined> {
+    for (const event of await this.ownEvents(root)) {
+      if (event.type !== 'user/message') continue
+      const message = event.data as { source?: { kind?: unknown }; content?: unknown } | undefined
+      if (message?.source !== undefined && message.source.kind !== 'user') continue
+      const text = messageText(message?.content)
+      return text.trim() === '' ? undefined : text
+    }
+    return undefined
   }
 
   private async afterDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string, result: ResultLike): Promise<void> {
@@ -789,8 +1192,21 @@ export class TeamObserver {
     const notices = this.pending.get(agentId)
     if (notices === undefined || notices.length === 0) return decision
     this.pending.delete(agentId)
+    if (notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)) {
+      this.delivered.add(agentId)
+    }
     return { ...decision, messages: [...decision.messages, ...notices] }
   }
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message.slice(0, 300)
+  if (typeof error === 'string') return error.slice(0, 300)
+  try { return JSON.stringify(error).slice(0, 300) } catch { return String(error) }
+}
+
+function lastLine(text: string): string {
+  return text.trim().split('\n').at(-1)?.slice(0, 300) ?? ''
 }
 
 /** Register the observer's listeners on `ctx`; returns it so `identity-env.ts` can read `reviewExpected`. */

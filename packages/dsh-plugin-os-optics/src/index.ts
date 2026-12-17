@@ -14,8 +14,9 @@
  * continuation, undo). The agent the user talks to is asked for short progress updates while it works
  * (`progress-updates.ts`, a backport of DSH's own). Every model shell call carries host-attested identity
  * (`identity-env.ts`: `DSH_OSO_*`, which the Kit stamps on its team record), and the team observer
- * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, keeps a Kit task or
- * review to a single helper, and keeps reviews independent.
+ * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, starts one
+ * independent review itself (through the Kit and the runtime's subagent service) when the lead ignores the checkpoint
+ * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent.
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'

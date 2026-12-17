@@ -4,11 +4,14 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  CHECKPOINT_KIND, CHILD_FAILED_KIND, NOTICE_KINDS, REVIEW_CHECK_KIND, STAFF_PRESET, bindingOf, checkpointText,
-  childFailedText, classify, dispatchDecision, presetChoices, installTeamObserver, isolationDenial, journalFacts, recordedEnd,
-  reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type ObserverContext, type ShellCall, type Signal,
+  CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
+  STAFF_PRESET, bindingOf, checkpointText, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
+  findOnPath, kitAnswer, limitReason, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
+  type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
 import { PLUGIN_NOTICE_KINDS, unattendedViolations } from '../support/unattended-audit.ts'
+import { contextOf, hostCallEnv, identityVariables, rootSessionId, type HeaderLike } from '../../src/identity-env.ts'
 
 const ok = (command: string, output = '{"status":"COMPLETED"}'): ShellCall => ({ command, ok: true, output })
 const none = new Set<string>()
@@ -206,7 +209,9 @@ interface Fake {
   workspace: string
 }
 
-function fakeRuntime(mode: 'autonomous' | 'user-directed' = 'autonomous', priorEvents: unknown[] = []): Fake & { observer: ReturnType<typeof installTeamObserver> } {
+function fakeRuntime(mode: 'autonomous' | 'user-directed' = 'autonomous', priorEvents: unknown[] = [],
+                     extra: { services?: Record<string, unknown>; options?: Partial<ObserverOptions> } = {}):
+Fake & { observer: ReturnType<typeof installTeamObserver> } {
   const workspace = mkdtempSync(join(tmpdir(), 'oso-team-'))
   const listeners = new Map<string, (...args: any[]) => any>()
   const agents = new Map<string, any>()
@@ -223,12 +228,14 @@ function fakeRuntime(mode: 'autonomous' | 'user-directed' = 'autonomous', priorE
         events: id === 'S-lead' ? priorEvents : [], inheritedEventCount: 0, [Symbol.dispose]() {},
       }),
     },
+    ...extra.services,
   }
   const ctx: ObserverContext = {
     get: (name: string) => services[name],
     on: ((event: string, listener: (...args: any[]) => any) => { listeners.set(event, listener) }) as ObserverContext['on'],
   }
-  const observer = installTeamObserver(ctx, { modeInForce: async () => mode })
+  // No Kit on PATH unless a test gives one: the corrective review then names that limit.
+  const observer = installTeamObserver(ctx, { modeInForce: async () => mode, env: { PATH: '' }, ...extra.options })
   return { ctx, listeners, agents, workspace, observer }
 }
 
@@ -251,9 +258,12 @@ test('runtime: one checkpoint at the first substantive signal, delivered at the 
   const first = await step(f, 'S-lead')
   assert.deepEqual(first.map(m => m.source.kind), [CHECKPOINT_KIND])
   assert.equal(f.observer.reviewExpected('S-lead'), true)
+  // The checkpoint is never repeated (the ignored checkpoint leads to the one corrective notice, tested below).
   for (const command of ['os-optics-kit tolerance r', 'os-optics-kit optimize s', 'os-optics-kit node commit --branch c']) {
     await call(f, 'S-lead', command)
   }
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+  await call(f, 'S-lead', 'os-optics-kit dfx check p')
   assert.deepEqual(await step(f, 'S-lead'), [])
 })
 
@@ -278,7 +288,7 @@ test('runtime: a checkpoint already in the root Session (before a restart) is no
   const prior = [{ type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } }]
   const f = fakeRuntime('autonomous', prior)
   await call(f, 'S-lead', 'os-optics-kit tolerance r')
-  assert.deepEqual(await step(f, 'S-lead'), [])
+  assert.ok((await step(f, 'S-lead')).every(m => m.source.kind !== CHECKPOINT_KIND))
   assert.equal(f.observer.reviewExpected('S-lead'), true)
 })
 
@@ -331,4 +341,296 @@ test('storedShellCalls pairs stored shell calls with their appended results and 
     ['echo ok', true],
   ])
   assert.match(calls[1]!.output, /UNMET/)
+})
+
+// ---- the corrective review: the host starts one independent review when the checkpoint is ignored
+
+const unmet: Signal = { kind: 'unmet-after-optimisation', detail: 'an optimize run left a requirement unmet' }
+
+test('corrective decision: only an ignored, delivered checkpoint of an Autonomous root lead with no help, once', () => {
+  const base: CorrectiveFacts = {
+    mode: 'autonomous', preset: 'os-optics-lead', isRoot: true, signal: unmet, checkpoint: 'delivered',
+    attempted: false, decided: false, helpers: 0, kitHelp: 0,
+  }
+  assert.deepEqual(correctiveDecision(base), { act: true })
+  // The outcome about to be written counts as a costly signal too.
+  assert.deepEqual(correctiveDecision({ ...base, signal: { kind: 'terminal', detail: 'the outcome is about to be written' } }), { act: true })
+  const cases: [Partial<CorrectiveFacts>, string][] = [
+    [{ mode: 'user-directed' }, 'mode'],
+    [{ preset: 'standard' }, 'preset'],
+    [{ preset: undefined }, 'preset'],
+    [{ isRoot: false }, 'not-root'],
+    [{ signal: undefined }, 'no-signal'],
+    [{ checkpoint: 'none' }, 'no-checkpoint'],
+    [{ checkpoint: 'queued' }, 'not-delivered'],
+    [{ attempted: true }, 'attempted'],
+    [{ decided: true }, 'decided'],
+    [{ helpers: 1 }, 'help-exists'],
+    [{ kitHelp: 1 }, 'help-exists'],
+  ]
+  for (const [change, why] of cases) assert.deepEqual(correctiveDecision({ ...base, ...change }), { act: false, why }, why)
+})
+
+test('corrective notices: what was started and why, or the concrete reason nothing was', () => {
+  const text = correctiveText(unmet, { name: 'optical-reviewer', review: 'R1' })
+  assert.match(text, /team checkpoint got no decision/)
+  assert.match(text, /an optimize run left a requirement unmet/)
+  assert.match(text, /Kit review R1, reviewer `optical-reviewer`/)
+  assert.match(text, new RegExp(STAFF_PRESET))
+  assert.match(text, /You keep strategic control/)
+  assert.match(text, /starts no other helper/)
+  const limits: [CorrectiveLimit, RegExp][] = [
+    [{ code: 'KIT_NOT_FOUND', path: '/usr/bin:/bin' }, /`os-optics-kit` is not on the host's PATH \(\/usr\/bin:\/bin\)/],
+    [{ code: 'KIT_FAILED', command: 'os-optics-kit team review start optical', exit: 4, kitCode: 'TEAM_LOCKED', message: 'busy' },
+      /`os-optics-kit team review start optical` failed \(exit 4, TEAM_LOCKED: busy\)/],
+    [{ code: 'KIT_FAILED', command: 'os-optics-kit team init --text "..."', exit: 'ETIMEDOUT' }, /failed \(exit ETIMEDOUT\)/],
+    [{ code: 'NO_USER_BRIEF' }, /no first user message .* does not invent one/],
+    [{ code: 'NO_WORKSPACE' }, /workspace folder is unknown/],
+    [{ code: 'STAFF_PRESET_UNAVAILABLE', detail: 'Unknown agent preset: os-optics-staff' }, /os-optics-staff preset is not available \(Unknown agent preset/],
+    [{ code: 'NO_FRESH_PROVIDER', detail: 'provider "spawn" is not registered' }, /no fresh-context subagent provider/],
+    [{ code: 'CAPACITY_FULL', running: 8, limit: 8 }, /all 8 helper slots .* in use \(8 running\)/],
+    [{ code: 'DEPTH_LIMIT', maxDepth: 0 }, /delegation depth setting \(0\) allows no helper/],
+    [{ code: 'START_FAILED', errorCode: 'DRAINING', message: 'subagents are draining' }, /did not start the reviewer \(DRAINING: subagents are draining\)/],
+  ]
+  for (const [limit, reason] of limits) {
+    assert.match(limitReason(limit), reason, limit.code)
+    const notice = limitText(unmet, limit)
+    assert.match(notice, reason, limit.code)
+    assert.match(notice, /Nothing was started, and OS Optics will not try again/)
+    assert.match(notice, /never call the work reviewed/)
+  }
+})
+
+test('the Kit answer is the last JSON object line; a refusal is read the same way', () => {
+  assert.deepEqual(kitAnswer('warning: x\n{"status":"COMPLETED","id":"R1"}\n'), { status: 'COMPLETED', id: 'R1' })
+  assert.deepEqual(kitAnswer('{"error": {"code": "X", "message": "m"}}\n'), { error: { code: 'X', message: 'm' } })
+  assert.equal(kitAnswer('Traceback ...\nValueError'), undefined)
+  assert.equal(kitAnswer('[1,2]'), undefined)
+})
+
+test('the Kit is found on PATH only as an executable file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oso-path-'))
+  writeFileSync(join(dir, 'os-optics-kit'), '#!/bin/sh\n', { mode: 0o644 })
+  assert.equal(await findOnPath('os-optics-kit', dir, 'linux'), undefined, 'not executable')
+  const bin = mkdtempSync(join(tmpdir(), 'oso-path-'))
+  writeFileSync(join(bin, 'os-optics-kit'), '#!/bin/sh\n', { mode: 0o755 })
+  assert.equal(await findOnPath('os-optics-kit', `${dir}:${bin}`, 'linux'), join(bin, 'os-optics-kit'))
+  assert.equal(await findOnPath('os-optics-kit', '', 'linux'), undefined)
+})
+
+/** A fake Kit and subagent service for the corrective runtime path. */
+function correctiveRuntime(opts: {
+  mode?: 'autonomous' | 'user-directed'; prior?: unknown[]; kit?: (args: readonly string[]) => KitRun
+  descendants?: unknown[]; capacity?: { running: number; limit: number }; start?: (spec: any) => Promise<any>
+  presets?: (id: string) => Promise<{ broken?: unknown }>; firstMessage?: string | null
+} = {}) {
+  const kitCalls: { args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }[] = []
+  const starts: any[] = []
+  const first = opts.firstMessage === undefined ? 'Design a 4f relay for 532 nm.' : opts.firstMessage
+  const userMessage = first === null ? [] : [{ type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: first }] } }]
+  const kitDir = mkdtempSync(join(tmpdir(), 'oso-kitbin-'))
+  writeFileSync(join(kitDir, 'os-optics-kit'), '#!/bin/sh\n', { mode: 0o755 })
+  const f = fakeRuntime(opts.mode ?? 'autonomous', [...userMessage, ...(opts.prior ?? [])], {
+    services: {
+      agentPresets: { composedPreset: () => undefined, resolve: opts.presets ?? (async (id: string) => ({ id })) },
+      subagents: {
+        listDescendants: async () => opts.descendants ?? [], resolveName: async () => 'S-x', namesOf: () => ({ self: 'x' }),
+        getProvider: (name: string) => (name === 'spawn' ? { name, inheritsParentContext: false, capabilities: { agentPreset: true } } : undefined),
+        capacityOf: () => opts.capacity ?? { running: 0, limit: 8 },
+        resolveMaxDepth: () => 3,
+        startActivation: async (spec: any) => { starts.push(spec); return opts.start ? opts.start(spec) : { name: spec.name, childId: 'S-review' } },
+      },
+    },
+    options: {
+      env: { PATH: kitDir, DSH_SESSION_ID: 'S-stale', DSH_OSO_PRESET: 'stale', HOME: '/home/x' },
+      runKit: async (_bin, args, options) => {
+        kitCalls.push({ args, cwd: options.cwd, env: options.env })
+        return opts.kit?.(args) ?? (args[1] === 'review'
+          ? { exit: 0, stdout: '{"status":"COMPLETED","id":"R1","prompt":"Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in /w."}\n', stderr: '' }
+          : { exit: 0, stdout: '{"status":"COMPLETED","id":"L1"}\n', stderr: '' })
+      },
+    },
+  })
+  return { ...f, kitCalls, starts }
+}
+
+/** Branch a, branch b (checkpoint), the lead's next step (delivered), then one more costly signal. */
+async function ignoreCheckpoint(f: Fake): Promise<string[]> {
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
+  await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
+  return (await step(f, 'S-lead')).map(m => m.source.kind)
+}
+
+test('runtime: an ignored checkpoint starts one fresh staff reviewer through the Kit and the subagent service, once', async () => {
+  const f = correctiveRuntime()
+  assert.deepEqual(await ignoreCheckpoint(f), [CORRECTIVE_KIND])
+  // The Kit ran as the lead would: init with the user's first message verbatim, then an optical review.
+  assert.deepEqual(f.kitCalls.map(c => c.args), [
+    ['team', 'init', '--text', 'Design a 4f relay for 532 nm.', '--source', FIRST_MESSAGE_SOURCE],
+    ['team', 'review', 'start', 'optical'],
+  ])
+  for (const c of f.kitCalls) {
+    assert.equal(c.cwd, f.workspace)
+    assert.equal(c.env.DSH_SESSION_ID, 'S-lead')
+    assert.equal(c.env.DSH_OSO_ROOT_SESSION_ID, 'S-lead')
+    assert.equal(c.env.DSH_OSO_PRESET, 'os-optics-lead')
+    assert.equal(c.env.DSH_OSO_CONTEXT, 'root')
+    assert.equal(c.env.HOME, '/home/x')
+  }
+  // One child: fresh provider, staff preset, the Kit's prompt verbatim, the live lead as parent, result to the lead.
+  assert.equal(f.starts.length, 1)
+  const spec = f.starts[0]
+  assert.equal(spec.provider, 'spawn')
+  assert.equal(spec.agentPreset, STAFF_PRESET)
+  assert.equal(spec.label, CORRECTIVE_LABEL)
+  assert.equal(spec.parent, f.agents.get('S-lead'))
+  assert.equal(spec.delivery, 'parent')
+  assert.equal(spec.maxDepth, 3)
+  assert.deepEqual(spec.prompt, [{ type: 'text', text: 'Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in /w.' }])
+  // The child is bound to the review, so a second dispatch of the same brief is refused.
+  const bindings = (f.observer as unknown as { bindings: Map<string, Promise<any>> }).bindings
+  assert.equal((await bindings.get('S-review'))?.key, 'review:R1')
+  // Further signals, and the outcome about to be written: nothing more.
+  await call(f, 'S-lead', 'os-optics-kit tolerance r')
+  await f.listeners.get('tools/pre-execute')!({ name: 'bash', arguments: { command: 'python scripts/outcome.py write' }, agent: f.agents.get('S-lead') }, async () => ({ kind: 'allow' }))
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  assert.equal(f.starts.length, 1)
+  assert.equal(f.kitCalls.length, 2)
+})
+
+test('runtime: the outcome about to be written is the last moment for the corrective review', async () => {
+  const f = correctiveRuntime()
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+  await step(f, 'S-lead')
+  const decision = await f.listeners.get('tools/pre-execute')!({ name: 'bash', arguments: { command: 'python scripts/outcome.py write' }, agent: f.agents.get('S-lead') }, async () => ({ kind: 'allow' }))
+  assert.equal(decision.kind, 'allow', 'the write itself is never blocked')
+  assert.equal(f.starts.length, 1)
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+})
+
+test('runtime: no correction when the checkpoint is not ignored, in User-Directed mode, or before it was delivered', async () => {
+  // The lead records its decision after the checkpoint.
+  const decided = correctiveRuntime()
+  await call(decided, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(decided, 'S-lead', 'os-optics-kit node commit --branch b')
+  await step(decided, 'S-lead')
+  await call(decided, 'S-lead', 'os-optics-kit team ledger add strategy "continue alone"')
+  await call(decided, 'S-lead', 'os-optics-kit tolerance r')
+  assert.deepEqual(await step(decided, 'S-lead'), [])
+  // A helper already exists, or the team record has a review or task.
+  const helped = correctiveRuntime({ descendants: [{ kind: 'child', id: 'S-c', path: 'commander' }] })
+  assert.deepEqual(await ignoreCheckpoint(helped), [])
+  const recorded = correctiveRuntime()
+  mkdirSync(join(recorded.workspace, '.os-optics/team'), { recursive: true })
+  writeFileSync(join(recorded.workspace, '.os-optics/team/journal.jsonl'),
+    `${JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'task', action: 'open', name: 'relay' })}\n`)
+  assert.deepEqual(await ignoreCheckpoint(recorded), [])
+  // User-Directed mode: no checkpoint, no correction.
+  const directed = correctiveRuntime({ mode: 'user-directed' })
+  for (const command of ['os-optics-kit node commit --branch a', 'os-optics-kit node commit --branch b', 'os-optics-kit tolerance r']) {
+    await call(directed, 'S-lead', command)
+    assert.deepEqual(await step(directed, 'S-lead'), [])
+  }
+  // A signal right after the checkpoint was queued, before the lead saw it: nothing yet.
+  const early = correctiveRuntime()
+  await call(early, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(early, 'S-lead', 'os-optics-kit node commit --branch b')
+  await call(early, 'S-lead', 'os-optics-kit tolerance r')
+  assert.deepEqual((await step(early, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
+  for (const f of [decided, helped, recorded, directed, early]) assert.equal(f.starts.length + f.kitCalls.length, 0)
+})
+
+test('runtime: when the review cannot be started the lead gets the concrete reason once, and nothing is retried', async () => {
+  const refused = correctiveRuntime({
+    kit: args => (args[1] === 'review'
+      ? { exit: 4, stdout: '', stderr: '{"error": {"code": "TEAM_LOCKED", "message": "another writer holds the team lock"}}\n' }
+      : { exit: 0, stdout: '{"status":"COMPLETED"}\n', stderr: '' }),
+  })
+  assert.deepEqual(await ignoreCheckpoint(refused), [CORRECTIVE_KIND])
+  await call(refused, 'S-lead', 'os-optics-kit tolerance r')
+  assert.deepEqual(await step(refused, 'S-lead'), [])
+  assert.equal(refused.kitCalls.length, 2)
+  assert.equal(refused.starts.length, 0)
+
+  const cases: [Parameters<typeof correctiveRuntime>[0], RegExp][] = [
+    [{ firstMessage: null }, /no first user message/],
+    [{ capacity: { running: 8, limit: 8 } }, /all 8 helper slots/],
+    [{ presets: async () => { throw new Error('Unknown agent preset: os-optics-staff') } }, /os-optics-staff preset is not available/],
+    [{ presets: async () => ({ broken: { message: 'plugin failed' } }) }, /os-optics-staff preset is not available \(broken/],
+    [{ start: async () => { throw Object.assign(new Error('subagents are draining'), { code: 'DRAINING' }) } }, /DRAINING: subagents are draining/],
+  ]
+  for (const [opts, reason] of cases) {
+    const f = correctiveRuntime(opts)
+    await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+    await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+    await step(f, 'S-lead')
+    await call(f, 'S-lead', 'os-optics-kit optimize s')
+    const notices = await step(f, 'S-lead') as unknown as { source: { kind: string }; content: { text: string }[] }[]
+    assert.deepEqual(notices.map(m => m.source.kind), [CORRECTIVE_KIND], String(reason))
+    assert.match(notices[0]!.content[0]!.text, reason)
+    await call(f, 'S-lead', 'os-optics-kit tolerance r')
+    assert.deepEqual(await step(f, 'S-lead'), [], `${reason}: not retried`)
+    assert.ok(f.starts.length <= 1)
+  }
+  // No Kit on the host's PATH.
+  const missing = fakeRuntime('autonomous', [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'x' }] } }], {
+    services: { agentPresets: { composedPreset: () => undefined, resolve: async () => ({}) },
+                subagents: { listDescendants: async () => [], getProvider: () => ({ capabilities: { agentPreset: true } }), startActivation: async () => ({}) } },
+    options: { env: { PATH: '/nonexistent-oso' } },
+  })
+  await call(missing, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(missing, 'S-lead', 'os-optics-kit node commit --branch b')
+  await step(missing, 'S-lead')
+  await call(missing, 'S-lead', 'os-optics-kit optimize s')
+  const notice = await step(missing, 'S-lead') as unknown as { source: { kind: string }; content: { text: string }[] }[]
+  assert.deepEqual(notice.map(m => m.source.kind), [CORRECTIVE_KIND])
+  assert.match(notice[0]!.content[0]!.text, /`os-optics-kit` is not on the host's PATH \(\/nonexistent-oso\)/)
+})
+
+test('runtime: a corrective notice already in the root Session (before a restart) is never repeated', async () => {
+  const prior = [
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    { type: 'user/message', data: { source: { kind: CORRECTIVE_KIND, form: 'notice', summary: 's' }, content: [] } },
+  ]
+  const f = correctiveRuntime({ prior })
+  await call(f, 'S-lead', 'os-optics-kit tolerance r')
+  await call(f, 'S-lead', 'os-optics-kit dfx check p')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  assert.equal(f.starts.length + f.kitCalls.length, 0)
+  // A strategy the lead recorded after its checkpoint (before the restart) is still its decision.
+  const strategy = [
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    { type: 'tool/call', data: { name: 'bash', callId: 'c1', arguments: { command: 'os-optics-kit team ledger add strategy "alone"' } } },
+    { type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: '{}' }] } } },
+  ]
+  const g = correctiveRuntime({ prior: strategy })
+  await call(g, 'S-lead', 'os-optics-kit tolerance r')
+  assert.deepEqual(await step(g, 'S-lead'), [])
+  assert.equal(g.starts.length + g.kitCalls.length, 0)
+})
+
+// ---- the reviewer's identity (lane A contract: an attested fresh staff helper of the lead's conversation)
+
+test('a reviewer the host starts through the fresh provider is fresh, rooted at the lead, with its own preset', () => {
+  const lead: HeaderLike = { id: 'S-lead', agentPreset: 'os-optics-lead', isSeeded: false }
+  // Started with the `spawn` provider (recorded from subagent/start), like the subagent tool's children.
+  const reviewer: HeaderLike = { id: 'S-rev', origin: 'subagent', parentSession: 'S-lead', agentPreset: STAFF_PRESET, isSeeded: false }
+  assert.equal(contextOf(reviewer, 'spawn'), 'fresh')
+  assert.equal(contextOf(reviewer, undefined), 'fresh', 'no provider recorded: the unseeded Session decides')
+  const vars = identityVariables({ header: reviewer, root: rootSessionId(reviewer, id => (id === 'S-lead' ? lead : undefined)), provider: 'spawn' })
+  assert.deepEqual(vars, {
+    DSH_OSO_ROOT_SESSION_ID: 'S-lead', DSH_OSO_PRESET: STAFF_PRESET, DSH_OSO_PARENT_SESSION_ID: 'S-lead', DSH_OSO_CONTEXT: 'fresh',
+  })
+})
+
+test('a Kit command the host runs for the lead carries exactly the lead\'s identity, never an inherited one', () => {
+  const env = hostCallEnv({ PATH: '/bin', DSH_SESSION_ID: 'S-host', DSH_OSO_PRESET: 'stale', DSH_OSO_AGENT_NAME: 'stale', DSH_HOME: '/h' },
+    { header: { id: 'S-lead', agentPreset: 'os-optics-lead' }, root: 'S-lead', preset: 'os-optics-lead', reviewExpected: true })
+  assert.deepEqual(env, {
+    PATH: '/bin', DSH_HOME: '/h', DSH_SESSION_ID: 'S-lead', DSH_OSO_ROOT_SESSION_ID: 'S-lead', DSH_OSO_PRESET: 'os-optics-lead',
+    DSH_OSO_CONTEXT: 'root', DSH_OSO_REVIEW_EXPECTED: '1',
+  })
 })

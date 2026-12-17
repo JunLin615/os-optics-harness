@@ -5,24 +5,30 @@
  * Each conversation runs one scripted lead (`SCRIPTS` in the mock) in its own workspace. A PATH shim stands in for
  * `os-optics-kit` (it logs argv and the `DSH_*` identity and keeps the few journal events the observer reads) and a
  * stand-in `scripts/outcome.py` writes an outcome with a given review status. Checked here, as P4 §8 lists them:
- * an uncooperative solo lead gets exactly one checkpoint and one review check and still finishes unattended; simple
- * direct work gets nothing; User-Directed mode gets nothing; a lead that records "continue alone" is not asked again;
+ * an uncooperative solo lead that ignores its one checkpoint gets ONE independent review started by the host (the Kit
+ * run with the lead's attested identity, then one real fresh `os-optics-staff` child of the lead with the Kit's prompt
+ * verbatim) and one notice saying so, still finishes unattended, and never gets a second child (also not after a
+ * restart); when the Kit refuses, the lead gets one notice naming the reason and nothing is started or retried; simple
+ * direct work gets nothing; User-Directed mode gets nothing; a lead that records "continue alone" is not asked again
+ * and gets no host-started review, nor does a lead that delegates after its checkpoint;
  * helpers run as distinct agents with their own attested identity; a running helper is never doubled; review briefs
  * go only to fresh staff, who cannot open the team record before their first judgement; a failed bound helper gets
  * its starter one notice; and after an app restart the checkpoint is not repeated, a re-dispatch is refused once and
  * `send_message` resumes the same helper.
  *
- * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it.
+ * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it. With
+ * `OS_OPTICS_KIT_BIN_DIR` naming a folder that holds a real `os-optics-kit`, one more test runs the corrective review
+ * against that Kit (prepended to PATH instead of the shim).
  */
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
-import { CHECKPOINT_KIND, CHILD_FAILED_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
+import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
 
 type Rec = { seq: number; type: string; data?: any; [key: string]: unknown }
@@ -56,6 +62,7 @@ async function workspace(rt: Runtime, name: string): Promise<Workspace> {
   const ws = await rt.addWorkspace({ name })
   mkdirSync(join(ws.path, 'scripts'), { recursive: true })
   copyFileSync(join(SHIM_DIR, 'outcome.py'), join(ws.path, 'scripts/outcome.py'))
+  copyFileSync(join(SHIM_DIR, 'evaluate.py'), join(ws.path, 'scripts/evaluate.py'))
   return ws
 }
 
@@ -65,10 +72,11 @@ async function start(rt: Runtime, ws: Workspace, script: string): Promise<string
   return sessionId
 }
 
+const briefOf = (script: string) => `Design the optics. [os-optics-mock-team:${script}]`
+
 async function prompt(rt: Runtime, sessionId: string, script: string): Promise<void> {
   await rt.api('session', 'prompt', {
-    requestId: randomUUID(), sessionId, mode: 'queue',
-    content: [{ type: 'text', text: `Design the optics. [os-optics-mock-team:${script}]` }],
+    requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: briefOf(script) }],
   })
 }
 
@@ -84,6 +92,16 @@ async function settled(rt: Runtime, sessionId: string, final: RegExp, timeoutMs 
     if (Date.now() > deadline) throw new Error(`not settled: ${open.length} helper(s) still open`)
     await new Promise(resolve => setTimeout(resolve, 200))
   }
+}
+
+/**
+ * `settled`, and also wait until the host-started reviewer's result reached the lead and the lead's turn for it (if
+ * any) ended, so the trace is final.
+ */
+async function reviewed(rt: Runtime, sessionId: string, final: RegExp, timeoutMs = 120_000): Promise<Rec[]> {
+  await settled(rt, sessionId, final, timeoutMs)
+  await rt.waitForTrace(sessionId, records => JSON.stringify(records).includes('initial judgement submitted') && closed(records), { timeoutMs })
+  return settled(rt, sessionId, final, timeoutMs)
 }
 
 function closed(trace: Rec[]): boolean {
@@ -102,7 +120,7 @@ function results(trace: Rec[], tool: string): { ok: boolean; code?: string; text
   }))
 }
 
-function shimLog(ws: Workspace): { argv: string[]; env: Record<string, string> }[] {
+function shimLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<string, string> }[] {
   const file = join(ws.path, '.oso-shim/kit.jsonl')
   if (!existsSync(file)) return []
   return readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
@@ -127,10 +145,10 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
 
-  test('an uncooperative solo lead gets one checkpoint after its second branch and one review check, and finishes on its own', async () => {
+  test('a lead that ignores its checkpoint gets one host-started independent review from a real fresh staff child, once', async () => {
     const ws = await workspace(rt, 'solo')
     const id = await start(rt, ws, 'team-solo')
-    const trace = await settled(rt, id, /it was not independently reviewed/)
+    const trace = await reviewed(rt, id, /it was not independently reviewed/)
     const checkpoints = notices(trace, CHECKPOINT_KIND)
     assert.equal(checkpoints.length, 1, 'exactly one checkpoint')
     const bash = results(trace, 'bash')
@@ -141,29 +159,115 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const text = JSON.stringify(checkpoints[0]!.data.content)
     assert.match(text, /second design branch \(b\)/)
     assert.match(text, /os-optics-staff/)
-    assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 1, 'exactly one review check')
-    assert.match(JSON.stringify(notices(trace, REVIEW_CHECK_KIND)[0]!.data.content), /UNREVIEWED/)
-    assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
-    assert.deepEqual(await audit(rt, id), [])
-    // The lead's own Kit calls carry its identity; after the signal the conversation expects a review.
+    // The lead ignored it (no helper, no review, no strategy) and ran an unmet optimisation: the host acted, once.
+    const corrective = notices(trace, CORRECTIVE_KIND)
+    assert.equal(corrective.length, 1, 'exactly one corrective notice')
+    assert.ok(corrective[0]!.seq > bash[2]!.seq && corrective[0]!.seq < bash[3]!.seq, 'at the step after the optimisation')
+    const said = JSON.stringify(corrective[0]!.data.content)
+    assert.match(said, /checkpoint got no decision/)
+    assert.match(said, /an optimize run left a requirement unmet/)
+    assert.match(said, /Kit review R1, reviewer `optical-reviewer`/)
+    assert.match(said, /You keep strategic control/)
+    // Exactly one real child Session: the staff preset, the Kit's prompt verbatim as its task.
+    const children = rt.childTraces(id)
+    assert.equal(children.length, 1, 'exactly one host-started child')
+    const child = children[0]!
+    assert.equal(child.parentSessionId, id)
+    assert.equal(child.trace[0]?.agentPreset, 'os-optics-staff')
     const log = shimLog(ws)
-    assert.ok(log.length >= 9)
-    for (const entry of log) {
-      assert.equal(entry.env.DSH_SESSION_ID, id)
+    const lead = log.filter(entry => entry.env.DSH_SESSION_ID === id)
+    const init = lead.filter(entry => entry.argv[0] === 'team' && entry.argv[1] === 'init')
+    const reviewStart = lead.filter(entry => entry.argv.slice(0, 4).join(' ') === 'team review start optical')
+    assert.equal(init.length, 1, 'team init once (no record existed)')
+    assert.deepEqual(init[0]!.argv, ['team', 'init', '--text', briefOf('team-solo'), '--source', "the user's first message (recorded by the OS Optics host)"])
+    assert.equal(reviewStart.length, 1, 'one review start')
+    const kitPrompt = `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${reviewStart[0]!.cwd}. [os-optics-mock-team:host-review]`
+    const task = child.trace.find(r => r.type === 'user/message')
+    assert.ok((task?.data?.content ?? []).some((part: any) => part?.text === kitPrompt), JSON.stringify(task?.data?.content))
+    // The host's Kit calls carry the lead's attested identity, like the lead's own calls.
+    for (const entry of lead) {
       assert.equal(entry.env.DSH_OSO_ROOT_SESSION_ID, id)
       assert.equal(entry.env.DSH_OSO_PRESET, 'os-optics-lead')
       assert.equal(entry.env.DSH_OSO_CONTEXT, 'root')
       assert.equal(entry.env.DSH_OSO_PARENT_SESSION_ID, undefined)
     }
-    assert.equal(log[0]!.env.DSH_OSO_REVIEW_EXPECTED, undefined)
-    assert.equal(log.at(-1)!.env.DSH_OSO_REVIEW_EXPECTED, '1')
+    assert.equal(lead[0]!.env.DSH_OSO_REVIEW_EXPECTED, undefined)
+    assert.equal(lead.at(-1)!.env.DSH_OSO_REVIEW_EXPECTED, '1')
+    // The reviewer's own Kit call: a fresh staff helper of the same conversation, not the starter.
+    const own = log.filter(entry => entry.env.DSH_SESSION_ID === child.sessionId)
+    assert.deepEqual(own.map(entry => entry.argv.slice(0, 5).join(' ')), ['team review submit R1 initial'])
+    for (const entry of own) {
+      assert.equal(entry.env.DSH_OSO_PRESET, 'os-optics-staff')
+      assert.equal(entry.env.DSH_OSO_CONTEXT, 'fresh')
+      assert.equal(entry.env.DSH_OSO_ROOT_SESSION_ID, id)
+      assert.equal(entry.env.DSH_OSO_PARENT_SESSION_ID, id)
+      assert.equal(entry.env.DSH_OSO_AGENT_NAME, 'optical-reviewer')
+    }
+    assert.deepEqual([...new Set(log.map(entry => entry.env.DSH_SESSION_ID))].sort(), [id, child.sessionId].sort())
+    // It is bound to review R1: before its first judgement it could not open the team record.
+    const reads = results(child.trace, 'read')
+    assert.equal(reads.length, 1)
+    assert.equal(reads[0]!.code, 'REVIEW_STAGE_ONE', JSON.stringify(reads[0]))
+    // The lead kept working to the end (every further signal: no second child, no second notice), and the reviewer's
+    // result reached it.
+    assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 1, 'exactly one review check')
+    assert.match(JSON.stringify(notices(trace, REVIEW_CHECK_KIND)[0]!.data.content), /UNREVIEWED/)
+    assert.ok(JSON.stringify(trace).includes('host-started review R1: initial judgement submitted'), 'the review result reached the lead')
+    assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
+    assert.deepEqual(await audit(rt, id), [])
+  })
+
+  test('when the Kit refuses to open the review, the lead gets one notice with the reason; nothing starts or retries', async () => {
+    const ws = await workspace(rt, 'refused')
+    mkdirSync(join(ws.path, '.oso-shim'), { recursive: true })
+    writeFileSync(join(ws.path, '.oso-shim/refuse-review-start'), '')
+    const id = await start(rt, ws, 'team-solo')
+    const trace = await settled(rt, id, /it was not independently reviewed/)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
+    const corrective = notices(trace, CORRECTIVE_KIND)
+    assert.equal(corrective.length, 1)
+    const said = JSON.stringify(corrective[0]!.data.content)
+    assert.match(said, /`os-optics-kit team review start optical` failed \(exit 4, FIXTURE_REVIEW_REFUSED: the fixture refuses to open a review\)/)
+    assert.match(said, /Nothing was started, and OS Optics will not try again/)
+    assert.equal(rt.childTraces(id).length, 0, 'no child')
+    const starts = shimLog(ws).filter(entry => entry.argv.slice(0, 3).join(' ') === 'team review start')
+    assert.equal(starts.length, 1, 'never retried on the later signals')
+    assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
+    assert.deepEqual(await audit(rt, id), [])
+  })
+
+  test('after an app restart the host-started reviewer is not doubled and its notice not repeated', async () => {
+    const ws = await workspace(rt, 'corrective-restart')
+    const id = await start(rt, ws, 'team-solo')
+    await reviewed(rt, id, /it was not independently reviewed/)
+    const [reviewer] = rt.childTraces(id)
+    assert.ok(reviewer !== undefined)
+    await rt.restart()
+    await prompt(rt, id, 'team-solo-more')
+    const trace = await settled(rt, id, /more solo work after the restart/)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 1, 'no second checkpoint')
+    assert.equal(notices(trace, CORRECTIVE_KIND).length, 1, 'no second corrective notice')
+    assert.deepEqual(rt.childTraces(id).map(c => c.sessionId), [reviewer.sessionId], 'still the one reviewer')
+    assert.equal(shimLog(ws).filter(entry => entry.argv.slice(0, 3).join(' ') === 'team review start').length, 1)
+    assert.ok(results(trace, 'bash').length >= 14, 'the lead kept working after the restart')
+  })
+
+  test('a lead that delegates after its checkpoint gets no host-started review', async () => {
+    const ws = await workspace(rt, 'checkpoint-delegate')
+    const id = await start(rt, ws, 'team-checkpoint-delegate')
+    const trace = await settled(rt, id, /the lead delegated after its checkpoint/)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
+    assert.equal(notices(trace, CORRECTIVE_KIND).length, 0)
+    assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
+    assert.ok(shimLog(ws).every(entry => entry.argv.slice(0, 2).join(' ') !== 'team review'))
   })
 
   test('simple direct work gets no notice', async () => {
     const ws = await workspace(rt, 'simple')
     const id = await start(rt, ws, 'team-simple')
     const trace = await settled(rt, id, /the simple design is delivered/)
-    for (const kind of [CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND]) assert.equal(notices(trace, kind).length, 0, kind)
+    for (const kind of [CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND]) assert.equal(notices(trace, kind).length, 0, kind)
+    assert.equal(rt.childTraces(id).length, 0)
     assert.ok(shimLog(ws).every(entry => entry.env.DSH_OSO_REVIEW_EXPECTED === undefined))
   })
 
@@ -174,6 +278,9 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
     assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 0)
     assert.ok(shimLog(ws).some(entry => entry.argv.join(' ').startsWith('team ledger add strategy')))
+    // Its recorded decision is respected: no host-started review (the outcome reports its own review status).
+    assert.equal(notices(trace, CORRECTIVE_KIND).length, 0)
+    assert.equal(rt.childTraces(id).length, 0)
   })
 
   test('helpers are distinct agents; a running one is not doubled; reviews go only to fresh staff, who judge before they read', async () => {
@@ -269,12 +376,14 @@ describe('team observer, User-Directed mode', { timeout: TIMEOUT }, () => {
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
 
-  test('the same solo lead gets no checkpoint and no review check', async () => {
+  test('the same solo lead gets no checkpoint, no review check and no host-started review', async () => {
     const ws = await workspace(rt, 'directed')
     const id = await start(rt, ws, 'team-solo')
     const trace = await settled(rt, id, /it was not independently reviewed/)
     assert.equal(notices(trace, CHECKPOINT_KIND).length, 0)
     assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 0)
+    assert.equal(notices(trace, CORRECTIVE_KIND).length, 0)
+    assert.equal(rt.childTraces(id).length, 0)
     // The identity is attested in every mode.
     assert.ok(shimLog(ws).every(entry => entry.env.DSH_OSO_PRESET === 'os-optics-lead'))
   })
@@ -292,5 +401,53 @@ describe('team observer, User-Directed mode', { timeout: TIMEOUT }, () => {
     const log = shimLog(ws)
     assert.deepEqual(log.at(-1)!.argv, ['status'])
     assert.equal(log.at(-1)!.env.DSH_OSO_REVIEW_EXPECTED, '1', 'seeded from the stored calls before the first call ran')
+  })
+})
+
+const KIT_BIN_DIR = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
+
+describe('team observer, corrective review with the real Kit', { timeout: TIMEOUT, skip: KIT_BIN_DIR === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding a real os-optics-kit' : false }, () => {
+  let rt: Runtime
+  before(async () => {
+    // The real Kit first on PATH, no shim: the lead's design steps are stand-in evaluate.py branches.
+    const path = [KIT_BIN_DIR, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':')
+    rt = await startWorkbenchRuntime({ label: 'team-observer-real-kit', pluginTarball: tarball(), composition: true, env: { PATH: path } })
+  }, { timeout: TIMEOUT })
+  after(async () => { await rt?.stop() })
+
+  test('the host records the brief and opens the review with the real Kit, as the lead, and starts its reviewer', async () => {
+    assert.ok(existsSync(join(KIT_BIN_DIR, 'os-optics-kit')), `no os-optics-kit in ${KIT_BIN_DIR}`)
+    const ws = await workspace(rt, 'real-kit')
+    const id = await start(rt, ws, 'team-solo-evaluate')
+    await settled(rt, id, /the evaluated design is delivered/)
+    const children = rt.childTraces(id)
+    assert.equal(children.length, 1, 'exactly one host-started child')
+    await rt.waitForTrace(children[0]!.sessionId, closed, { timeoutMs: 120_000 })
+    const trace = await settled(rt, id, /the evaluated design is delivered/)
+    const corrective = notices(trace, CORRECTIVE_KIND)
+    assert.equal(corrective.length, 1, JSON.stringify(corrective))
+    assert.match(JSON.stringify(corrective[0]!.data.content), /Kit review R1, reviewer `optical-reviewer`/)
+    const child = children[0]!
+    assert.equal(child.trace[0]?.agentPreset, 'os-optics-staff')
+    // The real Kit's journal: the requirement is the user's first message verbatim, recorded and opened by the lead.
+    const journal = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const requirement = journal.find(e => e.type === 'ledger' && e.kind === 'requirement')
+    assert.equal(requirement?.text, briefOf('team-solo-evaluate'))
+    assert.equal(requirement?.source, "the user's first message (recorded by the OS Optics host)")
+    const opened = journal.filter(e => e.type === 'review' && e.action === 'start')
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0].id, 'R1')
+    for (const event of [requirement, opened[0]]) {
+      assert.deepEqual({ session: event.actor?.session, root: event.actor?.root, preset: event.actor?.preset, context: event.actor?.context },
+        { session: id, root: id, preset: 'os-optics-lead', context: 'root' })
+    }
+    // The reviewer's task is the Kit's prompt, verbatim, and the brief it names exists.
+    const task = child.trace.find(r => r.type === 'user/message')
+    const prompt = (task?.data?.content ?? []).map((part: any) => part?.text).find((text: unknown) =>
+      typeof text === 'string' && text.startsWith('Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in '))
+    assert.ok(prompt !== undefined, JSON.stringify(task?.data?.content))
+    assert.ok(existsSync(join(ws.path, '.os-optics/team/reviews/R1/brief-initial.md')))
+    assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
+    assert.deepEqual(await audit(rt, id), [])
   })
 })

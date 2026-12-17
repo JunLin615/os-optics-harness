@@ -108,6 +108,24 @@ export function identityVariables(facts: IdentityFacts): Partial<Record<Identity
   return out
 }
 
+/** DSH's own variable for the calling agent's Session id. */
+export const SESSION_KEY = 'DSH_SESSION_ID'
+
+/**
+ * The environment for a command the host itself runs on an agent's behalf (the team observer's Kit calls): `base`
+ * without any inherited `DSH_SESSION_ID` or `DSH_OSO_*` value, plus the agent's own Session id and identity variables,
+ * exactly as a shell call of that agent would carry them.
+ */
+export function hostCallEnv(base: NodeJS.ProcessEnv, facts: IdentityFacts): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(base)) {
+    if (key === SESSION_KEY || key.startsWith('DSH_OSO_')) continue
+    env[key] = value
+  }
+  env[SESSION_KEY] = facts.header.id
+  return { ...env, ...identityVariables(facts) }
+}
+
 // ---- runtime binding (thin; typed locally like autonomy-guard.ts) ----
 
 export interface AgentLike {

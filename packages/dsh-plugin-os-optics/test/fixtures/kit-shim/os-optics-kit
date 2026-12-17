@@ -2,7 +2,8 @@
 // PATH shim for `os-optics-kit` in the team-observer integration test (never a real Kit).
 // It appends its argv, working directory and the host-attested DSH_* identity to `.oso-shim/kit.jsonl` in the
 // working directory, keeps the few Kit team journal events the observer reads (`.os-optics/team/journal.jsonl`),
-// and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED.
+// and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED. A marker file
+// `.oso-shim/refuse-review-start` in the working directory makes `team review start` refuse (stderr JSON, exit 4).
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -30,10 +31,15 @@ if (group === 'optimize') {
   if (!existsSync(journal)) writeFileSync(journal, '')
   append({ type: 'ledger', id: 'L1', kind: 'requirement', text: 'fixture' })
   say({ status: 'COMPLETED' })
+} else if (group === 'team' && action === 'review' && rest[0] === 'start' && existsSync(join(cwd, '.oso-shim', 'refuse-review-start'))) {
+  // A test's marker file makes the Kit refuse, as the real Kit does: a JSON error on stderr, exit 4.
+  process.stderr.write(JSON.stringify({ error: { code: 'FIXTURE_REVIEW_REFUSED', message: 'the fixture refuses to open a review' } }) + '\n')
+  process.exitCode = 4
 } else if (group === 'team' && action === 'review' && rest[0] === 'start') {
   append({ type: 'review', action: 'start', id: 'R1', kind: rest[1] ?? 'optical', dir: '.os-optics/team/reviews/R1' })
+  // The prompt carries the mock's script marker, so a reviewer started with it verbatim runs `host-review`.
   say({ status: 'COMPLETED', id: 'R1', path: '.os-optics/team/reviews/R1/brief-initial.md',
-        prompt: `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${cwd}.` })
+        prompt: `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:host-review]` })
 } else if (group === 'team' && action === 'review' && rest[0] === 'submit') {
   append({ type: 'review', action: 'submit', id: rest[1], stage: rest[2] })
   say({ status: 'COMPLETED', id: rest[1], stage: rest[2] })
