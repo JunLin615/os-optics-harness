@@ -8,10 +8,11 @@ import {
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
   PACKAGED_KIT_PREFIX, findOnPath, kitAnswer, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
-  type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
+  type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
+import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import {
-  DELIVERY_KIND, MAX_DELIVERY_CHECKS, deliveryDecision, deliverySummary, startedText, summaryAttempted, surfaceText,
+  DELIVERY_KIND, MAX_DELIVERY_CHECKS, deliveryDecision, deliverySummary, reviewCoverage, startedText, summaryAttempted, surfaceText,
   teamsSwitchedOff, type DeliveryFacts,
 } from '../../src/delivery-review.ts'
 import { PLUGIN_NOTICE_KINDS, unattendedViolations } from '../support/unattended-audit.ts'
@@ -310,6 +311,15 @@ test('runtime: one review check per outcome content, at most two per conversatio
   assert.deepEqual(await write('UNREVIEWED', 'b'), [])
   assert.deepEqual(await write('PARTIAL', 'c'), [REVIEW_CHECK_KIND])
   assert.deepEqual(await write('UNREVIEWED', 'd'), [])
+})
+
+test('runtime: a bound conversation\'s outcome is read in its design\'s workspace, not the call\'s folder', async () => {
+  const other = mkdtempSync(join(tmpdir(), 'oso-bound-ws-'))
+  const f = fakeRuntime('autonomous', [], { options: { bindings: { bindingFor: () => ({ workspace: other, design: 'd-0123456789ab', origin: 'agent', bound_at: 'x' }) } } })
+  mkdirSync(join(other, 'deliverable'))
+  writeFileSync(join(other, 'deliverable/outcome.json'), JSON.stringify({ schema_version: 2, review: { status: 'UNREVIEWED', unreviewed_scope: ['no optical review'] } }))
+  await call(f, 'S-lead', 'python scripts/outcome.py write', '{"status":"WRITTEN"}')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [REVIEW_CHECK_KIND])
 })
 
 test('runtime: a failed bound helper gets its starter one notice; an unbound or finished one none', async () => {
@@ -903,12 +913,17 @@ test('delivery notices: what was started, what was not and why; the unreviewed s
  * A corrective runtime whose Kit numbers reviews and records them in the journal (as the lead, attested), with a
  * design helper (`S-c`, a commander) in the tree.
  */
-function deliveryRuntime(opts: Parameters<typeof correctiveRuntime>[0] & { helperStatus?: string; isStopped?: (root: string) => boolean } = {}) {
+function deliveryRuntime(opts: Parameters<typeof correctiveRuntime>[0] & { helperStatus?: string; isStopped?: (root: string) => boolean
+  /** The Kit's `team status` answer (default: a status with no review rows). */
+  status?: () => KitRun } = {}) {
   let workspace = ''
   let n = 0
   const f = correctiveRuntime({
     descendants: [{ kind: 'child', id: 'S-c', path: 'commander' }],
     kit: (args) => {
+      if (args[0] === 'team' && args[1] === 'status') {
+        return opts.status?.() ?? { exit: 0, stdout: '{"status":"COMPLETED","observations":{"reviews":[]}}\n', stderr: '' }
+      }
       if (args[1] !== 'review') return { exit: 0, stdout: '{"status":"COMPLETED","id":"L1"}\n', stderr: '' }
       const id = `R${++n}`
       mkdirSync(join(workspace, '.os-optics/team'), { recursive: true })
@@ -993,20 +1008,7 @@ test('runtime: the outcome path, a waiting lead, covered work and small work get
   assert.deepEqual(await stopTurn(waiting), [])
   waiting.agents.get('S-c').status = 'idle'
   assert.deepEqual((await stopTurn(waiting)).map(m => m.source.kind), [DELIVERY_KIND])
-  // Reviews the lead itself opened after the last work cover it.
-  const covered = deliveryRuntime()
-  await delegateThenWork(covered)
-  mkdirSync(join(covered.workspace, '.os-optics/team'), { recursive: true })
-  writeFileSync(join(covered.workspace, '.os-optics/team/journal.jsonl'), ['optical', 'mission'].map((kind, i) => JSON.stringify({
-    schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start', id: `R${i + 1}`, kind, actor: { session: 'S-lead', root: 'S-lead' },
-  })).join('\n') + '\n')
-  assert.deepEqual(await stopTurn(covered), [])
-  // ...but not work done after them: then only the missing scope is named (the lead organises its reviews).
-  await call(covered, 'S-lead', 'os-optics-kit sensitivity r')
-  const stale = await stopTurn(covered)
-  assert.deepEqual(stale.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
-  assert.match(stale[0]!.content[0]!.text, /You organise this conversation's reviews yourself/)
-  assert.equal(covered.starts.length, 0)
+  // Reviews the lead opened are not coverage by themselves: covered only when the Kit's record says so (tests below).
   // A small turn: one signal and the answer right after the checkpoint (no work after it), or no signal at all.
   const small = deliveryRuntime()
   await call(small, 'S-lead', 'os-optics-kit tolerance r')
@@ -1016,6 +1018,279 @@ test('runtime: the outcome path, a waiting lead, covered work and small work get
   await call(simple, 'S-lead', 'os-optics-kit case run lens.json')
   assert.deepEqual(await stopTurn(simple), [])
   for (const f of [written, small, simple]) assert.equal(f.starts.length + f.kitCalls.length, 0)
+})
+
+// ---- review coverage: the Kit's judgement of finished reviews, never "a review was opened"
+
+/** One `team status` review row as the real Kit (b87d34a) writes it for two fresh staff reviewers of conversation S-lead. */
+function kitRow(id: string, kind: string, over: Record<string, unknown> = {}): Record<string, unknown> {
+  const reviewer = kind === 'optical' ? 'S-ro' : 'S-rm'
+  return {
+    id, kind, stage: 'final',
+    started_by: { session: 'S-lead', root: 'S-lead', preset: 'os-optics-lead', context: 'root' },
+    reviewer: { session: reviewer, root: 'S-lead', preset: 'os-optics-staff', context: 'fresh', name: reviewer },
+    sequence: 'start>initial>history>final', independent: true, problems: [], commits_since_start: 0,
+    mandate_changes_since_start: 0, mandate_changes: [], ...over,
+  }
+}
+const statusOf = (rows: unknown[]): KitRun => ({ exit: 0, stdout: `${JSON.stringify({ status: 'COMPLETED', observations: { reviews: rows } })}\n`, stderr: '' })
+
+/** The lead opened R1 (optical) and R2 (mission) after its work, as the journal records it. */
+function openedReviews(f: Fake, root = 'S-lead'): void {
+  mkdirSync(join(f.workspace, '.os-optics/team'), { recursive: true })
+  writeFileSync(join(f.workspace, '.os-optics/team/journal.jsonl'), ['optical', 'mission'].map((kind, i) => JSON.stringify({
+    schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start', id: `R${i + 1}`, kind, actor: { session: root, root },
+  })).join('\n') + '\n')
+}
+
+async function coverageCase(rows: unknown[] | (() => KitRun), opts: { helperStatus?: string } = {}) {
+  let status: KitRun = typeof rows === 'function' ? rows() : statusOf(rows)
+  const f = deliveryRuntime({ status: () => status, ...opts })
+  await delegateThenWork(f)
+  openedReviews(f)
+  return { f, set: (next: unknown[] | KitRun) => { status = Array.isArray(next) ? statusOf(next) : next } }
+}
+
+test('review coverage: two distinct fresh reviewers that submitted final judgements cover the work; the Kit is asked as the lead', async () => {
+  const { f } = await coverageCase([kitRow('R1', 'optical'), kitRow('R2', 'mission')])
+  assert.deepEqual(await stopTurn(f), [])
+  const status = f.kitCalls.filter(c => c.args[1] === 'status')
+  assert.deepEqual(status.map(c => c.args), [['team', 'status', '--workspace', f.workspace]])
+  assert.equal(status[0]!.cwd, f.workspace)
+  assert.equal(status[0]!.env.DSH_SESSION_ID, 'S-lead')
+  assert.equal(status[0]!.env.DSH_OSO_ROOT_SESSION_ID, 'S-lead')
+  assert.equal(status[0]!.env.DSH_OSO_DESIGN_ID, undefined, 'unbound: no design variable')
+  assert.equal(f.starts.length, 0)
+})
+
+test('review coverage: reviews that were only opened (no submission) cover nothing and are named as not finished', async () => {
+  const { f } = await coverageCase([kitRow('R1', 'optical', { stage: 'pending', independent: null }),
+                                    kitRow('R2', 'mission', { stage: 'initial', independent: null })])
+  const said = await stopTurn(f)
+  assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+  const text = said[0]!.content[0]!.text
+  assert.match(text, /optical review R1 not finished \(pending\)/)
+  assert.match(text, /mission review R2 not finished \(initial\)/)
+  assert.match(text, /You organise this conversation's reviews yourself/)
+  assert.equal(f.starts.length, 0, 'the lead organises its reviews: no duplicate dispatch')
+  // No retry loop: the same scope is not checked again.
+  assert.deepEqual(await stopTurn(f), [])
+})
+
+test('review coverage: one reviewer for both kinds, a self-review, stale work, another conversation, an unreadable record', async () => {
+  const cases: [string, unknown[] | (() => KitRun), string, RegExp][] = [
+    ['one reviewer for both kinds', [kitRow('R1', 'optical'), kitRow('R2', 'mission', { independent: false, problems: ['reviewer-not-fresh'], reviewer: { session: 'S-ro' } })],
+     'mission', /mission review R2 not independent \(reviewer-not-fresh\)/],
+    ['self-review', [kitRow('R1', 'optical', { independent: false, problems: ['self-review', 'not-staff-reviewer'] }), kitRow('R2', 'mission')],
+     'optical', /optical review R1 not independent \(self-review, not-staff-reviewer\)/],
+    ['a design commit after the review', [kitRow('R1', 'optical', { commits_since_start: 1 }), kitRow('R2', 'mission')],
+     'optical', /1 design commit\(s\) after optical review R1/],
+    ['a mandate change after the review', [kitRow('R1', 'optical'), kitRow('R2', 'mission', { mandate_changes_since_start: 1 })],
+     'mission', /the mandate changed after mission review R2/],
+    ['another conversation', [kitRow('R1', 'optical'), kitRow('R2', 'mission', { started_by: { session: 'S-other', root: 'S-other' } })],
+     'mission', /mission review R2 belongs to another conversation; not counted/],
+    ['no evidence counts', [kitRow('R1', 'optical', { commits_since_start: null }), kitRow('R2', 'mission')],
+     'optical', /optical review R1: the team record lacks the evidence/],
+  ]
+  for (const [label, rows, missing, why] of cases) {
+    const { f } = await coverageCase(rows)
+    const said = await stopTurn(f)
+    assert.deepEqual(said.map(m => m.source.summary), [`Delivery check: unreviewed scope (${missing})`], label)
+    assert.match(said[0]!.content[0]!.text, why, label)
+    assert.equal(f.starts.length, 0, label)
+  }
+  for (const failure of [{ exit: 3, stdout: '', stderr: '{"error":{"code":"X","message":"no"}}\n' },
+                         { exit: 0, stdout: '{"status":"COMPLETED"}\n', stderr: '' }]) {
+    const { f } = await coverageCase(() => failure)
+    const said = await stopTurn(f)
+    assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+    assert.match(said[0]!.content[0]!.text, /the team record could not be read/)
+  }
+  // No Kit at all: nothing is covered either.
+  const noKit = deliveryRuntime({ options: { env: { PATH: '' } } })
+  await delegateThenWork(noKit)
+  openedReviews(noKit)
+  assert.match((await stopTurn(noKit))[0]!.content[0]!.text, /the team record could not be read/)
+})
+
+test('review coverage: a reviewer still at work is waited for (not passed, not surfaced); its final judgement then covers', async () => {
+  const { f, set } = await coverageCase([kitRow('R1', 'optical', { stage: 'initial', independent: null }), kitRow('R2', 'mission')],
+                                        { helperStatus: 'running' })
+  assert.deepEqual(await stopTurn(f), [], 'waiting: nothing yet')
+  assert.equal(f.kitCalls.filter(c => c.args[1] === 'status').length, 0, 'the Kit is not asked while the lead waits')
+  f.agents.get('S-c').status = 'idle'
+  set([kitRow('R1', 'optical'), kitRow('R2', 'mission')])
+  assert.deepEqual(await stopTurn(f), [])
+  assert.equal(f.starts.length, 0)
+})
+
+test('review coverage: work after finished reviews is not covered by them (also before the Kit counts a commit)', async () => {
+  const { f } = await coverageCase([kitRow('R1', 'optical'), kitRow('R2', 'mission')])
+  assert.deepEqual(await stopTurn(f), [])
+  await call(f, 'S-lead', 'os-optics-kit sensitivity r')
+  const said = await stopTurn(f)
+  assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+  assert.match(said[0]!.content[0]!.text, /optical review R1 was started before the last design work/)
+  assert.equal(f.starts.length, 0)
+})
+
+test('review coverage (pure): the rule outcome.py applies, root only', () => {
+  const rows = [kitRow('R1', 'optical'), kitRow('R2', 'mission')]
+  assert.deepEqual([...reviewCoverage(rows, 'S-lead').covered], ['optical', 'mission'])
+  assert.deepEqual([...reviewCoverage(rows, 'S-other').covered], [])
+  assert.deepEqual([...reviewCoverage(rows, 'S-lead', new Set(['R1'])).covered], ['mission'])
+  assert.deepEqual(reviewCoverage(null, 'S-lead'), { covered: new Set(), gaps: ['the team record could not be read (os-optics-kit team status failed)'] })
+  assert.deepEqual(reviewCoverage([], 'S-lead').gaps, ['no optical review', 'no mission review'])
+  // A row whose starter names only a session (no attested root) is never this conversation's.
+  assert.deepEqual([...reviewCoverage([kitRow('R1', 'optical', { started_by: { session: 'S-lead' } })], 'S-lead').covered], [])
+  // A stale review beside a newer pending one: both are named.
+  const both = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 2 }), kitRow('R3', 'optical', { stage: 'pending' })], 'S-lead')
+  assert.deepEqual(both.gaps.filter(g => g.startsWith('2 ') || g.includes('R3')), ['2 design commit(s) after optical review R1', 'optical review R3 not finished (pending)'])
+})
+
+// ---- design bindings (H1's `designBindings`, injected): the observer reads and asks the bound design's own team
+
+const DESIGN = 'd-0123456789ab'
+function boundTo(workspace: string, extra: Partial<DesignBinding> = {}): BindingSource & { asked: string[] } {
+  const asked: string[] = []
+  const binding: DesignBinding = { workspace, design: DESIGN, origin: 'agent', bound_at: '2026-12-17T00:00:00Z', ...extra }
+  return { asked, bindingFor: (id: string) => { asked.push(id); return id === 'S-lead' || id === 'S-c' ? binding : undefined } }
+}
+
+test('bound conversation: the design\'s own journal and Kit status (with the binding), never the workspace-wide team', async () => {
+  let workspace = ''
+  const source = boundTo('/placeholder')
+  const f = deliveryRuntime({ status: () => statusOf([kitRow('R1', 'optical'), kitRow('R2', 'mission')]),
+                              options: { bindings: { bindingFor: id => { const b = source.bindingFor(id); return b && { ...b, workspace } } } } })
+  workspace = f.workspace
+  await delegateThenWork(f)
+  // Reviews opened in the workspace-wide (legacy) journal are not this design's: nothing to ask the Kit about, and
+  // with no own review the host starts fresh ones for the design.
+  openedReviews(f)
+  const started = await stopTurn(f)
+  assert.equal(started[0]!.source.summary, 'Delivery check: reviews started (2)')
+  for (const c of f.kitCalls) {
+    assert.equal(c.env.DSH_OSO_DESIGN_ID, DESIGN)
+    assert.equal(c.env.DSH_OSO_DESIGN_WORKSPACE, f.workspace)
+    assert.equal(c.cwd, f.workspace)
+  }
+  // The same in the design's own journal: covered by the Kit's judgement of the design's reviews.
+  const g = deliveryRuntime({ status: () => statusOf([kitRow('R1', 'optical'), kitRow('R2', 'mission')]),
+                              options: { bindings: { bindingFor: id => (id === 'S-lead' ? { workspace: g.workspace, design: DESIGN, origin: 'agent', bound_at: 'x' } : undefined) } } })
+  await delegateThenWork(g)
+  const team = join(g.workspace, '.os-optics/designs', DESIGN, 'team')
+  mkdirSync(team, { recursive: true })
+  writeFileSync(join(team, 'journal.jsonl'), ['optical', 'mission'].map((kind, i) => JSON.stringify({
+    schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start', id: `R${i + 1}`, kind, actor: { session: 'S-lead', root: 'S-lead', design: DESIGN },
+  })).join('\n') + '\n')
+  assert.deepEqual(await stopTurn(g), [])
+  assert.deepEqual(g.kitCalls.map(c => c.args), [['team', 'status', '--workspace', g.workspace]])
+  assert.equal(g.kitCalls[0]!.env.DSH_OSO_DESIGN_ID, DESIGN)
+  // A source's own journal path and environment win over the contract's defaults.
+  const h = deliveryRuntime({ status: () => statusOf([]), options: { bindings: {
+    bindingFor: id => (id === 'S-lead' ? { workspace: h.workspace, design: DESIGN, variant: 'v1', origin: 'agent', bound_at: 'x' } : undefined),
+    teamJournalOf: () => join(h.workspace, 'elsewhere.jsonl'),
+    envOf: () => ({ DSH_OSO_DESIGN_ID: DESIGN, DSH_OSO_DESIGN_WORKSPACE: h.workspace, DSH_OSO_DESIGN_VARIANT: 'v1', DSH_OSO_DESIGN_SOURCE: 'd-aaaaaaaaaaaa' }),
+  } } })
+  await delegateThenWork(h)
+  writeFileSync(join(h.workspace, 'elsewhere.jsonl'), JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start', id: 'R1', kind: 'optical', actor: { session: 'S-lead', root: 'S-lead' } }) + '\n')
+  const said = await stopTurn(h)
+  assert.match(said[0]!.content[0]!.text, /no optical review|no mission review/)
+  assert.equal(h.kitCalls[0]!.env.DSH_OSO_DESIGN_SOURCE, 'd-aaaaaaaaaaaa')
+  assert.equal(h.kitCalls[0]!.env.DSH_OSO_DESIGN_VARIANT, 'v1')
+})
+
+test('bound conversation: a requirement another conversation of the same design recorded is the design\'s own (no focus)', async () => {
+  const f = deliveryRuntime({ options: { bindings: { bindingFor: id => (id === 'S-lead' ? { workspace: f.workspace, design: DESIGN, origin: 'agent', bound_at: 'x' } : undefined) } } })
+  const team = join(f.workspace, '.os-optics/designs', DESIGN, 'team')
+  mkdirSync(team, { recursive: true })
+  writeFileSync(join(team, 'journal.jsonl'), JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'ledger', kind: 'requirement', id: 'L1', actor: { session: 'S-first', root: 'S-first' } }) + '\n')
+  await delegateThenWork(f)
+  await stopTurn(f)
+  assert.deepEqual(f.kitCalls.map(c => c.args), [['team', 'review', 'start', 'optical'], ['team', 'review', 'start', 'mission']])
+  // Unbound, the same record in the workspace-wide team gets the focus (as before).
+  const g = deliveryRuntime()
+  mkdirSync(join(g.workspace, '.os-optics/team'), { recursive: true })
+  writeFileSync(join(g.workspace, '.os-optics/team/journal.jsonl'), JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'ledger', kind: 'requirement', id: 'L1', actor: { session: 'S-first', root: 'S-first' } }) + '\n')
+  await delegateThenWork(g)
+  await stopTurn(g)
+  assert.deepEqual(g.kitCalls.map(c => c.args.slice(0, 5)), [['team', 'review', 'start', 'optical', '--focus'], ['team', 'review', 'start', 'mission', '--focus']])
+})
+
+test('design briefs bind helpers and keep stage one isolated like the workspace team\'s', () => {
+  const brief = `.os-optics/designs/${DESIGN}/team/reviews/R2/brief-initial.md`
+  assert.deepEqual(bindingOf(`Read ${brief} and follow it. Work in /w.`), { key: 'review:R2', path: brief, review: 'R2' })
+  assert.equal(bindingOf(`Read .os-optics/designs/${DESIGN}/team/briefs/tactical-commander-relay-1.md and follow it.`)?.key, 'task:relay')
+  const r = { id: 'R2', kind: 'mission', brief }
+  assert.ok(isolationDenial('read', { file_path: `/w/.os-optics/designs/${DESIGN}/team/journal.jsonl` }, r))
+  assert.equal(isolationDenial('read', { file_path: `/w/${brief}` }, r), undefined)
+  assert.ok(isolationDenial('bash', { command: `cat .os-optics/designs/${DESIGN}/team/ledger.md` }, r))
+  assert.equal(isolationDenial('bash', { command: `cat ${brief}` }, r), undefined)
+})
+
+test('Engine runs of a Project are design work; other Engine verbs and the Kit live wrapper are not this signal', () => {
+  for (const command of ['os-optics project run deliverable/p.json --out-dir results/runs/a > results/runs/a.log',
+                         'cd w && os-optics project evaluate p.json', 'python -m os_optics project run p.json --out-dir r',
+                         '/opt/venv/bin/os-optics project run p.json', 'py -3 -m os_optics project run p.json']) {
+    assert.equal(classify(ok(command), none).signal?.kind, 'engine', command)
+  }
+  for (const command of ['os-optics project check p.json', 'os-optics results targets run', 'os-optics-kit live run p.json --out-dir r',
+                         'os-optics doctor']) {
+    assert.equal(classify(ok(command), none).signal, undefined, command)
+  }
+  assert.equal(classify({ command: 'os-optics project run p.json', ok: false, output: '' }, none).signal, undefined)
+})
+
+test('simple direct Engine iteration (two plain project runs) gets no checkpoint, no review and no review expectation', async () => {
+  const f = deliveryRuntime()
+  await call(f, 'S-lead', 'os-optics project run lens.json --out-dir results/runs/a')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  await call(f, 'S-lead', 'os-optics project run lens.json --out-dir results/runs/b')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  assert.deepEqual(await stopTurn(f), [])
+  assert.equal(f.starts.length, 0)
+  assert.equal(f.kitCalls.length, 0)
+  assert.equal(f.observer.reviewExpected('S-lead'), false)
+  assert.equal(wantsCheckpoint({ mode: 'autonomous', preset: 'os-optics-lead', isRoot: true, alreadyNotified: false,
+                                 signal: { kind: 'engine', detail: 'an Engine project run of the design' } }), false)
+})
+
+test('an Engine run after finished reviews is design work they do not cover', async () => {
+  const { f } = await coverageCase([kitRow('R1', 'optical'), kitRow('R2', 'mission')])
+  assert.deepEqual(await stopTurn(f), [])
+  await call(f, 'S-lead', 'os-optics project run lens.json --out-dir results/runs/c')
+  assert.deepEqual(await step(f, 'S-lead'), [], 'no corrective review from an Engine run')
+  const said = await stopTurn(f)
+  assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+  assert.match(said[0]!.content[0]!.text, /optical review R1 was started before the last design work/)
+  assert.equal(f.starts.length, 0)
+})
+
+test('an archived conversation is never woken by a helper-failed notice (Harness #38), and gets no delivery check', async () => {
+  const archived: string[] = []
+  const f = deliveryRuntime()
+  const registry = { archivedSessionIds: archived }
+  const get = f.ctx.get
+  ;(f.ctx as { get: (name: string) => unknown }).get = (name: string) => (name === 'workspaceRegistry' ? registry : get(name))
+  await delegateThenWork(f)
+  const sent: unknown[][] = []
+  f.agents.get('S-lead').status = 'idle'
+  f.agents.get('S-lead').send = (message: unknown, target: string, wake: boolean) => { sent.push([message, target, wake]) }
+  const bindings = (f.observer as unknown as { bindings: Map<string, Promise<unknown>> }).bindings
+  bindings.set('S-c', Promise.resolve(task))
+  archived.push('S-lead')
+  f.listeners.get('subagent/end')!({ id: 'S-c', parentSessionId: 'S-lead', stopReason: 'aborted' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(sent, [], 'no wake of the archived lead')
+  assert.deepEqual(f.observer.queued('S-lead'), [])
+  assert.deepEqual(await stopTurn(f), [])
+  // Unarchived: the next helper failure wakes it again as before.
+  archived.length = 0
+  bindings.set('S-d', Promise.resolve(task))
+  f.listeners.get('subagent/end')!({ id: 'S-d', parentSessionId: 'S-lead', stopReason: 'error' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]?.[2], true)
 })
 
 test('runtime: opt-outs, Agent Teams off, User-Directed mode, helpers and cancellation are respected', async () => {

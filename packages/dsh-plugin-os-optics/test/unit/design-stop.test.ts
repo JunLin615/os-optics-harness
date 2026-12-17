@@ -281,7 +281,7 @@ function host() {
       })
     },
   }
-  installDesignStop(ctx as never, rt.stops)
+  installDesignStop(ctx as never, rt.stops, {})
   const post = async (body: unknown) => {
     const response = await route!.fetch(new Request(`http://127.0.0.1${DESIGN_STOP_PATH}`, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) }))
     return { status: response.status, body: await response.json() as any }
@@ -467,4 +467,113 @@ test('a failed stop request says so and keeps the button', async () => {
   } finally {
     bound.dispose()
   }
+})
+
+// ---- Harness #38: the stop is durable, "Stop and archive" is a stop, and the status says since when
+
+test('the record is durable: a restart (a new Host process) still holds the stop, its time, and the put-back messages', async () => {
+  const { mkdtempSync, readFileSync, existsSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { designStopsFile, DESIGN_STOPS_SCHEMA } = await import('../../src/design-stop.ts')
+  const data = mkdtempSync(join(tmpdir(), 'oso-stops-'))
+  const file = designStopsFile({ OS_OPTICS_DATA_DIR: data })!
+  assert.equal(file, join(data, 'oso', 'run', 'design-stops.json'))
+  assert.equal(designStopsFile({}), undefined)
+  assert.equal(designStopsFile({ OS_OPTICS_DATA_DIR: 'relative' }), undefined)
+  let t = 1_765_000_000_000
+  const first = new DesignStops(() => t)
+  first.persistTo(file)
+  first.stop('lead', ['c1'], ['q1'])
+  first.remember('lead', ['q2'])
+  first.stop('other-root', [], [])
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(doc.schema, DESIGN_STOPS_SCHEMA)
+  assert.deepEqual(doc.stops.lead, { at: t, members: ['c1'], known: ['q1', 'q2'], allowed: [] })
+  // The next process reads it back.
+  t += 5000
+  const second = new DesignStops(() => t)
+  second.persistTo(file)
+  assert.equal(second.isStopped('lead'), true)
+  assert.equal(second.stoppedAt('lead'), 1_765_000_000_000)
+  assert.equal(second.gate(['c1', 'lead']), 'reject')
+  assert.equal(second.observeInserted(['lead'], { id: 'q2', source: { kind: 'user' } }), 'none', 'a put-back message is not new')
+  // A stop is per conversation (root): another conversation, even of the same design, is untouched by its lift.
+  assert.equal(second.observeInserted(['lead'], { id: 'new', source: { kind: 'user' } }), 'lifted')
+  assert.equal(second.isStopped('other-root'), true)
+  const third = new DesignStops()
+  third.persistTo(file)
+  assert.equal(third.isStopped('lead'), false)
+  assert.equal(third.isStopped('other-root'), true)
+  // An unreadable file is no record (and is replaced on the next change); a write failure is only reported.
+  const broken = join(data, 'broken.json')
+  const { writeFileSync } = await import('node:fs')
+  writeFileSync(broken, '{nope')
+  const fourth = new DesignStops()
+  fourth.persistTo(broken)
+  assert.equal(fourth.empty, true)
+  const warned: string[] = []
+  const fifth = new DesignStops()
+  fifth.persistTo(join(broken, 'not-a-folder', 'x.json'), m => { warned.push(m) })
+  fifth.stop('x', [], [])
+  assert.equal(fifth.isStopped('x'), true, 'kept in memory')
+  assert.match(warned.at(-1) ?? '', /could not be written/)
+  assert.equal(existsSync(join(broken, 'not-a-folder')), false)
+})
+
+test('the status says since when a conversation is stopped; the answer parser keeps that additive field', async () => {
+  const rt = runtime()
+  rt.agent('lead', undefined, 'idle')
+  const t = Date.UTC(2026, 11, 17, 10, 0, 0)
+  const stops = new DesignStops(() => t)
+  const deps = { ...rt.deps, stops }
+  const before = await designStatus(deps, 'lead')
+  assert.equal((before.body as DesignStatusAnswer).stoppedAt, undefined)
+  stops.stop('lead', [], [])
+  const after = await designStatus(deps, 'lead')
+  assert.equal((after.body as DesignStatusAnswer).stopped, true)
+  assert.equal((after.body as DesignStatusAnswer).stoppedAt, '2026-12-17T10:00:00.000Z')
+  assert.equal((parseDesignStopAnswer(after.body) as DesignStatusAnswer).stoppedAt, '2026-12-17T10:00:00.000Z')
+  const base = { schema: 'os-optics.design-stop', v: 1, kind: 'status', rootSessionId: 'lead', rootRunning: false, active: [], activeCount: 0 }
+  assert.equal((parseDesignStopAnswer({ ...base, stopped: true, stoppedAt: 'soon' }) as DesignStatusAnswer).stoppedAt, undefined)
+  assert.equal((parseDesignStopAnswer({ ...base, stopped: false, stoppedAt: '2026-12-17T10:00:00Z' }) as DesignStatusAnswer).stoppedAt, undefined)
+  assert.equal((parseDesignStopAnswer({ ...base, stopped: false }) as DesignStatusAnswer).stopped, false, 'an older Host: unchanged')
+})
+
+test('"Stop and archive" (workspace/session-stop) records a stop of the conversation that outlives the undo; the user\'s message lifts it', async () => {
+  const h = host()
+  h.rt.agent('lead', undefined, 'idle')
+  h.rt.child('lead', 'c1', 'commander')
+  h.rt.agents.get('lead')!.inbox.nextTurn.push({ id: 'held', source: { kind: 'user' } })
+  const sessionStop = h.listeners.get('workspace/session-stop')!
+  await sessionStop({ sessionId: 'lead' })
+  assert.equal(h.rt.stops.isStopped('lead'), true)
+  assert.deepEqual(h.rt.calls, [], 'the runtime stops the work itself; the record only holds it')
+  assert.equal(h.rt.stops.gate(['c1', 'lead']), 'reject')
+  // A helper's own id, or an unknown one, records nothing and never throws.
+  await sessionStop({ sessionId: 'c1' })
+  await sessionStop({ sessionId: 'nobody' })
+  assert.equal(h.rt.stops.isStopped('c1'), false)
+  assert.equal(h.rt.stops.isStopped('nobody'), false)
+  // Undo archive: no listener changes it; the status still says stopped (Harness #38: never "completed").
+  const status = await h.post({ action: 'status', rootSessionId: 'lead' })
+  assert.equal(status.body.stopped, true)
+  assert.equal(typeof status.body.stoppedAt, 'string')
+  // The message that was queued at the stop is not the user's new one; a new one lifts the stop.
+  const inserted = h.listeners.get('agent/inbox/inserted')!
+  inserted({ agent: h.rt.agents.get('lead'), message: { id: 'held', source: { kind: 'user' } } })
+  assert.equal(h.rt.stops.isStopped('lead'), true)
+  inserted({ agent: h.rt.agents.get('lead'), message: { id: 'new', source: { kind: 'user' } } })
+  assert.equal(h.rt.stops.isStopped('lead'), false)
+  // A second session-stop of an already stopped conversation keeps its record (and its time).
+  h.rt.stops.stop('lead', [], [])
+  const at = h.rt.stops.stoppedAt('lead')
+  await sessionStop({ sessionId: 'lead' })
+  assert.equal(h.rt.stops.stoppedAt('lead'), at)
+  // A failing runtime lookup is only logged.
+  const broken = host()
+  broken.rt.deps.subagents.listDescendants = async () => { throw new Error('gone') }
+  broken.rt.agent('lead', undefined, 'idle')
+  await broken.listeners.get('workspace/session-stop')!({ sessionId: 'lead' })
+  assert.equal(broken.rt.stops.isStopped('lead'), true, 'membersOf tolerates an unreadable catalog')
 })

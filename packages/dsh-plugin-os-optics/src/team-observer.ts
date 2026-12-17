@@ -67,9 +67,10 @@ import { delimiter, join, resolve } from 'node:path'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
-  DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, startedText,
-  summaryAttempted, surfaceText, teamsSwitchedOff, type ReviewKind, type StartedReview,
+  DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
+  summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
+import { BINDING_ENV, DESIGNS_DIR, DESIGN_STORE_DIR, type DesignBinding } from './design-binding-contract.ts'
 
 export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
 export const REVIEW_CHECK_KIND = 'os-optics-review-check'
@@ -104,7 +105,7 @@ declare module '@deepseek-ai/dsh-llm' {
 
 // ------------------------------------------------------------------------------------------------ signals
 
-export type SignalKind = 'routes' | 'criteria' | 'unmet-after-optimisation' | 'manufacturing' | 'terminal'
+export type SignalKind = 'routes' | 'criteria' | 'unmet-after-optimisation' | 'manufacturing' | 'engine' | 'terminal'
 export interface Signal { readonly kind: SignalKind; readonly detail: string }
 
 /** One finished shell call, as the classifier sees it. */
@@ -121,6 +122,8 @@ const OPTIMISE_OR_SWEEP = new RegExp(`${KIT}(optimize|sweep)\\b`)
 const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF_MODEL)"|"(?:assessment|status)"\s*:\s*"UNMET"|"UNMET"/
 const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx|candidates|cad\\s+export)\\b|\\bos-optics-lens\\b`)
 const OUTCOME_WRITE = /\boutcome\.py\s+write\b/
+/** The Engine itself on a Project: `os-optics project run|evaluate` or `python -m os_optics project run|evaluate`. */
+const ENGINE_RUN = /(?:(?:^|[\s;&|(/\\'"])os-optics(?:\.exe)?|\s-m\s+os_optics)\s+project\s+(run|evaluate)\b/
 const STRATEGY = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+strategy\\b`)
 const WRITTEN = /"status"\s*:\s*"WRITTEN"/
 
@@ -211,6 +214,8 @@ function classifyCommand(call: ShellCall, branches: readonly string[], seen: Rea
     const what = made[1] === undefined ? 'a lens catalog search' : `${made[1].replace(/\s+/g, ' ')} work`
     return { kind: 'manufacturing', detail: `manufacturing-side work started (${what})` }
   }
+  const engine = ENGINE_RUN.exec(command)
+  if (engine !== null) return { kind: 'engine', detail: `an Engine project ${engine[1]} of the design` }
   return undefined
 }
 
@@ -231,7 +236,7 @@ export function wantsCheckpoint(input: {
   mode: DesignMode; preset: string | undefined; isRoot: boolean; alreadyNotified: boolean; signal: Signal | undefined
 }): boolean {
   return input.mode === 'autonomous' && input.preset === LEAD_PRESET && input.isRoot && !input.alreadyNotified
-    && input.signal !== undefined && input.signal.kind !== 'terminal'
+    && input.signal !== undefined && input.signal.kind !== 'terminal' && input.signal.kind !== 'engine'
 }
 
 /** The checkpoint notice: it names the signal and asks for a decision; it is not an order. */
@@ -343,7 +348,8 @@ export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.mode !== 'autonomous') return { act: false, why: 'mode' }
   if (f.preset !== LEAD_PRESET) return { act: false, why: 'preset' }
   if (!f.isRoot) return { act: false, why: 'not-root' }
-  if (f.signal === undefined) return { act: false, why: 'no-signal' }
+  // an Engine run is design work, not a costly signal
+  if (f.signal === undefined || f.signal.kind === 'engine') return { act: false, why: 'no-signal' }
   if (f.checkpoint === 'none') return { act: false, why: 'no-checkpoint' }
   if (f.checkpoint === 'queued') return { act: false, why: 'not-delivered' }
   if (f.attempted) return { act: false, why: 'attempted' }
@@ -468,13 +474,16 @@ export interface Binding {
   readonly review?: string
 }
 
-const BRIEF = /\.os-optics\/team\/(briefs\/(lead|optical-staff|tactical-commander|secretary)(?:-(.+?))?-\d+\.md|reviews\/(R\d+)\/brief-initial\.md)/
+/** A team store: the workspace-wide one, or a bound design's (`.os-optics/designs/<id>/team`). */
+const TEAM_STORE = String.raw`\.os-optics\/(?:designs\/[a-z0-9][a-z0-9._-]{0,62}\/)?team`
+const BRIEF = new RegExp(`(${TEAM_STORE})\\/(briefs\\/(lead|optical-staff|tactical-commander|secretary)(?:-(.+?))?-\\d+\\.md|reviews\\/(R\\d+)\\/brief-initial\\.md)`)
 
-/** The Kit mandate a prompt hands over, if it names a Kit brief. */
+/** The Kit mandate a prompt hands over, if it names a Kit brief (of the workspace's team or of a design's). */
 export function bindingOf(prompt: string): Binding | undefined {
-  const m = BRIEF.exec(prompt)
-  if (m === null) return undefined
-  const path = `.os-optics/team/${m[1]!}`
+  const found = BRIEF.exec(prompt)
+  if (found === null) return undefined
+  const m = found.slice(1)
+  const path = `${m[0]!}/${m[1]!}`
   if (m[4] !== undefined) return { key: `review:${m[4]}`, path, review: m[4] }
   if (m[3] !== undefined) return { key: `task:${m[3]}`, path, role: m[2]!, task: m[3] }
   return { key: `brief:${m[1]!}`, path, role: m[2]! }
@@ -652,9 +661,9 @@ export function recordedEnd(binding: Binding, helper: { id: string; name: string
 
 // ------------------------------------------------------------------------------------------------ isolation
 
-const TEAM_DIR = '.os-optics/team'
+const TEAM_DIR = new RegExp(TEAM_STORE)
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'glob', 'read_image'])
-const TEAM_COMMAND = new RegExp(`\\.os-optics/team\\b|${KIT}team\\s+(status|ledger|brief|route|task|review\\s+history)\\b`)
+const TEAM_COMMAND = new RegExp(`${TEAM_STORE}\\b|${KIT}team\\s+(status|ledger|brief|route|task|review\\s+history)\\b`)
 const NODE_HISTORY = new RegExp(`${KIT}node\\s+(log|show)\\b`)
 
 /**
@@ -670,7 +679,7 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   if (FILE_TOOLS.has(tool)) {
     for (const key of ['file_path', 'path', 'pattern', 'glob']) {
       const value = record?.[key]
-      if (typeof value === 'string' && value.replace(/\\/g, '/').includes(TEAM_DIR)
+      if (typeof value === 'string' && TEAM_DIR.test(value.replace(/\\/g, '/'))
         && !value.replace(/\\/g, '/').endsWith(review.brief)) return reason
     }
     return undefined
@@ -728,6 +737,60 @@ export interface ObserverContext {
 export interface KitRun { readonly exit: number | string | null; readonly stdout: string; readonly stderr: string }
 export type KitRunner = (bin: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => Promise<KitRun>
 
+/**
+ * Where a conversation's design binding comes from (`design-binding.ts` `designBindings`, wired by the plugin Host).
+ * Only `bindingFor` is required; the rest default to the contract's layout (`design-binding-contract.ts`).
+ */
+export interface BindingSource {
+  /** The binding of a Session known now (memory), or undefined (unbound or not resolved yet). */
+  bindingFor(sessionId: string): DesignBinding | undefined
+  /** Resolve (and cache) an agent's binding through its lineage (subagent, rewind, side). */
+  ensureBinding?(agent: AgentLike): Promise<DesignBinding | undefined>
+  /** The bound design's team journal (`<workspace>/.os-optics/designs/<id>/team/journal.jsonl`). */
+  teamJournalOf?(binding: DesignBinding): string
+  /** The binding's shell variables (`BINDING_ENV`). */
+  envOf?(binding: DesignBinding): Record<string, string>
+}
+
+/** A design's folder: `<workspace>/.os-optics/designs/<id>`. */
+export function designDir(binding: DesignBinding): string {
+  return join(binding.workspace, DESIGN_STORE_DIR, DESIGNS_DIR, binding.design)
+}
+
+/** The binding's shell variables when the source gives none (`DSH_OSO_DESIGN_*`; source provenance is the Host's). */
+export function bindingVariables(binding: DesignBinding): Record<string, string> {
+  return {
+    [BINDING_ENV.design]: binding.design,
+    [BINDING_ENV.workspace]: binding.workspace,
+    ...(binding.variant === undefined ? {} : { [BINDING_ENV.variant]: binding.variant }),
+    ...(binding.base === undefined ? {} : { [BINDING_ENV.base]: binding.base }),
+  }
+}
+
+/**
+ * The binding of `agent` (its own, else its conversation root's), or undefined: unbound, no source, or an error (an
+ * unreadable binding is never guessed).
+ */
+export async function bindingOfAgent(source: BindingSource | undefined, agent: AgentLike, root: string):
+Promise<DesignBinding | undefined> {
+  if (source === undefined) return undefined
+  try {
+    const resolved = await source.ensureBinding?.(agent)
+    return resolved ?? source.bindingFor(agent.id) ?? (root === agent.id ? undefined : source.bindingFor(root))
+  } catch {
+    return undefined
+  }
+}
+
+/** `base` (a `hostCallEnv` result: no inherited `DSH_OSO_*`) plus the binding's variables, when bound. */
+export function withBinding(source: BindingSource | undefined, base: NodeJS.ProcessEnv,
+                            binding: DesignBinding | undefined): NodeJS.ProcessEnv {
+  if (binding === undefined) return base
+  let vars: Record<string, string>
+  try { vars = source?.envOf?.(binding) ?? bindingVariables(binding) } catch { vars = bindingVariables(binding) }
+  return { ...base, ...vars }
+}
+
 export interface ObserverOptions {
   /** The design mode in force (`policy.ts` `currentMode()`). */
   modeInForce(): Promise<DesignMode>
@@ -742,6 +805,11 @@ export interface ObserverOptions {
    * A stopped tree gets no new notice or review work from this module.
    */
   isStopped?: (root: string) => boolean
+  /**
+   * The design bindings: the team journal, the outcome and the host's Kit calls follow a bound conversation's design.
+   * Absent: every conversation is unbound (the workspace-wide stores, as before design bindings).
+   */
+  bindings?: BindingSource
 }
 
 const KIT_TIMEOUT_MS = 120_000
@@ -969,12 +1037,26 @@ export class TeamObserver {
   /** Notices waiting for an agent's next step. */
   queued(agentId: string): readonly unknown[] { return this.pending.get(agentId) ?? [] }
 
-  /** Whether the user stopped conversation `root`'s design tree (`ObserverOptions.isStopped`; a throwing check is not). */
+  /**
+   * Whether conversation `root` is held: the user stopped its design tree (`ObserverOptions.isStopped`; a throwing
+   * check is not), or archived it (the runtime's archive set: its gate ends every later step `blocked`, so a wake would
+   * only record an empty turn). A held conversation gets no notice, wake or review work from this module.
+   */
   private stopped(root: string): boolean {
+    let stopped = false
     try {
-      return this.options.isStopped?.(root) === true
+      stopped = this.options.isStopped?.(root) === true
     } catch (error) {
       this.ctx.logger?.warn(`os-optics team observer: the design-stop check failed for ${root}: ${errorText(error)}`)
+    }
+    return stopped || this.archived(root)
+  }
+
+  private archived(root: string): boolean {
+    try {
+      const ids = this.service<{ readonly archivedSessionIds?: readonly string[] }>('workspaceRegistry')?.archivedSessionIds
+      return Array.isArray(ids) && ids.includes(root)
+    } catch {
       return false
     }
   }
@@ -1054,8 +1136,10 @@ export class TeamObserver {
           if (id === root) state.workAtOutcome = state.work
           continue
         }
-        state.substantive = true
-        this.substantive.add(root)
+        if (signal.kind !== 'engine') {
+          state.substantive = true
+          this.substantive.add(root)
+        }
         if (!reviewer) {
           state.work++
           state.workDetail = signal.detail
@@ -1100,11 +1184,35 @@ export class TeamObserver {
     return found
   }
 
-  private async journal(agent: LiveAgent): Promise<JournalFacts> {
+  /** The agent's design binding (its conversation's), or undefined when unbound. */
+  private designOf(agent: LiveAgent): Promise<DesignBinding | undefined> {
+    let root = agent.id
+    try { root = this.rootOf(agent) } catch { /* its own id */ }
+    return bindingOfAgent(this.options.bindings, agent, root)
+  }
+
+  /**
+   * The team journal the agent's commands write: its bound design's (`.os-optics/designs/<id>/team`), else the
+   * workspace's own (`<cwd>/.os-optics/team`, unbound). A bound conversation never reads the workspace-wide journal.
+   */
+  private async journalPath(agent: LiveAgent): Promise<string | undefined> {
+    const binding = await this.designOf(agent)
+    if (binding !== undefined) {
+      try {
+        return this.options.bindings?.teamJournalOf?.(binding) ?? join(designDir(binding), 'team', 'journal.jsonl')
+      } catch {
+        return join(designDir(binding), 'team', 'journal.jsonl')
+      }
+    }
     const dir = this.workspace(agent)
-    if (dir === undefined) return journalFacts(undefined)
+    return dir === undefined ? undefined : join(dir, JOURNAL)
+  }
+
+  private async journal(agent: LiveAgent): Promise<JournalFacts> {
+    const file = await this.journalPath(agent)
+    if (file === undefined) return journalFacts(undefined)
     try {
-      return journalFacts(await readFile(join(dir, JOURNAL), 'utf8'))
+      return journalFacts(await readFile(file, 'utf8'))
     } catch {
       return journalFacts(undefined)
     }
@@ -1220,6 +1328,12 @@ export class TeamObserver {
     // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
     if (!isSubagent(agent.session.header) && this.delivered.has(root) && isStrategyDecision(call)) state.decided = true
     if (signal === undefined) return
+    // An Engine run is design work (it stales earlier reviews), never on its own a sign that the design outgrew a quick
+    // one: simple direct iteration gets no checkpoint, no corrective review and no review expectation.
+    if (signal.kind === 'engine') {
+      await this.recordWork(agent, root, state, signal)
+      return
+    }
     if (signal.kind !== 'terminal') {
       state.substantive = true
       this.substantive.add(root)
@@ -1329,7 +1443,8 @@ export class TeamObserver {
     const all = (limit: CorrectiveLimit) => ({ started: [], failed: kinds.map(kind => ({ kind, limit })) })
     const subagents = this.service<SubagentsLike>('subagents')
     // Runtime preconditions first, so the Kit opens no review that nobody could take.
-    const cwd = this.workspace(agent)
+    const binding = await this.designOf(agent)
+    const cwd = binding?.workspace ?? this.workspace(agent)
     if (cwd === undefined || cwd === '') return all({ code: 'NO_WORKSPACE' })
     const presets = this.service<{ resolve?(id: string): Promise<{ broken?: unknown }> }>('agentPresets')
     try {
@@ -1362,32 +1477,12 @@ export class TeamObserver {
     }
     if (maxDepth !== undefined && maxDepth < 1) return all({ code: 'DEPTH_LIMIT', maxDepth })
 
-    // The Kit, as the lead would run it: its workspace, its attested identity.
-    // The packaged app's own Kit, never another one on PATH (`resolveKitCommand`); argv goes to it as an array,
-    // without a shell.
-    const env = this.options.env ?? process.env
-    const platform = this.options.platform ?? process.platform
-    const command = await resolveKitCommand({ env, platform })
-    if ('missing' in command) {
-      return all(command.missing === 'packaged' ? { code: 'KIT_NOT_FOUND', packaged: command.file }
-        : { code: 'KIT_NOT_FOUND', path: command.path })
-    }
-    const kitEnv = kitProcessEnv(hostCallEnv(env, { header: agent.session.header, root: agent.id, preset: LEAD_PRESET,
-                                                    reviewExpected: this.reviewExpected(agent.id) }), command, platform)
-    const run = this.options.runKit ?? runKitProcess
-    const kit = async (args: string[]): Promise<{ answer?: Record<string, unknown>; limit?: CorrectiveLimit }> => {
-      const done = await run(command.file, [...command.args, ...args], { cwd, env: kitEnv })
-      const answer = kitAnswer(done.stdout)
-      if (done.exit === 0 && answer !== undefined) return { answer }
-      const refusal = (kitAnswer(done.stderr)?.error ?? undefined) as { code?: unknown; message?: unknown } | undefined
-      const shown = [KIT_COMMAND, ...args.map(arg => (arg.length > 40 || /\s/.test(arg) ? '"..."' : arg))].join(' ')
-      return { limit: { code: 'KIT_FAILED', command: shown, exit: done.exit,
-                        ...(typeof refusal?.code === 'string' ? { kitCode: refusal.code } : {}),
-                        message: typeof refusal?.message === 'string' ? refusal.message.slice(0, 300)
-                          : done.exit === 0 ? 'no JSON answer' : lastLine(done.stderr) } }
-    }
-    // The review judges against this conversation's own request: recorded as the requirement when the workspace has
-    // none, else (another conversation recorded the workspace's requirement) quoted verbatim as the review's focus.
+    const made = await this.kitFor(agent, cwd, binding)
+    if ('limit' in made) return all(made.limit)
+    const kit = made.kit
+    // The review judges against this conversation's own request: recorded as the requirement when its team record
+    // has none, else (another conversation recorded the workspace's requirement) quoted verbatim as the review's
+    // focus. A bound design's requirement is that design's own (a continuing conversation shares it): no focus.
     const brief = await this.firstUserMessage(agent.id)
     const focus: string[] = []
     if (journal.requirement === undefined) {
@@ -1396,7 +1491,7 @@ export class TeamObserver {
       if (init.limit !== undefined && !(init.limit.code === 'KIT_FAILED' && init.limit.kitCode === 'REQUIREMENT_EXISTS')) {
         return all(init.limit)
       }
-    } else if (journal.requirement.root !== agent.id) {
+    } else if (binding === undefined && journal.requirement.root !== agent.id) {
       if (brief === undefined) return all({ code: 'NO_USER_BRIEF' })
       focus.push('--focus', conversationFocus(brief, agent.id))
     }
@@ -1451,6 +1546,59 @@ export class TeamObserver {
     return { started, failed }
   }
 
+  /**
+   * The Kit as the lead `agent` would run it: in `cwd` (its workspace), with its attested identity and its design
+   * binding. The packaged app's own Kit, never another one on PATH (`resolveKitCommand`); argv goes to it as an
+   * array, without a shell. `kit(args)` never throws: a refusal or failure is a `KIT_FAILED` limit.
+   */
+  private async kitFor(agent: LiveAgent, cwd: string, binding: DesignBinding | undefined):
+  Promise<{ kit: (args: string[]) => Promise<{ answer?: Record<string, unknown>; limit?: CorrectiveLimit }> }
+    | { limit: CorrectiveLimit }> {
+    const env = this.options.env ?? process.env
+    const platform = this.options.platform ?? process.platform
+    const command = await resolveKitCommand({ env, platform })
+    if ('missing' in command) {
+      return { limit: command.missing === 'packaged' ? { code: 'KIT_NOT_FOUND', packaged: command.file }
+        : { code: 'KIT_NOT_FOUND', path: command.path } }
+    }
+    const identity = hostCallEnv(env, { header: agent.session.header, root: agent.id, preset: LEAD_PRESET,
+                                        reviewExpected: this.reviewExpected(agent.id) })
+    const kitEnv = kitProcessEnv(withBinding(this.options.bindings, identity, binding), command, platform)
+    const run = this.options.runKit ?? runKitProcess
+    const kit = async (args: string[]): Promise<{ answer?: Record<string, unknown>; limit?: CorrectiveLimit }> => {
+      let done: KitRun
+      try {
+        done = await run(command.file, [...command.args, ...args], { cwd, env: kitEnv })
+      } catch (error) {
+        done = { exit: null, stdout: '', stderr: errorText(error) }
+      }
+      const answer = kitAnswer(done.stdout)
+      if (done.exit === 0 && answer !== undefined) return { answer }
+      const refusal = (kitAnswer(done.stderr)?.error ?? undefined) as { code?: unknown; message?: unknown } | undefined
+      const shown = [KIT_COMMAND, ...args.map(arg => (arg.length > 40 || /\s/.test(arg) ? '"..."' : arg))].join(' ')
+      return { limit: { code: 'KIT_FAILED', command: shown, exit: done.exit,
+                        ...(typeof refusal?.code === 'string' ? { kitCode: refusal.code } : {}),
+                        message: typeof refusal?.message === 'string' ? refusal.message.slice(0, 300)
+                          : done.exit === 0 ? 'no JSON answer' : lastLine(done.stderr) } }
+    }
+    return { kit }
+  }
+
+  /**
+   * The Kit's own review rows for this conversation's team record (`team status --workspace <ws>`, run as the lead
+   * with its design binding), or null when they cannot be read (no Kit, a refusal, no `observations.reviews`).
+   */
+  private async reviewRows(agent: LiveAgent): Promise<readonly unknown[] | null> {
+    const binding = await this.designOf(agent)
+    const cwd = binding?.workspace ?? this.workspace(agent)
+    if (cwd === undefined || cwd === '') return null
+    const made = await this.kitFor(agent, cwd, binding)
+    if ('limit' in made) return null
+    const status = await made.kit(['team', 'status', '--workspace', cwd])
+    const rows = (status.answer?.observations as { reviews?: unknown } | undefined)?.reviews
+    return status.limit === undefined && Array.isArray(rows) ? rows : null
+  }
+
   /** The conversation's first message from the user, verbatim (its text parts), or undefined. */
   private async firstUserMessage(root: string): Promise<string | undefined> {
     for (const event of await this.ownEvents(root)) {
@@ -1483,7 +1631,8 @@ export class TeamObserver {
   private async checkDelivery(agent: LiveAgent, state: RootState, cwd: unknown): Promise<void> {
     if (state.reviewDigests.size >= MAX_REVIEW_CHECKS || this.stopped(agent.id)) return
     if (this.preset(agent) !== LEAD_PRESET || await this.options.modeInForce() !== 'autonomous') return
-    const dir = this.workspace(agent, cwd)
+    // A bound design's outcome is in its workspace (where the workspace script writes it), else the call's folder.
+    const dir = (await this.designOf(agent))?.workspace ?? this.workspace(agent, cwd)
     if (dir === undefined) return
     let bytes: Buffer
     try { bytes = await readFile(join(dir, OUTCOME)) } catch { return }
@@ -1555,18 +1704,27 @@ export class TeamObserver {
     try {
       const journal = await this.journal(agent)
       const own = ownReviewKinds(journal, root)
-      const covered = new Set<ReviewKind>()
-      for (const [id, kind] of own) {
-        if (!state.reviewsAtWork.has(id) && (REVIEW_KINDS as readonly string[]).includes(kind)) covered.add(kind as ReviewKind)
-      }
-      const verdict = deliveryDecision({
+      const facts: DeliveryFacts = {
         mode: await this.options.modeInForce(), preset: this.preset(agent), isRoot: true, aborted: cancelled(),
         stopped: this.stopped(root), checkpointDelivered: this.delivered.has(root),
         workAfterCheckpoint: state.work > (this.checkpointWork.get(root) ?? Number.POSITIVE_INFINITY),
         unchecked: state.work > state.checkedWork, outcomeAfterWork: state.workAtOutcome === state.work,
-        waiting: await this.waiting(root), checks: state.deliveryChecks, covered, ownReviews: own.size,
+        waiting: await this.waiting(root), checks: state.deliveryChecks, covered: new Set(), ownReviews: own.size,
         attempted: state.corrective !== 'none', decided: state.decided, teamsOff: teamsSwitchedOff(await this.ownEvents(root)),
-      })
+      }
+      // Coverage is the Kit's judgement of finished reviews (`reviewCoverage`), never "a review was opened". The Kit
+      // is asked only when this conversation opened a review and every other guard lets the check through.
+      let gaps: string[] | undefined
+      let covered: ReadonlySet<ReviewKind> = new Set()
+      if (own.size > 0) {
+        const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
+        if (pre.act === 'none' && pre.why !== 'covered') return undefined
+        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork)
+        if (cancelled()) return undefined
+        covered = coverage.covered
+        gaps = coverage.gaps
+      }
+      const verdict = deliveryDecision({ ...facts, covered })
       if (verdict.act === 'none') return undefined
       // Once per scope: this work is checked whatever comes of it.
       state.checkedWork = state.work
@@ -1574,7 +1732,7 @@ export class TeamObserver {
       if (verdict.act === 'surface') {
         this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: unreviewed ${verdict.missing.join(', ')} (${verdict.why})`)
         return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, verdict.missing),
-          surfaceText(state.workDetail, verdict.missing, verdict.why, own.size > 0))
+          surfaceText(state.workDetail, verdict.missing, verdict.why, own.size > 0, gaps))
       }
       // The host's one review attempt of this conversation (shared with the corrective review).
       state.corrective = 'done'

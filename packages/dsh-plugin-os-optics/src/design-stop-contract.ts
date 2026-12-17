@@ -6,7 +6,7 @@
  *
  * - `status`: whether the conversation's lead (`rootSessionId`, a top-level Session) runs, which of its own helpers
  *   (subagent descendants) are still inside a turn, and whether the user stopped the whole design (held until the user
- *   sends the conversation a new message).
+ *   sends the conversation a new message; also by "Stop and archive"), and since when (`stoppedAt`, durable).
  * - `stop`: stops every active helper of that conversation (deepest first) with the runtime's user interrupt, and the
  *   lead with the user's own Stop, and answers per helper what happened. Idempotent: a second stop answers
  *   `already-finished` for everything that no longer runs.
@@ -48,6 +48,11 @@ export interface DesignStatusAnswer {
   readonly activeCount: number
   /** The user stopped the whole design and has not sent the conversation a new message since. */
   readonly stopped: boolean
+  /**
+   * When that stop was recorded (ISO 8601), while `stopped`. Durable: it survives an archive and its undo, reopening
+   * the conversation and an app restart, so a later short turn (a wake the stop held) is never read as completion.
+   */
+  readonly stoppedAt?: string
 }
 
 /**
@@ -126,6 +131,8 @@ export function parseDesignStopAnswer(body: unknown): DesignStatusAnswer | Desig
     return {
       schema: DESIGN_STOP_SCHEMA, v: 1, kind: 'status', rootSessionId: body.rootSessionId, rootRunning: body.rootRunning,
       active: active as DesignHelper[], activeCount: body.activeCount, stopped: body.stopped,
+      ...(body.stopped && typeof body.stoppedAt === 'string' && !Number.isNaN(Date.parse(body.stoppedAt))
+        ? { stoppedAt: body.stoppedAt } : {}),
     }
   }
   if (body.kind === 'stop') {

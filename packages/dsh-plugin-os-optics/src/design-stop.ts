@@ -9,7 +9,12 @@
  *
  * 1. **The record** (`DesignStops`, `isDesignStopped`): the Host's record of the conversations the user stopped as a
  *    whole. It is written before any stop is issued, so the wakes the stops cause are already covered, and it holds
- *    until the user sends that conversation (its lead) a new message. It lives in this Host process.
+ *    until the user sends that conversation (its lead) a new message. It is durable: with `OS_OPTICS_DATA_DIR` it is
+ *    kept in `<data>/oso/run/design-stops.json` (written atomically on every change), so an app restart, an archive
+ *    and its undo, or reopening the conversation later never turn a user stop into "completed" (Harness #38; the
+ *    status answer says `stopped` and since when, `stoppedAt`). "Stop and archive" (the runtime's
+ *    `workspace/session-stop`) is a user stop of the whole conversation too: it is recorded the same way (the runtime
+ *    itself stops the work), and undoing the archive keeps the record; only the user's next message lifts it.
  * 2. **The gate** (`agent/pre-step`): while a conversation is stopped, no member of its tree (the lead, every helper)
  *    enters a model step. A late wake (a helper's settlement or `subagent/end` notice, a queued message, a plugin
  *    notice) proposes a step that is rejected, so the turn ends `blocked` without a model request, exactly as for an
@@ -26,6 +31,9 @@
  *    Their completion notices wake nothing while the record holds. Unrelated conversations are never touched.
  * 4. **The route** (`design-stop-contract.ts`): one exact route on the runtime's authenticated `/api` channel.
  */
+import { readFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { writeJsonAtomic } from './import-files.ts'
 import {
   DESIGN_STOP_MAX_ROWS, DESIGN_STOP_PATH, DESIGN_STOP_SCHEMA, STOP_OUTCOMES, parseDesignStopRequest,
   type DesignHelper, type DesignStatusAnswer, type DesignStopAnswer, type DesignStopError, type StopOutcome, type StopRow,
@@ -44,11 +52,61 @@ interface StopRecord {
   readonly at: number
 }
 
+/** The durable record's file, below `OS_OPTICS_DATA_DIR`. */
+export const DESIGN_STOPS_FILE = ['oso', 'run', 'design-stops.json'] as const
+export const DESIGN_STOPS_SCHEMA = 'os-optics.design-stops'
+/** Inbox message ids kept per record (the newest): enough to tell a put-back message from the user's new one. */
+const KNOWN_MAX = 512
+
+/** The durable record's path for a Host environment, or undefined (no data folder: this process only). */
+export function designStopsFile(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  const dir = env.OS_OPTICS_DATA_DIR
+  return dir !== undefined && dir !== '' && isAbsolute(dir) ? join(dir, ...DESIGN_STOPS_FILE) : undefined
+}
+
+const ids = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [])
+
 /** The Host's record of user-stopped design trees, by the conversation's top-level Session id. */
 export class DesignStops {
   private readonly records = new Map<string, StopRecord>()
   private readonly now: () => number
+  private file: string | undefined
+  private warn: ((message: string) => void) | undefined
   constructor(now: () => number = Date.now) { this.now = now }
+
+  /**
+   * Keep the record in `file` from now on (undefined: in this process only): the stops already there are read first
+   * (records of this process win), then every change is written atomically.
+   */
+  persistTo(file: string | undefined, warn?: (message: string) => void): void {
+    this.file = file
+    this.warn = warn
+    if (file === undefined) return
+    let doc: { schema?: unknown; v?: unknown; stops?: unknown } | undefined
+    try { doc = JSON.parse(readFileSync(file, 'utf8')) as typeof doc } catch { doc = undefined }
+    if (doc?.schema === DESIGN_STOPS_SCHEMA && doc.v === 1 && doc.stops !== null && typeof doc.stops === 'object') {
+      for (const [root, raw] of Object.entries(doc.stops as Record<string, unknown>)) {
+        const rec = raw as { at?: unknown; members?: unknown; known?: unknown; allowed?: unknown } | null
+        if (this.records.has(root) || rec === null || typeof rec !== 'object' || typeof rec.at !== 'number') continue
+        this.records.set(root, { members: new Set(ids(rec.members)), known: new Set(ids(rec.known)),
+                                 allowed: new Set(ids(rec.allowed)), at: rec.at })
+      }
+    }
+    this.save()
+  }
+
+  private save(): void {
+    if (this.file === undefined) return
+    const stops: Record<string, unknown> = {}
+    for (const [root, rec] of this.records) {
+      stops[root] = { at: rec.at, members: [...rec.members], known: [...rec.known].slice(-KNOWN_MAX), allowed: [...rec.allowed] }
+    }
+    try {
+      writeJsonAtomic(this.file, { schema: DESIGN_STOPS_SCHEMA, v: 1, stops })
+    } catch (error) {
+      this.warn?.(`os-optics design stop: the record could not be written to ${this.file}: ${errorText(error)}`)
+    }
+  }
 
   /**
    * Record a whole-design stop (again: a fresh record, every helper stopped again).
@@ -58,11 +116,14 @@ export class DesignStops {
    */
   stop(rootSessionId: string, members: Iterable<string>, known: Iterable<string>): void {
     this.records.set(rootSessionId, { members: new Set(members), known: new Set(known), allowed: new Set(), at: this.now() })
+    this.save()
   }
 
   /** The user sent the conversation a new message: its design is no longer stopped. */
   lift(rootSessionId: string): boolean {
-    return this.records.delete(rootSessionId)
+    const lifted = this.records.delete(rootSessionId)
+    if (lifted) this.save()
+    return lifted
   }
 
   isStopped(rootSessionId: string): boolean {
@@ -110,14 +171,18 @@ export class DesignStops {
   addMembers(root: string, ids: Iterable<string>): void {
     const record = this.records.get(root)
     if (record === undefined) return
+    const before = record.members.size
     for (const id of ids) record.members.add(id)
+    if (record.members.size !== before) this.save()
   }
 
   /** Message ids the gate puts back: they are not new user messages when they are inserted again. */
   remember(root: string, messageIds: Iterable<string>): void {
     const record = this.records.get(root)
     if (record === undefined) return
+    const before = record.known.size
     for (const id of messageIds) record.known.add(id)
+    if (record.known.size !== before) this.save()
   }
 
   /**
@@ -137,9 +202,11 @@ export class DesignStops {
     const self = ancestry[0]
     if (self === undefined || self === root) {
       this.records.delete(root)
+      this.save()
       return 'lifted'
     }
     record.allowed.add(self)
+    this.save()
     return 'allowed'
   }
 }
@@ -281,12 +348,14 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
   const root = await resolveRoot(deps, rootSessionId)
   if (root.kind === 'error') return { status: root.status, body: root.body }
   const active = deepestFirst((await membersOf(deps, rootSessionId)).filter(m => running(m.agent)))
+  const stoppedAt = deps.stops.stoppedAt(rootSessionId)
   return {
     status: 200,
     body: {
       schema: DESIGN_STOP_SCHEMA, v: 1, kind: 'status', rootSessionId, rootRunning: running(root.agent),
       active: active.slice(0, DESIGN_STOP_MAX_ROWS).map(helperRow), activeCount: active.length,
       stopped: deps.stops.isStopped(rootSessionId),
+      ...(stoppedAt === undefined ? {} : { stoppedAt: new Date(stoppedAt).toISOString() }),
     },
   }
 }
@@ -369,6 +438,21 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
   }
 }
 
+/**
+ * "Stop and archive" (the runtime's `workspace/session-stop`) stops a conversation as a whole: record it like "Stop
+ * whole design" (the runtime itself stops the work), so the stop outlives the archive, its undo and a restart. A
+ * conversation already stopped keeps its record (its new helpers are added). A helper's or an unknown id: nothing.
+ * @returns whether a record holds for `sessionId` now.
+ */
+export async function recordConversationStop(deps: StopDeps, sessionId: string): Promise<boolean> {
+  const root = await resolveRoot(deps, sessionId)
+  if (root.kind === 'error') return false
+  const members = await membersOf(deps, sessionId)
+  if (deps.stops.isStopped(sessionId)) deps.stops.addMembers(sessionId, members.map(m => m.id))
+  else deps.stops.stop(sessionId, members.map(m => m.id), [root.agent, ...members.map(m => m.agent)].flatMap(inboxIds))
+  return true
+}
+
 // ---- Host wiring ----
 
 interface FetchRoute {
@@ -394,15 +478,21 @@ export interface DesignStopHostContext {
     effect(execute: () => () => void): unknown
     on(event: 'agent/pre-step', listener: (payload: PreStepPayload, next: () => Promise<unknown>) => Promise<unknown>): unknown
     on(event: 'agent/inbox/inserted', listener: (payload: { agent: StopAgent; message: UserMessageLike }) => void): unknown
+    /** The runtime's "Stop and archive" (`dsh-workspace`), observed only. */
+    on(event: 'workspace/session-stop', listener: (request: { sessionId: string }) => Promise<void> | void): unknown
   }) => void): unknown
 }
 
 /**
- * Register the route, the gate and the lift while the connection, Agent registry and subagent runtime run.
+ * Register the route, the gate and the lift while the connection, Agent registry and subagent runtime run, keep the
+ * record in the data folder, and observe the runtime's archive events.
  * @param ctx - the plugin's Host context.
  * @param stops - the record (the process-wide one by default).
+ * @param env - the Host environment (`OS_OPTICS_DATA_DIR` holds the durable record).
  */
-export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops = designStops): void {
+export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops = designStops,
+                                  env: Readonly<Record<string, string | undefined>> = process.env): void {
+  stops.persistTo(designStopsFile(env), message => ctx.logger?.warn(message))
   ctx.inject(['connection', 'agents', 'subagents'], (child) => {
     const deps = (): StopDeps => ({
       agents: child.agents,
@@ -454,6 +544,17 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
         }
       }
       return { kind: 'reject' }
+    })
+
+    // Observed only, never thrown from: "Stop and archive" records a user stop of the conversation. Archiving alone
+    // (an idle conversation) and its undo (`workspace/session-archived`, `-unarchiving`) need no listener: they change
+    // nothing here, and the record holds until the user's next message, also across the undo.
+    child.on('workspace/session-stop', async ({ sessionId }) => {
+      try {
+        if (typeof sessionId === 'string') await recordConversationStop(deps(), sessionId)
+      } catch (error) {
+        ctx.logger?.warn('os-optics design stop: recording the stop of %s failed: %s', sessionId, errorText(error))
+      }
     })
 
     // The lift: the user's new message to the lead ends the stop; one to a helper lets that helper work again.
