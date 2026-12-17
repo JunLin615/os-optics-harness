@@ -24,7 +24,7 @@ import { test, expect, type Browser, type Locator, type Page } from '@playwright
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openWorkbench, startRuntime, submitBrief, type Runtime, type ViewerHandle } from './support.ts'
+import { expectNoViewerPool, openWorkbench, startRuntime, submitBrief, watchEndpointReads, type EndpointRead, type EndpointReadWatch, type Runtime, type ViewerHandle } from './support.ts'
 import { en as wbEn } from '../../src/client/locales.ts'
 import { VIEWER_LAYOUT_STORAGE_KEY, workspaceKey } from '../../src/client/viewer-layout.ts'
 
@@ -105,26 +105,55 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<void> {
   await expect(page.locator('[data-os-optics-context]')).toHaveAttribute('title', `${wbEn['header.workspace']}: ${ws.path}`)
 }
 
-/** Endpoint reads (`.os-optics/run/viewer.json` through the runtime) seen from now on. */
-function watchEndpointReads(page: Page): { count(): number; stop(): void } {
-  let n = 0
-  const onRequest = (r: { postData(): string | null; url(): string }): void => { if ((r.postData() ?? '').includes('viewer.json') || r.url().includes('viewer.json')) n += 1 }
-  const sockets: { off(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void }[] = []
-  const onFrame = (f: { payload: string | Buffer }): void => { if (String(f.payload).includes('viewer.json')) n += 1 }
-  const onSocket = (ws: { on(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void; off(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void }): void => {
-    ws.on('framesent', onFrame)
-    sockets.push(ws)
-  }
-  page.on('request', onRequest)
-  page.on('websocket', onSocket as never)
-  return {
-    count: () => n,
-    stop: () => {
-      page.off('request', onRequest)
-      page.off('websocket', onSocket as never)
-      for (const s of sockets) s.off('framesent', onFrame)
-    },
-  }
+/**
+ * A read the outgoing Viewer had in flight when the workbench switched is seen within this time after the switch; a
+ * Viewer that keeps polling (every second) is not: its next read comes later.
+ */
+const TEARDOWN_GRACE_MS = 500
+
+/**
+ * Watch endpoint reads while leaving a workbench whose Viewer polls the endpoint for `sessionId`. The watch starts while
+ * that Viewer still polls, so the last read it sent before the navigation took it down may be seen (see
+ * `leftWithoutReads`). Positive control first: the watch sees the showing Viewer's reads, attributed to its Session.
+ * The page then records when its workbench stops showing `sessionId` (left, or shows another Session): the switch the
+ * user sees, whatever the product does with its Viewer afterwards.
+ */
+async function watchLeaving(page: Page, sessionId: string): Promise<EndpointReadWatch> {
+  const reads = watchEndpointReads(page)
+  await expect.poll(() => reads.count(), { message: 'the watch sees the showing Viewer\'s endpoint reads', timeout: 15_000 }).toBeGreaterThan(0)
+  expect(reads.reads()[0], 'the showing Viewer\'s read is attributed to its Session').toMatchObject({ sessionId })
+  await page.evaluate((sid) => {
+    const g = globalThis as { __osoLeftAt?: number }
+    delete g.__osoLeftAt
+    const left = (): boolean => document.querySelector('[data-os-optics-workbench]')?.getAttribute('data-session-id') !== sid
+    const observer = new MutationObserver(() => {
+      if (g.__osoLeftAt === undefined && left()) { g.__osoLeftAt = Date.now(); observer.disconnect() }
+    })
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true })
+  }, sessionId)
+  return reads
+}
+
+/**
+ * After leaving the workbench of `sessionId` (see `watchLeaving`): wait until the page has no Viewer pool, watch
+ * `quietMs` more; then no read may be for another Session (the workspace now shown or hidden) at any time, no read may
+ * come later than TEARDOWN_GRACE_MS after the switch the user saw (polling into Chat Only or behind Plugins, however
+ * late the product tears its Viewer down), and none once the outgoing Viewer is gone.
+ */
+async function leftWithoutReads(page: Page, reads: EndpointReadWatch, sessionId: string, what: string, quietMs = 3000): Promise<void> {
+  const leftAt = await page.evaluate(() => (globalThis as { __osoLeftAt?: number }).__osoLeftAt)
+  expect(leftAt, 'the page saw its workbench switch away from the outgoing Session').toBeDefined()
+  const switched = leftAt! - reads.started
+  await expectNoViewerPool(page)
+  const gone = reads.count()
+  await page.waitForTimeout(quietMs)
+  reads.stop()
+  const all = reads.reads()
+  const describe = (list: readonly EndpointRead[]) => list.map(r => ({ ...r, outgoing: r.sessionId === sessionId, afterSwitchMs: r.at - switched }))
+  expect(describe(all.filter(r => r.sessionId !== sessionId)), `no endpoint read for another Session ${what}`).toEqual([])
+  expect(describe(all.filter(r => r.at > switched + TEARDOWN_GRACE_MS)),
+         `no endpoint read ${what} later than ${TEARDOWN_GRACE_MS} ms after the switch`).toEqual([])
+  expect(describe(all.slice(gone)), `no endpoint read ${what} once the outgoing Viewer is gone`).toEqual([])
 }
 
 const overlaps = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) =>
@@ -230,14 +259,17 @@ test('New session reusing the blank keeps the workbench; another workspace opens
     const kept = JSON.parse(localStorage.getItem(key) ?? '[]') as [string, string][]
     localStorage.setItem(key, JSON.stringify([...kept.filter(([k]) => k !== entry), [entry, 'chat']]))
   }, [VIEWER_LAYOUT_STORAGE_KEY, workspaceKey(beta.path)!] as const)
-  const reads = watchEndpointReads(page)
+  // The blank Session's workspace still shows its Viewer, which polls its own endpoint until the navigation takes it
+  // down: only reads for beta's Session, or any read once that Viewer is gone, are beta's.
+  const betaViewerRequests = beta.viewer.requests().length
+  const reads = await watchLeaving(page, blank)
   await newSessionIn(page, beta)
   await expectWorkbench(page)
   await expectView(page, 'chat')
-  await page.waitForTimeout(3000)
-  reads.stop()
-  expect(reads.count()).toBe(0)
+  expect(await workbench(page).getAttribute('data-session-id')).not.toBe(blank)
+  await leftWithoutReads(page, reads, blank, 'in beta\'s Chat Only')
   await expect(page.locator('iframe')).toHaveCount(0)
+  expect(beta.viewer.requests().slice(betaViewerRequests), 'beta\'s Viewer is never probed nor loaded').toEqual([])
   await page.screenshot({ path: shotPath('nav-04-beta-chat-only', info.outputDir) })
   await page.context().close()
 })
@@ -271,15 +303,15 @@ test('an older Session opened from the sidebar search shows in the workbench', a
 test('Plugins and Settings stay until the user leaves them, with no Viewer work behind Plugins; a Session row returns to the workbench', async ({ browser }, info) => {
   const page = await newPage(browser)
   const sessionId = await openWorkbench(page, rt, { viewer: 'any' })
-  const reads = watchEndpointReads(page)
+  // The workbench's Viewer polls until Plugins takes it down; its last reads before that are not behind Plugins.
+  const reads = await watchLeaving(page, sessionId)
   await page.getByRole('button', { name: 'Plugins', exact: true }).click()
   await expect(page.locator('[data-global-panel]')).toBeVisible()
-  await page.waitForTimeout(3000)
-  reads.stop()
+  await expect(workbench(page)).toHaveCount(0)
+  await leftWithoutReads(page, reads, sessionId, 'behind Plugins')
   await expect(page.locator('[data-global-panel]')).toBeVisible()
   await expect(workbench(page)).toHaveCount(0)
   await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
-  expect(reads.count(), 'no endpoint read behind Plugins').toBe(0)
   await page.screenshot({ path: shotPath('nav-06-plugins', info.outputDir) })
 
   await page.getByRole('button', { name: 'Account menu' }).click()

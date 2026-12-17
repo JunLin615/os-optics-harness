@@ -18,7 +18,7 @@ import { test, expect, type Browser, type Page } from '@playwright/test'
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openWorkbench, startRuntime, submitBrief, viewerDocument, type Runtime, type ViewerHandle } from './support.ts'
+import { openWorkbench, startRuntime, submitBrief, viewerDocument, watchEndpointReads, type Runtime, type ViewerHandle } from './support.ts'
 import { en as wbEn, zh as wbZh } from '../../src/client/locales.ts'
 import { EVENTS_PATH } from '../../src/client/layout-events.ts'
 import { LAYOUT_CAPABILITY, VIEWER_LAYOUT_STORAGE_KEY, workspaceKey } from '../../src/client/viewer-layout.ts'
@@ -153,28 +153,6 @@ async function windowListeners(page: Page): Promise<Record<string, number>> {
     return count
   } finally {
     await cdp.detach()
-  }
-}
-
-/** Endpoint reads (the workbench reads `.os-optics/run/viewer.json` through the runtime) seen from now on. */
-function watchEndpointReads(page: Page): { count(): number; stop(): void } {
-  let n = 0
-  const onRequest = (r: { postData(): string | null; url(): string }): void => { if ((r.postData() ?? '').includes('viewer.json') || r.url().includes('viewer.json')) n += 1 }
-  const sockets: { off(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void }[] = []
-  const onFrame = (f: { payload: string | Buffer }): void => { if (String(f.payload).includes('viewer.json')) n += 1 }
-  const onSocket = (ws: { on(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void; off(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void }): void => {
-    ws.on('framesent', onFrame)
-    sockets.push(ws)
-  }
-  page.on('request', onRequest)
-  page.on('websocket', onSocket as never)
-  return {
-    count: () => n,
-    stop: () => {
-      page.off('request', onRequest)
-      page.off('websocket', onSocket as never)
-      for (const s of sockets) s.off('framesent', onFrame)
-    },
   }
 }
 
