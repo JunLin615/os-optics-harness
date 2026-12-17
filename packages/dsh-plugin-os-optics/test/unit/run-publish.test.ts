@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -8,6 +8,7 @@ import {
   resolveKitPython, shellTokens, type PublishOutcome, type RunPublishOptions,
 } from '../../src/run-publish.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
+import { DesignBindings, effectiveFolder, installDesignBinding } from '../../src/design-binding.ts'
 
 test('the Engine runs a command line wrote: --out-dir and the Project, resolved against the call\'s folder', () => {
   const at = '/w'
@@ -352,6 +353,27 @@ test('relative folders resolve against the call\'s workdir (itself against the S
   assert.equal(calls(p.dir)[0]!.cwd, join(p.ws, 'designs/lens/main'))
 })
 
+test('a call without a workdir (or a relative one) resolves against the effective folder, as the runtime runs it', async () => {
+  let current: DesignBinding | undefined
+  const p = publisherIn({ bindings: { bindingFor: id => (id === 'S-lead' ? current : undefined),
+                                      effectiveFolder: id => effectiveFolder({ bindingFor: () => (id === 'S-lead' ? current : undefined) }, id) } })
+  const folder = join(p.ws, 'designs/lens-123456/main')
+  mkdirSync(folder, { recursive: true })
+  current = { workspace: p.ws, design: 'd-aaaaaaaaaaaa', origin: 'auto', bound_at: 't1', dir: folder }
+  const run = join(folder, 'r')
+  await p.run('os-optics project run p.json --out-dir r', { exit: 0, during: () => writeRun(run) })
+  assert.deepEqual(calls(p.dir)[0]!.argv.slice(2), [run, '--project', join(folder, 'p.json')])
+  assert.equal(calls(p.dir)[0]!.cwd, folder)
+  const sub = join(folder, 'sub', 'r')
+  await p.run('os-optics project run p.json --out-dir r', { exit: 0, workdir: 'sub', during: () => writeRun(sub) })
+  assert.equal(calls(p.dir)[1]!.argv[2], sub)
+  // No folder on disk: the Session's own directory, as before (and the run there is foreign to the binding).
+  rmSync(folder, { recursive: true, force: true })
+  await p.run('os-optics project run p.json --out-dir r', { exit: 0, during: () => writeRun(join(p.ws, 'r')) })
+  assert.equal(calls(p.dir).length, 2)
+  assert.ok(p.skipped.some(s => s.runDir === join(p.ws, 'r')), JSON.stringify(p.skipped))
+})
+
 test('a bound call publishes only runs inside its working folder, under the binding captured before the call', async () => {
   let current: DesignBinding | undefined
   const p = publisherIn({ bindings: { bindingFor: id => (id === 'S-lead' ? current : undefined) } })
@@ -385,4 +407,42 @@ test('a bound call publishes only runs inside its working folder, under the bind
   assert.equal(calls(p.dir)[1]!.env.DSH_OSO_DESIGN_ID, 'd-bbbbbbbbbbbb')
   assert.equal(calls(p.dir)[1]!.env.DSH_OSO_DESIGN_DIR, folderB)
   assert.equal(calls(p.dir)[1]!.env.DSH_OSO_DESIGN_VARIANT, 'wide')
+})
+
+test('in the plugin\'s order (the publisher outside the design gate) an unbound first Engine run is captured in its new design folder', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'oso-publish-order-'))
+  try {
+    const pre: ((exec: unknown, next: () => Promise<unknown>) => Promise<unknown>)[] = []
+    let post: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+    const ctx = {
+      logger: { warn: () => {}, info: () => {} },
+      get: (name: string) => (name === 'workingDirectory' ? { get: (session: { header: { cwd: string } }) => session.header.cwd } : undefined),
+      on: (event: string, listener: any) => { if (event === 'tools/pre-execute') pre.push(listener); else if (event === 'tools/post-execute') post = listener },
+      inject: (_names: string[], callback: (child: any) => void) => callback({
+        tools: { register: () => () => {} }, connection: { fetch: { register: () => async () => {} } }, effect: (run: () => void) => { run() },
+      }),
+    }
+    const store = new DesignBindings()
+    const handed: { args: readonly string[]; cwd: string }[] = []
+    // index.ts: the publisher first (outermost), then the design binding (its gate inside).
+    const publisher = installRunPublish(ctx as never, {
+      bindings: store, env: { [KIT_PYTHON_ENV]: process.execPath },
+      run: async (_bin, args, options) => { handed.push({ args, cwd: options.cwd }); return { exit: 0, stdout: '{"status":"PUBLISHED"}', stderr: '' } },
+    })
+    installDesignBinding(ctx as never, {}, { store, mode: async () => 'autonomous', seed: async () => ({ ok: true, files: [] }) })
+    const agent = { id: 'S-lead', status: 'running', session: { header: { id: 'S-lead', cwd: ws } }, ctx: {} }
+    const exec = { name: 'bash', callId: 'c1', arguments: { command: 'os-optics project run p.json --out-dir r' }, agent }
+    const chain = (index: number): Promise<unknown> => (index < pre.length ? pre[index]!(exec, () => chain(index + 1)) : Promise.resolve({ kind: 'allow' }))
+    assert.deepEqual(await chain(0), { kind: 'allow' })
+    const dir = effectiveFolder(store, 'S-lead')!
+    assert.match(dir, /designs\/[^/]+\/main$/)
+    writeRun(join(dir, 'r'))
+    await post!(exec, { isError: false, value: { cwd: dir, exitCode: 0 } }, async () => ({ kind: 'accept' }))
+    await publisher.idle()
+    assert.equal(handed.length, 1)
+    assert.equal(handed[0]!.args.at(-3), join(dir, 'r'))
+    assert.equal(handed[0]!.cwd, dir)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
 })

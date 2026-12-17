@@ -187,11 +187,13 @@ export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIG
   | 'NOT_A_CONVERSATION' | 'UNAVAILABLE'
 
 /**
- * Tool-gate refusals of a bound Session (`tools/pre-execute`). `DESIGN_SCOPE`: a shell command without a `workdir`
- * inside the binding's working folder, or a file write outside it. `DESIGN_TAKEN_OVER`: another conversation bound the
- * same working copy later (an explicit `continue`); this one writes again only after its own explicit `continue`.
+ * Tool-gate refusals (`tools/pre-execute`). `DESIGN_SCOPE`: a bound Session's shell call whose explicit `workdir` is
+ * outside the binding's working folder, or a file write outside it (a call without a workdir and relative paths run in
+ * the folder). `DESIGN_TAKEN_OVER`: another conversation bound the same working copy later (an explicit `continue`);
+ * this one writes again only after its own explicit `continue`. `DESIGN_UNAVAILABLE`: the working folder a write needs
+ * could not be registered, made or prepared (a file in the way, an unwritable store); nothing ran.
  */
-export type DesignGateCode = 'DESIGN_SCOPE' | 'DESIGN_TAKEN_OVER'
+export type DesignGateCode = 'DESIGN_SCOPE' | 'DESIGN_TAKEN_OVER' | 'DESIGN_UNAVAILABLE'
 
 /**
  * The shell environment of a binding: the five {@link BINDING_ENV} names, only those with a value (a contributor leaves

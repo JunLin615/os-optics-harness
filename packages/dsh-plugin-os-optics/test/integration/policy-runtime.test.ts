@@ -8,7 +8,8 @@
  * - One depth setting: lead -> commander -> staff works at the product default; with Settings depth 1 (a profile
  *   write the runtime accepts) the commander's own start fails `DEPTH_EXCEEDED`; Reset restores the default.
  * - Staff are denied the shared task board; the lead is not.
- * - Parallel-safe calls in one step overlap, shell calls in the same step stay one at a time.
+ * - Parallel-safe calls in one step overlap, shell calls in the same step stay one at a time (they write, so they run in
+ *   the design folder the conversation's first write registered).
  *
  * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it.
  */
@@ -16,7 +17,7 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
@@ -239,8 +240,13 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     assert.ok(inFlight >= Math.min(fetches, 4), `parallel-safe fetches overlapped (${inFlight} at once)`)
     const span = Math.max(...slow.map(r => r.end!)) - Math.min(...slow.map(r => r.start!))
     assert.ok(span < fetches * delay / 2, `the fetches took ${span} ms, far less than one after another`)
-    // The shell calls did not overlap each other.
-    const times = readFileSync(join(rt.workspace, 'policy-shell-times.txt'), 'utf8').trim().split('\n')
+    // The shell calls did not overlap each other. They write a file, so the conversation's first one registered its
+    // design and both ran in that design's working folder (designs/<folder>/main), not in the workspace root.
+    assert.equal(existsSync(join(rt.workspace, 'policy-shell-times.txt')), false)
+    const folders = existsSync(join(rt.workspace, 'designs')) ? readdirSync(join(rt.workspace, 'designs')) : []
+    const written = folders.map(name => join(rt.workspace, 'designs', name, 'main', 'policy-shell-times.txt')).filter(file => existsSync(file))
+    assert.equal(written.length, 1, JSON.stringify(folders))
+    const times = readFileSync(written[0]!, 'utf8').trim().split('\n')
       .map(line => line.split(' ')).map(([label, s, e]) => ({ label, start: Number(s), end: Number(e) }))
       .sort((x, y) => x.start - y.start)
     assert.equal(times.length, 2, JSON.stringify(times))

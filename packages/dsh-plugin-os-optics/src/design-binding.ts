@@ -11,20 +11,27 @@
  * - **Registrations**: `<workspace>/.os-optics/designs/<id>/design.json`, written here only (atomically). The Kit keeps
  *   the design's tree and team store in the same folder.
  * - **The gate** (`tools/pre-execute`): a shell command may not set or clear a `DSH_OSO_DESIGN_*` variable itself; and
- *   right before the first design write of a conversation that has no design (a Kit, Engine or workspace-script
- *   command that changes something, or a file tool writing inside the workspace), the runtime registers a NEW design
- *   (title from the conversation's first user message) and binds the conversation to it, so the write lands in it.
- *   A question that is only answered never creates a design.
+ *   right before the first write of a conversation that has no design (any shell command that is not a clearly
+ *   read-only lookup, `readOnlyCommand`, or a file tool writing inside the workspace), the runtime registers a NEW
+ *   design (title from the conversation's first user message) and binds the conversation to it, so the same call runs
+ *   in its working folder. A question that is only answered, or only looked up, never creates a design. A registration
+ *   or working folder that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
  * - **Working folders**: every working copy (a design's baseline, each variant) has its own user-visible folder,
  *   `<workspace>/designs/<folder>/main` and `<workspace>/designs/<folder>/variants/<variant>` (`DesignRecord.workdir`
  *   fixed at registration, `-2`, `-3`, ... when the folder is the user's own). The binding's `dir` is that folder
  *   (`DSH_OSO_DESIGN_DIR`). The Host creates it on the first binding to that working copy and seeds it once (a variant
  *   from its base node, a derived design from its source node, through the Kit's `os_optics_kit.design_seed`), and
- *   links the workspace's `scripts/` and `schemas/` into it. The session cwd (the sandbox root) stays the workspace:
- *   the folder is enforced by the gate below, not by moving the cwd.
- * - **The scope gate** (bound Sessions): every shell call runs with `workdir` inside the binding's folder, and every
- *   file write lands inside it (symlinks of the existing part resolved), else `DESIGN_SCOPE`; a conversation whose
- *   working copy another conversation took over later by an explicit `continue`/`variant` may read but not write
+ *   links the workspace's `scripts/` and `schemas/` into it.
+ * - **The effective folder** (`effectiveFolder`): the runtime's `workingDirectory.ensure`, which every shell call
+ *   without a workdir, every relative file path and the file search resolve against, answers a bound Session's working
+ *   folder (the `working-directory/access` listener). `workingDirectory.get` (the sandbox and authorization root, the
+ *   directory the runtime context names) stays the conversation's workspace; nothing moves it.
+ *   A helper a bound lead starts begins in the lead's folder (the runtime starts it in `ensure(parent)`); the
+ *   conversation's workspace is granted to it as a writable root, so it still writes the design store and variants.
+ * - **The scope gate** (bound Sessions): every shell call runs inside the binding's folder (no workdir, or a relative
+ *   one: in it), and every file write lands inside it (symlinks of the existing part resolved), else `DESIGN_SCOPE`; a
+ *   working folder that is missing and cannot be made again refuses the call (`DESIGN_UNAVAILABLE`); a conversation
+ *   whose working copy another conversation took over later by an explicit `continue`/`variant` may read but not write
  *   (`DESIGN_TAKEN_OVER`, derived from the bindings file) until its own explicit `continue`/`variant` takes it back.
  * - **The model tool `design`**: current, list, new, continue, variant, derive, show (`designTool`).
  * - **The route** `DESIGN_BINDING_PATH` for the workbench: status, list, new, continue, variant, derive.
@@ -535,7 +542,8 @@ export interface ScopeInput {
   readonly args: unknown
   /** The binding's working folder. */
   readonly dir: string
-  /** The Session's cwd (relative paths and workdirs resolve against it). */
+  /** The Session's effective folder (`effectiveFolder`): a missing workdir, relative workdirs and relative paths resolve
+   *  against it. */
   readonly cwd: string
   readonly platform?: NodeJS.Platform
   readonly realpath?: (path: string) => string
@@ -558,8 +566,9 @@ export function scopeViolation(input: ScopeInput): string | undefined {
   const folder = real(input.dir)
   if (isShellCall(input.tool, input.args)) {
     const workdir = (input.args as { workdir?: unknown } | null)?.workdir
-    if (typeof workdir !== 'string' || workdir.trim() === '') return 'the command has no workdir'
-    const target = api.resolve(input.cwd, workdir)
+    const given = typeof workdir === 'string' && workdir.trim() !== ''
+    const target = given ? api.resolve(input.cwd, workdir) : api.resolve(input.cwd)
+    if (!given) return insideFolder(folder, real(target), platform) ? undefined : `the call would run in ${target}`
     return insideFolder(folder, real(target), platform) ? undefined : `workdir ${JSON.stringify(workdir)} is outside it`
   }
   if (!FILE_WRITE_TOOLS.has(input.tool)) return undefined
@@ -578,9 +587,9 @@ export function scopeMessage(binding: DesignBinding, title: string | undefined, 
   const lead = registered
     ? `This conversation had no design yet, so the runtime registered design ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`} for this write and bound the conversation to it; this call did not run. `
     : `This conversation works on design ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`}, ${copy}. `
-  return `${lead}Its working folder is ${binding.dir}: ${why}. Run every shell command with workdir ${JSON.stringify(binding.dir)} `
-    + '(or a folder below it) and write files only inside that folder (relative paths resolve against the workspace, '
-    + 'not the folder). Reading anything stays allowed.'
+  return `${lead}Its working folder is ${binding.dir}: ${why}. Shell commands without a workdir and relative file paths `
+    + `run in that folder: leave the workdir out (or keep it inside ${JSON.stringify(binding.dir)}) and write files only `
+    + `inside the folder. The workspace ${binding.workspace} stays readable by absolute path.`
 }
 
 /** The denial text of a conversation whose working copy another conversation took over. */
@@ -631,6 +640,45 @@ export interface WorkingCopyOptions {
   readonly seed?: DesignSeeder | undefined
   readonly platform?: NodeJS.Platform | undefined
   readonly link?: LinkMaker | undefined
+}
+
+/**
+ * The effective folder of a Session: its binding's working folder (`dir`, a helper's inherited binding included) when
+ * that is an existing directory, else undefined (unbound, or no folder yet). The one answer the runtime's
+ * `workingDirectory.ensure` (the `working-directory/access` listener), the scope gate and the run publisher share.
+ */
+export function effectiveFolder(source: { bindingFor(sessionId: string): DesignBinding | undefined } | undefined,
+                                sessionId: string): string | undefined {
+  let binding: DesignBinding | undefined
+  try { binding = source?.bindingFor(sessionId) } catch { return undefined }
+  const dir = binding?.dir
+  return dir !== undefined && dir !== '' && isAbsolute(dir) && isDir(dir) ? dir : undefined
+}
+
+/** Where something in the way of a folder is: the first existing non-directory on the way from `workspace` to `target`. */
+export function blockingFile(workspace: string, target: string): string | undefined {
+  const rel = relative(workspace, target)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return undefined
+  let current = workspace
+  for (const part of rel.split(/[\\/]/).filter(p => p !== '')) {
+    current = join(current, part)
+    if (!occupied(current)) return undefined
+    if (!isDir(current)) return current
+  }
+  return undefined
+}
+
+/**
+ * The denial text of a write whose working folder could not be registered, made or prepared (`DESIGN_UNAVAILABLE`).
+ * @param targets - the folders it needed (the first file in the way of one of them is named).
+ */
+export function unavailableMessage(workspace: string, targets: readonly string[], cause: string): string {
+  const blocker = targets.map(target => blockingFile(workspace, target)).find(path => path !== undefined)
+  const todo = blocker !== undefined
+    ? `Move or rename the file ${blocker} (a folder of that name is needed), then retry`
+    : `Make sure ${targets.join(' and ')} can be created as folders and are writable, then retry`
+  return `The runtime could not prepare a working folder for this design write: ${cause}. ${todo}; nothing ran and no file `
+    + 'was changed.'
 }
 
 /** The Host's design bindings, by Session id. */
@@ -798,6 +846,9 @@ export class DesignBindings {
   /** The Session's own binding (not inherited from a parent). */
   ownBinding(sessionId: string): DesignBinding | undefined { return this.own.get(sessionId) }
 
+  /** The Session's effective folder ({@link effectiveFolder}). */
+  effectiveFolder(sessionId: string): string | undefined { return effectiveFolder(this, sessionId) }
+
   /** The conversation (lead Session) a Session belongs to: up the subagent chain. */
   rootOf(sessionId: string): string {
     let current = sessionId
@@ -961,15 +1012,17 @@ function kitWrites(args: string): boolean {
   return true
 }
 
+/** Whether one Engine invocation (the text after `os-optics`) changes a design. */
+function engineWrites(args: string): boolean {
+  if (HELP.test(args)) return false
+  const [group = '', sub = ''] = words(args)
+  return ENGINE_WRITES.has(group) && !ENGINE_READ_ONLY_SUB.has(sub)
+}
+
 /** Whether a shell command invokes the Kit, the Engine or a workspace script to change a design. */
 export function designCommand(command: string): boolean {
   for (const match of command.matchAll(KIT_CALL)) if (kitWrites(match[1] ?? '')) return true
-  for (const match of command.matchAll(ENGINE_CALL)) {
-    const args = match[1] ?? ''
-    if (HELP.test(args)) continue
-    const [group = '', sub = ''] = words(args)
-    if (ENGINE_WRITES.has(group) && !ENGINE_READ_ONLY_SUB.has(sub)) return true
-  }
+  for (const match of command.matchAll(ENGINE_CALL)) if (engineWrites(match[1] ?? '')) return true
   for (const match of command.matchAll(SCRIPT_CALL)) {
     const args = match[2] ?? ''
     if (HELP.test(args)) continue
@@ -977,6 +1030,99 @@ export function designCommand(command: string): boolean {
     return true
   }
   return false
+}
+
+// ------------------------------------------------------------------------------------------------ read-only lookups
+
+/**
+ * Programs whose every use is a lookup (POSIX names; matched exactly, or case-insensitively in PowerShell). Only bare
+ * names count: `./ls` or `/opt/x/cat` is somebody's program.
+ */
+const LOOKUP_PROGRAMS: ReadonlySet<string> = new Set(['ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc', 'pwd', 'echo',
+  'printf', 'which', 'where', 'whoami', 'date', 'uname', 'file', 'stat', 'tree', 'du', 'df', 'cd', 'true', 'grep', 'egrep',
+  'fgrep', 'rg', 'cut', 'tr', 'nl', 'diff', 'cmp', 'sha256sum', 'md5sum'])
+/** PowerShell lookups (cmdlets and their aliases), always case-insensitive; `Format-*` too. */
+const LOOKUP_CMDLETS: ReadonlySet<string> = new Set(['get-content', 'gc', 'get-childitem', 'gci', 'get-item', 'gi',
+  'get-location', 'gl', 'select-string', 'sls', 'test-path', 'resolve-path', 'get-command', 'write-output', 'write-host',
+  'measure-object', 'select-object', 'where-object', 'sort-object', 'convertfrom-json', 'convertto-json', 'get-filehash'])
+/** `find` actions that change files or write their own output. */
+const FIND_WRITES = /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/
+const GIT_LOOKUPS: ReadonlySet<string> = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'])
+/** `git branch` flags that only list. */
+const GIT_BRANCH_LIST: ReadonlySet<string> = new Set(['-a', '-r', '-l', '-v', '-vv', '--all', '--remotes', '--list',
+  '--show-current', '--verbose', '--no-color'])
+const ONLY_HELP: ReadonlySet<string> = new Set(['--help', '-h', '--version'])
+const PYTHON = /^(?:python(?:\d+(?:\.\d+)?)?|pythonw|py)$/
+/** Output a lookup may discard or merge: `2>&1`, `>/dev/null`, `2>/dev/null`, `&>/dev/null`, `>$null`, `>NUL`. */
+const HARMLESS_REDIRECT = /(?:\d|&)?>>?&\d|(?:\d|&)?>>?\s*(?:\/dev\/null|\$null|nul)(?![\w.\/\\:-])/gi
+/** Cmdlets and programs that write wherever they appear. */
+const WRITERS = /(?:^|[^\w-])(?:set-content|out-file|add-content|tee|tee-object)(?![\w-])/i
+/** A PowerShell `Verb-Noun` name. */
+const CMDLET_NAME = /\b[a-z]+-[a-z]+\b/gi
+
+/** Shell words: quotes removed (a quoted word stays one word). */
+function shellWords(text: string): string[] {
+  const out: string[] = []
+  for (const match of text.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)) out.push(match[1] ?? match[2] ?? match[3] ?? '')
+  return out
+}
+
+/** Whether one segment of a command line (no `;`, `&&`, `||`, `|`, `&` or newline inside) is a read-only lookup. */
+function lookupSegment(segment: string, pwsh: boolean): boolean {
+  const all = shellWords(segment)
+  if (all.length === 0) return true
+  const [first = '', ...rest] = all
+  const base = first.split(/[\\/]/).at(-1) ?? first
+  const lower = base.toLowerCase()
+  const plain = lower.replace(/\.(?:exe|cmd|bat|ps1|com)$/, '')
+  const bare = !/[\\/]/.test(first)
+  // A PowerShell script block may hold anything: only plain comparisons count as a lookup.
+  for (const block of segment.matchAll(/\{([^}]*)\}?/g)) {
+    const body = block[1] ?? ''
+    if (/[(=]/.test(body)) return false
+    if ([...body.matchAll(CMDLET_NAME)].some(name => !LOOKUP_CMDLETS.has(name[0].toLowerCase()) && !/^format-/i.test(name[0]))) return false
+  }
+  // `<program> --help`, `-h` or `--version` (`-V` for Python) as the only argument.
+  if (rest.length === 1 && (ONLY_HELP.has(rest[0]!) || (PYTHON.test(plain) && rest[0] === '-V'))) return true
+  // The read-only verbs of the Kit and the Engine (any launcher of theirs), and `scripts/outcome.py` without `write`.
+  let kit: string[] | undefined
+  let engine: string[] | undefined
+  if (plain === 'os-optics-kit') kit = rest
+  else if (plain === 'os-optics') engine = rest
+  else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics_kit') kit = rest.slice(2)
+  else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics') engine = rest.slice(2)
+  if (kit !== undefined) return !kitWrites(kit.join(' '))
+  if (engine !== undefined) return !engineWrites(engine.join(' '))
+  if (PYTHON.test(plain) && rest[0] !== undefined && /(?:^|[\\/])outcome\.py$/.test(rest[0])) {
+    return HELP.test(rest.slice(1).join(' ')) || words(rest.slice(1).join(' '))[0] !== 'write'
+  }
+  if (!bare) return false
+  if (LOOKUP_CMDLETS.has(lower) || /^format-[a-z]+$/.test(lower)) return true
+  const name = pwsh ? lower : base
+  if (name === 'find') return !rest.some(arg => FIND_WRITES.test(arg))
+  if (name === 'sort') return !rest.some(arg => /^-[^-]*o/.test(arg) || arg.startsWith('--output'))
+  if (name === 'git') {
+    const [sub = '', ...more] = rest
+    if (GIT_LOOKUPS.has(sub)) return !more.some(arg => arg.startsWith('--output'))
+    return sub === 'branch' && more.every(arg => GIT_BRANCH_LIST.has(arg))
+  }
+  return LOOKUP_PROGRAMS.has(name)
+}
+
+/**
+ * Whether a shell command is clearly a read-only lookup: an unbound conversation runs it without a design. Conservative:
+ * every segment (split on `;`, `&&`, `||`, `|`, `&` and newlines) must be a lookup (`lookupSegment`: simple lookups such
+ * as ls/cat/grep/find without actions, PowerShell `Get-*`/`Select-*`/`Format-*` lookups, `git status|log|diff|show|
+ * rev-parse|ls-files` and a listing `git branch`, `<program> --help|-h|--version`, the read-only Kit and Engine verbs,
+ * `scripts/outcome.py` without `write`); no output redirection (but `2>&1` and `>/dev/null`, `>$null`, `>NUL`), no `$(`,
+ * no backticks, no `Set-Content`/`Out-File`/`Add-Content`/`tee`. Anything else, an unknown program included, is a write.
+ * @param options - `pwsh`: PowerShell (program names are case-insensitive).
+ */
+export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {}): boolean {
+  if (command.includes('$(') || command.includes('`') || WRITERS.test(command)) return false
+  const rest = command.replace(HARMLESS_REDIRECT, ' ')
+  if (rest.includes('>')) return false
+  return rest.split(/&&|\|\||[;|&\n\r]/).every(segment => lookupSegment(segment, options.pwsh === true))
 }
 
 const FILE_WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
@@ -998,14 +1144,15 @@ function inside(folder: string, path: string): boolean {
 }
 
 /**
- * Whether a tool call is a design write of a conversation working in `workspace`: a shell command of the Kit, the
- * Engine or a workspace script that changes something, or a file tool writing inside the workspace (relative paths
- * from `cwd`).
+ * Whether a tool call of a conversation working in `workspace` needs a design first: a shell command that is not a
+ * clearly read-only lookup (`readOnlyCommand`), or a file tool writing inside the workspace (relative paths from
+ * `cwd`). Without a workspace nothing does.
  */
 export function isDesignWrite(tool: string, args: unknown, workspace: string | undefined, cwd: string | undefined): boolean {
+  if (workspace === undefined) return false
   const command = (args as { command?: unknown } | null)?.command
-  if (typeof command === 'string' && !FILE_WRITE_TOOLS.has(tool)) return designCommand(command)
-  if (!FILE_WRITE_TOOLS.has(tool) || workspace === undefined) return false
+  if (typeof command === 'string' && !FILE_WRITE_TOOLS.has(tool)) return !readOnlyCommand(command, { pwsh: tool === 'pwsh' })
+  if (!FILE_WRITE_TOOLS.has(tool)) return false
   return writtenPaths(tool, args).some(path => inside(workspace, resolve(cwd ?? workspace, path)))
 }
 
@@ -1177,8 +1324,19 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
     ...(extra.base === undefined ? {} : { base: extra.base }), origin, bound_at: deps.now().toISOString(),
     ...(workdir === undefined ? {} : { dir: workingCopyDir(workspace, workdir, extra.variant) }),
   }
-  await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }), seed: deps.seed })
-  if (record !== undefined && options.write === true) writeRecord(workspace, record)
+  const prepared = await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }), seed: deps.seed })
+  if (record !== undefined && options.write === true) {
+    try {
+      writeRecord(workspace, record)
+    } catch (error) {
+      // No registration: the folder made for it now does not stay either.
+      if (prepared.created && binding.dir !== undefined) {
+        rmSync(binding.dir, { recursive: true, force: true })
+        try { rmdirSync(dirname(binding.dir)) } catch { /* not empty */ }
+      }
+      throw error
+    }
+  }
   deps.store.bind(sessionId, binding)
   return binding
 }
@@ -1377,8 +1535,9 @@ export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessag
   if (existing !== undefined) return existing
   if (caller.workspace === undefined || !isAbsolute(caller.workspace)) return undefined
   const fields = autoFields(await firstMessage(), deps.now())
-  const record = createDesign(deps, caller.workspace, { ...fields, root: caller.root, source: null })
-  return bindTo(deps, caller.root, caller.workspace, record, 'auto')
+  // Registered only once its working folder is ready: a folder that cannot be made leaves no registration behind.
+  const record = createDesign(deps, caller.workspace, { ...fields, root: caller.root, source: null }, false)
+  return bindTo(deps, caller.root, caller.workspace, record, 'auto', {}, { write: true })
 }
 
 // ------------------------------------------------------------------------------------------------ the model tool
@@ -1447,15 +1606,49 @@ interface ToolDefinitionLike {
   execute(args: unknown, exec: ExecutionLike): Promise<unknown>
 }
 
+/** The runtime's `working-directory/access` request (`workingDirectory.ensure`: `path` null; `set`: the new path). */
+export interface DirectoryAccess { readonly agent: AgentRef; readonly path: string | null; readonly signal?: AbortSignal }
+/** A runtime-context entry (`systemPrompt.context`), the part used here. */
+interface PromptContextLike {
+  readonly name: string
+  readonly order: number
+  readonly interpolate?: boolean
+  readonly text: (context: { readonly agent?: AgentRef }) => string
+}
+
 export interface DesignBindingHostContext {
   readonly logger?: { warn(message: string, ...args: unknown[]): void; info?(message: string, ...args: unknown[]): void }
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<PreDecision>) => Promise<PreDecision>): unknown
+  on(event: 'working-directory/access', listener: (request: DirectoryAccess, next: () => Promise<string>) => Promise<string>): unknown
   inject(names: string[], callback: (ctx: {
     tools: { register(tool: ToolDefinitionLike): () => void }
     connection: { fetch: { register(route: FetchRoute): () => Promise<void> } }
+    systemPrompt?: { context?(context: PromptContextLike): () => void; getContextOrder?(name: string): number }
     effect(execute: () => () => void): unknown
   }) => void): unknown
+}
+
+/** The runtime-context entry naming the design working folder (right after the runtime's working directory). */
+export const FOLDER_CONTEXT = 'os-optics:design-working-folder'
+export const FOLDER_CONTEXT_ORDER_AFTER = 'WORKING_DIRECTORY'
+
+/** The runtime-context line of an agent: its working folder when bound, else how the first design write picks one. */
+export function folderContextText(store: DesignBindings, agentId: string | undefined): string {
+  if (agentId === undefined) return ''
+  try {
+    const binding = store.bindingFor(agentId)
+    const dir = effectiveFolder(store, agentId)
+    if (binding !== undefined && dir !== undefined) {
+      return `Design working folder: ${dir}. Shell commands without a workdir and relative file paths run there; the `
+        + `workspace ${binding.workspace} stays readable by absolute path.`
+    }
+    if (binding !== undefined) return ''
+    return 'Design work runs in a per-design folder chosen at the first design write; leave the shell workdir out and '
+      + 'use relative paths for project files.'
+  } catch {
+    return ''
+  }
 }
 
 /** How the Host runs the Kit for `show` (from the team observer's launcher; absent: the ref files answer alone). */
@@ -1596,16 +1789,66 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   const deny = (code: DesignGateCode | 'DESIGN_ENV_RESERVED', reason: string): PreDecision =>
     ({ kind: 'deny', reason, info: { name: DENIAL_INFO_NAME, code } })
   const titleOf = (binding: DesignBinding): string | undefined => readDesign(binding.workspace, binding.design)?.title
-  /** A bound call outside its working folder, as a denial (undefined: inside, a read, or no folder known). */
+  /** A bound call outside its working folder, as a denial (undefined: inside, or a read). Its cwd is the effective
+   *  folder, as the runtime resolves it (`working-directory/access` below). */
   const outOfScope = (exec: ExecutionLike, agent: LiveAgent, binding: DesignBinding, registered: boolean): PreDecision | undefined => {
     if (binding.dir === undefined || binding.dir === '') return undefined
-    const cwd = workingDirectory(agent, agent.session.header) ?? binding.workspace
+    const cwd = effectiveFolder(store, agent.id) ?? workingDirectory(agent, agent.session.header) ?? binding.workspace
     const why = scopeViolation({ tool: exec.name, args: exec.arguments, dir: binding.dir, cwd, platform })
     return why === undefined ? undefined : deny('DESIGN_SCOPE', scopeMessage(binding, titleOf(binding), why, registered))
   }
+  /** A bound call's working folder, made again (strictly) when it is missing; a denial when it cannot be. */
+  const ready = async (binding: DesignBinding): Promise<PreDecision | undefined> => {
+    const dir = binding.dir
+    if (dir !== undefined && dir !== '' && isDir(dir)) return undefined
+    if (dir === undefined || dir === '') {
+      const file = join(designDir(binding.workspace, binding.design), DESIGN_FILE)
+      return deny('DESIGN_UNAVAILABLE', unavailableMessage(binding.workspace, [file],
+        `design ${binding.design} has no working folder (its registration ${file} is missing or unreadable); use the \`${DESIGN_TOOL}\` tool (new or continue) to bind a design`))
+    }
+    let cause = `${dir} is not a folder`
+    try {
+      await store.prepare(binding, { strict: true })
+    } catch (error) {
+      cause = errorText(error)
+    }
+    if (isDir(dir)) return undefined
+    ctx.logger?.warn(`os-optics design binding: working folder ${dir}: ${cause}`)
+    return deny('DESIGN_UNAVAILABLE', unavailableMessage(binding.workspace, [dir], cause))
+  }
 
-  // The gate: no command sets the binding itself; the first design write of an unbound conversation registers one; a
-  // bound Session runs and writes inside its working folder only, and not at all in a working copy taken over.
+  // A helper a bound lead started begins in the lead's working folder (the runtime's subagent manager starts a child in
+  // `ensure(parent)`), so its sandbox root (`workingDirectory.get`) is that folder. It still writes the design's store
+  // (`<workspace>/.os-optics/designs/<id>/`) and may take a variant (`<workspace>/designs/<folder>/variants/<v>`), as a
+  // helper did before: the conversation's workspace is granted to it as a writable root, once per live Session.
+  const granted = new WeakSet<object>()
+  const grantWorkspace = (agent: LiveAgent, binding: DesignBinding): void => {
+    const session = agent.session as unknown as object
+    if (granted.has(session)) return
+    const own = workingDirectory(agent, agent.session.header)
+    if (own === undefined || own === resolve(binding.workspace) || !insideFolder(binding.workspace, own, platform)) return
+    const policy = service<{ registerWritableRoot?(session: unknown, directory: string): () => void }>('sandboxPolicy')
+    if (typeof policy?.registerWritableRoot !== 'function') return
+    try {
+      policy.registerWritableRoot(agent.session, binding.workspace)
+      granted.add(session)
+    } catch (error) {
+      ctx.logger?.warn(`os-optics design binding: could not grant ${binding.workspace} to ${agent.id}: ${errorText(error)}`)
+    }
+  }
+
+  // The effective folder: every `workingDirectory.ensure` of a bound Session (a shell call's default cwd, relative file
+  // paths, the file search, the project instructions, a helper's start folder) answers its working folder. `get` and
+  // `set` are untouched: the workspace stays the sandbox root and the directory the runtime context names.
+  ctx.on('working-directory/access', async (request, next) => {
+    const current = await next()
+    if (request.path !== null) return current
+    return effectiveFolder(store, request.agent.id) ?? current
+  })
+
+  // The gate: no command sets the binding itself; the first write of an unbound conversation registers a design before
+  // it runs; a bound Session runs and writes inside its working folder only, and not at all in a working copy taken
+  // over. A folder that cannot be registered or made refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
     if (typeof command === 'string' && overridesBindingEnv(command)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
@@ -1616,28 +1859,51 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     const shell = isShellCall(exec.name, exec.arguments)
     const bound = store.bindingFor(agent.id)
     if (bound !== undefined) {
+      grantWorkspace(agent, bound)
       if (!shell && !writes) return next()
       if (shell || writtenPaths(exec.name, exec.arguments).length > 0) {
         const by = await store.takenOver(agent.id)
         if (by !== undefined) return deny('DESIGN_TAKEN_OVER', takenOverMessage(bound, by))
+        const missing = await ready(bound)
+        if (missing !== undefined) return missing
       }
       return outOfScope(exec, agent, bound, false) ?? next()
     }
-    const candidate = writes || (typeof command === 'string' && designCommand(command))
+    const candidate = writes || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
     if (!candidate) return next()
     const decision = await next()
     if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
+    let caller: Caller
+    try {
+      caller = callerOf(agent)
+    } catch (error) {
+      ctx.logger?.warn(`os-optics design binding: no conversation for ${agent.id}: ${errorText(error)}`)
+      return decision
+    }
+    if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
     let registered: DesignBinding | undefined
     try {
-      const caller = callerOf(agent)
-      if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
       registered = await register(caller)
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
+      const ws = caller.workspace!
+      return deny('DESIGN_UNAVAILABLE', unavailableMessage(ws, [join(ws, WORK_ROOT), join(ws, DESIGN_STORE_DIR, DESIGNS_DIR)],
+        `no design could be registered for it (${errorText(error)})`))
     }
-    // The same call is checked against the new folder: a call outside it is denied once, naming the folder.
-    const now = registered === undefined ? undefined : store.bindingFor(agent.id)
-    return (now === undefined ? undefined : outOfScope(exec, agent, now, true)) ?? decision
+    if (registered === undefined) return decision
+    // The same call is checked against the new folder: with no workdir and relative paths it runs there (the effective
+    // folder); an explicit workdir or path outside it is denied, naming the folder.
+    const now = store.bindingFor(agent.id) ?? registered
+    return await ready(now) ?? outOfScope(exec, agent, now, true) ?? decision
+  })
+
+  // One runtime-context line: where design work runs (bound), or how its folder is chosen (unbound).
+  ctx.inject(['systemPrompt'], (child) => {
+    const prompt = child.systemPrompt
+    if (typeof prompt?.context !== 'function') return
+    let order = 105
+    try { order = (prompt.getContextOrder?.(FOLDER_CONTEXT_ORDER_AFTER) ?? 100) + 5 } catch { /* the default */ }
+    prompt.context({ name: FOLDER_CONTEXT, order, interpolate: false, text: context => folderContextText(store, context.agent?.id) })
   })
 
   ctx.inject(['tools'], (child) => {

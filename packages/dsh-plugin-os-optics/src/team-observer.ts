@@ -751,6 +751,8 @@ export interface BindingSource {
   teamJournalOf?(binding: DesignBinding): string
   /** The binding's shell variables (`BINDING_ENV`). */
   envOf?(binding: DesignBinding): Record<string, string>
+  /** The Session's effective folder (design-binding.ts `effectiveFolder`): its binding's existing working folder. */
+  effectiveFolder?(sessionId: string): string | undefined
 }
 
 /** A design's folder: `<workspace>/.os-optics/designs/<id>`. */
@@ -1172,12 +1174,17 @@ export class TeamObserver {
     }
   }
 
-  /** The Kit mandate a helper Session was started with (from its own first message), cached. */
+  /**
+   * The Kit mandate a helper Session was started with (from its own first message, cached). The runtime's notice that a
+   * helper started in another folder than its parent's (`working-directory`: a bound lead's helper starts in the
+   * design's working folder) comes first and is not the mandate.
+   */
   binding(childId: string): Promise<Binding | null> {
     let found = this.bindings.get(childId)
     if (found === undefined) {
       found = this.ownEvents(childId).then((events) => {
-        const first = events.find(event => event.type === 'user/message')
+        const first = events.find(event => event.type === 'user/message'
+          && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
         const text = contentText((first?.data as { content?: unknown } | undefined)?.content)
         return bindingOf(text) ?? null
       })

@@ -3,8 +3,11 @@
  * services: every working copy has its own folder (`designs/<folder>/main`, `.../variants/<v>`) fixed at registration,
  * created and seeded once by the Host (a fake seeder, and the real `kitSeeder` against a fake Kit Python that honours
  * the contract interface), with the workspace's `scripts/`/`schemas/` linked in; the tool gate keeps a bound Session's
- * shell calls and file writes inside it (`DESIGN_SCOPE`) and stops a conversation whose working copy another one took
- * over (`DESIGN_TAKEN_OVER`) until its own explicit `continue`; unbound Sessions behave as in round 8.
+ * shell calls and file writes inside it (`DESIGN_SCOPE`; a call without a workdir and relative paths run in it, the
+ * effective folder the runtime's `working-directory/access` answers) and stops a conversation whose working copy
+ * another one took over (`DESIGN_TAKEN_OVER`) until its own explicit `continue`; an unbound conversation's first write
+ * registers its design before it runs (no denial, no retry), and a folder that cannot be made refuses the call
+ * (`DESIGN_UNAVAILABLE`).
  */
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -15,8 +18,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, copyWorkingFiles, designDir, ensureLinks, freeWorkdir, insideFolder,
-  installDesignBinding, kitSeeder, linkType, listDesigns, patchPaths, readDesign, realExisting, runAction, scopeViolation,
-  writtenPaths, type ActionDeps, type ActionResult, type Caller, type DesignSeeder, type LinkMaker,
+  installDesignBinding, kitSeeder, linkType, listDesigns, patchPaths, readDesign, readOnlyCommand, realExisting, runAction,
+  scopeViolation, writtenPaths, FOLDER_CONTEXT, type ActionDeps, type ActionResult, type Caller, type DesignSeeder, type LinkMaker,
 } from '../../src/design-binding.ts'
 import { BINDING_ENV, designFolderName, type DesignBinding } from '../../src/design-binding-contract.ts'
 import type { HeaderLike } from '../../src/identity-env.ts'
@@ -66,6 +69,8 @@ interface FakeAgent { id: string; status: string; session: { header: HeaderLike 
 
 function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: string; platform?: NodeJS.Platform; link?: LinkMaker } = {}) {
   let preExecute: Listener | undefined
+  let access: ((request: any, next: () => Promise<string>) => Promise<string>) | undefined
+  let context: any
   let tool: any
   let route: any
   const agents = new Map<string, FakeAgent>()
@@ -85,11 +90,15 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
       }
       return undefined
     },
-    on: (event: string, listener: Listener) => { if (event === 'tools/pre-execute') preExecute = listener },
+    on: (event: string, listener: any) => {
+      if (event === 'tools/pre-execute') preExecute = listener
+      if (event === 'working-directory/access') access = listener
+    },
     inject: (_names: string[], callback: (child: any) => void) => {
       callback({
         tools: { register: (def: unknown) => { tool = def; return () => {} } },
         connection: { fetch: { register: (r: unknown) => { route = r; return async () => {} } } },
+        systemPrompt: { context: (entry: unknown) => { context = entry; return () => {} }, getContextOrder: () => 100 },
         effect: (execute: () => () => void) => { execute() },
       })
     },
@@ -108,11 +117,15 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
   const call = async (agent: FakeAgent, name: string, args: unknown, decision: any = { kind: 'allow' }): Promise<any> =>
     preExecute!({ name, arguments: Object.freeze(args), agent }, async () => decision)
   const design = async (agent: FakeAgent, args: Record<string, string>): Promise<any> => tool.execute(args, { agent })
+  /** The runtime's `workingDirectory.ensure` (`path` null) or `set` (a path) for an agent whose directory is `current`. */
+  const ensure = async (agent: FakeAgent, path: string | null = null, current = agent.session.header.cwd!): Promise<string> =>
+    access!({ agent, path, signal: new AbortController().signal }, async () => current)
+  const contextText = (agent?: FakeAgent): string => context.text({ agent })
   const post = async (body: unknown): Promise<{ status: number; body: any }> => {
     const response: Response = await route.fetch(new Request('http://x/', { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
   }
-  return { store, agents, addAgent, call, design, post, warnings }
+  return { store, agents, addAgent, call, design, post, warnings, ensure, contextText, context: () => context }
 }
 const allowed = (decision: any): void => assert.deepEqual(decision, { kind: 'allow' })
 const denied = (decision: any, code: string): string => {
@@ -354,7 +367,7 @@ test('derive: from the source node (else the source\'s baseline files); a failed
 
 // ------------------------------------------------------------------------------------------------ the gate
 
-test('gate: a bound Session runs shell calls only with a workdir in its folder and writes only inside it (links resolved)', async () => {
+test('gate: a bound Session runs shell calls in its folder (no workdir, relative or inside) and writes only inside it (links resolved)', async () => {
   const ws = tmp()
   workspaceScripts(ws)
   const h = host()
@@ -364,22 +377,29 @@ test('gate: a bound Session runs shell calls only with a workdir in its folder a
   const dir: string = created.binding.dir
   assert.ok(existsSync(dir))
   for (const agent of [lead, helper]) {
-    let reason = denied(await h.call(agent, 'bash', { command: 'echo hi' }), 'DESIGN_SCOPE')
-    assert.ok(reason.includes(dir) && reason.includes('workdir'), reason)
-    reason = denied(await h.call(agent, 'bash', { command: 'os-optics-kit team status', workdir: ws, run_in_background: true }), 'DESIGN_SCOPE')
-    assert.ok(reason.includes(dir), reason)
+    // No workdir: the call runs in the folder (the runtime's ensure answers it), allowed.
+    allowed(await h.call(agent, 'bash', { command: 'echo hi' }))
+    allowed(await h.call(agent, 'bash', { command: 'os-optics-kit node commit p.json -m x' }))
+    assert.equal(await h.ensure(agent), dir)
+    let reason = denied(await h.call(agent, 'bash', { command: 'os-optics-kit team status', workdir: ws, run_in_background: true }), 'DESIGN_SCOPE')
+    assert.ok(reason.includes(dir) && reason.includes('leave the workdir out') && !reason.includes('has no workdir'), reason)
     denied(await h.call(agent, 'pwsh', { command: 'dir', workdir: join(dir, '..') }), 'DESIGN_SCOPE')
+    denied(await h.call(agent, 'pwsh', { command: 'dir', workdir: '..' }), 'DESIGN_SCOPE')
     denied(await h.call(agent, 'bash', { command: 'ls', workdir: join(dir, 'scripts') }), 'DESIGN_SCOPE')
     allowed(await h.call(agent, 'bash', { command: 'echo hi', workdir: dir }))
-    allowed(await h.call(agent, 'bash', { command: 'echo hi', workdir: join(dir.slice(ws.length + 1), 'sub') }))
+    // A relative workdir and relative paths resolve against the folder.
+    allowed(await h.call(agent, 'bash', { command: 'echo hi', workdir: 'sub' }))
     allowed(await h.call(agent, 'write', { file_path: join(dir, 'project.json'), content: '{}' }))
-    allowed(await h.call(agent, 'edit', { file_path: join(dir.slice(ws.length + 1), 'notes', 'n.md') }))
+    allowed(await h.call(agent, 'write', { file_path: 'project.json', content: '{}' }))
+    allowed(await h.call(agent, 'edit', { file_path: join('notes', 'n.md') }))
+    denied(await h.call(agent, 'write', { file_path: join('..', '..', '..', 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
     reason = denied(await h.call(agent, 'write', { file_path: join(ws, 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
     assert.ok(reason.includes(dir), reason)
     denied(await h.call(agent, 'write', { file_path: '/tmp/elsewhere.txt', content: '' }), 'DESIGN_SCOPE')
     reason = denied(await h.call(agent, 'write', { file_path: join(dir, 'scripts', 'evaluate.py'), content: '' }), 'DESIGN_SCOPE')
     assert.match(reason, /through a link/)
-    denied(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Update File: ${join(dir, 'p.json')}\n*** Move to: results/p.json\n@@\n-a\n+b\n*** End Patch` }), 'DESIGN_SCOPE')
+    denied(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Update File: ${join(dir, 'p.json')}\n*** Move to: ${join(ws, 'results', 'p.json')}\n@@\n-a\n+b\n*** End Patch` }), 'DESIGN_SCOPE')
+    allowed(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Update File: ${join(dir, 'p.json')}\n*** Move to: results/p.json\n@@\n-a\n+b\n*** End Patch` }))
     allowed(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Add File: ${join(dir, 'a.json')}\n+{}\n*** End Patch` }))
     denied(await h.call(agent, 'str_replace_editor', { command: 'create', path: join(ws, 'x.md') }), 'DESIGN_SCOPE')
     allowed(await h.call(agent, 'str_replace_editor', { command: 'view', path: join(ws, 'x.md') }))
@@ -396,30 +416,130 @@ test('gate: a bound Session runs shell calls only with a workdir in its folder a
   assert.equal(h.store.envOf(h.store.bindingFor('S-helper'))[BINDING_ENV.dir], dir)
 })
 
-test('gate: an unbound conversation behaves as in round 8; its first design write registers and is denied once, naming the folder', async () => {
+test('gate: an unbound conversation\'s first write registers its design before it runs: allowed once in the new folder, no denial', async () => {
   const ws = tmp()
   const data = tmp()
   const h = host({ data, firstMessage: 'Design a laser beam expander 10x' })
   const lead = h.addAgent('S-lead', ws)
+  // Questions and read-only lookups register nothing.
   for (const [name, args] of [['bash', { command: 'echo 什么是球差' }], ['bash', { command: 'ls' }], ['bash', { command: 'os-optics-kit node log' }],
+    ['pwsh', { command: 'Get-ChildItem | select-object -First 3' }], ['bash', { command: 'git status && cat project.json | head -5 2>&1' }],
     ['read', { file_path: join(ws, 'p.json') }], ['write', { file_path: '/tmp/elsewhere.txt', content: '' }]] as const) {
     allowed(await h.call(lead, name, args))
   }
   assert.equal(existsSync(join(ws, '.os-optics')), false)
   assert.equal(existsSync(join(ws, 'designs')), false)
-  const reason = denied(await h.call(lead, 'bash', { command: 'os-optics-kit node commit p.json -m x' }), 'DESIGN_SCOPE')
+  assert.equal(await h.ensure(lead), ws, 'unbound: the runtime\'s own directory')
+  assert.match(h.contextText(lead), /per-design folder chosen at the first design write/)
+  // The first write (no workdir): registered and bound first, then allowed; the runtime runs it in the new folder.
+  allowed(await h.call(lead, 'bash', { command: 'python create_project.py' }))
   const record = listDesigns(ws)[0]!
   const dir = join(ws, ...record.workdir!.split('/'), 'main')
-  assert.ok(reason.includes('registered design') && reason.includes(dir) && reason.includes('did not run'), reason)
   assert.equal(h.store.bindingFor('S-lead')?.dir, dir)
   assert.ok(existsSync(dir))
-  allowed(await h.call(lead, 'bash', { command: 'os-optics-kit node commit p.json -m x', workdir: dir }))
+  assert.equal(await h.ensure(lead), dir)
+  assert.equal(h.contextText(lead), `Design working folder: ${dir}. Shell commands without a workdir and relative file paths run there; the workspace ${ws} stays readable by absolute path.`)
+  allowed(await h.call(lead, 'bash', { command: 'os-optics-kit node commit p.json -m x' }))
   assert.equal(listDesigns(ws).length, 1)
-  // An unbound first file write inside the folder it is about to get cannot exist yet: the write is denied once too.
+  // A relative first file write: the same.
   const other = h.addAgent('S-other', ws)
-  const second = denied(await h.call(other, 'write', { file_path: join(ws, 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
-  assert.match(second, /registered design/)
+  allowed(await h.call(other, 'write', { file_path: 'project.json', content: '{}' }))
   assert.equal(listDesigns(ws).length, 2)
+  assert.notEqual(h.store.bindingFor('S-other')?.dir, dir)
+  // An explicit workdir (or path) outside the new folder, the workspace root included, is still denied once, naming it.
+  const third = h.addAgent('S-third', ws)
+  const reason = denied(await h.call(third, 'bash', { command: 'python create_project.py', workdir: ws }), 'DESIGN_SCOPE')
+  const thirdDir = h.store.bindingFor('S-third')!.dir!
+  assert.ok(reason.includes('registered design') && reason.includes(thirdDir) && reason.includes('did not run'), reason)
+  const fourth = h.addAgent('S-fourth', ws)
+  denied(await h.call(fourth, 'write', { file_path: join(ws, 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
+  assert.equal(existsSync(join(ws, 'project.json')), false)
+  assert.equal(listDesigns(ws).length, 4)
+})
+
+test('read-only lookups: the conservative allowlist (Codex cases A-E are writes); PowerShell names are case-insensitive', () => {
+  for (const command of [
+    // Codex A-E: an Engine run, a workspace script, a PowerShell write, an unknown script, an inline program.
+    'os-optics project run p.json --out-dir r', 'python scripts/evaluate.py project.json', 'Set-Content -Path project.json -Value "{}"',
+    'python create_project.py', 'python -c "open(\'p.json\',\'w\').write(\'{}\')"',
+    'mkdir runs', 'cp a b', 'mv a b', 'rm -f x', 'echo {} > project.json', 'echo x >> log', 'cat a | tee b', 'ls; touch x',
+    'ls && ./build.sh', 'find . -name "*.tmp" -delete', 'find . -exec rm {} ;', 'sort -o out.txt in.txt', 'echo $(rm x)', 'echo `rm x`',
+    'git commit -m x', 'git branch new-feature', 'git diff --output=x.patch', 'Get-Content a | Out-File b', 'Add-Content -Path x -Value y',
+    'Get-ChildItem | ForEach-Object { Remove-Item $_ }', 'Get-ChildItem | Where-Object { $_.Delete() }', 'FOO=1 ls', '/opt/bin/ls',
+    'os-optics-kit node commit p.json -m x', 'python -m os_optics_kit.live.adopt runs/a', 'python3 scripts/outcome.py write --status DELIVERED',
+    'uv run os-optics project run p.json', 'ls & rm x', 'node build.js', 'LS',
+  ]) assert.equal(readOnlyCommand(command), false, command)
+  for (const command of [
+    'ls -la', 'cat project.json', 'head -n 5 a | wc -l', 'pwd', 'echo 什么是球差', 'cd designs && ls', 'grep -rn focal . 2>/dev/null',
+    'rg focal', 'find . -name "*.json" -type f', 'sort a.txt', 'diff a b', 'sha256sum p.json', 'which python3', 'git status',
+    'git log --oneline -5', 'git branch -a', 'git branch', 'git rev-parse HEAD', 'python --version', 'python3 -V', 'os-optics --help',
+    'rm --help', 'os-optics-kit node log', 'os-optics-kit team status', 'python -m os_optics_kit doctor', 'os-optics catalog status',
+    'python scripts/outcome.py check', 'cat a >/dev/null 2>&1', 'tree', 'true', 'date; uname -a', 'echo hi\nls',
+  ]) assert.equal(readOnlyCommand(command), true, command)
+  for (const command of ['Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1 } | Sort-Object Length', 'gc project.json',
+    'GET-CONTENT project.json | ConvertFrom-Json', 'get-childitem', 'Select-String -Path *.json -Pattern focal', 'Test-Path p.json',
+    'Get-Content p.json >$null', 'dir > NUL', 'Format-Table', 'LS', 'Get-FileHash p.json']) {
+    assert.equal(readOnlyCommand(command, { pwsh: true }), true, command)
+  }
+  assert.equal(readOnlyCommand('Set-Content -Path project.json -Value "{}"', { pwsh: true }), false)
+  assert.equal(readOnlyCommand('SET-CONTENT p.json x', { pwsh: true }), false)
+  assert.equal(readOnlyCommand('New-Item -ItemType Directory runs', { pwsh: true }), false)
+  assert.equal(readOnlyCommand('Get-Content a > b', { pwsh: true }), false)
+})
+
+test('the access listener: bound answers its folder, unbound and set pass through, a missing folder passes through', async () => {
+  const ws = tmp()
+  const h = host()
+  const lead = h.addAgent('S-lead', ws)
+  const helper = h.addAgent('S-helper', ws, 'S-lead')
+  assert.equal(await h.ensure(lead), ws)
+  const dir: string = (await h.design(lead, { action: 'new', title: 'Access', spec: '' })).binding.dir
+  assert.equal(await h.ensure(lead), dir)
+  assert.equal(await h.ensure(helper), dir, 'a helper inherits its lead\'s folder')
+  assert.equal(await h.ensure(lead, null, '/elsewhere'), dir)
+  // set (a path): untouched.
+  assert.equal(await h.ensure(lead, join(ws, 'x'), join(ws, 'x')), join(ws, 'x'))
+  // A missing folder: the runtime's own answer.
+  rmSync(dir, { recursive: true, force: true })
+  assert.equal(await h.ensure(lead), ws)
+  assert.equal(h.contextText(lead), '')
+  assert.equal(h.context().name, FOLDER_CONTEXT)
+  // The next bound write makes it again, then runs there.
+  allowed(await h.call(lead, 'bash', { command: 'touch x' }))
+  assert.ok(existsSync(dir))
+  assert.equal(await h.ensure(lead), dir)
+})
+
+test('DESIGN_UNAVAILABLE: a regular file named designs refuses the first write; the file stays byte-identical, nothing registered', async () => {
+  const ws = tmp()
+  const h = host()
+  const lead = h.addAgent('S-lead', ws)
+  const bytes = Buffer.from('my notes about designs\n')
+  writeFileSync(join(ws, 'designs'), bytes)
+  for (const [name, args] of [['bash', { command: 'os-optics project run p.json --out-dir r' }], ['write', { file_path: 'project.json', content: '{}' }]] as const) {
+    const reason = denied(await h.call(lead, name, args), 'DESIGN_UNAVAILABLE')
+    assert.ok(reason.includes(`Move or rename the file ${join(ws, 'designs')}`) && reason.includes('nothing ran and no file was changed'), reason)
+  }
+  // The same call again: the same refusal (no loop, no fallback to the root).
+  denied(await h.call(lead, 'bash', { command: 'python create_project.py' }), 'DESIGN_UNAVAILABLE')
+  assert.deepEqual(readFileSync(join(ws, 'designs')), bytes)
+  assert.equal(h.store.bindingFor('S-lead'), undefined)
+  assert.deepEqual(listDesigns(ws), [])
+  assert.deepEqual(existsSync(join(ws, '.os-optics', 'designs')) ? readdirSync(join(ws, '.os-optics', 'designs')) : [], [])
+  assert.equal(existsSync(join(ws, 'project.json')), false)
+  // Read-only lookups still run.
+  allowed(await h.call(lead, 'bash', { command: 'cat designs' }))
+  // A bound conversation whose folder went missing and cannot be made again: refused the same way.
+  const ws2 = tmp()
+  const h2 = host()
+  const lead2 = h2.addAgent('S-lead', ws2)
+  const dir: string = (await h2.design(lead2, { action: 'new', title: 'Gone', spec: '' })).binding.dir
+  rmSync(join(ws2, 'designs'), { recursive: true, force: true })
+  writeFileSync(join(ws2, 'designs'), 'x')
+  const reason = denied(await h2.call(lead2, 'write', { file_path: 'project.json', content: '{}' }), 'DESIGN_UNAVAILABLE')
+  assert.ok(reason.includes(join(ws2, 'designs')), reason)
+  assert.equal(existsSync(dir), false)
+  assert.equal(readFileSync(join(ws2, 'designs'), 'utf8'), 'x')
 })
 
 test('two conversations at once: separate folders; each is kept out of the other\'s', async () => {
@@ -459,7 +579,8 @@ test('reopen: a new plugin instance reads bindings.json (with dir) and gates the
   const again = second.addAgent('S-lead', ws)
   assert.equal(second.store.bindingFor('S-lead')?.dir, dir)
   allowed(await second.call(again, 'bash', { command: 'true', workdir: dir }))
-  denied(await second.call(again, 'bash', { command: 'true' }), 'DESIGN_SCOPE')
+  allowed(await second.call(again, 'bash', { command: 'true' }))
+  denied(await second.call(again, 'bash', { command: 'true', workdir: ws }), 'DESIGN_SCOPE')
   // A stored folder outside its workspace is never used: it is computed again.
   const file = join(data, ...BINDINGS_FILE)
   const doc = JSON.parse(readFileSync(file, 'utf8'))
@@ -498,7 +619,8 @@ test('a round-8 binding without dir: the registration gets a workdir (other fiel
   const dir = join(ws, ...workdir.split('/'), 'main')
   assert.equal(JSON.parse(readFileSync(join(data, ...BINDINGS_FILE), 'utf8')).sessions['S-old'].dir, dir)
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'project.json'), 'utf8')), { from: 'head' }, 'its HEAD version, best effort')
-  denied(await h.call(old, 'bash', { command: 'true' }), 'DESIGN_SCOPE')
+  denied(await h.call(old, 'bash', { command: 'true', workdir: ws }), 'DESIGN_SCOPE')
+  allowed(await h.call(old, 'bash', { command: 'true' }))
   allowed(await h.call(old, 'bash', { command: 'true', workdir: dir }))
   // A round-8 design whose seeding cannot run starts empty (a warning), and stays usable.
   const id2 = 'd-00000000cafe'

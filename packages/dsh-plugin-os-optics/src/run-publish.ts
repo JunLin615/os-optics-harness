@@ -609,12 +609,19 @@ export class RunPublisher {
     this.options.onSkipped?.({ runDir, reason })
   }
 
-  /** The call's folder: its `workdir` (relative: against the Session's folder), else the Session's folder. */
+  /**
+   * The call's folder: its absolute `workdir`, else the Session's effective folder (a bound Session's existing working
+   * folder, design-binding.ts `effectiveFolder`, the folder the runtime runs it in; else its working directory), with a
+   * relative `workdir` resolved against it. Called after the gate, so a registration of this very call is seen.
+   */
   private callFolder(agent: AgentLike, workdir: unknown): string | undefined {
     const paths = this.platform === 'win32' ? win32 : posix
     if (typeof workdir === 'string' && workdir !== '' && paths.isAbsolute(workdir)) return paths.resolve(workdir)
     let session: unknown
-    try { session = (this.ctx.get('workingDirectory') as { get(session: unknown): unknown } | undefined)?.get(agent.session) } catch { /* none */ }
+    try { session = this.options.bindings?.effectiveFolder?.(agent.id) } catch { session = undefined }
+    if (typeof session !== 'string' || session === '') {
+      try { session = (this.ctx.get('workingDirectory') as { get(session: unknown): unknown } | undefined)?.get(agent.session) } catch { /* none */ }
+    }
     if (typeof session !== 'string' || session === '' || !paths.isAbsolute(session)) return undefined
     return typeof workdir === 'string' && workdir !== '' ? paths.resolve(session, workdir) : session
   }

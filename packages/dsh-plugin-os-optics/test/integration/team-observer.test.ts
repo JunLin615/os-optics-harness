@@ -183,24 +183,13 @@ function results(trace: Rec[], tool: string): { ok: boolean; code?: string; text
 }
 
 /**
- * The calls to `tool` that ran: `results` without the ones the design scope gate denied (`DESIGN_SCOPE`: a bound
- * conversation's shell call outside its working folder, or the first design write of an unbound one, which registers
- * its design). The scripted model makes a denied step again in the folder the denial names, as a model does.
+ * No gate denial of the design scope among a conversation's shell calls: its first design write registered the design
+ * before it ran and ran in its working folder, and every later call ran there too (the scripted model makes each step
+ * once, never again after a denial).
  */
-function ran(trace: Rec[], tool: string): ReturnType<typeof results> {
-  return results(trace, tool).filter(r => r.code !== 'DESIGN_SCOPE')
-}
-
-/**
- * The gate's denials among a conversation's shell calls: exactly one, its first call (the first design write registered
- * the design and named its working folder; every later call ran there).
- */
-function registeredOnce(trace: Rec[]): void {
-  const bash = results(trace, 'bash')
-  const denied = bash.filter(r => r.code === 'DESIGN_SCOPE')
-  assert.equal(denied.length, 1, JSON.stringify(denied))
-  assert.equal(bash[0]!.code, 'DESIGN_SCOPE', 'the first design write is the denied one')
-  assert.match(denied[0]!.text, /registered design d-[0-9a-f]{12}[^]*Run every shell command with workdir /)
+function noScopeDenial(trace: Rec[]): void {
+  const denied = results(trace, 'bash').filter(r => r.code === 'DESIGN_SCOPE' || r.code === 'DESIGN_UNAVAILABLE')
+  assert.deepEqual(denied, [], 'a design write ran once, in its working folder')
 }
 
 function shimLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<string, string> }[] {
@@ -238,8 +227,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const trace = await reviewed(rt, id, /it was not independently reviewed/)
     const checkpoints = notices(trace, CHECKPOINT_KIND)
     assert.equal(checkpoints.length, 1, 'exactly one checkpoint')
-    registeredOnce(trace)
-    const bash = ran(trace, 'bash')
+    noScopeDenial(trace)
+    const bash = results(trace, 'bash')
     assert.equal(bash.length, 11)
     assert.ok(bash.every(r => r.ok), JSON.stringify(bash))
     // Delivered right after the second branch's result, before the next call's result.
@@ -280,7 +269,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
       assert.equal(entry.env.OS_OPTICS_ROOT, packaged)
     }
     const kitPrompt = `Read ${teamRel(reviewStart[0]!.cwd)}/reviews/R1/brief-initial.md and follow it. Work in ${reviewStart[0]!.cwd}. [os-optics-mock-team:host-review]`
-    const task = child.trace.find(r => r.type === 'user/message')
+    // A bound lead's helper starts in the design's working folder: the runtime's directory notice comes before its task.
+    const task = child.trace.find(r => r.type === 'user/message' && r.data?.source?.kind !== 'working-directory')
     assert.ok((task?.data?.content ?? []).some((part: any) => part?.text === kitPrompt), JSON.stringify(task?.data?.content))
     // The host's Kit calls carry the lead's attested identity, like the lead's own calls.
     for (const entry of lead) {
@@ -415,8 +405,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const delivery = notices(trace, DELIVERY_KIND)
     assert.equal(delivery.length, 1, 'exactly one delivery check, also after the turns the reviewers woke')
     // At the answer: after the last design step's result and the lead's first final text.
-    registeredOnce(trace)
-    const bash = ran(trace, 'bash')
+    noScopeDenial(trace)
+    const bash = results(trace, 'bash')
     assert.equal(bash.length, 5)
     const firstFinal = trace.find(r => r.type === 'assistant/message' && JSON.stringify(r.data).includes('the delegated design is delivered'))
       ?? trace.find(r => JSON.stringify(r.data ?? '').includes('the delegated design is delivered'))
@@ -481,7 +471,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const ws = await workspace(rt, 'delegate-cancel')
     const id = await start(rt, ws, 'team-delegate-cancel')
     // The commander is done and the optimisation ran; the last step is slow: cancel then.
-    await rt.waitForTrace(id, r => ran(r, 'bash').length >= 3, { timeoutMs: 120_000 })
+    await rt.waitForTrace(id, r => results(r, 'bash').length >= 3, { timeoutMs: 120_000 })
     await rt.waitForTrace(rt.childTraces(id)[0]?.sessionId ?? id, closed, { timeoutMs: 60_000 })
     await rt.api('session', 'cancel', { sessionId: id })
     const trace = await rt.waitForTrace(id, r => r.some(x => x.type === 'turn/end' && x.data?.reason?.kind === 'aborted'), { timeoutMs: 60_000 })
@@ -676,7 +666,8 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
         { session: id, root: id, preset: 'os-optics-lead', context: 'root' })
     }
     // The reviewer's task is the Kit's prompt, verbatim, and the brief it names exists.
-    const task = child.trace.find(r => r.type === 'user/message')
+    // A bound lead's helper starts in the design's working folder: the runtime's directory notice comes before its task.
+    const task = child.trace.find(r => r.type === 'user/message' && r.data?.source?.kind !== 'working-directory')
     const prompt = (task?.data?.content ?? []).map((part: any) => part?.text).find((text: unknown) =>
       typeof text === 'string' && text.startsWith(`Read ${teamRel(ws.path)}/reviews/R1/brief-initial.md and follow it. Work in `))
     assert.ok(prompt !== undefined, JSON.stringify(task?.data?.content))
@@ -714,8 +705,10 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     const opened = journal.filter(e => e.type === 'review' && e.action === 'start')
     assert.deepEqual(opened.map(e => [e.id, e.kind, e.actor?.root, e.actor?.preset, e.actor?.context]),
       [['R1', 'optical', id, 'os-optics-lead', 'root'], ['R2', 'mission', id, 'os-optics-lead', 'root']])
-    // Each reviewer's task is its own review's Kit prompt, verbatim.
-    const prompts = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff').map(c => (c.trace.find(r => r.type === 'user/message')?.data?.content ?? [])
+    // Each reviewer's task is its own review's Kit prompt, verbatim (after the runtime's notice that it starts in the
+    // design's working folder).
+    const prompts = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff').map(c => (c.trace.find(r => r.type === 'user/message'
+      && r.data?.source?.kind !== 'working-directory')?.data?.content ?? [])
       .map((part: any) => part?.text).find((text: unknown) => typeof text === 'string' && text.startsWith(`Read ${teamRel(ws.path)}/reviews/`)))
     assert.deepEqual(prompts.map(p => /reviews\/(R\d)\//.exec(String(p))?.[1]).sort(), ['R1', 'R2'])
     for (const review of ['R1', 'R2']) assert.ok(existsSync(join(ws.path, teamRel(ws.path), `reviews/${review}/brief-initial.md`)))

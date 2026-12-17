@@ -118,17 +118,20 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // "Stop whole design": stop a conversation's lead and every helper it still runs, and hold late wakes until the user
   // writes again (`isDesignStopped` is the record the team observer reads).
   installDesignStop(ctx as unknown as DesignStopHostContext)
+  // An ordinary successful Engine run (`os-optics project run --out-dir D`) is shown in the conversation's Viewer:
+  // the Kit publishes it once, bound to the conversation's design (`python -m os_optics_kit.live.adopt`). Installed
+  // before the design binding, so its pre-execute listener is outside the gate's: it captures a call after every gate
+  // decided (`await next()` first), when a registration of that very call is already visible.
+  installRunPublish(ctx as unknown as RunPublishContext, { bindings: designBindings })
   // The design binding: each conversation writes one registered design (`design` tool, route, automatic registration
-  // at the first design write); its shell calls and the host's Kit calls carry it (`DSH_OSO_DESIGN_*`).
+  // before the first write); its shell calls and the host's Kit calls carry it (`DSH_OSO_DESIGN_*`) and run in its
+  // working folder (`working-directory/access`).
   installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env) })
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
   const team = installTeamObserver(ctx as unknown as ObserverContext, {
     modeInForce: () => currentMode(process.env), isStopped: isDesignStopped, bindings: designBindings,
   })
-  // An ordinary successful Engine run (`os-optics project run --out-dir D`) is shown in the conversation's Viewer:
-  // the Kit publishes it once, bound to the conversation's design (`python -m os_optics_kit.live.adopt`).
-  installRunPublish(ctx as unknown as RunPublishContext, { bindings: designBindings })
   installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
   ctx.on('fs/observed', (target, _observation, actor) => {
     const tool = actor !== undefined && 'name' in actor ? actor.name : undefined
