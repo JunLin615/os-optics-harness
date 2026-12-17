@@ -1,0 +1,311 @@
+{
+ "schema": "os-optics-agent.import-report",
+ "schema_version": 3,
+ "product": "OS Optics",
+ "version": "1.1.0",
+ "import_id": "1",
+ "source": "/fixture/旧版 OS Optics (1.0.0)/data",
+ "target": "/fixture/用户 数据/OS Optics",
+ "desktop": true,
+ "carry_conversations": true,
+ "lang": "zh-CN",
+ "started_at": "20261216-031914",
+ "status": "complete",
+ "copied": [
+  "dsh/storages/workspace.json",
+  "dsh/.credentials.yaml",
+  "dsh/attachments/v1/objects/ab/abcdef0123",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-1a285d8d-708e-4ded-856b-3d24fda9c262/session.v4.jsonl",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-8640015e-d493-479f-aa21-edac9b842c95/session.v4.jsonl.zstd",
+  "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-72b7d384-ba03-470d-ba38-9dab6e1d22a6/session.v4.jsonl",
+  "dsh/skills/我的 技能/SKILL.md",
+  "dsh/storages/session_projcache/sessions/session-1a285d8d-708e-4ded-856b-3d24fda9c262.json",
+  "dsh/storages/session_projcache/sessions/session-72b7d384-ba03-470d-ba38-9dab6e1d22a6.json",
+  "dsh/storages/session_projcache/sessions/session-8640015e-d493-479f-aa21-edac9b842c95.json",
+  "agents/skills/镜头 skill/SKILL.md",
+  "workspace/我的 项目/lens.json",
+  "workspace/.os-optics/VERSION",
+  "workspace/.os-optics/nodes/n1.json",
+  "workspace/.os-optics/live/designs/设计 A/design.json",
+  "workspace/.os-optics/live/designs/设计 A/history.jsonl"
+ ],
+ "replaced_defaults": [
+  "dsh/profiles/web/cordis.patch.yml"
+ ],
+ "conflicts": [
+  "dsh/.credentials.yaml"
+ ],
+ "already_kept_conflicts": [],
+ "identical": 2,
+ "old_defaults_kept": [
+  "workspace/AGENTS.md"
+ ],
+ "not_moved": [],
+ "tree": "imported",
+ "tree_unclean": [],
+ "skipped_links": [],
+ "skipped_product_files": [
+  "dsh/profiles/web/package.json"
+ ],
+ "web_plugins_not_imported": [],
+ "skipped_sidecars": [],
+ "unclean_databases": [],
+ "retired_official_skills": [],
+ "tree_runtime_kept": [],
+ "tree_runtime_aside": [],
+ "staging": "/fixture/用户 数据/OS Optics/oso/i/1/s",
+ "conflicts_folder": "/fixture/用户 数据/OS Optics/oso/i/1/c",
+ "replaced_folder": "/fixture/用户 数据/OS Optics/oso/i/1/r",
+ "workspace_list": {
+  "status": "merged",
+  "rewritten": [],
+  "merged": [],
+  "older_records": [
+   {
+    "id": "w-old",
+    "path": "/fixture/旧版 OS Optics (1.0.0)/data/workspace",
+    "title": "我的 光学 项目（旧 OS Optics 文件夹）",
+    "sessions": 2,
+    "read_only_intent": true
+   }
+  ],
+  "older_sessions": 2,
+  "workspace": "/fixture/用户 数据/OS Optics/workspace",
+  "older_workspace": "/fixture/旧版 OS Optics (1.0.0)/data/workspace",
+  "older_roots": [
+   "/fixture/旧版 OS Optics (1.0.0)/data",
+   "/fixture/旧版 OS Optics (1.0.0)"
+  ],
+  "moves": [],
+  "missing_places": []
+ },
+ "desktop_profile": {
+  "profile": "dsh/profiles/desktop/cordis.patch.yml",
+  "added": [],
+  "identical": [],
+  "conflicts": [
+   "os-optics-workbench",
+   "llm-pi-ai",
+   "agent-default-model"
+  ],
+  "skipped": [
+   "webserver"
+  ]
+ },
+ "providers": {
+  "profile": "dsh/profiles/desktop/cordis.patch.yml",
+  "status": "entry-level",
+  "saved": "c/dsh/profiles/desktop/cordis.patch.yml",
+  "missing": [
+   "node",
+   "yaml"
+  ]
+ },
+ "default_model": null,
+ "settings": {
+  "profile": "dsh/profiles/desktop/cordis.patch.yml",
+  "from": "dsh/profiles/web/cordis.patch.yml",
+  "how": "entries",
+  "saved": "c/dsh/profiles/desktop/cordis.patch.yml",
+  "added": [],
+  "merged": [],
+  "identical": [],
+  "conflicts": [
+   "os-optics-workbench",
+   "llm-pi-ai",
+   "agent-default-model"
+  ],
+  "skipped": [
+   "webserver"
+  ]
+ },
+ "credentials": {
+  "path": "dsh/.credentials.yaml",
+  "added_refs": [
+   "LAB_GATEWAY_API_KEY"
+  ],
+  "identical_refs": [],
+  "kept_refs": [
+   "SHARED_API_KEY"
+  ],
+  "added_records": [
+   "llm-pi-ai/openai",
+   "mcp-oauth/github"
+  ],
+  "identical_records": [],
+  "kept_records": [],
+  "installation_records": [
+   "host-authentication-token/browser-signing"
+  ]
+ },
+ "sessions": [
+  {
+   "id": "session-1a285d8d-708e-4ded-856b-3d24fda9c262",
+   "title": "望远镜 设计",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/fixture/旧版 OS Optics (1.0.0)/data/workspace",
+   "messages": 3,
+   "log": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-1a285d8d-708e-4ded-856b-3d24fda9c262/session.v4.jsonl"
+  },
+  {
+   "id": "session-8640015e-d493-479f-aa21-edac9b842c95",
+   "title": "Doublet José",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/fixture/旧版 OS Optics (1.0.0)/data/workspace",
+   "messages": 5,
+   "log": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-8640015e-d493-479f-aa21-edac9b842c95/session.v4.jsonl.zstd"
+  }
+ ],
+ "live": {
+  "this_folder": null,
+  "added": [
+   "设计 A"
+  ],
+  "identical": [],
+  "conflicts": []
+ },
+ "skills": {
+  "added": [
+   "agents/skills/镜头 skill",
+   "dsh/skills/我的 技能"
+  ],
+  "conflicts": [],
+  "retired": []
+ },
+ "attachments": {
+  "added": 1,
+  "conflicts": 0
+ },
+ "files": [
+  {
+   "path": "dsh/storages/workspace.json",
+   "sha256": "4d1e6f07de0c527ce608cefa1ee3a633d04c2b1420aa2d9472c24563c7c43cd3",
+   "kind": "replaced",
+   "aside": "r/dsh/storages/workspace.json"
+  },
+  {
+   "path": "dsh/.credentials.yaml",
+   "sha256": "ff4bbd472b59a4ecdda909c020adcbd9f44c662772043163c926e016078ac976",
+   "kind": "replaced",
+   "aside": "r/dsh/.credentials.yaml"
+  },
+  {
+   "path": "dsh/attachments/v1/objects/ab/abcdef0123",
+   "sha256": "97a095905c73bb5eb460f822a45738b1a447eed5f6fdb649b483e1d1c970970d",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/profiles/web/cordis.patch.yml",
+   "sha256": "9c40dcc6e61aca19f4a0326f43a7420ee28f652f95901e9ee347d1a019f7381d",
+   "kind": "replaced",
+   "aside": "r/dsh/profiles/web/cordis.patch.yml"
+  },
+  {
+   "path": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-1a285d8d-708e-4ded-856b-3d24fda9c262/session.v4.jsonl",
+   "sha256": "0e72f2afbf49b3454a551ffd923df3092adb858f4eefcef50100849ac71ec64e",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-8640015e-d493-479f-aa21-edac9b842c95/session.v4.jsonl.zstd",
+   "sha256": "d396a8fae49fb67feead29334810b9291787117dd1a32bc2c61854c3fbcea130",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-72b7d384-ba03-470d-ba38-9dab6e1d22a6/session.v4.jsonl",
+   "sha256": "14d41313faeba91da6f7044199b74ed4724b19dfcabdc8abdd9e0d6380e78e1c",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/skills/我的 技能/SKILL.md",
+   "sha256": "1dcb2785b94544149d2f04ef88f75f4667b2d3f8f6c619009e126c7149853934",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-1a285d8d-708e-4ded-856b-3d24fda9c262.json",
+   "sha256": "a9200c36831289d73e7f3410c976bdb73fc2247c218c6cb8e0f933ca5117e272",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-72b7d384-ba03-470d-ba38-9dab6e1d22a6.json",
+   "sha256": "e3c2756bb4b46afc11a85300604aa27263ff9a7fb18183d30eb8d9aa14f0eeca",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-8640015e-d493-479f-aa21-edac9b842c95.json",
+   "sha256": "83077138c8b229154f74fa6d25961d8006302815ee52d5395f77a4a91bde4049",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "agents/skills/镜头 skill/SKILL.md",
+   "sha256": "9c7d4d4c11c520bc0c19167bfd5f075521947364e6f1c439661e8b64637fb79f",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "workspace/我的 项目/lens.json",
+   "sha256": "8ac70be2bd08be2990914c11a20a00c3667c311645ed967f5f74f1f6688c67bc",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "workspace/.os-optics/VERSION",
+   "sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "workspace/.os-optics/nodes/n1.json",
+   "sha256": "257659d51051f1d33674ec4c3128aa6595153460148d2201a4120b25d04835b8",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "workspace/.os-optics/live/designs/设计 A/design.json",
+   "sha256": "427af3310a0f7e543149b807be6b3e45558767b87eb654321e86d58031a2e3b6",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "workspace/.os-optics/live/designs/设计 A/history.jsonl",
+   "sha256": "d25eddeda0bd5b3c5293fe98ad779480ab4bd6bacb408563f7ddc80b83d283a7",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "oso/tree-stores.json",
+   "sha256": "306784a4b3f31380896a64c5bc62bfd3e794c8dd492701e601e1f763351c3edc",
+   "kind": "added",
+   "aside": null
+  }
+ ],
+ "created_dirs": [
+  "dsh/attachments",
+  "dsh/attachments/v1",
+  "dsh/attachments/v1/objects",
+  "dsh/attachments/v1/objects/ab",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-1a285d8d-708e-4ded-856b-3d24fda9c262",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics~0020~00281.0.0~0029-data-workspace--/session-8640015e-d493-479f-aa21-edac9b842c95",
+  "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--",
+  "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-72b7d384-ba03-470d-ba38-9dab6e1d22a6",
+  "dsh/skills",
+  "dsh/skills/我的 技能",
+  "agents/skills/镜头 skill",
+  "workspace/我的 项目",
+  "workspace/.os-optics",
+  "workspace/.os-optics/nodes",
+  "workspace/.os-optics/live",
+  "workspace/.os-optics/live/designs",
+  "workspace/.os-optics/live/designs/设计 A"
+ ],
+ "tree_aside": null,
+ "finished_at": "20261216-031914"
+}

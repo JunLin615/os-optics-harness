@@ -6,7 +6,7 @@ import {
 
 const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
 
-/** A clean unattended run, shaped like a real 0.2.2-rc.5 trace. */
+/** A clean unattended run, shaped like a real trace (recorded on 0.2.2-rc.5; same shapes observed on 0.3.0-rc.2). */
 function cleanTrace(): TraceRecord[] {
   const records: Omit<TraceRecord, 'seq'>[] = [
     { type: 'permission/preset', data: { preset: 'workspace-write' } },

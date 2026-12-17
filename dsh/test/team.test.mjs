@@ -1,10 +1,12 @@
-// Design-team delegation (os-optics-agent issue 12) on the pinned runtime. The
-// team presets of os-optics-team-gui.patch.yml set `maxDepth: 3` on their own
-// delegation tools and leave the Host default alone. This test checks that
-// mechanism end to end in the headless profile: with the delegation tool's
-// maxDepth taken from the team layer, a lead's child starts staff of its own; with
-// the runtime default it is refused, so the test cannot pass vacuously. The model
-// is the loopback stub, answering each agent by the task it was given.
+// Design-team delegation (os-optics-agent issue 12) on the pinned runtime. Depth is
+// one Host setting (Settings -> Subagent `maxDepth`); no delegation tool sets its
+// own. OS Optics ships its default in the workbench plugin's bundle patch
+// (packages/dsh-plugin-os-optics/cordis.patch.yml, generated from the policy's
+// tuning). This test checks that mechanism end to end in the headless profile:
+// with the Host row the plugin bundle ships, a lead's child starts staff of its
+// own (the nested roles need it); with the runtime default it is refused, so the
+// test cannot pass vacuously. The model is the loopback stub, answering each agent
+// by the task it was given.
 
 import fs from 'node:fs'
 import os from 'node:os'
@@ -13,7 +15,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createTestHome, nonLoopbackNetwork, overlays, runBrief } from './support/harness.mjs'
 import { startStub } from './support/stub-server.mjs'
-import { TEAM_DEPTH } from '../scripts/lib/team.mjs'
+import yaml from 'js-yaml'
+
+// The workbench plugin's bundle patch: the product default for the Host subagent row.
+const PLUGIN_BUNDLE = path.join(import.meta.dirname, '..', '..', 'packages', 'dsh-plugin-os-optics', 'cordis.patch.yml')
+const bundleSubagentRow = () => yaml.load(fs.readFileSync(PLUGIN_BUNDLE, 'utf8')).find((row) => row.id === 'subagent')
 
 const BRIEF = 'LEAD-TASK: start a commander for the relay route.'
 const CHILD = 'CHILD-TASK: run the relay experiment; ask staff for a judgement.'
@@ -75,24 +81,24 @@ async function runTeam(label, patches) {
   }
 }
 
-// The headless delegation tool, restated with the team presets' depth.
-function teamDepthLayer(dir) {
-  const file = path.join(dir, 'team-depth.patch.yml')
+// The Host subagent row exactly as the plugin bundle ships it.
+function hostDepthLayer(dir) {
+  const file = path.join(dir, 'host-depth.patch.yml')
   fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(file, `- id: tool-subagent
-  name: '@deepseek-ai/dsh-tool-subagent'
-  config:
-    provider: spawn
-    toolName: subagent
-    maxDepth: ${TEAM_DEPTH}
-`)
+  fs.writeFileSync(file, yaml.dump([bundleSubagentRow()]))
   return file
 }
 
-test('headless: with the team depth on the delegation tool, a lead\'s child starts staff (depth 2 of 3)', async (t) => {
+test('the plugin bundle\'s depth default leaves room for the nested roles (lead -> commander -> staff)', () => {
+  const row = bundleSubagentRow()
+  assert.ok(Number.isSafeInteger(row?.config?.maxDepth), 'the plugin bundle sets the Host depth')
+  assert.ok(row.config.maxDepth >= 2, `depth ${row.config.maxDepth} lets a commander start staff`)
+})
+
+test('headless: with the Host depth the plugin bundle ships, a lead\'s child starts staff (depth 2)', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oso-team-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const { seen } = await runTeam('team-depth', [...overlays('common'), teamDepthLayer(dir)])
+  const { seen } = await runTeam('team-depth', [...overlays('common'), hostDepthLayer(dir)])
   assert.match(seen.childSpawnResult ?? '', /started subagent/, 'the child started its own staff')
   assert.equal(seen.grandchild, true, 'the staff member ran')
 })

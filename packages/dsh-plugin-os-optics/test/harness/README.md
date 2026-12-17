@@ -20,6 +20,8 @@ Nothing outside the run root is touched: no `~/.dsh`, no global pnpm store, and 
 
 ## `startWorkbenchRuntime({ label, pluginTarball })`
 
+Options besides `label` and `pluginTarball`: `profileRows` (extra profile rows), `designMode` (the saved design mode), `modelRoute` (`true` by default; `false` configures no model route, a first start; `'keyless'` configures the mock route under the credential reference `LATE_KEY_REF`, which nothing provides until a test stores it with `credentials/set`), `probes` (extra mock routes `probe-<name>`, one per connection probe below; `refused` points at a loopback port nothing listens on) `env` (extra environment for `dsh web`) and `composition` (start `dsh web` with the product's `--patch` overlays from `dsh/composition/launcher-environment.json`, in the contract's `overlayOrder`, as the launcher does: `true` for the GUI product, `common` and `gui`, or a list of overlay groups; omitted, the bare runtime plus the plugin; `compositionOverlays()` returns the files). Use `composition: true` for anything the product composition decides (the OS Optics team presets, approval and permission rows); `test/integration/composition-runtime.test.ts` checks that it boots.
+
 Resolves to a `Runtime` with these members.
 
 **Paths and connection**
@@ -29,9 +31,10 @@ Resolves to a `Runtime` with these members.
 | `root` | Fresh directory created with `mkdtemp` under `$OS_OPTICS_WB_RUNTIME_DIR` or `PKG/.e2e-runtime` |
 | `dshHome` | `root/dsh-home` |
 | `workspace` | `root/workspace` |
-| `url` | The authenticated launch URL `http://127.0.0.1:<port>/?token=…` (use it with `page.goto`) |
+| `url` | The authenticated launch URL `http://127.0.0.1:<port>/?token=…` (use it with `page.goto`); a new one after `restart()` |
 | `origin` | The origin of `url` |
 | `cookie` | The `dsh-auth-…=…` cookie obtained from the token exchange |
+| `restart()` | Stops `dsh web` and starts it again on the same home, workspace, mock model and Viewer stub, as after an app restart: Sessions persist; `url`, `origin`, `cookie` and `api` follow the new process |
 | `version` | Output of `dsh --version`, checked to equal `engines.dsh` |
 | `registration` | `{ workspace: { workspaceId, path, … }, created }` returned by `workspace/create` |
 
@@ -47,10 +50,10 @@ Everything the run produces stays under `root`:
 | --- | --- |
 | `mock` | The `startMockModel` handle: `{ origin, port, baseURL, requests(), stop() }` |
 | `viewer` | A getter for the current stub handle: `{ origin, url, port, host, instanceId, reports(), requests(), stop() }`. `host` is always `127.0.0.1`. |
-| `restartViewer({ port = 0, sameInstance = false })` | Stops the stub and starts a new one on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
+| `restartViewer({ port = 0, sameInstance = false, capabilities, page })` | Stops the stub and starts a new one (announcing `capabilities` in its `ready`, default `['context']`, and the page kind `page`, default `fixture`; `live` stands in for the Kit's Live page) on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
 | `writeViewerEndpoint(overrides)` | Writes `<workspace>/.os-optics/run/viewer.json` atomically (tmp file, then rename). |
 | `removeViewerEndpoint()` | Deletes the endpoint file. |
-| `addWorkspace({ name, path?, shareViewerWith? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
+| `addWorkspace({ name, path?, shareViewerWith?, viewerOptions? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (with `viewerOptions` such as `capabilities` and `page`; or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
 
 `writeViewerEndpoint` details:
 
@@ -81,7 +84,7 @@ Startup sequence:
    - session JSONL with `compression: none`;
    - the welcome-notice ack;
    - `credentialOnboarding: false`.
-4. Run `dsh plugin --profile web add <tgz>` with the package's own pnpm, isolated under `root`. A failure throws with the full output. One example is an `engines.dsh` mismatch, which shows "installation rejected: … incompatible with dsh 0.2.2-rc.5".
+4. Run `dsh plugin --profile web add <tgz>` with the package's own pnpm, isolated under `root`. A failure throws with the full output. One example is an `engines.dsh` mismatch, which shows "installation rejected: … incompatible with dsh <version>" (text observed on 0.2.2-rc.5).
 5. Write `viewer.json`.
 6. Run `dsh web --no-open --port 0` with:
    - cwd set to `workspace`;
@@ -105,17 +108,44 @@ The mock is stateless and picks a scenario from the first user message that cont
 | `workflow-ask` (negative control) | `workflow {meta, script}` whose one `agent()` child runs the `ask-user` scenario | `MOCK-FINAL: workflow finished` |
 | `server-error` (negative control) | none: every model request answers HTTP 500, so the turn ends `error` | none |
 | `truncated` (negative control) | none: the first answer is final text with `finish_reason: length`, so the turn ends `max-tokens` | `MOCK-TRUNCATED: the answer was cut` |
+| `progress-update` | `todo_write` (as `harmless-tool`), with the reply text `PROGRESS-UPDATE: …` in the same reply | `MOCK-FINAL: progress scenario complete.` |
+| `progress-staff`, `progress-commander`, `progress-secretary`, `progress-helper` | `subagent` once, with `agent_preset` `os-optics-staff`, `-commander`, `-secretary` or none; the child prompt names `staff-child` (and so on) and runs `harmless-tool` | `MOCK-FINAL: <word> reported.` |
+| `progress-split` (negative control) | none at first: the first answer is the update text alone; only a later reply would call `todo_write` | `MOCK-FINAL: progress split scenario complete.` |
+
+Scripted runs: a user message containing `[os-optics-mock-team:<name>]` runs the multi-step script `<name>` from `SCRIPTS` (the last such message wins, so a later prompt starts a new script). Each answer after it makes the script's next tool call (counted by the assistant tool calls since that message, denied calls included); after the last step every answer is the script's final text. A step may delay its answer (`delayMs`) or answer HTTP 500 (`http`). The team-observer integration test (`test/integration/team-observer.test.ts`) uses them with a PATH shim `os-optics-kit` (`test/fixtures/kit-shim/`, beside stand-in `outcome.py` and `evaluate.py` scripts). The shim's `team review start` prompt ends with `[os-optics-mock-team:host-review]`, and a marker file `.oso-shim/refuse-review-start` in the workspace makes it refuse (stderr JSON, exit 4). With `OS_OPTICS_KIT_BIN_DIR` set, one more test puts that folder's real `os-optics-kit` on PATH instead of the shim:
+
+| Script | Steps |
+| --- | --- |
+| `team-solo` | the stubborn lead: commits branches `a` and `b`, runs an unmet optimisation and more manufacturing and criteria work, never delegates or records a decision, then writes an UNREVIEWED outcome (the host starts its one corrective review after the optimisation) |
+| `team-solo-more` | more costly solo work in the same conversation (after a restart): `tolerance`, branch `d`, an UNREVIEWED outcome |
+| `team-solo-evaluate` | the stubborn lead with no Kit design commands, for the real-Kit variant: stand-in `scripts/evaluate.py --branch a` to `d`, then an UNREVIEWED outcome |
+| `team-checkpoint-delegate` | branches `a` and `b` (checkpoint), then a commander (script `commander-quick`), `tolerance` and an outcome |
+| `host-review` | the host-started reviewer (the shim's review prompt carries this marker): reads the team journal before its first judgement (refused), then submits `R1 initial` |
+| `team-simple` | one case run, then a NOT_REQUIRED outcome |
+| `team-opt-out` | two branches, then `team ledger add strategy` (continue alone), more work and a NOT_REQUIRED outcome |
+| `team-delegate` | `team init`, a commander for the Kit task `relay` (script `commander-slow`), the same brief again while it runs, then review `R1` through `subagent_fork`, through `subagent` without a preset, and through `subagent` with `os-optics-staff` (script `staff-review`) |
+| `commander-slow` | one Kit call answered after 8 s, so the commander is still running |
+| `staff-review` | reads the team journal before its first judgement, submits `R1 initial`, reads it again |
+| `team-restart-1` | two branches, a commander for the Kit task `relay` (script `commander-quick`) |
+| `team-restart-2` | the same commander brief again, then `send_message` to `commander`, and one more signal |
+| `team-child-fails` | a commander for the Kit task `relay` whose model answers HTTP 500 (script `helper-fails`) |
 
 Two optional markers apply to any scenario:
 
 - `[os-optics-mock-delay:<ms>]` delays the final answer by up to 60 s, so tasks overlap.
 - `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text, so overlapping tasks can be told apart.
 
-Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text`.
+Per-agent scripts: `[os-optics-mock-script:<base64url JSON>]` (build it with `scriptMarker(script)` from the mock server module) replaces the scenario with `{ steps: [[{ tool, args }, ...], ...], final }`. Step N (N = assistant tool-call messages so far) answers all its calls in one response, so one agent step can make several parallel tool calls; after the last step the model answers `final`. A step's prompt to a helper may carry the helper's own script marker, so nested delegation is scripted per agent (`test/integration/policy-runtime.test.ts`). Such requests are logged with `toolCalls` (the names of the calls answered).
+
+`GET /slow/<ms>` answers after `<ms>` (at most 60 s) and logs `{ classification: 'slow', start, end }`, so a test can see which tool calls (a `web_fetch`, a shell `curl`) were in flight together.
+
+Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text` (and `update` when the reply carries one). Chat requests also carry `systemFacts()`: `progressCount` and `progressAt` (the progress guidance in the system text), `personaAt`, `planAt`, `systemMessages`, `workspaceInstructions` (occurrences of `WORKSPACE_MARKER`, a line a test may put in the workspace's `AGENTS.md`) and `brief` (the first user message with a scenario marker).
 
 The `classification` values are `tool-call`, `final`, `title`, `models`, `http-error` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.
 
-## Observed traces (dsh 0.2.2-rc.5, web profile, API-driven: `session/create` + `session/prompt` + `session/wait`)
+**Connection probes.** A request under `/probe/<name>/v1/…` answers as a Test connection target, logged with `classification: 'probe'`: `ok` (lists the model, calls the offered tool), `auth` (401 with a masked key in the message), `nomodel` (lists another model; chat answers 404 `model_not_found`), `notools` (answers in text only), `ratelimit` (429 with `retry-after`), `server-error` (500) and `slow-<ms>` (like `ok`, after `<ms>`, at most `MAX_DELAY_MS`).
+
+## Observed traces (recorded on dsh 0.2.2-rc.5, web profile, API-driven: `session/create` + `session/prompt` + `session/wait`)
 
 Each run sent three model requests in the order tool-call, title, final. The title request runs concurrently with the main loop.
 
@@ -197,6 +227,7 @@ A zero-interaction assertion therefore needs all of the following:
   - `received {origin, message}`
   - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets`, `invalid-theme` or `invalid-context`. The page also accepts the prototype `os-optics.context` message and echoes its `context_id` in `os-optics.selection` replies
   - `hostile-posted {outcomes}`
+  - With the `scope` capability the page takes `session` and `lineage` in `select` (prd17 C2) and echoes its scope in `os-optics.selection` (`waiting`, or `own` with the newest own case); `window.__osViewerStub.publish(session, case)` stands in for a `live run` that recorded `session`, and `scope()` reads the state
   - `navigate-attempt {via, to}` and `posted-to-top {nodeId}`. The page's `window.__osViewerStub.postToTop(nodeId)` posts a well-formed selection to `top` instead of `parent`, which breaks the protocol on purpose
   - `redirect-served` / `redirect-skipped {to, when, secFetchDest, secFetchMode}`, recorded by the server
   - `escape-attempt {vector, outcome}`

@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 14:48:06 +0300
+Subject: [PATCH 06/13] Welcome and copy: OS Optics welcome instead of DeepSeek
+ sign-in, product name in every language, no desktop analytics
+
+---
+ apps/desktop/renderer/welcome.css       | 18 +++++++
+ apps/desktop/src/client/WelcomePage.tsx |  5 +-
+ apps/desktop/src/locale.ts              |  8 +--
+ apps/desktop/src/main.ts                |  9 ++--
+ apps/desktop/src/oso-locale.ts          | 70 +++++++++++++++++++++++++
+ apps/desktop/src/welcome-backend.ts     |  3 +-
+ apps/desktop/tsconfig.client.json       |  4 +-
+ 7 files changed, 107 insertions(+), 10 deletions(-)
+ create mode 100644 apps/desktop/src/oso-locale.ts
+
+diff --git a/apps/desktop/renderer/welcome.css b/apps/desktop/renderer/welcome.css
+index 3b4da2defb30ff1db2cfaa8e4a1b00313bc40027..b1b91d318d8c4642eac8a6a6ab69ae72941792eb 100644
+--- a/apps/desktop/renderer/welcome.css
++++ b/apps/desktop/renderer/welcome.css
+@@ -341,3 +341,21 @@ body {
+ .actions .welcome-loading { color: inherit; }
+ 
+ .auth-waiting .copy-link:disabled { cursor: default; }
++
++/* OS Optics: welcome entry error under the primary action. */
++.oso-entry-error {
++  margin: 0;
++  color: var(--dsw-alias-label-primary);
++  font-size: 14px;
++  line-height: 22px;
++  text-align: center;
++}
++
++/* OS Optics: the product description is a sentence, not a two-word motto; it wraps inside the fixed-size window. */
++.tagline #welcome-description {
++  max-width: 440px;
++  margin: 8px auto 0;
++  font-size: 16px;
++  line-height: 24px;
++  white-space: normal;
++}
+diff --git a/apps/desktop/src/client/WelcomePage.tsx b/apps/desktop/src/client/WelcomePage.tsx
+index 8698caaa45fdfa941a41d488f7d594327135f914..12bd69febc512d054d6e885807b28a0ad734a003 100644
+--- a/apps/desktop/src/client/WelcomePage.tsx
++++ b/apps/desktop/src/client/WelcomePage.tsx
+@@ -211,8 +211,9 @@ export function Welcome({ api }: { api: WelcomeApi }) {
+           onClick={() => { void cancel() }}>{m.welcomeAuthCancel}</button>
+       </div>
+       <div id="entry-actions" className="actions" hidden={page !== 'entry'}>
+-        <button id="sign-in" className="primary" type="button" onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'sign_in' }); void start() }}>{m.welcomeSignIn}</button>
+-        <button ref={keyButton} id="api-key" className="secondary" type="button" onClick={() => { void api.analytics?.('auth_page_click', { button_name: 'api-key' }); navigate('key') }}>{m.welcomeApiKey}</button>
++        {/* OS Optics: no DeepSeek sign-in or key page; models are configured in Settings. */}
++        <button ref={keyButton} id="get-started" className="primary" type="button" disabled={busy} onClick={() => { void skip() }}>{m.osoGetStarted}</button>
++        <p id="entry-error" className="oso-entry-error" role="alert" hidden={error === ''}>{error}</p>
+       </div>
+       <div id="key-actions" className="actions" hidden={page !== 'key'}>
+         <button id="save-key" className="primary" type="submit" form="key-form" disabled={busy || draft.trim() === ''}>{m.welcomeKeySave}</button>
+diff --git a/apps/desktop/src/locale.ts b/apps/desktop/src/locale.ts
+index ea261784b1cb11fb0ba97bacf20273b73a88e7ce..20e7a04c8981255d90e3354a94077e48f122bd3b 100644
+--- a/apps/desktop/src/locale.ts
++++ b/apps/desktop/src/locale.ts
+@@ -1,4 +1,5 @@
+ /** Typed shell copy for every shipped language owned by the Electron shell. */
++import { osoDictionaries, type OsoDesktopMessages } from './oso-locale.ts'
+ 
+ export const en = {
+   cliCommandMenu: 'Manage dsh Command…',
+@@ -1553,12 +1554,13 @@ export const pt = {
+   mandatoryNotification: 'Retorne ao aplicativo para confirmar a instalação e reinicie.',
+ } satisfies DesktopMessages
+ 
+-const dictionaries = { en, zh, ja, es, fr, de, ru, pt }
++// OS Optics: product name and welcome copy over the upstream dictionaries.
++const dictionaries = osoDictionaries({ en, zh, ja, es, fr, de, ru, pt })
+ 
+ /** Locale payload exposed to the Desktop-owned renderer. */
+ export interface DesktopLocale {
+   readonly id: 'en' | 'zh-CN' | 'ja' | 'es' | 'fr' | 'de' | 'ru' | 'pt'
+-  readonly messages: DesktopMessages
++  readonly messages: OsoDesktopMessages
+ }
+ 
+ /** Resolve Electron's locale to one shipped Desktop dictionary. */
+@@ -1568,7 +1570,7 @@ export function resolveDesktopLocale(locale: string): DesktopLocale {
+     const id = primary as keyof typeof dictionaries
+     return { id: id === 'zh' ? 'zh-CN' : id, messages: dictionaries[id] }
+   }
+-  return { id: 'en', messages: en }
++  return { id: 'en', messages: dictionaries.en }
+ }
+ 
+ /**
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 113b3df03455823fb6625b9d954ce98b24fd2054..21f98a3c8b15577b9a37571cfb82af49208f8103 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -658,11 +658,14 @@ async function main(): Promise<void> {
+         // OS Optics: the first window opens in the launcher's workspace, where the Viewer runs.
+         await registerOsoWorkspace(ready.url, cookie, oso.ready.workspace)
+           .catch((error: unknown) => { console.warn('OS Optics desktop: workspace registration failed', error) })
+-        analyticsEnabled = await welcomeBackend.analyticsEnabled().catch(() => false)
++        // OS Optics: the desktop shell never reports product analytics, whatever the Host policy says.
++        analyticsEnabled = false
+         if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
+         stopAccount?.()
+         const accountBackend = welcomeBackend.account
+-        stopAccount = accountBackend.watch((state) => {
++        // OS Optics: the DeepSeek account service is off in the composition; watch it only if a Host still serves it.
++        const accountAvailable = await accountBackend.state().then(() => true, () => false)
++        stopAccount = !accountAvailable ? undefined : accountBackend.watch((state) => {
+           if (quitting) return
+           if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
+           const attempt = state.attempt
+@@ -703,7 +706,7 @@ async function main(): Promise<void> {
+             const state = await accountBackend.state()
+             if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
+           }).catch(() => undefined)
+-        }, (enabled) => { analyticsEnabled = enabled })
++        })
+       },
+       stop: async () => {
+         analyticsEnabled = false
+diff --git a/apps/desktop/src/oso-locale.ts b/apps/desktop/src/oso-locale.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf25d11a6219c1ac96407be10fd5ba7e3393c70c
+--- /dev/null
++++ b/apps/desktop/src/oso-locale.ts
+@@ -0,0 +1,70 @@
++/**
++ * OS Optics copy over the upstream Desktop dictionaries.
++ *
++ * Every upstream string that names the upstream product names OS Optics instead, and the
++ * welcome window describes OS Optics rather than a DeepSeek sign-in. Languages without
++ * OS Optics welcome copy use the English welcome copy; the rest of their strings stay
++ * localized. The product name comes from the generated `oso-product.ts` (written from desktop/product.json by the
++ * apply script). Nothing here names the runtime OS Optics is built on: the About dialog shows the OS Optics version
++ * only.
++ */
++import type { DesktopMessages } from './locale.ts'
++import { OSO_PRODUCT_DATA } from './oso-product.ts'
++
++/** Welcome strings OS Optics adds to the upstream key set. */
++export interface OsoWelcomeMessages {
++  readonly osoGetStarted: string
++}
++
++/** Messages every OS Optics Desktop locale supplies. */
++export type OsoDesktopMessages = DesktopMessages & OsoWelcomeMessages
++
++const UPSTREAM_PRODUCT = 'DeepSeek Harness'
++
++type WelcomeCopy = Pick<OsoDesktopMessages, 'welcomeTaglineBefore' | 'welcomeTaglineAfter' | 'welcomeDescription'
++  | 'welcomeContinueFailed' | 'osoGetStarted' | 'welcomeKeyDescription' | 'startupAddressInUse'>
++
++const welcome: Readonly<Record<'en' | 'zh', WelcomeCopy>> = {
++  en: {
++    welcomeTaglineBefore: 'Welcome to ',
++    welcomeTaglineAfter: '',
++    welcomeDescription: 'Design, simulate and review optical systems with an agent, on your own computer.',
++    welcomeContinueFailed: 'OS Optics could not open the workspace. Please try again.',
++    osoGetStarted: 'Get started',
++    // Upstream names its DeepSeek sign-in and other DSH instances; OS Optics has neither in these places.
++    welcomeKeyDescription: 'Choose a model in Settings to start.',
++    startupAddressInUse: 'Another program, or another copy of OS Optics, is using what OS Optics needs to start. Quit it, then start OS Optics again.',
++  },
++  zh: {
++    welcomeTaglineBefore: '欢迎使用 ',
++    welcomeTaglineAfter: '',
++    welcomeDescription: '在你自己的电脑上，与智能体一起设计、仿真和审阅光学系统。',
++    welcomeContinueFailed: 'OS Optics 无法打开工作区，请重试。',
++    osoGetStarted: '开始使用',
++    welcomeKeyDescription: '在设置中选择模型即可开始。',
++    startupAddressInUse: '另一个程序或另一个 OS Optics 正在占用 OS Optics 启动所需的资源。请退出它，然后重新启动 OS Optics。',
++  },
++}
++
++function rename(messages: DesktopMessages): DesktopMessages {
++  const product = OSO_PRODUCT_DATA.productName
++  return Object.fromEntries(Object.entries(messages)
++    .map(([key, value]) => [key, value.replaceAll(UPSTREAM_PRODUCT, product)])) as DesktopMessages
++}
++
++/**
++ * @param dictionaries - upstream dictionaries keyed by primary language.
++ * @returns the same languages with OS Optics names and welcome copy.
++ */
++export function osoDictionaries<Id extends string>(
++  dictionaries: Readonly<Record<Id, DesktopMessages>>,
++): Readonly<Record<Id, OsoDesktopMessages>> {
++  const product = OSO_PRODUCT_DATA.productName
++  return Object.fromEntries((Object.entries(dictionaries) as [Id, DesktopMessages][]).map(([id, messages]) => [id, {
++    ...rename(messages),
++    welcomeTitle: product,
++    welcomeBrand: product,
++    welcomeTaglineBrand: product,
++    ...(id === 'zh' ? welcome.zh : welcome.en),
++  }])) as Record<Id, OsoDesktopMessages>
++}
+diff --git a/apps/desktop/src/welcome-backend.ts b/apps/desktop/src/welcome-backend.ts
+index 1c8fd919d05f5372e0b4f8089a81024dfdbd54cf..35a837e4a9b4e4a22378d59df9eea47bdaa52326 100644
+--- a/apps/desktop/src/welcome-backend.ts
++++ b/apps/desktop/src/welcome-backend.ts
+@@ -122,7 +122,8 @@ export function connectDesktopWelcome(
+     }
+     if (ref !== undefined && !record(states[ref])) throw new Error('desktop welcome: missing credential metadata')
+     return {
+-      loggedIn: (await account.state()).status === 'credential-stored',
++      // OS Optics: the DeepSeek account service is disabled by the composition; no account means signed out.
++      loggedIn: await account.state().then(state => state.status === 'credential-stored', () => false),
+       hasApiKey: Object.values(states).some(value => record(value) && value.configured === true),
+       writable: ref !== undefined && record(states[ref]) && states[ref].writable === true,
+       localePreference: localePreference(namespaces),
+diff --git a/apps/desktop/tsconfig.client.json b/apps/desktop/tsconfig.client.json
+index 3c0a7d5ebb951636ef6808a41c9ff4596c5bec6c..d094b63eb0311ce2387bd8611b0a239507ba8328 100644
+--- a/apps/desktop/tsconfig.client.json
++++ b/apps/desktop/tsconfig.client.json
+@@ -7,7 +7,9 @@
+   "include": [
+     "src/client",
+     "src/welcome-api.ts",
+-    "src/locale.ts"
++    "src/locale.ts",
++    "src/oso-locale.ts",
++    "src/oso-product.ts"
+   ],
+   "references": [
+     {

@@ -1,0 +1,821 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 17 Dec 2026 14:00:00 +0300
+Subject: [PATCH 21/22] Startup window: OS Optics shows at once and the same
+ window carries the start to the workspace
+
+---
+ apps/desktop/src/main.ts            | 127 +++++++-
+ apps/desktop/src/oso-startup-ipc.ts |  38 +++
+ apps/desktop/src/oso-startup.ts     | 447 ++++++++++++++++++++++++++++
+ apps/desktop/src/preload-app.ts     |  15 +
+ 4 files changed, 620 insertions(+), 7 deletions(-)
+ create mode 100644 apps/desktop/src/oso-startup-ipc.ts
+ create mode 100644 apps/desktop/src/oso-startup.ts
+
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 56a21c45d0c267f594c8bf5303739f1a3db6a1bf..11bfc3d5b2d9d404cca83473950fec54f116ca58 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -74,6 +74,11 @@ import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
+ import { readDesktopSettings } from './settings.ts'
+ import { readDesktopLocaleCache, writeDesktopLocaleCache } from './locale-cache.ts'
+ import { markOsoWelcomeSeen, osoWelcomeSeen } from './oso-welcome.ts'
++import {
++  isOsoThemeSource, OSO_STARTUP_COLORS, OsoStartupFeedback, OsoStartupTiming, readOsoThemeCache, writeOsoThemeCache,
++  type OsoThemeSource,
++} from './oso-startup.ts'
++import { OSO_STARTUP_IPC } from './oso-startup-ipc.ts'
+ import { DesktopUpdateDialog, type UpdateDialogOptions } from './update-dialog.ts'
+ import { readDesktopRuntime } from './runtime-tree.ts'
+ import { DesktopBrowserGuests } from './browser-guests.ts'
+@@ -100,6 +105,13 @@ let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('us
+ let backendReady = false
+ /** Error-level console output of the primary window, attached to crash reports. */
+ const rendererConsole = new RendererConsoleTail()
++/** OS Optics: startup milestones (a log line each; OSO_DESKTOP_TIMING_FILE also gets them as JSON lines). */
++const startupTiming = new OsoStartupTiming()
++startupTiming.mark('main-loaded')
++/** OS Optics: the window that shows the start from the single-instance lock to the workspace (oso-startup.ts). */
++let startupFeedback: OsoStartupFeedback<BrowserWindow> | undefined
++/** OS Optics: a quit asked for before the app's own quit handling exists; it ends the start (see main). */
++let startupQuitRequested = false
+ 
+ // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
+ // set before ready so the first fatal report already resolves under it.
+@@ -184,6 +196,9 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
+ 
+ function reportFatal(error: unknown, source: CrashReportSource): void {
+   console.error(error)
++  // OS Optics: a failure before the workspace opens replaces the startup page with the error state (the boot page
++  // shows its own failures).
++  if (!shuttingDown && !startupQuitRequested && source !== 'web-boot') startupFeedback?.fail(error)
+   if (shuttingDown) {
+     // No dialog during shutdown, but the report still records what failed on the way out.
+     void persistCrashReport(error, source)
+@@ -402,7 +417,60 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+   return window
+ }
+ 
++/**
++ * OS Optics: the menu while the startup window is up, with the same top-level items as the app's own
++ * (refreshApplicationMenu replaces it), so the window's layout does not move when the app's menu arrives.
++ */
++function setOsoStartupMenu(): void {
++  const messages = currentDesktopLocale().messages
++  Menu.setApplicationMenu(process.platform === 'win32' ? null : Menu.buildFromTemplate(process.platform === 'darwin'
++    ? [{ label: app.name, submenu: [{ role: 'quit', label: messages.quitApplication }] }, { role: 'editMenu' }, { role: 'windowMenu' }]
++    : [{ label: messages.application, submenu: [{ role: 'quit' }] }, { role: 'editMenu' }]))
++}
++
+ async function main(): Promise<void> {
++  startupTiming.mark('app-ready')
++  const appPreload = fileURLToPath(new URL('./preload-app.cjs', import.meta.url))
++  // OS Optics: the app's language and appearance from the first frame: the language the app last confirmed (its
++  // locale cache), else the one it starts in from the system languages; the theme the app last used, else the system's.
++  const startupLanguage = (windowsLanguage === undefined
++    ? resolveDesktopStartupLocale(null, app.getPreferredSystemLanguages()) : resolveDesktopLocale(windowsLanguage)).id
++  let rememberedTheme: OsoThemeSource | undefined = readOsoThemeCache(app.getPath('userData'))
++  if (rememberedTheme !== undefined) nativeTheme.themeSource = rememberedTheme
++  const rememberTheme = (source: unknown): void => {
++    if (!isOsoThemeSource(source) || source === rememberedTheme) return
++    rememberedTheme = source
++    writeOsoThemeCache(app.getPath('userData'), source)
++  }
++  // The boot page's first frame speaks the app's language (preload-app.ts, packages/client/web boot-page.ts).
++  ipcMain.on(OSO_STARTUP_IPC.language, (event) => { event.returnValue = windowsLanguage ?? startupLanguage })
++  // OS Optics: the window shows at once, before the slow work (login shell, launcher, Host), with an OS Optics page;
++  // the main window takes it over later (createMainWindow). Only the instance that holds the single-instance lock gets
++  // here: a later launch (the app already running, its window perhaps closed to the tray) shows nothing and brings the
++  // running app's window forward. The app has no launch that starts hidden (no flag, no hidden login item).
++  setOsoStartupMenu()
++  startupFeedback = new OsoStartupFeedback<BrowserWindow>({
++    language: startupLanguage,
++    dark: () => nativeTheme.shouldUseDarkColors,
++    logDirectory: app.getPath('logs'),
++    createWindow: () => {
++      const window = createWindow(appPreload, false, true)
++      // Windows paints its caption color (createWindow), macOS its material; Linux gets the page's background, so a
++      // navigation between the startup page and the application never flashes white in a dark app.
++      if (process.platform === 'linux') {
++        window.setBackgroundColor(OSO_STARTUP_COLORS[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'].background)
++      }
++      return window
++    },
++    timing: startupTiming,
++    log: (message) => { console.warn(message) },
++  })
++  startupFeedback.show()
++  // A second launch during the start brings this window forward (main() replaces this once the app's windows exist).
++  focusPrimaryWindow = (): void => { startupFeedback?.focus() }
++  // Until the app's own quit handling is in place, a quit (closing the startup window, the menu) ends the start.
++  const noteStartupQuit = (): void => { startupQuitRequested = true }
++  app.on('before-quit', noteStartupQuit)
+   const desktopSettings = await readDesktopSettings(app.getPath('userData'))
+   void pruneCrashReports(app.getPath('logs'))
+   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
+@@ -426,14 +494,15 @@ async function main(): Promise<void> {
+   // The launcher's people-facing text (startup errors, import results) and this notice speak the app's language: the
+   // one the app last confirmed (its locale cache, which an in-app language change rewrites), else the one it starts in
+   // from the system languages. The supervisor gets it as OSO_LANG after every inherited OSO_* variable is removed.
+-  const osoLanguage = (windowsLanguage === undefined
+-    ? resolveDesktopStartupLocale(null, app.getPreferredSystemLanguages()) : resolveDesktopLocale(windowsLanguage)).id
++  const osoLanguage = startupLanguage
+   let importNotice: BrowserWindow | undefined
+   let importNoticeShown = false
+   // Without a window-all-closed listener Electron quits when its last window closes; the app's own listener comes
+   // later, so this one keeps the start going once the notice closes.
+   const keepStarting = (): void => {}
+   const showImportNotice = (progress: OsoImportProgress): void => {
++    // OS Optics: the startup window says it; the small notice window remains for a start whose window is gone.
++    if (startupFeedback?.importing(osoImportNotice(osoLanguage, progress.action)) === true) return
+     if (importNoticeShown) return
+     importNoticeShown = true
+     const notice = osoImportNotice(osoLanguage, progress.action)
+@@ -456,13 +525,29 @@ async function main(): Promise<void> {
+     })
+     void window.loadURL(osoImportNoticeUrl(notice, nativeTheme.shouldUseDarkColors)).catch((error: unknown) => { console.warn(error) })
+   }
+-  const oso = await OsoSupervisor.start(osoPayloadDirectory(app.isPackaged, process.resourcesPath, process.env), await loginShell, {
++  const loginEnvironment = await loginShell
++  startupTiming.mark('login-shell-read')
++  if (startupQuitRequested) return
++  const supervisorStart = OsoSupervisor.start(osoPayloadDirectory(app.isPackaged, process.resourcesPath, process.env), loginEnvironment, {
+     parentOrigin: OSO_PRODUCT.rendererOrigin, logDirectory: app.getPath('logs'), language: osoLanguage,
+     onImporting: (progress) => {
+       console.info(`OS Optics desktop: launcher progress: ${progress.action}, ${String(progress.elapsedSeconds ?? 0)} s`)
+       showImportNotice(progress)
+     },
+   }).finally(() => { if (importNotice !== undefined && !importNotice.isDestroyed()) importNotice.destroy() })
++  // OS Optics: a quit while the launcher prepares ends the start: the exit waits (bounded) for the launcher to be
++  // ready and stops it the documented way, so no Viewer is left behind. An import is never interrupted: the startup
++  // window only hides while one runs.
++  const quitWhileStarting = createOsoWillQuitHandler({
++    stop: () => supervisorStart.then(async (started) => { await started.stop() }, () => undefined),
++    exit: () => { app.exit(0) },
++    log: (message) => { console.warn(message) },
++  })
++  app.on('will-quit', quitWhileStarting)
++  const oso = await supervisorStart.finally(() => { app.off('will-quit', quitWhileStarting) })
++  startupFeedback?.ready()
++  startupTiming.mark('supervisor-ready')
++  if (startupQuitRequested) return
+   // The app exits only once the supervisor has stopped (bounded), so a restarted app (an in-app import's relaunch)
+   // normally finds the earlier supervisor gone.
+   app.on('will-quit', createOsoWillQuitHandler({
+@@ -573,7 +658,6 @@ async function main(): Promise<void> {
+     messages: () => currentDesktopLocale().messages,
+     show: ordinaryMessageBox,
+   })
+-  const appPreload = fileURLToPath(new URL('./preload-app.cjs', import.meta.url))
+   const applicationUrl = `${SCHEME}://app/`
+   let hostUrl: string | undefined
+   let hostCookie: string | undefined
+@@ -798,11 +882,15 @@ async function main(): Promise<void> {
+ 
+   const reconcileBackend = (): Promise<void> => {
+     startup ??= (async () => {
++      startupTiming.mark('app-document-loading')
+       await navigateMain(applicationUrl)
++      startupTiming.mark('app-document-loaded')
+       await backend.start(async () => {
+         await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
+         await installWorkbenchPlugin()
++        startupTiming.mark('plugin-checked')
+       })
++      startupTiming.mark('host-ready')
+       if (backend.host !== undefined) await openInitialWindow()
+       if (backend.host !== undefined) updateJournal?.action('workspace-ready')
+       // The existing Web document resumes through the boot IPC response.
+@@ -819,6 +907,7 @@ async function main(): Promise<void> {
+     && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
+   const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), defaultChannel)
+   const initialChannel = await channelSettings.load()
++  if (startupQuitRequested) return
+   let configVersion: DesktopUpdateConfigVersion = initialChannel.kind === 'ready' ? initialChannel.configVersion : '0'
+   channelState = {
+     channel: initialChannel.kind === 'ready' ? initialChannel.channel : null,
+@@ -1014,6 +1103,14 @@ async function main(): Promise<void> {
+       || !event.senderFrame.url.startsWith(`${SCHEME}://app/`)) return
+     if (source !== 'light' && source !== 'dark' && source !== 'system') return
+     nativeTheme.themeSource = source
++    // OS Optics: the next start's first frame uses this theme.
++    rememberTheme(source)
++  })
++  // OS Optics: the application replaced its boot page: the first usable frame of the workspace.
++  ipcMain.on(OSO_STARTUP_IPC.mounted, (event) => {
++    if (mainWindow !== undefined && event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame) {
++      startupTiming.mark('app-mounted')
++    }
+   })
+   ipcMain.handle(DESKTOP_IPC.localeBootstrap, async (event) => {
+     if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
+@@ -1500,7 +1597,8 @@ async function main(): Promise<void> {
+     }
+   }
+   const createMainWindow = (): BrowserWindow => {
+-    const window = createWindow(appPreload, false, true)
++    // OS Optics: the startup window becomes the main window, so the application loads where the start was shown.
++    const window = startupFeedback?.adopt() ?? createWindow(appPreload, false, true)
+     mainWindow = window
+     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
+     shortcuts.attach(window)
+@@ -1509,6 +1607,9 @@ async function main(): Promise<void> {
+     window.on('close', (event) => {
+       if (quitting || shellInstallerOwnsQuit || sessionEnding) return
+       event.preventDefault()
++      // OS Optics: before the workspace or the welcome opens this is the startup window; closing it quits the start
++      // instead of hiding a window that would come back when the workspace opens.
++      if (startupFeedback?.window === window && !recovery.active) { app.quit(); return }
+       if (updateDialog.isOpen) { updateDialog.focus(); return }
+       const hide = (): void => {
+         if (!quitting && !shellInstallerOwnsQuit && !sessionEnding && !window.isDestroyed()) hideMainWindow(window)
+@@ -1565,6 +1666,8 @@ async function main(): Promise<void> {
+     if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
+     if (activate) window.show()
+     else window.showInactive()
++    startupFeedback?.finish()
++    startupTiming.mark('workspace-shown')
+     const wasInWorkspace = enteredWorkspace
+     enteredWorkspace = true
+     if (!wasInWorkspace) refreshApplicationMenu()
+@@ -1644,7 +1747,11 @@ async function main(): Promise<void> {
+         else app.quit()
+       })
+       if (isQuitting() || recovery.active || enteredWorkspace) window.close()
+-      else mainWindow?.hide()
++      else {
++        mainWindow?.hide()
++        startupFeedback?.finish()
++        startupTiming.mark('welcome-shown')
++      }
+     })().finally(() => { openingWelcome = undefined })
+     return openingWelcome
+   }
+@@ -1653,6 +1760,7 @@ async function main(): Promise<void> {
+     const state = await readWelcomeState()
+     if (isQuitting() || backend.state.phase !== 'ready') return
+     nativeTheme.themeSource = state.themePreference
++    rememberTheme(state.themePreference)
+     locale = resolveDesktopStartupLocale(state.localePreference, systemLanguages)
+     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
+     windowsLanguage = locale.id
+@@ -1677,7 +1785,8 @@ async function main(): Promise<void> {
+       return
+     }
+     // Startup and sign-out select the visible window before activation may reveal the workspace.
+-    if (window === mainWindow && !enteredWorkspace) return
++    // OS Optics: during the start that window is the startup window, which a second launch brings forward.
++    if (window === mainWindow && !enteredWorkspace) { startupFeedback?.focus(); return }
+     if (window.isMinimized()) window.restore()
+     window.show()
+     window.focus()
+@@ -1717,6 +1826,8 @@ async function main(): Promise<void> {
+     ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
+       .then(() => { app.quit() })
+   }
++  // OS Optics: from here the app's own quit handling (below) decides; the start no longer ends on its own.
++  app.off('before-quit', noteStartupQuit)
+   app.on('before-quit', (event) => {
+     if (shellInstallerOwnsQuit) {
+       shuttingDown = true
+@@ -1814,6 +1925,8 @@ async function main(): Promise<void> {
+ const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
+ 
+ if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
++  // OS Optics: a start that a quit ended shows no failure; the quit is already under way.
++  if (startupQuitRequested) { console.warn('OS Optics desktop: the start ended with the quit', error); return }
+   const message = error instanceof Error ? error.message : String(error)
+   console.error(error)
+   const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
+diff --git a/apps/desktop/src/oso-startup-ipc.ts b/apps/desktop/src/oso-startup-ipc.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0411df6555ae52edd7d096ed1f1b382e7550be4
+--- /dev/null
++++ b/apps/desktop/src/oso-startup-ipc.ts
+@@ -0,0 +1,38 @@
++/**
++ * OS Optics: the channels and the preload side of the startup window (patch 21, `oso-startup.ts`).
++ *
++ * This module has no Node import: the app window's sandboxed preload bundles it, and a sandboxed preload can require
++ * only `electron`, `events`, `timers` and `url`.
++ */
++
++/** IPC channels between the app window's preload and main. */
++export const OSO_STARTUP_IPC = {
++  /** Synchronous: the app's language for the boot page's first frame (main replies with a desktop locale id). */
++  language: 'oso-startup:language',
++  /** The boot page has handed the window to the application (the first usable frame of the workspace). */
++  mounted: 'oso-startup:mounted',
++} as const
++
++/** The boot page's root (packages/client/web boot-page.ts), replaced by the application once it is mounted. */
++const BOOT_SELECTOR = '[data-dsh-boot]'
++
++/**
++ * Call `mounted` once, when the boot page that the document drew first is gone (the application took its place).
++ * Nothing is watched when the document never drew one. The watcher ends at that moment.
++ * @param document - The window's document (read in the preload's isolated world; the DOM is shared).
++ * @param mounted - Called at most once.
++ */
++export function watchOsoBootHandoff(document: Document, mounted: () => void): void {
++  const start = (): void => {
++    if (document.querySelector(BOOT_SELECTOR) === null) return
++    const observer = new MutationObserver(() => {
++      if (document.querySelector(BOOT_SELECTOR) !== null) return
++      observer.disconnect()
++      mounted()
++    })
++    observer.observe(document.documentElement, { childList: true, subtree: true })
++  }
++  // Module scripts (the boot page) run before DOMContentLoaded; the preload runs before the document exists.
++  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true })
++  else start()
++}
+diff --git a/apps/desktop/src/oso-startup.ts b/apps/desktop/src/oso-startup.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f92935e6efc0079ad6ef5bbf14d98b71c9000fbf
+--- /dev/null
++++ b/apps/desktop/src/oso-startup.ts
+@@ -0,0 +1,447 @@
++/**
++ * OS Optics: the startup window (OS Optics patch series, see os-optics-harness desktop/README.md, patch 21).
++ *
++ * Upstream shows nothing until the Host is ready: the main window is created hidden and shown only when the workspace
++ * (or the welcome) opens. With the OS Optics launcher in front of the Host, a start takes seconds even on a warm
++ * computer and much longer on a cold one, with nothing on screen. So the app shows its window at once, right after the
++ * single-instance lock and before the slow work, with a script-free OS Optics page (the mark, the name and what is
++ * happening, in the app's language and theme), and keeps that same window: the main window takes it over, loads the
++ * application into it (whose boot page, patch 22, looks the same) and the workspace opens in it. A failure before
++ * the workspace opens replaces the page with an OS Optics error state that names what failed and where the logs are.
++ *
++ * - No percentages and no minimum duration: the page says what the app is doing, and goes as soon as the next step is
++ *   on screen.
++ * - Closing the window before the workspace opens quits the start, except while the launcher imports from an older
++ *   folder: an import must not be interrupted, so closing then only hides the window (the import notice did the same).
++ * - The app's language (its locale cache, else the system's) and appearance (the last theme the app used, cached
++ *   beside the locale cache, else the system's) decide the page; Chinese and English copy, English elsewhere.
++ * - `OSO_DESKTOP_TIMING_FILE=<absolute path>` appends one JSON line per startup milestone (first feedback, usable
++ *   window, the steps between), so starts can be measured where they are slow.
++ *
++ * Erasable TypeScript only and no Electron import: the desktop unit tests run this module with Node's type stripping
++ * and stand-in windows.
++ */
++import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
++import { isAbsolute, join } from 'node:path'
++import { OSO_MARK } from './oso-mark.ts'
++import { OSO_PRODUCT_DATA } from './oso-product.ts'
++
++/** Languages with startup copy; every other app language uses English. */
++export type OsoStartupLanguage = 'en' | 'zh-CN'
++
++/**
++ * @param localeId - The app's language (a desktop locale id such as `zh-CN`, `en` or `ja`).
++ * @returns The startup copy's language.
++ */
++export function osoStartupLanguage(localeId: string): OsoStartupLanguage {
++  return localeId.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
++}
++
++/** The startup window's words. */
++export interface OsoStartupCopy {
++  readonly lang: OsoStartupLanguage
++  readonly starting: string
++  readonly failedTitle: string
++  readonly failedNext: string
++  readonly details: string
++  readonly logFolder: string
++}
++
++const PRODUCT = OSO_PRODUCT_DATA.productName
++
++const COPY: Readonly<Record<OsoStartupLanguage, OsoStartupCopy>> = {
++  en: {
++    lang: 'en',
++    starting: `Starting ${PRODUCT}…`,
++    failedTitle: `${PRODUCT} could not start`,
++    failedNext: `Use the dialog to restart or quit ${PRODUCT}. If this happens again, copy the details below and include the files in the log folder when you report it.`,
++    details: 'Details',
++    logFolder: 'Log folder',
++  },
++  'zh-CN': {
++    lang: 'zh-CN',
++    starting: `正在启动 ${PRODUCT}…`,
++    failedTitle: `${PRODUCT} 无法启动`,
++    failedNext: `请在对话框中选择重新启动或退出 ${PRODUCT}。如果再次出现，请复制下面的详细信息，并在反馈时附上日志文件夹中的文件。`,
++    details: '详细信息',
++    logFolder: '日志文件夹',
++  },
++}
++
++/**
++ * @param localeId - The app's language.
++ * @returns The startup copy: Chinese for a Chinese app, English otherwise.
++ */
++export function osoStartupCopy(localeId: string): OsoStartupCopy {
++  return COPY[osoStartupLanguage(localeId)]
++}
++
++/** What a failed start shows: the launcher's own words when it gave them, the technical text, the log folder. */
++export interface OsoStartupFailure {
++  readonly summary: string
++  readonly hint: string | undefined
++  readonly technical: string
++  readonly logDirectory: string
++}
++
++/** Longest technical text on the page (its end, where the cause usually is); the logs keep everything. */
++const TECHNICAL_LIMIT = 6000
++
++function errorText(error: unknown): string {
++  if (error instanceof AggregateError) return [error.message, ...error.errors.map(errorText)].join('\n')
++  if (error instanceof Error) return error.message
++  return String(error)
++}
++
++/**
++ * @param error - The failure (an OsoSupervisorError carries the launcher's `what` and `hint` in the app's language).
++ * @param logDirectory - The app's log folder (supervisor.log, plugin-install.log and the crash reports are there).
++ * @returns The page's content.
++ */
++export function osoStartupFailure(error: unknown, logDirectory: string): OsoStartupFailure {
++  const technical = errorText(error).trim() || 'unknown error'
++  const record = typeof error === 'object' && error !== null ? error as { what?: unknown; hint?: unknown } : {}
++  const what = typeof record.what === 'string' && record.what !== '' ? record.what : undefined
++  const hint = typeof record.hint === 'string' && record.hint !== '' ? record.hint : undefined
++  return {
++    summary: what ?? technical.split(/\r?\n/u)[0] ?? technical,
++    hint,
++    technical: technical.length > TECHNICAL_LIMIT ? `…${technical.slice(-TECHNICAL_LIMIT)}` : technical,
++    logDirectory,
++  }
++}
++
++/** What the startup page shows. */
++export type OsoStartupState =
++  | { readonly kind: 'starting' }
++  | { readonly kind: 'importing'; readonly title: string; readonly detail: string; readonly lang: string }
++  | { readonly kind: 'failed'; readonly failure: OsoStartupFailure }
++
++/** The startup palette; the same values as the boot page's fallbacks and the client's boot theme backgrounds. */
++export const OSO_STARTUP_COLORS = {
++  light: { background: '#ffffff', text: '#0f1115', muted: '#61666b', faint: '#81858c', border: 'rgb(0 0 0 / 10%)', arc: '#1f3b73', field: '#f9fafb' },
++  dark: { background: '#151517', text: '#f9fafb', muted: '#cfd3d6', faint: '#adb2b8', border: 'rgb(255 255 255 / 12%)', arc: '#8fb4ff', field: '#1b1b1c' },
++} as const
++
++function escapeHtml(text: string): string {
++  return text.replace(/[&<>"']/gu, character => `&#${String(character.charCodeAt(0))};`)
++}
++
++/** @returns The product mark as inline SVG markup (decorative). */
++export function osoMarkSvg(size: number): string {
++  const shapes = OSO_MARK.shapes.map(({ tag, attributes }) =>
++    `<${tag} ${attributes.map(([name, value]) => `${name}="${escapeHtml(value)}"`).join(' ')}/>`).join('')
++  return `<svg class="mark" width="${String(size)}" height="${String(size)}" viewBox="${escapeHtml(OSO_MARK.viewBox)}" fill="none" aria-hidden="true" focusable="false">${shapes}</svg>`
++}
++
++/**
++ * The startup page: self-contained (no script, no request: its CSP allows inline style and nothing else), drawn in
++ * the app window before anything else of the app is loaded.
++ * @param state - Starting, importing (the launcher's import notice) or failed.
++ * @param options - The app's language and whether the page is dark.
++ * @returns A data: URL.
++ */
++export function osoStartupPageUrl(state: OsoStartupState, options: { readonly language: string; readonly dark: boolean }): string {
++  const copy = osoStartupCopy(options.language)
++  const colors = options.dark ? OSO_STARTUP_COLORS.dark : OSO_STARTUP_COLORS.light
++  const lang = state.kind === 'importing' ? state.lang : copy.lang
++  let body: string
++  if (state.kind === 'failed') {
++    const { failure } = state
++    const details = `${failure.technical}\n\n${copy.logFolder}: ${failure.logDirectory}`
++    body = `<main class="card failed" role="alert">${osoMarkSvg(40)}<h1>${escapeHtml(copy.failedTitle)}</h1>`
++      + `<p class="summary">${escapeHtml(failure.summary)}</p>`
++      + (failure.hint === undefined ? '' : `<p class="hint-text">${escapeHtml(failure.hint)}</p>`)
++      + `<p class="next">${escapeHtml(copy.failedNext)}</p>`
++      + `<label for="details">${escapeHtml(copy.details)}</label>`
++      + `<textarea id="details" readonly rows="8" spellcheck="false">${escapeHtml(details)}</textarea>`
++      + `<p class="logs">${escapeHtml(copy.logFolder)}: <span class="path">${escapeHtml(failure.logDirectory)}</span></p></main>`
++  } else {
++    const [status, detail] = state.kind === 'importing' ? [state.title, state.detail] : [copy.starting, undefined]
++    body = `<main class="card" role="status" aria-live="polite">${osoMarkSvg(40)}<div class="name">${escapeHtml(PRODUCT)}</div>`
++      + '<div class="spinner" aria-hidden="true"></div>'
++      + `<p class="status">${escapeHtml(status)}</p>`
++      + (detail === undefined ? '' : `<p class="detail">${escapeHtml(detail)}</p>`) + '</main>'
++  }
++  const page = `<!doctype html><html lang="${escapeHtml(lang)}" data-oso-startup="${state.kind}"><head><meta charset="utf-8">`
++    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
++    + `<title>${escapeHtml(PRODUCT)}</title><style>`
++    + `:root{color-scheme:${options.dark ? 'dark' : 'light'}}`
++    + `html,body{margin:0;height:100%;background:${colors.background};color:${colors.text};`
++    + 'font:14px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif}'
++    // The window's own caption is the page on Windows and macOS: the top band moves the window.
++    + '.drag{position:fixed;top:0;left:0;right:0;height:40px;-webkit-app-region:drag}'
++    + 'body{display:grid;place-items:center;box-sizing:border-box;padding:48px 24px;overflow:auto}'
++    + '.card{display:flex;flex-direction:column;align-items:center;gap:16px;text-align:center;max-width:560px}'
++    + '.mark{display:block;flex:none}'
++    + '.name{font-size:16px;line-height:24px;font-weight:600;letter-spacing:.02em}'
++    + `.status{margin:0;font-size:12px;line-height:18px;color:${colors.faint}}`
++    + `.detail{margin:0;font-size:12px;line-height:18px;color:${colors.muted};max-width:420px}`
++    + `.spinner{position:relative;width:20px;height:20px;border-radius:50%;border:2px solid ${colors.border};box-sizing:border-box;`
++    + 'animation:spin .8s linear infinite}'
++    + `.spinner::after{content:"";position:absolute;inset:-2px;border-radius:50%;border:2px solid transparent;border-top-color:${colors.arc}}`
++    + '@keyframes spin{to{transform:rotate(360deg)}}'
++    + '@media (prefers-reduced-motion:reduce){.spinner{animation:none}}'
++    + '.failed{align-items:stretch;text-align:start;gap:10px;width:100%}'
++    + '.failed .mark{align-self:flex-start}'
++    + 'h1{margin:4px 0 0;font-size:18px;line-height:26px;font-weight:600}'
++    + '.summary{margin:0;font-weight:500}'
++    + `.hint-text,.next,.logs{margin:0;color:${colors.muted}}`
++    + `label{margin-top:6px;font-size:12px;font-weight:600;color:${colors.muted}}`
++    + `textarea{box-sizing:border-box;width:100%;resize:vertical;padding:8px 10px;border:1px solid ${colors.border};border-radius:6px;`
++    + `background:${colors.field};color:${colors.text};font:12px/18px ui-monospace,"SF Mono",Consolas,"Liberation Mono",Menlo,monospace}`
++    + `textarea:focus-visible{outline:2px solid ${colors.arc};outline-offset:1px}`
++    + '.path{user-select:text;word-break:break-all}'
++    + `</style></head><body><div class="drag"></div>${body}</body></html>`
++  return `data:text/html;charset=utf-8,${encodeURIComponent(page)}`
++}
++
++/** The app appearance the startup window uses: the Web UI's theme source (ui-theme preference). */
++export type OsoThemeSource = 'light' | 'dark' | 'system'
++
++/** @returns Whether `value` is a theme source the app accepts. */
++export function isOsoThemeSource(value: unknown): value is OsoThemeSource {
++  return value === 'light' || value === 'dark' || value === 'system'
++}
++
++/** `<userData>/desktop/oso-theme`, beside the locale cache. */
++const THEME_FOLDER = 'desktop'
++const THEME_FILE = 'oso-theme'
++
++/**
++ * @param userData - Electron userData directory.
++ * @returns The theme the app last used, or undefined (missing, unreadable or not a theme source: the system decides).
++ */
++export function readOsoThemeCache(userData: string): OsoThemeSource | undefined {
++  try {
++    const value = readFileSync(join(userData, THEME_FOLDER, THEME_FILE), 'utf8').trim()
++    return isOsoThemeSource(value) ? value : undefined
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++      console.warn('OS Optics desktop: the startup window follows the system theme because the theme cache could not be read', error)
++    }
++    return undefined
++  }
++}
++
++/**
++ * Remember the theme for the next start's first frame; a write failure only leaves the next start on the system theme.
++ * @param userData - Electron userData directory.
++ * @param source - The theme the app now uses.
++ */
++export function writeOsoThemeCache(userData: string, source: OsoThemeSource): void {
++  try {
++    const directory = join(userData, THEME_FOLDER)
++    mkdirSync(directory, { recursive: true, mode: 0o700 })
++    writeFileSync(join(directory, THEME_FILE), `${source}\n`, { mode: 0o600 })
++  } catch (error) {
++    console.warn('OS Optics desktop: the theme could not be saved for the next start', error)
++  }
++}
++
++/** The environment variable that names the startup timing file (JSON lines). */
++export const OSO_TIMING_ENV = 'OSO_DESKTOP_TIMING_FILE'
++/** Schema of one timing line. */
++export const OSO_TIMING_SCHEMA = 'os-optics-harness.desktop-startup-timing'
++
++/** One startup milestone, in milliseconds since the process started. */
++export interface OsoStartupMark {
++  readonly event: string
++  readonly ms: number
++}
++
++/**
++ * Startup milestones: the first occurrence of each event, as a log line and, with OSO_DESKTOP_TIMING_FILE set to an
++ * absolute path, a JSON line appended to that file (`{"schema","event","ms","pid","at", …detail}`).
++ */
++export class OsoStartupTiming {
++  private readonly file: string | undefined
++  private readonly now: () => number
++  private readonly log: (line: string) => void
++  private readonly marks: OsoStartupMark[] = []
++  private warned = false
++
++  constructor(options: { readonly environment?: NodeJS.ProcessEnv; readonly now?: () => number; readonly log?: (line: string) => void } = {}) {
++    const file = (options.environment ?? process.env)[OSO_TIMING_ENV]
++    this.file = file !== undefined && file !== '' && isAbsolute(file) ? file : undefined
++    this.now = options.now ?? (() => performance.now())
++    this.log = options.log ?? ((line) => { console.info(line) })
++  }
++
++  /** @returns Every milestone so far, in order. */
++  get records(): readonly OsoStartupMark[] { return this.marks }
++
++  /**
++   * Record a milestone once (later calls with the same event are ignored).
++   * @param event - Milestone name, for example `feedback-shown` or `app-mounted`.
++   * @param detail - Extra fields for the timing file.
++   */
++  mark(event: string, detail: Readonly<Record<string, string | number | boolean>> = {}): void {
++    if (this.marks.some(mark => mark.event === event)) return
++    const ms = Math.round(this.now())
++    this.marks.push({ event, ms })
++    this.log(`OS Optics desktop: startup ${event} at ${String(ms)} ms`)
++    if (this.file === undefined) return
++    try {
++      appendFileSync(this.file, `${JSON.stringify({ schema: OSO_TIMING_SCHEMA, event, ms, pid: process.pid, at: new Date().toISOString(), ...detail })}\n`)
++    } catch (error) {
++      if (!this.warned) console.warn(`OS Optics desktop: the startup timing file ${this.file} could not be written`, error)
++      this.warned = true
++    }
++  }
++}
++
++/** The part of an Electron BrowserWindow the startup window uses (stand-ins in the tests). */
++export interface OsoStartupWindow {
++  loadURL(url: string): Promise<void>
++  show(): void
++  focus(): void
++  hide(): void
++  restore(): void
++  isMinimized(): boolean
++  isVisible(): boolean
++  isDestroyed(): boolean
++  once(event: 'ready-to-show', listener: () => void): unknown
++  on(event: 'close', listener: (event: { preventDefault(): void }) => void): unknown
++  removeListener(event: 'close', listener: (event: { preventDefault(): void }) => void): unknown
++}
++
++/** What the startup window needs from the app. */
++export interface OsoStartupFeedbackOptions<W extends OsoStartupWindow> {
++  /** The app's language (desktop locale id). */
++  readonly language: string
++  /** Whether the app is dark now (nativeTheme.shouldUseDarkColors after the cached theme is applied). */
++  readonly dark: () => boolean
++  /** The app's log folder, named on the error state. */
++  readonly logDirectory: string
++  /** Create the window, hidden (the app window the main window later takes over). */
++  readonly createWindow: () => W
++  readonly timing?: OsoStartupTiming
++  readonly log?: (message: string) => void
++}
++
++/**
++ * The startup window from the single-instance lock to the first usable window. It owns the window until the main
++ * window takes it over (`adopt`), and draws the startup states into it until the workspace or welcome opens
++ * (`finish`).
++ */
++export class OsoStartupFeedback<W extends OsoStartupWindow> {
++  private readonly options: OsoStartupFeedbackOptions<W>
++  private current: W | undefined
++  private adopted = false
++  private finished = false
++  private failed = false
++  private importRunning = false
++  private readonly onClose = (event: { preventDefault(): void }): void => {
++    // An import from an older folder must finish: closing only hides the window (it shows again when the app opens).
++    // Otherwise the close goes ahead and, as the app's only window, quits the start.
++    if (!this.importRunning || this.failed) return
++    event.preventDefault()
++    this.current?.hide()
++  }
++
++  constructor(options: OsoStartupFeedbackOptions<W>) {
++    this.options = options
++  }
++
++  /** @returns The window while it carries the start (shown, not yet finished, not destroyed). */
++  get window(): W | undefined {
++    return this.finished || this.current?.isDestroyed() !== false ? undefined : this.current
++  }
++
++  /** @returns Whether the start failed on this window. */
++  get hasFailed(): boolean { return this.failed }
++
++  /**
++   * Create the window, draw the starting page and show the window once that page is painted.
++   * @returns The window.
++   */
++  show(): W {
++    if (this.current !== undefined) return this.current
++    const window = this.options.createWindow()
++    this.current = window
++    window.on('close', this.onClose)
++    window.once('ready-to-show', () => {
++      if (window.isDestroyed()) return
++      window.show()
++      this.options.timing?.mark('feedback-shown')
++    })
++    this.load({ kind: 'starting' })
++    this.options.timing?.mark('feedback-window-created')
++    return window
++  }
++
++  /**
++   * The launcher imports from an older folder before it is ready (OSO_DESKTOP_IMPORTING): say so in the window.
++   * @param notice - The localized import notice (osoImportNotice).
++   * @returns false when there is no window to say it in (the caller shows its own notice).
++   */
++  importing(notice: { readonly lang: string; readonly title: string; readonly detail: string }): boolean {
++    const window = this.window
++    if (window === undefined || this.failed) return false
++    if (!this.importRunning) {
++      this.importRunning = true
++      this.load({ kind: 'importing', ...notice })
++    }
++    return true
++  }
++
++  /** The launcher is ready: an import is over, so closing the window quits again. */
++  ready(): void {
++    this.importRunning = false
++  }
++
++  /**
++   * The start failed before the workspace opened: replace the page with the error state (once).
++   * @param error - The failure.
++   * @returns Whether the window shows it.
++   */
++  fail(error: unknown): boolean {
++    const window = this.window
++    if (window === undefined || this.failed) return false
++    this.failed = true
++    this.importRunning = false
++    this.options.timing?.mark('startup-failed')
++    this.load({ kind: 'failed', failure: osoStartupFailure(error, this.options.logDirectory) })
++    if (!window.isVisible()) window.show()
++    return true
++  }
++
++  /** A second launch (or the tray, the Dock) during the start: bring the window forward. */
++  focus(): void {
++    const window = this.window
++    if (window === undefined) return
++    if (window.isMinimized()) window.restore()
++    window.show()
++    window.focus()
++  }
++
++  /**
++   * The main window takes the window over: its own close handling replaces the startup one.
++   * @returns The window, or undefined when there is none (it was closed, or another window took it over).
++   */
++  adopt(): W | undefined {
++    const window = this.current
++    if (window === undefined || window.isDestroyed() || this.adopted) return undefined
++    this.adopted = true
++    window.removeListener('close', this.onClose)
++    return window
++  }
++
++  /** The workspace or the welcome is on screen: the start is over and the window is the app's. */
++  finish(): void {
++    this.finished = true
++    this.importRunning = false
++  }
++
++  private load(state: OsoStartupState): void {
++    const window = this.current
++    if (window === undefined || window.isDestroyed()) return
++    window.loadURL(osoStartupPageUrl(state, { language: this.options.language, dark: this.options.dark() }))
++      .catch((error: unknown) => {
++        // A later page or the application replaced this one (ERR_ABORTED); anything else is only logged.
++        const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined
++        if (code !== 'ERR_ABORTED') this.options.log?.(`OS Optics desktop: the startup page did not load: ${String(error)}`)
++      })
++  }
++}
+diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
+index 96553f8f26e98b7c22e38238189d46a9983bc33b..7c49238f17638d4f9ff060b1eb5fde4535420956 100644
+--- a/apps/desktop/src/preload-app.ts
++++ b/apps/desktop/src/preload-app.ts
+@@ -14,6 +14,17 @@ import { createDesktopBrowserBridge } from './preload-browser.ts'
+ import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
+ import { createSharedTextureClientExport } from './shared-texture/preload.ts'
+ import { osoUpdateChannels } from './oso-update-flag.ts'
++import { OSO_STARTUP_IPC, watchOsoBootHandoff } from './oso-startup-ipc.ts'
++
++/** OS Optics: the app's language for the boot page's first frame (main answers at once; undefined if it cannot). */
++function osoBootLanguage(): string | undefined {
++  try {
++    const language: unknown = ipcRenderer.sendSync(OSO_STARTUP_IPC.language)
++    return typeof language === 'string' && language !== '' ? language : undefined
++  } catch {
++    return undefined
++  }
++}
+ 
+ function createProductApi(): DshDesktopProductApi {
+   // OS Optics: a build without an update feed has no channel bridge (oso-update-flag.ts).
+@@ -124,7 +135,11 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+   contextBridge.exposeInMainWorld('dshDesktopBoot', {
+     ready: () => ipcRenderer.invoke(DESKTOP_IPC.boot) as Promise<unknown>,
+     failed: (message: string) => ipcRenderer.invoke(DESKTOP_IPC.bootFailed, message) as Promise<void>,
++    // OS Optics: the boot page speaks the app's language from its first frame (packages/client/web boot-page.ts).
++    language: process.isMainFrame ? osoBootLanguage() : undefined,
+   })
++  // OS Optics: tell main when the application has replaced the boot page (the startup timing's usable window).
++  if (process.isMainFrame) watchOsoBootHandoff(document, () => { ipcRenderer.send(OSO_STARTUP_IPC.mounted) })
+   contextBridge.exposeInMainWorld('dshPlatform', {
+     open: (page: 'usage' | 'top-up', bounds: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke(PLATFORM_IPC.open, page, bounds),
+     setBounds: (bounds: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke(PLATFORM_IPC.bounds, bounds),

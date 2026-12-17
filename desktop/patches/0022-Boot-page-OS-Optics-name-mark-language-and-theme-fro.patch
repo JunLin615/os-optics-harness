@@ -1,0 +1,707 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 17 Dec 2026 14:00:01 +0300
+Subject: [PATCH 22/22] Boot page: OS Optics name, mark, language and theme
+ from the first frame, and a localized failure with its details
+
+---
+ apps/web/src/main.ts                          |   5 +-
+ apps/web/tests/preview-boot.e2e.ts            |   2 +-
+ apps/web/tests/settings-chrome.e2e.ts         |   2 +-
+ apps/web/tests/smoke-real.e2e.ts              |   2 +-
+ packages/client/web/src/boot-copy.ts          |  76 +++++++++++++
+ packages/client/web/src/boot-page.module.css  | 106 ++++++++++++++++--
+ packages/client/web/src/boot-page.ts          |  95 ++++++++++++++--
+ packages/client/web/src/boot.ts               |  12 +-
+ .../client/web/tests/boot-page.client.spec.ts |  61 ++++++++--
+ packages/client/web/tests/boot.client.spec.ts |  23 ++--
+ 10 files changed, 337 insertions(+), 47 deletions(-)
+ create mode 100644 packages/client/web/src/boot-copy.ts
+
+diff --git a/apps/web/src/main.ts b/apps/web/src/main.ts
+index 5f4786acb78e8aff68919ec0dc529e93b81357ab..d7ad3da92c0cf58258f21135eb12596a324c8136 100644
+--- a/apps/web/src/main.ts
++++ b/apps/web/src/main.ts
+@@ -6,6 +6,8 @@ interface DesktopBootGlobal {
+   dshDesktopBoot?: {
+     failed(message: string): Promise<void>
+     ready(): Promise<{ injections: Parameters<typeof applyIndexInjections>[0]; streamBaseUrl: string }>
++    /** OS Optics: the app's language, for the boot page's first frame. */
++    language?: string | undefined
+   }
+ }
+ const desktop = (globalThis as DesktopBootGlobal).dshDesktopBoot
+@@ -17,7 +19,8 @@ const reportFailure = (reason: unknown): void => {
+ try {
+   const el = document.getElementById('root')
+   if (el === null) throw new Error('web app: missing #root')
+-  const entry = new AppWebEntry(el)
++  // OS Optics: the boot page speaks the desktop app's language (the browser's elsewhere).
++  const entry = new AppWebEntry(el, undefined, { language: desktop?.language })
+   if (desktop !== undefined) {
+     const gate = (globalThis as { __DSH_BOOT_READY__?: PromiseWithResolvers<void> }).__DSH_BOOT_READY__
+     if (gate === undefined) throw new Error('desktop web: boot readiness is missing')
+diff --git a/apps/web/tests/preview-boot.e2e.ts b/apps/web/tests/preview-boot.e2e.ts
+index 0ff7a52820fcce848b0cc3dfa679e20832383a5a..4e7c839292417cebe2d4339827edaadc1e36e45c 100644
+--- a/apps/web/tests/preview-boot.e2e.ts
++++ b/apps/web/tests/preview-boot.e2e.ts
+@@ -346,7 +346,7 @@ async function bootPreview(site: Site, manifest: ImageManifest, browser: Browser
+       SNAPSHOT_MODE,
+     )
+     await page.getByRole('button', { name: 'Start Preview' }).click()
+-    await page.getByText('Loading plugins…', { exact: true }).waitFor({ timeout: 10_000 })
++    await page.getByText(/^(Starting OS Optics|Opening the workspace)…$/u).waitFor({ timeout: 10_000 })
+     const bootLine = await within(treeActive, BOOT_TIMEOUT_MS, `preview boot: the worker never reported "${TREE_ACTIVE}"`)
+     // The activated tree ran bodies lowered against the contract this
+     // checkout's packer emits; a dist built before a contract change would
+diff --git a/apps/web/tests/settings-chrome.e2e.ts b/apps/web/tests/settings-chrome.e2e.ts
+index 07aff2dfb1cd3146cbe0bec0b0e4d278652415d3..86302d8fab086e1787ed9345ec0985e075398fee 100644
+--- a/apps/web/tests/settings-chrome.e2e.ts
++++ b/apps/web/tests/settings-chrome.e2e.ts
+@@ -407,7 +407,7 @@ describe('web e2e: settings modal and General preferences', () => {
+     let reload: ReturnType<Page['reload']> | undefined
+     try {
+       reload = page.reload({ waitUntil: 'domcontentloaded' })
+-      const loading = page.getByText('Loading plugins…', { exact: true })
++      const loading = page.getByText(/^(Starting OS Optics|Opening the workspace)…$/u)
+       await loading.waitFor({ timeout: 10_000 })
+       const state = await loading.evaluate((element) => {
+         const boot = element.parentElement?.parentElement
+diff --git a/apps/web/tests/smoke-real.e2e.ts b/apps/web/tests/smoke-real.e2e.ts
+index 987ef090768c8e067324e0265463bf7e1e4fd16b..85c61d81fc022f9ca1eb11b351d86155d726fe4d 100644
+--- a/apps/web/tests/smoke-real.e2e.ts
++++ b/apps/web/tests/smoke-real.e2e.ts
+@@ -764,7 +764,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY || notReady.length > 0)('web smoke
+   it('cold start: loading page settles into the three-column frame', async () => {
+     onTestFailed(() => saveFailureShot(page, 'w5-cold-start'))
+     await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+-    expect(await page.locator('text=Failed to load plugins').count()).toBe(0)
++    expect(await page.locator('text=could not open the workspace').count()).toBe(0)
+     expect(bootWarnings).toEqual([])
+     const template = await page.locator('[class*="frame"]').evaluate(el => getComputedStyle(el).gridTemplateColumns)
+     expect(template.split(' ').length).toBe(3)
+diff --git a/packages/client/web/src/boot-copy.ts b/packages/client/web/src/boot-copy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e611a3a4d4b0ac5bf89500b57704b5f3a683f388
+--- /dev/null
++++ b/packages/client/web/src/boot-copy.ts
+@@ -0,0 +1,76 @@
++/**
++ * OS Optics: the boot page's words (OS Optics patch series, patch 22; see os-optics-harness desktop/README.md).
++ *
++ * The boot page is the first frame of the client, before any plugin (and so before the client's dictionaries) loads.
++ * It speaks the app's language: the language the desktop app gives it (its preload reads the app's setting), else the
++ * browser's. Chinese and English copy; every other language reads English. The product name is the generated
++ * `oso-product.ts` (written from desktop/product.json by the apply script).
++ * @module @deepseek-ai/dsh-client-web/src/boot-copy
++ */
++import { OSO_PRODUCT_NAME } from './oso-product.ts'
++
++/** Languages with boot copy. */
++export type BootLanguage = 'en' | 'zh-CN'
++
++/** The boot page's strings. */
++export interface BootCopy {
++  readonly lang: BootLanguage
++  readonly product: string
++  /** Before the client knows its plugins (the desktop Host is still starting). */
++  readonly starting: string
++  /** While the client's plugins load. */
++  readonly loading: string
++  readonly failedTitle: string
++  readonly failedLead: string
++  readonly failedEntries: string
++  readonly details: string
++  readonly copy: string
++  readonly copied: string
++  readonly copyFailed: string
++}
++
++const COPY: Readonly<Record<BootLanguage, BootCopy>> = {
++  en: {
++    lang: 'en',
++    product: OSO_PRODUCT_NAME,
++    starting: `Starting ${OSO_PRODUCT_NAME}…`,
++    loading: 'Opening the workspace…',
++    failedTitle: `${OSO_PRODUCT_NAME} could not open the workspace`,
++    failedLead: `Part of the app did not load. Restart ${OSO_PRODUCT_NAME}; if this happens again, copy the details and send them with your report.`,
++    failedEntries: 'Did not load:',
++    details: 'Details',
++    copy: 'Copy details',
++    copied: 'Details copied',
++    copyFailed: 'Could not copy. Select the details and copy them.',
++  },
++  'zh-CN': {
++    lang: 'zh-CN',
++    product: OSO_PRODUCT_NAME,
++    starting: `正在启动 ${OSO_PRODUCT_NAME}…`,
++    loading: '正在打开工作区…',
++    failedTitle: `${OSO_PRODUCT_NAME} 无法打开工作区`,
++    failedLead: `应用的一部分未能加载。请重新启动 ${OSO_PRODUCT_NAME}；如果再次出现，请复制详细信息并随反馈一起发送。`,
++    failedEntries: '未能加载：',
++    details: '详细信息',
++    copy: '复制详细信息',
++    copied: '已复制详细信息',
++    copyFailed: '无法复制。请选中详细信息后手动复制。',
++  },
++}
++
++/**
++ * @param languages - Candidates in order: the app's language first (undefined when not known), then the browser's.
++ * @returns Chinese when the first known candidate is Chinese, English otherwise.
++ */
++export function bootLanguage(languages: readonly (string | undefined)[]): BootLanguage {
++  const first = languages.find(language => language !== undefined && language !== '')
++  return first?.toLowerCase().startsWith('zh') === true ? 'zh-CN' : 'en'
++}
++
++/**
++ * @param language - A boot language.
++ * @returns Its copy.
++ */
++export function bootCopy(language: BootLanguage): BootCopy {
++  return COPY[language]
++}
+diff --git a/packages/client/web/src/boot-page.module.css b/packages/client/web/src/boot-page.module.css
+index c28097cf8cd6d47fc1b74749c63352aa19d9d415..18579d4350e68042f7b4fe25773cab37d45e9ff9 100644
+--- a/packages/client/web/src/boot-page.module.css
++++ b/packages/client/web/src/boot-page.module.css
+@@ -1,24 +1,62 @@
+ /* The framework-free boot page cannot depend on theme delivery succeeding. */
+ 
++/* OS Optics (patch 22): until the client's theme bootstrap has run (it marks html[data-ds-theme-source]), the
++   system color scheme decides, which the desktop app sets to the app's own theme; the canvas colors are the boot
++   theme's (#fff, #151517), so the handoff to the themed client does not flash. */
+ .boot {
++  --dsh-boot-canvas: #fff;
+   --dsh-boot-label-primary: #0f1115;
+   --dsh-boot-label-secondary: #61666b;
+   --dsh-boot-label-tertiary: #81858c;
+   --dsh-boot-border: rgb(0 0 0 / 10%);
+-  --dsh-boot-brand: #0f1115;
++  --dsh-boot-brand: #1f3b73;
++  --dsh-boot-field: #f9fafb;
+ 
++  position: relative;
+   height: 100%;
+   display: grid;
+   place-items: center;
+-  background: var(--dsw-alias-bg-base, var(--dsh-boot-bg, Canvas));
++  color-scheme: light;
++  background: var(--dsw-alias-bg-base, var(--dsh-boot-bg, var(--dsh-boot-canvas)));
++  color: var(--dsw-alias-label-primary, var(--dsh-boot-label-primary));
++}
++
++@media (prefers-color-scheme: dark) {
++  :global(html:not([data-ds-theme-source])) .boot {
++    --dsh-boot-canvas: #151517;
++    --dsh-boot-label-primary: #f9fafb;
++    --dsh-boot-label-secondary: #cfd3d6;
++    --dsh-boot-label-tertiary: #adb2b8;
++    --dsh-boot-border: rgb(255 255 255 / 12%);
++    --dsh-boot-brand: #8fb4ff;
++    --dsh-boot-field: #1b1b1c;
++
++    color-scheme: dark;
++  }
+ }
+ 
+ :global(body[data-ds-dark-theme]) .boot {
++  --dsh-boot-canvas: #151517;
+   --dsh-boot-label-primary: #f9fafb;
+   --dsh-boot-label-secondary: #cfd3d6;
+   --dsh-boot-label-tertiary: #adb2b8;
+   --dsh-boot-border: rgb(255 255 255 / 12%);
+-  --dsh-boot-brand: #f9fafb;
++  --dsh-boot-brand: #8fb4ff;
++  --dsh-boot-field: #1b1b1c;
++
++  color-scheme: dark;
++}
++
++/* The caption band on Windows and macOS (the desktop preload sets data-platform). */
++.drag {
++  position: absolute;
++  inset: 0 0 auto;
++  height: 40px;
++}
++
++:global(html[data-platform='win32']) .drag,
++:global(html[data-platform='darwin']) .drag {
++  -webkit-app-region: drag;
+ }
+ 
+ .card {
+@@ -26,13 +64,19 @@
+   flex-direction: column;
+   align-items: center;
+   gap: 16px;
++  max-width: calc(100vw - 48px);
++}
++
++.mark {
++  display: block;
++  flex: none;
+ }
+ 
+ .wordmark {
+   font-size: 16px;
+   line-height: 24px;
+   font-weight: 600;
+-  letter-spacing: 0.08em;
++  letter-spacing: 0.02em;
+   color: var(--dsw-alias-label-primary, var(--dsh-boot-label-primary));
+ }
+ 
+@@ -70,20 +114,39 @@
+   to { transform: rotate(360deg); }
+ }
+ 
++@media (prefers-reduced-motion: reduce) {
++  .spinner { animation: none; }
++}
++
+ .failed {
+-  max-width: 480px;
++  width: 480px;
++  max-width: 100%;
+   display: flex;
+   flex-direction: column;
+   gap: 8px;
++  text-align: start;
+ }
+ 
+ .failedTitle {
+-  font-size: 14px;
+-  line-height: 22px;
++  margin: 0;
++  font-size: 16px;
++  line-height: 24px;
+   font-weight: 600;
+   color: var(--dsw-alias-label-primary, var(--dsh-boot-label-primary));
+ }
+ 
++.failedLead,
++.failedLabel,
++.copyOutcome {
++  font-size: 13px;
++  line-height: 20px;
++  color: var(--dsw-alias-label-secondary, var(--dsh-boot-label-secondary));
++}
++
++.failedLabel {
++  font-weight: 600;
++}
++
+ .failedItem {
+   font-family: var(
+     --ds-font-family-code,
+@@ -102,3 +165,32 @@
+   color: var(--dsw-alias-label-secondary, var(--dsh-boot-label-secondary));
+   white-space: pre-wrap;
+ }
++
++.details {
++  margin: 0;
++  max-height: 40vh;
++  overflow: auto;
++  padding: 8px 10px;
++  border: 1px solid var(--dsw-alias-border-l2, var(--dsh-boot-border));
++  border-radius: 6px;
++  background: var(--dsh-boot-field);
++  user-select: text;
++}
++
++.details:focus-visible,
++.copy:focus-visible {
++  outline: 2px solid var(--dsw-alias-brand-primary, var(--dsh-boot-brand));
++  outline-offset: 1px;
++}
++
++.copy {
++  align-self: flex-start;
++  padding: 6px 12px;
++  border: 1px solid var(--dsw-alias-border-l2, var(--dsh-boot-border));
++  border-radius: 6px;
++  background: transparent;
++  color: var(--dsw-alias-label-primary, var(--dsh-boot-label-primary));
++  font: inherit;
++  font-size: 13px;
++  cursor: pointer;
++}
+diff --git a/packages/client/web/src/boot-page.ts b/packages/client/web/src/boot-page.ts
+index 23b27ad4bc40582b11437ff7cdcc9f1296f355ad..0612baac730e7311d10ca8ed5d882a5702bfd34d 100644
+--- a/packages/client/web/src/boot-page.ts
++++ b/packages/client/web/src/boot-page.ts
+@@ -1,9 +1,16 @@
+ /**
+  * Framework-free boot page and failure report. It remains available when a
+  * client plugin fails because React arrives only with the UI renderer.
++ *
++ * OS Optics (patch 22): the page shows the OS Optics mark and name, says what is happening in the app's language
++ * (boot-copy.ts) and follows the app's theme from its first frame; a failure reads as an OS Optics failure with the
++ * details selectable and a button that copies them. The root keeps only its class and `data-dsh-boot`, because the
++ * UI renderer hydrates the page from exactly those and its inner HTML.
+  * @module @deepseek-ai/dsh-client-web/src/boot-page
+  */
+ import type { LoaderEntryState } from './loader-status.ts'
++import { bootCopy, bootLanguage, type BootCopy } from './boot-copy.ts'
++import { OSO_MARK } from './oso-product.ts'
+ import css from './boot-page.module.css'
+ 
+ /** Create a div with one module class and optional text. */
+@@ -14,13 +21,41 @@ function div(className: string | undefined, text?: string): HTMLDivElement {
+   return el
+ }
+ 
++const SVG = 'http://www.w3.org/2000/svg'
++
++/** The product mark (decorative), drawn from the generated shapes. */
++function productMark(className: string | undefined): SVGSVGElement {
++  const svg = document.createElementNS(SVG, 'svg')
++  svg.setAttribute('class', className ?? '')
++  svg.setAttribute('viewBox', OSO_MARK.viewBox)
++  svg.setAttribute('width', '40')
++  svg.setAttribute('height', '40')
++  svg.setAttribute('fill', 'none')
++  svg.setAttribute('aria-hidden', 'true')
++  svg.setAttribute('focusable', 'false')
++  for (const shape of OSO_MARK.shapes) {
++    const element = document.createElementNS(SVG, shape.tag)
++    for (const [name, value] of shape.attributes) element.setAttribute(name, value)
++    svg.append(element)
++  }
++  return svg
++}
++
++/** Options of the boot page. */
++export interface BootPageOptions {
++  /** The app's language (the desktop app's setting); the browser's languages decide when it is not given. */
++  readonly language?: string | undefined
++}
++
+ /** Kernel-owned page mounted below the application's root element. */
+ export class BootPage {
+   private readonly root: HTMLDivElement
+   private readonly card: HTMLDivElement
++  private readonly mark: SVGSVGElement
+   private readonly wordmark: HTMLDivElement
+   private readonly spinner: HTMLDivElement
+   private readonly hint: HTMLDivElement
++  private readonly copy: BootCopy
+   private readonly states = new Map<string, LoaderEntryState>()
+   private readonly active = new Set<string>()
+   private total = 0
+@@ -29,17 +64,28 @@ export class BootPage {
+   /**
+    * Build and attach the boot page.
+    * @param container - Application mount point.
++   * @param options - The app's language.
+    */
+-  constructor(container: HTMLElement) {
++  constructor(container: HTMLElement, options: BootPageOptions = {}) {
++    const languages = typeof navigator === 'undefined' ? [] : [...navigator.languages, navigator.language]
++    this.copy = bootCopy(bootLanguage([options.language, ...languages]))
+     this.root = div(css.boot)
+     this.root.dataset.dshBoot = ''
++    // The window's caption on Windows and macOS: the top band moves the window while nothing else is on screen.
++    const drag = div(css.drag)
++    drag.dataset.windowDrag = ''
+     this.card = div(css.card)
+-    this.wordmark = div(css.wordmark, 'HARNESS')
++    this.card.lang = this.copy.lang
++    this.mark = productMark(css.mark)
++    this.wordmark = div(css.wordmark, this.copy.product)
+     this.spinner = div(css.spinner)
+     this.spinner.dataset.dshBootSpinner = ''
+-    this.hint = div(css.hint, 'Loading plugins…')
+-    this.card.append(this.wordmark, this.spinner, this.hint)
+-    this.root.append(this.card)
++    this.spinner.setAttribute('aria-hidden', 'true')
++    this.hint = div(css.hint, this.copy.starting)
++    this.hint.setAttribute('role', 'status')
++    this.hint.setAttribute('aria-live', 'polite')
++    this.card.append(this.mark, this.wordmark, this.spinner, this.hint)
++    this.root.append(drag, this.card)
+     container.append(this.root)
+     this.updateProgress()
+   }
+@@ -50,6 +96,8 @@ export class BootPage {
+    */
+   setTotal(total: number): void {
+     this.total = total
++    // The client knows its plugins: the Host is up and the workspace is loading.
++    this.hint.textContent = this.copy.loading
+     this.updateProgress()
+   }
+ 
+@@ -84,15 +132,42 @@ export class BootPage {
+     const failed = [...this.states].filter(([, state]) => state === 'failed').map(([id]) => id)
+     if (this.failure === undefined && failed.length === 0) {
+       if (this.spinner.parentElement !== this.card) {
+-        this.card.replaceChildren(this.wordmark, this.spinner, this.hint)
++        this.card.replaceChildren(this.mark, this.wordmark, this.spinner, this.hint)
+       }
+       return
+     }
+     const report = div(css.failed)
+-    report.append(div(css.failedTitle, 'Failed to load plugins'))
+-    for (const id of failed) report.append(div(css.failedItem, id))
+-    if (this.failure !== undefined) report.append(div(css.failedItem, this.failure))
+-    this.card.replaceChildren(this.wordmark, report)
++    report.setAttribute('role', 'alert')
++    const title = document.createElement('h1')
++    title.className = css.failedTitle ?? ''
++    title.textContent = this.copy.failedTitle
++    report.append(title, div(css.failedLead, this.copy.failedLead))
++    if (failed.length > 0) {
++      report.append(div(css.failedLabel, this.copy.failedEntries))
++      for (const id of failed) report.append(div(css.failedItem, id))
++    }
++    if (this.failure !== undefined) {
++      const details = document.createElement('pre')
++      details.className = `${css.failedItem ?? ''} ${css.details ?? ''}`
++      details.tabIndex = 0
++      details.setAttribute('aria-label', this.copy.details)
++      details.textContent = this.failure
++      report.append(details)
++    }
++    const text = [...failed, ...this.failure === undefined ? [] : [this.failure]].join('\n')
++    const button = document.createElement('button')
++    button.type = 'button'
++    button.className = css.copy ?? ''
++    button.textContent = this.copy.copy
++    const outcome = div(css.copyOutcome)
++    outcome.setAttribute('role', 'status')
++    button.addEventListener('click', () => {
++      const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard as Clipboard | undefined
++      const written = clipboard === undefined ? Promise.reject(new Error('no clipboard')) : clipboard.writeText(text)
++      void written.then(() => { outcome.textContent = this.copy.copied }, () => { outcome.textContent = this.copy.copyFailed })
++    })
++    report.append(button, outcome)
++    this.card.replaceChildren(this.mark, this.wordmark, report)
+   }
+ 
+   /** Grow the rotating arc monotonically as loader entries activate. */
+diff --git a/packages/client/web/src/boot.ts b/packages/client/web/src/boot.ts
+index d30eb67adf954e4474651b71f5b8560d3cf702a6..8c9eb531e0fd0aebc619c841fc0787909c29879d 100644
+--- a/packages/client/web/src/boot.ts
++++ b/packages/client/web/src/boot.ts
+@@ -10,7 +10,7 @@ import type {
+   BootManifest, ClientModuleCreateOptions, ClientModuleSystem, DshWindow,
+ } from '@deepseek-ai/dsh-client-modules/client'
+ import { bootClient } from './boot-client.ts'
+-import { BootPage } from './boot-page.ts'
++import { BootPage, type BootPageOptions } from './boot-page.ts'
+ import { mountClient } from './mount.ts'
+ import { getStaticModules } from './seed.ts'
+ import { installWindowDragRecall } from './window-drag/recall.ts'
+@@ -33,11 +33,12 @@ export class AppWebEntry {
+    * Draw the boot page; {@link run} starts the loader.
+    * @param container - Application mount point.
+    * @param seams - Optional module transport replacement.
++   * @param page - The boot page's options (OS Optics: the app's language).
+    */
+-  constructor(container: HTMLElement, seams?: BootSeams) {
++  constructor(container: HTMLElement, seams?: BootSeams, page?: BootPageOptions) {
+     this.container = container
+     this.seams = seams
+-    this.page = new BootPage(container)
++    this.page = new BootPage(container, page)
+   }
+ 
+   /**
+@@ -45,7 +46,8 @@ export class AppWebEntry {
+    * mount point to the UI renderer. A required-entry failure remains visible
+    * on the boot page; optional-entry failures are reported to the console and
+    * the application mounts without them.
+-   * @param onFailure - Optional carrier-owned fatal presentation; keeps the boot page visible.
++   * @param onFailure - Optional carrier-owned fatal presentation (the desktop's recovery dialog); the boot page shows
++   * the failure as well (OS Optics: no spinner stays up behind a failed start).
+    * @returns Resolves after application mount or failure reporting.
+    */
+   async run(onFailure?: (reason: unknown) => void): Promise<void> {
+@@ -102,8 +104,8 @@ export class AppWebEntry {
+       await mountClient(ctx, this.container)
+     } catch (reason) {
+       console.error(reason)
++      this.page.fail(reason instanceof Error ? reason.message : String(reason))
+       if (onFailure !== undefined) onFailure(reason)
+-      else this.page.fail(reason instanceof Error ? reason.message : String(reason))
+     }
+   }
+ 
+diff --git a/packages/client/web/tests/boot-page.client.spec.ts b/packages/client/web/tests/boot-page.client.spec.ts
+index 33612e8a47386d5f2b01c4e0e8d375db4a59ad38..7c3957317160826424b22cf76c09662353a9462f 100644
+--- a/packages/client/web/tests/boot-page.client.spec.ts
++++ b/packages/client/web/tests/boot-page.client.spec.ts
+@@ -1,26 +1,54 @@
+ // @vitest-environment jsdom
+ import { afterEach, describe, expect, it } from 'vitest'
++import { bootCopy, bootLanguage } from '../src/boot-copy.ts'
+ import { BootPage } from '../src/boot-page.ts'
++import { OSO_PRODUCT_NAME } from '../src/oso-product.ts'
+ 
+ afterEach(() => { document.body.innerHTML = '' })
+ 
+-function mount() {
++const EN = bootCopy('en')
++const ZH = bootCopy('zh-CN')
++
++function mount(language?: string) {
+   const el = document.createElement('div')
+   document.body.append(el)
+-  return { el, page: new BootPage(el) }
++  return { el, page: new BootPage(el, language === undefined ? {} : { language }) }
+ }
+ 
+ describe('BootPage', () => {
+-  it('draws the loading skeleton before any plugin state arrives', () => {
++  it('draws the OS Optics loading page before any plugin state arrives', () => {
+     const { el } = mount()
+     expect(el.firstElementChild?.getAttribute('data-dsh-boot')).toBe('')
+-    expect(el.textContent).toContain('HARNESS')
+-    expect(el.textContent).toContain('Loading plugins…')
++    expect(el.textContent).toContain(OSO_PRODUCT_NAME)
++    expect(el.textContent).toContain(EN.starting)
++    expect(el.querySelector('svg[aria-hidden="true"]')?.childElementCount).toBeGreaterThan(0)
++    expect(el.querySelector('[role="status"]')?.textContent).toBe(EN.starting)
++    // The runtime's own words never show (OS Optics, patch 22).
++    expect(el.textContent).not.toContain('HARNESS')
++    expect(el.textContent).not.toContain('Loading plugins')
++  })
++
++  it('keeps only its class and data-dsh-boot on the root, which the UI renderer hydrates from', () => {
++    const { el } = mount('zh-CN')
++    const root = el.firstElementChild!
++    expect(root.getAttributeNames().sort()).toEqual(['class', 'data-dsh-boot'])
++    expect(root.querySelector('[lang]')?.getAttribute('lang')).toBe('zh-CN')
++  })
++
++  it('speaks the app language it is given, Chinese or English, and English for the rest', () => {
++    expect(mount('zh-CN').el.textContent).toContain(ZH.starting)
++    expect(mount('en').el.textContent).toContain(EN.starting)
++    expect(mount('ja').el.textContent).toContain(EN.starting)
++    expect(bootLanguage([undefined, 'zh-TW', 'en'])).toBe('zh-CN')
++    expect(bootLanguage(['fr', 'zh-CN'])).toBe('en')
++    expect(bootLanguage([])).toBe('en')
++    expect(ZH.starting).toContain(OSO_PRODUCT_NAME)
+   })
+ 
+   it('keeps loading while entries are active or loading', () => {
+     const { el, page } = mount()
+     page.setTotal(2)
++    expect(el.textContent).toContain(EN.loading)
+     const spinner = el.querySelector<HTMLElement>('[data-dsh-boot-spinner]')
+     expect(spinner?.style.getPropertyValue('--dsh-boot-arc')).toBe('72deg')
+     page.setState('a', 'active')
+@@ -29,28 +57,37 @@ describe('BootPage', () => {
+     expect(el.querySelector('[data-dsh-boot-spinner]')).toBe(spinner)
+     page.setState('b', 'active')
+     expect(spinner?.style.getPropertyValue('--dsh-boot-arc')).toBe('288deg')
+-    expect(el.textContent).toContain('Loading plugins…')
+-    expect(el.textContent).not.toContain('Failed to load plugins')
++    expect(el.textContent).toContain(EN.loading)
++    expect(el.textContent).not.toContain(EN.failedTitle)
++    expect(el.textContent).not.toMatch(/\d+\s*%/u)
+   })
+ 
+-  it('lists failed entries', () => {
++  it('lists failed entries under the OS Optics failure heading', () => {
+     const { el, page } = mount()
+     page.setState('@deepseek-ai/dsh-client-ui-layout', 'failed')
+     page.setState('ok', 'active')
+     page.setState('@deepseek-ai/dsh-client-ui-tool', 'failed')
++    expect(el.querySelector('[role="alert"] h1')?.textContent).toBe(EN.failedTitle)
+     expect(el.textContent).toContain('@deepseek-ai/dsh-client-ui-layout')
+     expect(el.textContent).toContain('@deepseek-ai/dsh-client-ui-tool')
+     expect(el.textContent).not.toContain('ok')
+-    expect(el.textContent).not.toContain('Loading plugins…')
++    expect(el.textContent).not.toContain(EN.starting)
++    expect(el.textContent).not.toContain('Failed to load plugins')
+   })
+ 
+-  it('shows the complete sweep report', () => {
+-    const { el, page } = mount()
++  it('shows the complete sweep report in the app language, focusable, with a copy button', () => {
++    const { el, page } = mount('zh-CN')
+     const report = 'web boot: 1 entry did not activate\nx: pending (waiting for service: y)'
+     page.fail(report)
+     page.setState('a', 'active')
+     expect(el.textContent).toContain(report)
+-    expect(el.textContent).not.toContain('Loading plugins…')
++    expect(el.querySelector('h1')?.textContent).toBe(ZH.failedTitle)
++    const details = el.querySelector<HTMLElement>('pre')
++    expect(details?.textContent).toBe(report)
++    expect(details?.tabIndex).toBe(0)
++    expect(el.querySelector('button')?.textContent).toBe(ZH.copy)
++    expect(el.textContent).not.toContain(ZH.starting)
++    expect(el.textContent).not.toContain(EN.failedTitle)
+   })
+ 
+   it('detaches on disposal', () => {
+diff --git a/packages/client/web/tests/boot.client.spec.ts b/packages/client/web/tests/boot.client.spec.ts
+index ed4b93ee025da3c23c7c5470e5036277567631df..0077145303d7993cd79d64d154378cd5e94af746 100644
+--- a/packages/client/web/tests/boot.client.spec.ts
++++ b/packages/client/web/tests/boot.client.spec.ts
+@@ -7,6 +7,10 @@ import type {
+ } from '@deepseek-ai/dsh-client-modules/client'
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { AppWebEntry } from '../src/boot.ts'
++import { bootCopy } from '../src/boot-copy.ts'
++
++// OS Optics (patch 22): the boot page's English copy (the jsdom browser language is English).
++const COPY = bootCopy('en')
+ 
+ // Startup tests supply their module graph explicitly; compiled seed validation belongs to built-artifact tests.
+ vi.mock('../src/seed.ts', () => ({
+@@ -62,7 +66,7 @@ async function expectBootFailure(setup: () => void, message: string): Promise<vo
+ }
+ 
+ describe('bootstrap failure rendering', () => {
+-  it('leaves the loading page visible when a carrier owns fatal presentation', async () => {
++  it('shows the failure on the boot page while a carrier also presents it (no spinner behind a failed start)', async () => {
+     vi.spyOn(console, 'error').mockImplementation(() => {})
+     const container = document.createElement('div')
+     document.body.append(container)
+@@ -70,9 +74,10 @@ describe('bootstrap failure rendering', () => {
+     const failure = vi.fn()
+     await entry.run(failure)
+     expect(failure).toHaveBeenCalledWith(new Error('web boot: window.__ModuleLoader__ bootstrap facade is missing'))
+-    expect(container.textContent).toContain('Loading plugins')
+-    expect(container.textContent).not.toContain('Failed to load plugins')
+-    expect(container.querySelector('[data-dsh-boot-spinner]')).not.toBeNull()
++    expect(container.textContent).toContain(COPY.failedTitle)
++    expect(container.textContent).toContain('web boot: window.__ModuleLoader__ bootstrap facade is missing')
++    expect(container.textContent).not.toContain(COPY.starting)
++    expect(container.querySelector('[data-dsh-boot-spinner]')).toBeNull()
+     await entry.dispose()
+   })
+ 
+@@ -97,13 +102,13 @@ describe('bootstrap failure rendering', () => {
+       if (carrier) {
+         expect(report).toHaveBeenCalledOnce()
+         expect(String(report.mock.calls[0]![0])).toContain(`${REQUIRED_ID} (required): failed: Error: plugin activation failed`)
+-        expect(container.querySelector('[data-dsh-boot-spinner]')).not.toBeNull()
+-        expect(container.textContent).not.toContain('Failed to load plugins')
+       } else {
+         expect(report).not.toHaveBeenCalled()
+-        expect(container.textContent).toContain('Failed to load plugins')
+-        expect(container.textContent).toContain(`${REQUIRED_ID} (required): failed: Error: plugin activation failed`)
+       }
++      // Either way the boot page reports it (OS Optics).
++      expect(container.querySelector('[data-dsh-boot-spinner]')).toBeNull()
++      expect(container.textContent).toContain(COPY.failedTitle)
++      expect(container.textContent).toContain(`${REQUIRED_ID} (required): failed: Error: plugin activation failed`)
+     } finally {
+       await entry.dispose()
+     }
+@@ -140,7 +145,7 @@ describe('bootstrap failure rendering', () => {
+       expect(mounted).toHaveBeenCalledExactlyOnceWith(container)
+       expect(report).not.toHaveBeenCalled()
+       expect(warn).toHaveBeenCalledExactlyOnceWith('web boot: warning: 1 entry did not activate\nbroken: failed: Error: plugin activation failed')
+-      expect(container.textContent).not.toContain('Failed to load plugins')
++      expect(container.textContent).not.toContain(COPY.failedTitle)
+     } finally {
+       await entry.dispose()
+     }

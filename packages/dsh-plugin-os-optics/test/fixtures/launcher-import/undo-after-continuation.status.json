@@ -1,0 +1,18 @@
+{
+ "schema": "os-optics-agent.import-status",
+ "v": 1,
+ "action": "rollback",
+ "state": "rolled-back",
+ "import_id": "1",
+ "error": null,
+ "finished_at": "20261216-031914",
+ "kept_changed": [
+  {
+   "path": "dsh/storages/workspace.json",
+   "aside": "r/dsh/storages/workspace.json"
+  }
+ ],
+ "restored": 3,
+ "removed": 15,
+ "tree": null
+}

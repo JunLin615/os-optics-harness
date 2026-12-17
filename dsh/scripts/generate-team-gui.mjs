@@ -1,17 +1,21 @@
 #!/usr/bin/env node
 // Generate composition/os-optics-team-gui.patch.yml from the pinned runtime: the
-// design-team presets of os-optics-agent issue 12 (see scripts/lib/team.mjs).
+// design-team presets of os-optics-agent issue 12 (see scripts/lib/team.mjs), and the
+// runtime's Chat and Creator presets with OS Optics personas (scripts/lib/runtime-presets.mjs).
 //
 // Usage: node scripts/generate-team-gui.mjs [--check]
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dshVersion, dumpRows, pinnedPresets, webAppVersion, writeOrCheck } from './lib/presets.mjs'
+import { RESTATED_PRESETS, runtimePresets } from './lib/runtime-presets.mjs'
 import { TEAM_PRESETS, teamPresets } from './lib/team.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const target = path.resolve(here, '..', 'composition', 'os-optics-team-gui.patch.yml')
-const roles = teamPresets(pinnedPresets())
+const pinned = pinnedPresets()
+const roles = teamPresets(pinned)
+const restated = runtimePresets(pinned)
 
 const header = `# OS Optics design-team presets, GUI layer (web and desktop profiles only).
 #
@@ -30,7 +34,18 @@ const header = `# OS Optics design-team presets, GUI layer (web and desktop prof
 # derived from the pinned \`standard\` preset (left untouched). Staff cannot write,
 # edit or delegate. The lead, commanders and secretaries may name roles as the
 # \`subagent\` tool's \`agent_preset\`, and their delegation tools nest up to three
-# levels; the Host default and the user's Settings stay as they are. The LAN-only
-# GUI layer restates these presets and therefore needs this layer applied before it.
+# levels; the Host default and the user's Settings stay as they are.
+#
+# It also restates the runtime's ${RESTATED_PRESETS.join(' and ')} presets (Chat and Creator mode)
+# with every pinned child and one change: their persona text, which in the pinned
+# rows speaks for the runtime vendor (Chat tells any model it is DeepSeek, created by
+# DeepSeek) instead of for OS Optics and the model the user chose. They declare no
+# name, so the client keeps showing them as built-in presets with their localized
+# copy. Edits to these two presets saved in the profile layer do not apply while this
+# overlay is applied (an overlay row wins).
+#
+# The LAN-only GUI layer restates these presets and therefore needs this layer
+# applied before it.
 `
-writeOrCheck(target, header + dumpRows([{ insert: roles }]), `${roles.length} team presets`)
+writeOrCheck(target, header + dumpRows([{ insert: roles }, ...restated]),
+  `${roles.length} team presets, ${restated.length} runtime presets restated`)

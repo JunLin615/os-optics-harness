@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 17 Dec 2026 02:16:09 +0300
+Subject: [PATCH 19/20] Welcome shows once: Get started opens the workspace
+ directly at later starts
+
+---
+ apps/desktop/src/main.ts        | 11 ++++++--
+ apps/desktop/src/oso-welcome.ts | 45 +++++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+), 2 deletions(-)
+ create mode 100644 apps/desktop/src/oso-welcome.ts
+
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 2df4524655ff8289b440cff0db186366d22a48fa..56a21c45d0c267f594c8bf5303739f1a3db6a1bf 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -73,6 +73,7 @@ import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
+ import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
+ import { readDesktopSettings } from './settings.ts'
+ import { readDesktopLocaleCache, writeDesktopLocaleCache } from './locale-cache.ts'
++import { markOsoWelcomeSeen, osoWelcomeSeen } from './oso-welcome.ts'
+ import { DesktopUpdateDialog, type UpdateDialogOptions } from './update-dialog.ts'
+ import { readDesktopRuntime } from './runtime-tree.ts'
+ import { DesktopBrowserGuests } from './browser-guests.ts'
+@@ -1621,7 +1622,11 @@ async function main(): Promise<void> {
+           await enterWorkspace()
+           return { ok: true }
+         },
+-        skip: enterWorkspace,
++        // OS Optics: Get started opened the workspace, so later starts skip the welcome (oso-welcome.ts).
++        skip: async () => {
++          await enterWorkspace()
++          if (enteredWorkspace) markOsoWelcomeSeen(app.getPath('userData'))
++        },
+       })
+       const window = welcomeWindow
+       window.once('closed', () => {
+@@ -1652,7 +1657,9 @@ async function main(): Promise<void> {
+     writeDesktopLocaleCache(app.getPath('userData'), locale.id)
+     windowsLanguage = locale.id
+     refreshApplicationMenu()
+-    if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey })) {
++    // OS Optics: the welcome is a greeting, shown until Get started has opened the workspace once.
++    if (!enteredWorkspace && needsWelcome({ loggedIn: state.loggedIn, hasApiKey: state.hasApiKey })
++      && !osoWelcomeSeen(app.getPath('userData'))) {
+       // A later login must retain its own activation policy instead of replaying startup focus.
+       raiseAfterUpdate = false
+       await showWelcome()
+diff --git a/apps/desktop/src/oso-welcome.ts b/apps/desktop/src/oso-welcome.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..175d3d3a890c22e8e52d34a89189094678dbbea8
+--- /dev/null
++++ b/apps/desktop/src/oso-welcome.ts
+@@ -0,0 +1,45 @@
++/**
++ * OS Optics: the welcome window greets once per userData.
++ *
++ * Upstream shows the welcome as a sign-in gate on every start without an account or a stored key. OS Optics has no
++ * sign-in there: its welcome is a greeting with one action, Get started, and the workbench (with its own Start view
++ * while no model works) is where models, the example without a key and new designs begin. So once Get started has
++ * opened the workspace, later starts open the workspace directly. The marker lives beside the locale cache, written
++ * the same way; a marker that cannot be read or written only shows the welcome again.
++ */
++import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
++import { join } from 'node:path'
++
++/** `<userData>/desktop/oso-welcome-seen`, beside the locale cache. */
++const FOLDER = 'desktop'
++const MARKER = 'oso-welcome-seen'
++
++/**
++ * @param userData - Electron userData directory.
++ * @returns Whether Get started already opened the workspace from this userData.
++ */
++export function osoWelcomeSeen(userData: string): boolean {
++  try {
++    readFileSync(join(userData, FOLDER, MARKER))
++    return true
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++      console.warn('desktop welcome: showing the welcome because its marker could not be read', error)
++    }
++    return false
++  }
++}
++
++/**
++ * Remember that Get started opened the workspace; a write failure only shows the welcome at the next start.
++ * @param userData - Electron userData directory.
++ */
++export function markOsoWelcomeSeen(userData: string): void {
++  try {
++    const directory = join(userData, FOLDER)
++    mkdirSync(directory, { recursive: true, mode: 0o700 })
++    writeFileSync(join(directory, MARKER), `${new Date().toISOString()}\n`, { mode: 0o600 })
++  } catch (error) {
++    console.warn('desktop welcome: the welcome will show again at the next start because its marker could not be saved', error)
++  }
++}

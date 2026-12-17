@@ -12,14 +12,46 @@
   const framed = window.parent !== window
   const parentOrigin = framed && ancestorOrigins.length > 0 ? ancestorOrigins[0] : null
   const params = new URLSearchParams(location.search)
-  // Prototype capability (kit#143 still to agree): `context` = every selection echoes context_id.
-  const capabilities = params.get('capabilities') === 'none' ? [] : ['context']
+  // Prototype capabilities (kit#143 still to agree): `context` = every selection echoes context_id;
+  // `examples` = the page accepts os-optics.example.show. The server names them (startViewerStub `capabilities`).
+  const announced = document.querySelector('meta[name="os-optics-capabilities"]')?.content ?? 'context'
+  const capabilities = params.get('capabilities') === 'none' ? [] : announced.split(',').filter(c => /^[a-z][a-z0-9-]{0,31}$/.test(c))
+  // Contract C9: the example `os-optics.example.show` (no case) opens, announced in `ready` by a page with `examples`.
+  const exampleText = document.querySelector('meta[name="os-optics-example"]')?.content ?? ''
+  const example = exampleText === '' ? undefined : JSON.parse(exampleText)
+  // The page kind `ready` names (startViewerStub `page`; default 'fixture'): 'live' stands in for the Kit's Live page.
+  const pageKind = document.querySelector('meta[name="os-optics-page"]')?.content || 'fixture'
+  const readyMessage = () => {
+    const ready = { type: 'os-optics.ready', v: 1, instance_id: instanceId, page: pageKind, capabilities }
+    if (example !== undefined && capabilities.includes('examples')) ready.example = example
+    return ready
+  }
   const NONCE = /^[A-Za-z0-9_-]{43,342}$/
   let seq = 0
   let context = null
   let authed = false
   let challengeSeq = 0
+  let keepLayout = false
   const held = []
+  // C2 scope (a page with the `scope` capability): the focused conversation, and the runs "published" through the
+  // test hook as {session, case}, newest last. Own runs are those of the session or its lineage.
+  let scope = null
+  const published = []
+  function scopeState() {
+    if (scope === null) return { state: 'off', own: [] }
+    const mine = published.filter(r => r.session === scope.session || scope.lineage.includes(r.session))
+    return { state: mine.length === 0 ? 'waiting' : 'own', own: mine.map(r => r.case), case: mine.length === 0 ? null : mine[mine.length - 1].case }
+  }
+  function renderScope() {
+    const st = scopeState()
+    document.body.dataset.scope = st.state
+    document.body.dataset.scopeSession = scope === null ? '' : scope.session
+    document.body.dataset.scopeLineage = scope === null ? '' : scope.lineage.join(',')
+    document.body.dataset.scopeCase = st.case ?? ''
+    if (authed && parentOrigin !== null) {
+      window.parent.postMessage({ type: 'os-optics.selection', v: 1, instance_id: instanceId, page: pageKind, scope: st.state, ...(st.case ? { case: st.case } : {}) }, parentOrigin)
+    }
+  }
 
   // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
   function report(entry) {
@@ -34,6 +66,7 @@
 
   const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v)
   const optionalString = v => v === undefined || (typeof v === 'string' && v !== '' && v.length <= 300)
+  const optionalLineage = v => v === undefined || (Array.isArray(v) && v.length <= 8 && v.every(x => optionalString(x) && x !== undefined))
   function validate(data) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-an-object' }
     if (data.v !== 1) return { ok: false, reason: 'bad-version' }
@@ -41,7 +74,9 @@
       case 'os-optics.auth.challenge':
         return typeof data.nonce === 'string' && NONCE.test(data.nonce) && typeof data.instance_id === 'string' ? { ok: true } : { ok: false, reason: 'invalid-challenge' }
       case 'os-optics.select':
-        return ['node_id', 'branch', 'context'].every(k => optionalString(data[k])) && (data.node_id ?? data.branch ?? data.context) !== undefined
+        return ['node_id', 'branch', 'context', 'session'].every(k => optionalString(data[k])) && optionalLineage(data.lineage)
+          && (data.lineage === undefined || data.session !== undefined)
+          && (data.node_id ?? data.branch ?? data.context ?? data.session) !== undefined
           ? { ok: true }
           : { ok: false, reason: 'invalid-select' }
       case 'os-optics.insets':
@@ -51,6 +86,12 @@
       case 'os-optics.locale':
         // os-optics-kit#163: the Viewer UI language.
         return data.locale === 'en' || data.locale === 'zh-CN' ? { ok: true } : { ok: false, reason: 'invalid-locale' }
+      case 'os-optics.layout':
+        // Contract C4: only a page that announced `layout` takes it (the Kit's Live page).
+        return capabilities.includes('layout') && (data.layout === 'workspace' || data.layout === 'presentation') ? { ok: true } : { ok: false, reason: 'invalid-layout' }
+      case 'os-optics.example.show':
+        // Proposed (not yet in the Kit): show a bundled example; only for a page that announced `examples`.
+        return capabilities.includes('examples') && optionalString(data.case) ? { ok: true } : { ok: false, reason: 'invalid-example' }
       case 'os-optics.context': {
         // Prototype focus payload (shape still to be agreed under kit#143).
         const optional = ['workspace_id', 'workspace_path', 'workspace_name', 'working_directory', 'branch']
@@ -89,6 +130,11 @@
         window.parent.postMessage(selectionReply(data.node_id, context), parentOrigin)
       }
       if (data.branch !== undefined || data.context !== undefined) document.body.dataset.selectContext = [data.context, data.branch].filter(Boolean).join(' · ')
+      // C2 scope, like the Kit's Live page: only a page that announced `scope` takes the conversation
+      if (data.session !== undefined && capabilities.includes('scope')) {
+        scope = { session: data.session, lineage: data.lineage ?? [] }
+        renderScope()
+      }
     } else if (data.type === 'os-optics.context') {
       context = data
       $('context').textContent = [data.session_id, data.workspace_name, data.branch].filter(Boolean).join(' · ')
@@ -100,6 +146,14 @@
     } else if (data.type === 'os-optics.locale') {
       $('locale').textContent = data.locale
       document.body.dataset.locale = data.locale
+    } else if (data.type === 'os-optics.layout') {
+      // `keepLayout(true)`: like an older Kit or one keeping its own choice, the page takes the message but keeps its layout.
+      if (!keepLayout) {
+        $('layout').textContent = data.layout
+        document.body.dataset.layout = data.layout
+      }
+    } else if (data.type === 'os-optics.example.show') {
+      document.body.dataset.example = data.case ?? example?.name ?? 'default'
     }
     report({ kind: 'received', origin: event.origin, message: safeClone(data) })
   })
@@ -119,7 +173,7 @@
         if (window.__osViewerStubHoldProof === true) { report({ kind: 'proof-held' }); return }
         window.parent.postMessage({ type: 'os-optics.auth.proof', v: 1, nonce: p.nonce, instance_id: p.instance_id, proof: p.proof }, parentOrigin)
         authed = true
-        window.parent.postMessage({ type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }, parentOrigin)
+        window.parent.postMessage(readyMessage(), parentOrigin)
         report({ kind: 'ready-posted', targetOrigin: parentOrigin })
       })
       .catch(() => report({ kind: 'proof-failed' }))
@@ -135,6 +189,9 @@
   // the Viewer has now; `release` posts it later, after the focus has moved on.
   window.__osViewerStub = Object.freeze({
     context: () => (context === null ? null : { ...context }),
+    // C2: a run that recorded `session` arrives in design case `caseKey` (as `live run --session` would publish one).
+    publish: (session, caseKey) => { published.push({ session, case: caseKey }); renderScope(); return scopeState() },
+    scope: () => ({ ...(scope ?? { session: null, lineage: [] }), ...scopeState() }),
     authenticated: () => authed,
     hold: (nodeId, bare = false) => { held.push(selectionReply(nodeId, context, bare)); return held.length - 1 },
     release: (index) => {
@@ -142,6 +199,29 @@
       if (message === undefined || parentOrigin === null) return false
       window.parent.postMessage(message, parentOrigin)
       report({ kind: 'released', message })
+      return true
+    },
+    // Contract C4: keep the page's own layout whatever the host posts (true), or take it again (false).
+    keepLayout: (keep) => { keepLayout = keep === true; return keepLayout },
+    // A later `ready` of this document (as after a renewed authentication), naming the layout it shows, as the Kit does.
+    announce: () => {
+      if (!authed || parentOrigin === null) return false
+      const ready = readyMessage()
+      const shown = document.body.dataset.layout
+      if (capabilities.includes('layout') && (shown === 'workspace' || shown === 'presentation')) ready.layout = shown
+      window.parent.postMessage(ready, parentOrigin)
+      report({ kind: 'ready-posted', targetOrigin: parentOrigin, layout: ready.layout ?? null })
+      return true
+    },
+    // Contract C8: ask the host to save a file (`file`: { filename, mime, data (base64) }), as the Kit's Live page does;
+    // `instance` false leaves out instance_id (allowed), a string names another one.
+    download: (file, instance = true) => {
+      if (parentOrigin === null) return false
+      const message = { type: 'os-optics.download', v: 1, filename: file.filename, mime: file.mime, data: file.data }
+      if (instance === true) message.instance_id = instanceId
+      else if (typeof instance === 'string') message.instance_id = instance
+      window.parent.postMessage(message, parentOrigin)
+      report({ kind: 'download-posted', filename: file.filename, bytes: file.data.length })
       return true
     },
     // Protocol violation on purpose: a well-formed selection posted to `top` instead of `parent`.

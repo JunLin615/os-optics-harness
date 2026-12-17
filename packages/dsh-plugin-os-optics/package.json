@@ -1,6 +1,6 @@
 {
   "name": "@os-optics/dsh-plugin-os-optics",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "OS Optics workbench: the Viewer beside the real conversation, with docked, floating and minimized chat.",
   "private": true,
   "license": "MIT",
@@ -21,11 +21,12 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "NOTICE.md"
   ],
   "engines": {
-    "dsh": "0.2.2-rc.5",
-    "node": ">=24.9.0"
+    "dsh": "0.3.0-rc.2",
+    "node": "^24.22.3 || >=26.13.1"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -43,7 +44,9 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-api-workspace-files",
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-session-status",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   },
@@ -58,13 +61,13 @@
     "test": "npm run build && npm run typecheck && npm run test:unit && npm run test:smoke && npm run test:integration && npm run test:e2e"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-store": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-ui-slots": "0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "3.19.0",
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-store": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "3.20.0",
     "@playwright/test": "1.66.0",
     "@types/node": "24.10.1",
-    "@types/react": "18.3.32",
+    "@types/react": "19.3.4",
     "esbuild": "0.28.2",
     "pnpm": "10.34.10",
     "typescript": "5.9.3",

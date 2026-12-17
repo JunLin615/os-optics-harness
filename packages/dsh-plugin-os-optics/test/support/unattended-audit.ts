@@ -5,7 +5,8 @@
  * page observed, and returns every reason the run was NOT unattended. An
  * empty list means it was.
  *
- * Record shapes are those of `@deepseek-ai/dsh` 0.2.2-rc.5:
+ * Record shapes as observed on `@deepseek-ai/dsh` 0.2.2-rc.5 and 0.3.0-rc.2 (the
+ * negative controls in test/e2e/negative-control.spec.ts re-check them on the pin):
  * - turns: `turn/start {turn}`, `turn/end {turn, reason:{kind}}`;
  * - tools: `tool/call {callId, name}`, `tool/result {message:{toolCallId}}`;
  *   code-dispatched (PTC) sub-calls: `tool/ptc-dispatch-start` and
@@ -82,6 +83,19 @@ const HUMAN_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'plan-mode', // notice of a human plan-mode toggle
   'model-selection', // notice of a human model switch
 ])
+
+/**
+ * Notices the OS Optics plugin itself writes (`team-observer.ts`: organisation checkpoint, delivery review check,
+ * failed-helper notice, the notice of the host-started review or of why it could not start, and the delivery check
+ * at the lead's answer). They are automated, never a person acting, so they are never human input here.
+ */
+export const PLUGIN_NOTICE_KINDS: ReadonlySet<string> = new Set([
+  'os-optics-team-checkpoint', 'os-optics-review-check', 'os-optics-team-child-failed', 'os-optics-team-corrective',
+  'os-optics-delivery-review',
+])
+for (const kind of PLUGIN_NOTICE_KINDS) {
+  if (HUMAN_SOURCE_KINDS.has(kind) || kind === 'user') throw new Error(`unattended audit: plugin notice ${kind} counted as human input`)
+}
 
 /** Records written only by a person acting on the run, whenever they occur. */
 const HUMAN_RECORDS: ReadonlySet<string> = new Set(['command/run', 'plugin:action-cards/decision', 'approval/asked', 'approval/decided'])

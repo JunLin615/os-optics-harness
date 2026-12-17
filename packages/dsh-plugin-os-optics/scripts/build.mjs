@@ -4,18 +4,19 @@ import { build } from 'esbuild'
 import { readFileSync, rmSync, mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { parse as parseYaml } from 'yaml'
+import { PLATFORM_MODULES } from './platform-modules.mjs'
+import { LOCAL_KINDS, presetFromPatch } from '../src/client/local-presets.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
-// The shell's shared module table (dsh-client-web PLATFORM_MODULES at the
-// pinned runtime). Everything else is bundled; the workbench only requires
-// React and Cordis types at runtime.
-const PLATFORM_MODULES = [
-  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis', 'zod',
-  '@tanstack/react-virtual', '@deepseek-ai/dsh-client-store', '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-ui-dockkit',
-]
+// The shell's shared module table stays external; everything else is bundled. The workbench only requires React
+// and Cordis types at runtime.
+
+// The Start view's on-device/LAN guidance comes from the documented example routes, never from copies here.
+const EXAMPLES_DIR = join(root, '../../dsh/examples/providers')
+const localPresets = LOCAL_KINDS.map(kind => presetFromPatch(kind, parseYaml(readFileSync(join(EXAMPLES_DIR, `${kind}.patch.yml`), 'utf8'))))
 
 rmSync(join(root, 'lib'), { recursive: true, force: true })
 mkdirSync(join(root, 'lib'), { recursive: true })
@@ -48,6 +49,7 @@ await build({
   define: {
     'process.env.NODE_ENV': '"production"',
     __OS_OPTICS_WORKBENCH_VERSION__: JSON.stringify(pkg.version),
+    __OS_OPTICS_LOCAL_PRESETS__: JSON.stringify(localPresets),
   },
   banner: { js: `window.__ModuleLoader__.load({id:${JSON.stringify(pkg.name)},factory:require=>{var module={exports:{}};var exports=module.exports;` },
   footer: { js: 'return module.exports}});' },

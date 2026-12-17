@@ -1,8 +1,10 @@
 /**
- * OS Optics workbench, browser half. Registers a root `main` panel and its
- * `sidebar.panellist` entry, declares one session-maybe child that inherits
- * the current main Session, and renders the shipped `conversation.content`
- * Factory there beside a same-page loopback Viewer iframe.
+ * OS Optics workbench, browser half. Registers the workbench as the
+ * Conversation seat (the root `main` slot's reserved `conversation` key, below
+ * the runtime's own conversation panel; see `workbench-seat.ts`), declares one
+ * session-maybe child that inherits the current main Session, and renders the
+ * shipped `conversation.content` Factory there beside a same-page loopback
+ * Viewer iframe.
  *
  * Everything else reaches the runtime through injected Cordis services; no
  * other Harness client package is imported at runtime.
@@ -11,6 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
@@ -19,35 +22,61 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
+import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
 import {
   parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
 } from './layout.ts'
-import { ViewerPool, type EndpointRead, type PoolSnapshot } from './viewer-pool.ts'
-import { publicEndpoint, VIEWER_ENDPOINT_PATH, type PublicViewerEndpoint } from './viewer-endpoint.ts'
+import { saveViewerFile } from './save-file.ts'
+import { ViewerPool, type EndpointRead, type FocusTarget, type PoolSnapshot } from './viewer-pool.ts'
+import { publicEndpoint, viewerEndpointPath, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
 import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
 import { diagnosticsText } from './diagnostics.ts'
+import { layoutStorage, readViewerLayout } from './viewer-layout.ts'
 import {
-  SESSION_SLOT, WorkbenchPanel, WorkbenchPanelIcon, WorkbenchSession,
+  OsOpticsBrandMark, OsOpticsBrandName, SESSION_SLOT, WorkbenchPanel, WorkbenchSession,
   type FocusReport, type RunStatus, type WorkbenchControls,
 } from './Workbench.tsx'
 import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
+import type {} from '@deepseek-ai/dsh-client-ui-settings-models/client'
+import { installOnboarding, type OnboardingControls, type StartPanel, type StartT } from './onboarding-controller.ts'
+import { PI_AI_CARD_KEY, startVisible, type StartState, type TestOutcome } from './onboarding.ts'
+import { ProviderCardTest } from './StartView.tsx'
+import { ImportMenuRow, ImportSettingsSection } from './ImportView.tsx'
+import type { ConnectionTestRequest } from '../connection-check.ts'
+import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
+import { startEn, startZh, type StartDict } from './start-locales.ts'
+import { START_CSS } from './start-styles.ts'
+import { registerBrand } from './brand.tsx'
+import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignActivity, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
+import { HIDDEN as DESIGN_BINDING_HIDDEN, boundDesignOf, installDesignBindingClient, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
+import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
+import { DESIGN_BINDING_CSS } from './design-binding-styles.ts'
+import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
+import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
+import { startAfterNewSession, watchNewSession } from './new-session.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    'osOptics.workbench': keyof WorkbenchDict
+    'osOptics.workbench': keyof WorkbenchDict | keyof StartDict
   }
 }
 
-/** Main-panel key and sidebar list id (they must match). */
-export const PANEL_ID = 'os-optics'
+/** Brand slot priority: below the official brand occupant's 0, so OS Optics renders whether or not a profile turns it off. */
+const BRAND_PRIORITY = -1
+/** Settings page of the in-app import (Settings → Older OS Optics). */
+const IMPORT_SECTION_ID = 'os-optics-import'
+/** The import's row in the sidebar's More menu. */
+const IMPORT_MENU_ID = 'os-optics-import'
+
+/** Shadowing rank of the provider-card Test connection: above the default, so an adapter's own entry wins. */
+const CARD_PRIORITY = 100
 
 /** Package version, stamped at build time. */
 declare const __OS_OPTICS_WORKBENCH_VERSION__: string
@@ -78,6 +107,8 @@ export interface WorkbenchViewerView extends Omit<PoolSnapshot, 'entries' | 'foc
     readonly url: string; readonly origin: string; readonly frameKey: number; readonly state: string; readonly visible: boolean
     readonly lastUsed: number; readonly contextId: string | undefined; readonly blocked: string | undefined
     readonly authenticated: boolean; readonly verifiedInstanceId: string | undefined; readonly authFailure: string | undefined
+    /** Bridge capabilities the Viewer announced. */
+    readonly capabilities: readonly string[]
   }[]
 }
 
@@ -97,6 +128,8 @@ export interface OsOpticsWorkbenchApi {
   layout(): WorkbenchLayoutState
   /** Viewer state for the focused Session plus the window's iframe pool, or undefined while the panel is not mounted. */
   viewer(): WorkbenchViewerView | undefined
+  /** The OS Optics launcher's view of the focused project's own Viewer (C10), or undefined while not known. */
+  projectViewer(): ProjectViewerStatus | undefined
   /** Send `os-optics.select` (with the focused Session's branch and working context) to the authenticated Viewer. */
   selectNode(nodeId: string): boolean
   /** `ui.layout` follower state (pin, followed event, counters). */
@@ -109,6 +142,22 @@ export interface OsOpticsWorkbenchApi {
   runStatusHistory(): readonly { readonly sessionId: string | undefined; readonly status: RunStatus; readonly at: number }[]
   /** The About panel's "Copy diagnostics" text (redacted: no secret, nonce, token or proof; the home directory as `~`). */
   diagnostics(): string
+  /** Start view state: route readiness, whether it is shown, the last Test connection outcome. */
+  start(): { readonly visible: boolean; readonly state: StartState; readonly test: TestOutcome | undefined }
+  /** Show or hide the Start view (the header's Start button). */
+  setStartOpen(open: boolean): void
+  /** Run Test connection (empty request: the default route), as the Start view's button does. */
+  testConnection(request?: ConnectionTestRequest): Promise<TestOutcome>
+  /** Show the Start view with one part unfolded (`import`: the in-app import of an older OS Optics folder). */
+  openStartPanel(panel: StartPanel): void
+  /** The in-app import's status as last read from the Host (undefined before the first read). */
+  importStatus(): ImportStatusView | undefined
+  /** The "Stop whole design" bar's state for the focused conversation (`design-stop.ts`). */
+  designStop(): DesignStopView
+  /** The header's design control state for the focused conversation (`design-binding.ts`). */
+  designBinding(): DesignBindingView
+  /** What the focused conversation's lead and helpers are doing now (the Command Center's activity line). */
+  designActivity(): DesignActivity | undefined
 }
 
 declare global {
@@ -116,7 +165,7 @@ declare global {
   var __OS_OPTICS_WORKBENCH__: OsOpticsWorkbenchApi | undefined
 }
 
-export const inject = ['slots', 'layout', 'locale', 'uiSession', 'sessions', 'remote', 'remote.workspaceFiles', 'theme']
+export const inject = ['slots', 'layout', 'locale', 'uiSession', 'uiSession.sessionStatus', 'sessions', 'remote', 'remote.workspaceFiles', 'theme']
 
 /**
  * Presentation state is per tab/window: `sessionStorage` keeps it across a
@@ -146,13 +195,15 @@ function writeLayoutStorage(key: string, value: string): void {
  */
 export function apply(ctx: Context): void {
   const version = typeof __OS_OPTICS_WORKBENCH_VERSION__ === 'string' ? __OS_OPTICS_WORKBENCH_VERSION__ : 'dev'
-  ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'os-optics: locale')
-  const t = ctx.locale.bind(NS) as (key: keyof WorkbenchDict) => string
+  // The workbench's and the Start view's strings share one namespace (separate source files per lane).
+  ctx.effect(() => ctx.locale.register(NS, { en: { ...en, ...startEn }, zh: { ...zh, ...startZh } }), 'os-optics: locale')
+  const tStart = ctx.locale.bind(NS) as StartT
+  const t = tStart as (key: keyof WorkbenchDict) => string
 
   ctx.effect(() => {
     const style = document.createElement('style')
     style.dataset.plugin = '@os-optics/dsh-plugin-os-optics'
-    style.textContent = WORKBENCH_CSS
+    style.textContent = `${WORKBENCH_CSS}\n${START_CSS}\n${DESIGN_STOP_CSS}\n${DESIGN_BINDING_CSS}`
     document.head.appendChild(style)
     return () => { style.remove() }
   }, 'os-optics: styles')
@@ -202,9 +253,11 @@ export function apply(ctx: Context): void {
   }, 'os-optics: observe pending interactions')
 
   // ---- Viewer endpoint reader over the existing workspace-files Remote ----
-  const readEndpoint = async (sessionId: string, signal: AbortSignal): Promise<EndpointRead> => {
+  // The file under the Session's workspace registration root: branch Sessions share their workspace's Viewer.
+  const readEndpoint = async (target: FocusTarget, signal: AbortSignal): Promise<EndpointRead> => {
     const files = ctx.remote.workspaceFiles
-    const result = await files.read(sessionId as SessionId, VIEWER_ENDPOINT_PATH, { offset: 1, limit: 400 }, signal)
+    const path = viewerEndpointPath(target.workspacePath)
+    const result = await files.read(target.sessionId as SessionId, path, { offset: 1, limit: 400 }, signal)
     if (result.ok) {
       return result.value.eof ? { kind: 'ok', text: result.value.text } : { kind: 'too-large' }
     }
@@ -215,24 +268,105 @@ export function apply(ctx: Context): void {
     return { kind: 'error', message: `${code ?? 'error'}` }
   }
 
-  // ---- The user's design mode: the Host plugin's volatile `designMode`, through the settings forms ----
+  // ---- The user's design mode: the Kit settings file, through the plugin Host's design-mode route ----
   const designMode = cell<DesignModeView>({ state: 'unavailable' })
   let setDesignMode: (mode: DesignMode) => void = () => undefined
-  ctx.inject(['configForms'], (child) => {
-    const bound = bindDesignMode(child.configForms, designMode)
+  ctx.effect(() => {
+    const bound = bindDesignMode({
+      fetcher: (input, init) => globalThis.fetch(input, init),
+      visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+      onVisible: (listener) => {
+        if (typeof document === 'undefined') return () => undefined
+        const onChange = (): void => { if (document.visibilityState !== 'hidden') listener() }
+        document.addEventListener('visibilitychange', onChange)
+        return () => { document.removeEventListener('visibilitychange', onChange) }
+      },
+    }, designMode)
     setDesignMode = bound.set
-    child.effect(() => () => {
+    return () => {
       bound.dispose()
       designMode.set({ state: 'unavailable' })
       setDesignMode = () => undefined
-    }, 'os-optics: design mode')
+    }
+  }, 'os-optics: design mode')
+
+  // ---- Hero workspace picks: the host's own navigation opens the Workspace's Session as the main Session ----
+  let workspaceNavigation: Pick<UiWorkspace, 'openWorkspace'> | undefined
+  ctx.inject(['uiWorkspace'], (child) => {
+    workspaceNavigation = child.uiWorkspace
+    child.effect(() => () => { workspaceNavigation = undefined }, 'os-optics: workspace navigation')
+    // An explicit New session shows that conversation in the chosen view, also when Start covered it (new-session.ts).
+    child.effect(() => watchNewSession(child.uiWorkspace, () => { newSessionRequested() }), 'os-optics: new session')
   })
+  const newSessionRequested = (): void => {
+    const now = onboarding.start.getSnapshot()
+    if (startAfterNewSession(now) !== now) onboarding.setOpen(false)
+  }
 
   let pool: ViewerPool | undefined
+  let viewerLease: WorkspaceViewerLease | undefined
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
+  // ---- Start view: model route readiness, Test connection, drafts, example ----
+  // An entry point navigates the host to a Workspace Session, which lands on the workbench (the Conversation seat).
+  // The Start view's "Open now" follows the focused Session's workspace.
+  const focusedPath = cell<string | undefined>(undefined)
+  ctx.effect(() => focus.subscribe(() => { focusedPath.set(focus.getSnapshot().target?.workspacePath) }), 'os-optics: focused workspace')
+  // OS Optics identity in the runtime's own surfaces (composer text, version row, default workspace name).
+  const brand = registerBrand(ctx)
+  const onboarding: OnboardingControls = installOnboarding(ctx, {
+    t: tStart,
+    locale: hostLocale,
+    focusedPath,
+    pool: () => pool,
+    focusedWorkspacePath: () => focus.getSnapshot().target?.workspacePath,
+    showWorkbench: () => { showWorkbench(ctx.layout) },
+  })
+
+  // ---- "Stop whole design": the focused conversation's helpers and the stop for all of them (design-stop.ts) ----
+  const designStopView = cell<DesignStopView>(DESIGN_STOP_HIDDEN)
+  const designActivity = cell<DesignActivity | undefined>(undefined)
+  let stopDesign: () => Promise<void> = async () => undefined
+  const teamFaces = (): DesignStopClientFaces => ({
+    fetcher: (input, init) => globalThis.fetch(input, init),
+    focus,
+    sessions: ctx.sessions.list as unknown as DesignStopClientFaces['sessions'],
+    sessionStatus: ctx.uiSession.sessionStatus as unknown as DesignStopClientFaces['sessionStatus'],
+    visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+    cell,
+  })
+  ctx.effect(() => {
+    const bound = installDesignStopClient(teamFaces())
+    const off = bound.view.subscribe(() => { designStopView.set(bound.view.getSnapshot()) })
+    const offActivity = bound.activity?.subscribe(() => { designActivity.set(bound.activity?.getSnapshot()) })
+    stopDesign = () => bound.stop()
+    return () => {
+      off(); offActivity?.(); bound.dispose(); designStopView.set(DESIGN_STOP_HIDDEN); designActivity.set(undefined)
+      stopDesign = async () => undefined
+    }
+  }, 'os-optics: design stop')
+
+  // ---- The focused conversation's design (header control; `design-binding.ts`) ----
+  const designBindingView = cell<DesignBindingView>(DESIGN_BINDING_HIDDEN)
+  let binding: DesignBindingControls | undefined
+  ctx.effect(() => {
+    const bound = installDesignBindingClient(teamFaces())
+    binding = bound
+    const off = bound.view.subscribe(() => { designBindingView.set(bound.view.getSnapshot()) })
+    return () => { off(); bound.dispose(); binding = undefined; designBindingView.set(DESIGN_BINDING_HIDDEN) }
+  }, 'os-optics: design binding')
+  const designBinding: DesignBindingControls = {
+    view: designBindingView,
+    list: () => binding?.list() ?? Promise.resolve(),
+    continueWith: (design) => binding?.continueWith(design) ?? Promise.resolve(),
+    create: (title, spec) => binding?.create(title, spec) ?? Promise.resolve(),
+    variant: () => binding?.variant() ?? Promise.resolve(),
+    browse: (on) => { binding?.browse(on) },
+    dismiss: () => { binding?.dismiss() },
+  }
+
   // ---- Events tail over the same Remote; read-only, never written back ----
-  const tailFiles = (sessionId: SessionId): TailFiles => {
+  const tailFiles = (sessionId: SessionId, path: string): TailFiles => {
     const files = ctx.remote.workspaceFiles
     const missing = (error: unknown): boolean => {
       const code = (error as { code?: string }).code
@@ -241,41 +375,46 @@ export function apply(ctx: Context): void {
     const fail = (error: unknown): never => { throw new Error((error as { code?: string }).code ?? 'workspace-file/error') }
     return {
       stat: async (signal) => {
-        const result = await files.stat(sessionId, EVENTS_PATH, signal)
+        const result = await files.stat(sessionId, path, signal)
         if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
         if (result.value.bytes !== undefined) return { kind: 'ok', size: result.value.bytes }
-        const probe = await files.readBytes(sessionId, EVENTS_PATH, { range: { offset: 0, length: 1 } }, signal)
+        const probe = await files.readBytes(sessionId, path, { range: { offset: 0, length: 1 } }, signal)
         if (!probe.ok) return missing(probe.error) ? { kind: 'absent' } : fail(probe.error)
         if (probe.value.bytes === undefined) throw new Error('workspace-file/size-unknown')
         return { kind: 'ok', size: probe.value.bytes }
       },
       readBytes: async (offset, length, signal) => {
-        const result = await files.readBytes(sessionId, EVENTS_PATH, { range: { offset, length } }, signal)
+        const result = await files.readBytes(sessionId, path, { range: { offset, length } }, signal)
         if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
         return { kind: 'ok', data: result.value.data, eof: result.value.eof }
       },
-      changes: (signal) => files.changes(sessionId, EVENTS_PATH, signal),
+      changes: (signal) => files.changes(sessionId, path, signal),
     }
   }
   let tail: { key: string; sessionId: string; tail: LayoutTail } | undefined
   const followTail = (): void => {
     const target = focus.getSnapshot().target
-    const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}`
+    // A conversation bound to a design reads its hints from that design's tree journal (the Kit journals a bound
+    // `node layout` there); an unbound one from the workspace journal.
+    const design = boundDesignOf(designBindingView.getSnapshot())
+    const path = design === undefined ? EVENTS_PATH : `.os-optics/designs/${design}/events.jsonl`
+    const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}\u0000${path}`
     if (tail?.key === key) return
     tail?.tail.dispose()
     tail = undefined
     follower.detach()
     if (target === undefined) return
     // Duplicate `seq`s are recognised per events file: Sessions of one workspace share it, other workspaces do not.
-    const scope = target.workspacePath ?? `session:${target.sessionId}`
-    const next = new LayoutTail(tailFiles(target.sessionId as SessionId), (lines, done) => { follower.receive(lines, done, scope) })
+    const scope = `${target.workspacePath ?? `session:${target.sessionId}`}\u0000${path}`
+    const next = new LayoutTail(tailFiles(target.sessionId as SessionId, path), (lines, done) => { follower.receive(lines, done, scope) })
     tail = { key, sessionId: target.sessionId, tail: next }
     next.start()
   }
   ctx.effect(() => {
     const off = focus.subscribe(followTail)
+    const offDesign = designBindingView.subscribe(followTail)
     followTail()
-    return () => { off(); tail?.tail.dispose(); tail = undefined }
+    return () => { off(); offDesign(); tail?.tail.dispose(); tail = undefined }
   }, 'os-optics: tail ui.layout events')
 
   const controls: WorkbenchControls = {
@@ -307,10 +446,22 @@ export function apply(ctx: Context): void {
     },
     designMode,
     setDesignMode: (mode) => { setDesignMode(mode) },
+    // Without the host's workspace navigation a pick cannot open anything: reject, so the Hero drops it.
+    openWorkspace: (workspaceId, adopt) => (workspaceNavigation === undefined
+      ? Promise.reject(new Error('os-optics: workspace navigation unavailable'))
+      : workspaceNavigation.openWorkspace(workspaceId, adopt)),
     version,
     diagnostics: () => diagnostics(),
-    createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin }),
+    // A file the Viewer hands over (C8) is saved from this page: the Viewer frames may not download themselves.
+    createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) } }),
     publishPool: (next) => { pool = next },
+    createViewerLease: () => new WorkspaceViewerLease({ fetcher: (input, init) => globalThis.fetch(input, init) }),
+    publishViewerLease: (next) => { viewerLease = next },
+    onboarding,
+    workspaceTitles: brand.workspaceTitles,
+    product: brand.product,
+    designStop: { view: designStopView, activity: designActivity, stop: () => stopDesign() },
+    designBinding,
   }
 
   const diagnostics = (): string => {
@@ -324,6 +475,10 @@ export function apply(ctx: Context): void {
       viewerLocale: locale.getSnapshot(),
       theme: scheme.getSnapshot(),
       presentation: layout.getSnapshot().mode,
+      // The focused workspace's view, as the workbench reads it (Chat Only: no Viewer pool, so `not-mounted` below).
+      view: readViewerLayout(layoutStorage(), target?.workspacePath),
+      // `workbench` on the Conversation seat; a global page's key (Plugins, Schedules) while one covers it.
+      panel: shownPanel(ctx.layout.panelInfo.getSnapshot().activePanelId),
       layoutPinned: follower.state.getSnapshot().pinned,
       runStatus: status,
       workspacePath: target?.workspacePath,
@@ -365,6 +520,7 @@ export function apply(ctx: Context): void {
         url: e.url, origin: e.origin, frameKey: e.frameKey, state: e.state,
         visible: e.url === s.visibleUrl, lastUsed: e.lastUsed, contextId: e.contextId, blocked: e.blocked?.reason,
         authenticated: e.authed, verifiedInstanceId: e.verifiedInstanceId, authFailure: e.authFailure?.reason,
+        capabilities: e.capabilities,
       })),
     }
   }
@@ -379,6 +535,7 @@ export function apply(ctx: Context): void {
     },
     layout: () => layout.getSnapshot(),
     viewer: () => (pool === undefined ? undefined : viewerView(pool)),
+    projectViewer: () => viewerLease?.status.getSnapshot(),
     selectNode: (nodeId) => {
       const target = focus.getSnapshot().target
       const message = selectMessage(nodeId, { branch: target?.branch, context: target?.workingDirectory ?? target?.workspacePath })
@@ -389,6 +546,20 @@ export function apply(ctx: Context): void {
     observedInteractions: () => [...interactions],
     runStatusHistory: () => [...runHistory],
     diagnostics,
+    start: () => {
+      const state = onboarding.start.getSnapshot()
+      return { visible: startVisible(state), state, test: onboarding.test.getSnapshot() }
+    },
+    setStartOpen: (open) => { onboarding.setOpen(open) },
+    testConnection: request => onboarding.testConnection(request),
+    openStartPanel: (panel) => { onboarding.openPanel(panel) },
+    importStatus: () => {
+      const s = onboarding.imports.status.getSnapshot()
+      return s.state === 'ready' ? s.view : undefined
+    },
+    designStop: () => designStopView.getSnapshot(),
+    designBinding: () => designBindingView.getSnapshot(),
+    designActivity: () => designActivity.getSnapshot(),
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)
@@ -398,89 +569,94 @@ export function apply(ctx: Context): void {
   }, 'os-optics: api')
 
   // ---- Slots ----
-  let openedOnStart = false
+  // The workbench is the Conversation seat: it shadows the runtime's conversation panel under the reserved key, so
+  // every host navigation that shows a Session (startup, reload, a Session or history row, New session, a workspace,
+  // archive) lands here with no follower, timer or panel selection of ours. A global page the user opens (Plugins,
+  // Schedules) stays until the user picks a Session, the runtime's own rule.
   ctx.slots.inject('main', function* () {
-    yield ctx.slots.register({
-      name: 'main',
-      key: PANEL_ID,
-      children: { [SESSION_SLOT]: { kind: 'single', scope: 'session-maybe' } },
-      inject: () => ({ controls }),
-    }, WorkbenchPanel)
+    yield ctx.slots.register(workbenchMainEntry(SESSION_SLOT, () => ({ controls })), WorkbenchPanel)
     yield ctx.slots.register({
       name: SESSION_SLOT,
       inject: () => ({ controls }),
     }, WorkbenchSession)
-    // OS Optics opens on its workbench once per page load; later navigation is the user's.
-    if (!openedOnStart) {
-      openedOnStart = true
-      queueMicrotask(() => {
-        try {
-          if (ctx.layout.panelInfo.getSnapshot().activePanelId === null) ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-        } catch (error) {
-          console.warn('[os-optics] could not open the workbench panel', error)
-        }
-      })
-    }
   })
-  // ---- Follow host navigation ----
-  // Host session navigation (a session row, New session) moves the `mainView`
-  // retention to the target Session and then resets the main panel, which
-  // would hide (and unmount) the workbench. When the reset follows a change of
-  // the main Session in the same task, the workbench re-selects itself in the
-  // same notification, so it stays mounted and its Viewer iframes survive.
-  // Toggling the panel without a Session change is left to the user.
-  const mainSessionIds = (): string => Object.values(ctx.sessions.list.getSnapshot().byId)
-    .filter(row => (row.retainedBy.mainView ?? 0) > 0)
-    .map(row => row.id)
-    .sort()
-    .join(',')
+
+  // ---- Test connection on the Models page's provider cards (Settings panel and the Start view alike) ----
+  // The card extension is keyed by the serving adapter's namespace; one entry per namespace the runtime
+  // reports. A high shadowing rank leaves the seat to an adapter's own companion plugin when one registers.
+  let cardKeys = ''
+  let disposeCards: () => void = () => undefined
+  const registerCards = (): void => {
+    const keys = [...new Set([PI_AI_CARD_KEY, ...onboarding.providers.getSnapshot().map(p => p.settingsNs)])].sort()
+    const signature = keys.join('\u0000')
+    if (signature === cardKeys) return
+    cardKeys = signature
+    disposeCards()
+    disposeCards = ctx.slots.inject('settings.models.provider-card', function* () {
+      for (const key of keys) {
+        yield ctx.slots.register({
+          name: 'settings.models.provider-card',
+          key,
+          priority: CARD_PRIORITY,
+          inject: () => ({ controls: onboarding, t }),
+        }, ProviderCardTest)
+      }
+    })
+  }
   ctx.effect(() => {
-    let previousPanel = ctx.layout.panelInfo.getSnapshot().activePanelId
-    let lastMain = mainSessionIds()
-    let mainChangedInTask = false
-    let pending: { shown: string | undefined; deadline: number } | undefined
-    const evaluatePending = (): void => {
-      if (pending === undefined) return
-      if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null || Date.now() > pending.deadline) {
-        pending = undefined
-        return
-      }
-      const main = mainSessionIds()
-      if (main === '' || main.includes(',') || main === pending.shown) return
-      pending = undefined
-      ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-    }
-    const offList = ctx.sessions.list.subscribe(() => {
-      const main = mainSessionIds()
-      if (main !== lastMain) {
-        lastMain = main
-        mainChangedInTask = true
-        setTimeout(() => { mainChangedInTask = false }, 0)
-      }
-      evaluatePending()
-    })
-    const offPanel = ctx.layout.panelInfo.subscribe(() => {
-      const next = ctx.layout.panelInfo.getSnapshot().activePanelId
-      const was = previousPanel
-      previousPanel = next
-      if (was !== PANEL_ID || next !== null) return
-      if (mainChangedInTask) {
-        previousPanel = PANEL_ID as MainPanelId
-        ctx.layout.selectPanel(PANEL_ID as MainPanelId)
-        return
-      }
-      // The main Session may not be listed yet (a brand-new Session): decide once it is.
-      pending = { shown: focus.getSnapshot().target?.sessionId, deadline: Date.now() + 2000 }
-      queueMicrotask(evaluatePending)
-    })
-    return () => { offPanel(); offList() }
-  }, 'os-optics: follow host navigation')
+    registerCards()
+    const off = onboarding.providers.subscribe(registerCards)
+    return () => { off(); disposeCards(); cardKeys = '' }
+  }, 'os-optics: provider card test')
 
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-    name: 'sidebar.panellist',
-    id: PANEL_ID,
-    order: -10,
-    label: () => t('panel.label'),
-  }, WorkbenchPanelIcon))
+  // ---- In-app import: the Start view shows itself for a pending request or a result not seen yet ----
+  ctx.effect(() => {
+    let shownFor: string | undefined
+    const off = onboarding.imports.status.subscribe(() => {
+      const s = onboarding.imports.status.getSnapshot()
+      if (s.state !== 'ready') return
+      const key = unseenImportKey(s.view, k => onboarding.imports.seen(k))
+      if (key === undefined || key === shownFor) return
+      shownFor = key
+      onboarding.openPanel('import')
+    })
+    void onboarding.imports.refresh()
+    return off
+  }, 'os-optics: import status')
 
+  // Settings → "Older OS Optics": the same import panel, reachable from the runtime's own Settings.
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section',
+    id: IMPORT_SECTION_ID,
+    order: 90,
+    label: () => tStart('settings.nav'),
+    inject: () => ({ controls: onboarding }),
+  }, ImportSettingsSection))
+
+  // The sidebar's More menu: "Import from an older OS Optics folder…" shows the workbench (leaving a global page such
+  // as Plugins) with its Start view on the import.
+  ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
+    name: 'sidebar.panellist.actions',
+    id: IMPORT_MENU_ID,
+    order: 900,
+    inject: () => ({
+      label: () => tStart('menu.import'),
+      open: () => {
+        showWorkbench(ctx.layout)
+        onboarding.openPanel('import')
+      },
+    }),
+  }, ImportMenuRow))
+
+  // ---- Brand: OS Optics in the runtime's brand slots ----
+  // These are single slots. The desktop profile turns the official DeepSeek brand row off, but a profile that keeps it
+  // (the web profile, `dsh web` with this plugin) has its occupant at priority 0, and a second registration there
+  // throws and stops the whole plugin. Shadowing at a lower priority (lowest renders) works in both.
+  ctx.slots.inject('sidebar.brand.mark', () => ctx.slots.register({ name: 'sidebar.brand.mark', priority: BRAND_PRIORITY }, OsOpticsBrandMark))
+  ctx.slots.inject('sidebar.brand.name', () => ctx.slots.register({
+    name: 'sidebar.brand.name',
+    priority: BRAND_PRIORITY,
+    inject: () => ({ t }),
+  }, OsOpticsBrandName))
+  ctx.slots.inject('conversation.hero.brand.mark', () => ctx.slots.register({ name: 'conversation.hero.brand.mark', priority: BRAND_PRIORITY }, OsOpticsBrandMark))
 }

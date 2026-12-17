@@ -1,7 +1,7 @@
 # OS Optics LAN-only deployment preset, common layer.
 #
 # Version: os-optics-composition/1
-# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5
+# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
 # Optional. Apply after os-optics.patch.yml for a deployment whose model routes are
 # on-device or on the customer LAN. The customer still adds and selects those routes
 # in the existing Settings -> Models page; this preset only removes cloud-bound

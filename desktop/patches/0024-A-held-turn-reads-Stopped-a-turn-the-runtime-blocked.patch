@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 17 Dec 2026 20:00:01 +0300
+Subject: [PATCH 24/24] A held turn reads Stopped: a turn the runtime blocked
+ before any step shows no Completed in 1s
+
+---
+ .../client/ui-chat/src/client/chat/TurnProcessNodeView.tsx    | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/packages/client/ui-chat/src/client/chat/TurnProcessNodeView.tsx b/packages/client/ui-chat/src/client/chat/TurnProcessNodeView.tsx
+index 3c601efeedc105c33a47864981b0d99d41791b9c..2123a29a7a2187b919dad09a0107d3cf17a3ce15 100644
+--- a/packages/client/ui-chat/src/client/chat/TurnProcessNodeView.tsx
++++ b/packages/client/ui-chat/src/client/chat/TurnProcessNodeView.tsx
+@@ -18,7 +18,9 @@ export const TurnProcessNodeView = memo(function TurnProcessNodeView({
+   if (turn?.status !== 'closed') return null
+   const canCollapse = turnProcess.foldable && turnProcess.hasContent && !turnProcessAlwaysOpen(node)
+   const reason = turn.end?.data.reason.kind
+-  const stopped = reason === 'aborted' || reason === 'interrupted'
++  // OS Optics: a turn whose step the runtime held back (`blocked`: a stopped design or an archived conversation woken
++  // by a late result) did no work, so it reads as stopped, never as "Completed in 1s".
++  const stopped = reason === 'aborted' || reason === 'interrupted' || reason === 'blocked'
+   const elapsedMs = turn.start === undefined || turn.end === undefined ? undefined
+     : Math.max(1000, turn.end.time - turn.start.time)
+   const duration = elapsedMs === undefined || stopped || reason === 'error' ? undefined

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JunLin615 <ljjjun123@gmail.com>
+Date: Wed, 16 Dec 2026 23:00:00 +0300
+Subject: [PATCH 18/18] Windows package set reads manifests beside the tarball
+
+apps/desktop/scripts/prepare-package-set.ts read each packed manifest with its own packedManifest, which ran
+`tar -xOzf <absolute tarball> package/package.json`. On the Windows runner Git Bash's GNU tar is first on PATH and
+reads the colon in D:\a\_temp\... as a remote-host separator, so the Windows x64 desktop build stopped at
+prepare:packages with "tar (child): Cannot connect to D: resolve failed" (exit 2). scripts/release/tarball.ts already
+exports packedManifest, which runs tar beside the tarball with the basename only (the pattern its tarballFiles, which
+this script already imports, uses) and applies the same JSON-object check. The script now imports that packedManifest
+and drops its local copy and the capture import it no longer needs. Only error texts change: a failed tar call names
+the file without its folder, and a tarball without a manifest object reads "<tarball> has no manifest". tarball.ts and
+its other callers are unchanged.
+---
+ apps/desktop/scripts/prepare-package-set.ts | 11 +----------
+ 1 file changed, 1 insertion(+), 10 deletions(-)
+
+diff --git a/apps/desktop/scripts/prepare-package-set.ts b/apps/desktop/scripts/prepare-package-set.ts
+index 4cffa7018b48f8fdd5a0547e9d869c6612d12ad5..afe1507b46db52c0109968ca0ea21aac59c98a71 100644
+--- a/apps/desktop/scripts/prepare-package-set.ts
++++ b/apps/desktop/scripts/prepare-package-set.ts
+@@ -23,8 +23,7 @@ import {
+   parseDesktopCorePackageSet,
+   type DesktopCorePackageRecord,
+ } from '../src/core-package-set.ts'
+-import { capture } from '../../../scripts/release/process.ts'
+-import { tarballFiles } from '../../../scripts/release/tarball.ts'
++import { packedManifest, tarballFiles } from '../../../scripts/release/tarball.ts'
+ import { desktopTargetPlatform, resolveDesktopBuildTarget, resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
+ 
+ const DSH_PACKAGE = '@deepseek-ai/dsh'
+@@ -102,14 +101,6 @@ export function selectDesktopPackageClosure(
+   return [...selected.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, packed]) => packed)
+ }
+ 
+-function packedManifest(tarball: string): Record<string, unknown> {
+-  const value: unknown = JSON.parse(capture('tar', ['-xOzf', tarball, 'package/package.json']))
+-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+-    throw new Error(`desktop package set: ${tarball} has no package manifest`)
+-  }
+-  return value as Record<string, unknown>
+-}
+-
+ function packedPackages(inputs: readonly string[]): Map<string, PackedDesktopPackage> {
+   const available = new Map<string, PackedDesktopPackage>()
+   for (const input of inputs) {

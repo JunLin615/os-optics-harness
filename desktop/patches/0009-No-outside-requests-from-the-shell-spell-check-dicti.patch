@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 15:14:53 +0300
+Subject: [PATCH 09/13] No outside requests from the shell: spell-check
+ dictionaries are not downloaded
+
+---
+ apps/desktop/src/main.ts        |  1 +
+ apps/desktop/src/oso-network.ts | 15 +++++++++++++++
+ 2 files changed, 16 insertions(+)
+ create mode 100644 apps/desktop/src/oso-network.ts
+
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 21f98a3c8b15577b9a37571cfb82af49208f8103..2df4524655ff8289b440cff0db186366d22a48fa 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -2,6 +2,7 @@
+ 
+ // OS Optics: first, so the product name and userData folder are set before any module reads them.
+ import { OSO_PRODUCT } from './oso-identity.ts'
++import './oso-network.ts'
+ import { installFileActions } from './file-actions.ts'
+ import { configurationFailure, channelSaveFailure, configurationMessage } from './update-configuration.ts'
+ import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
+diff --git a/apps/desktop/src/oso-network.ts b/apps/desktop/src/oso-network.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce9b8878f7e47920b0dd8f0f1e984fd6651dc3da
+--- /dev/null
++++ b/apps/desktop/src/oso-network.ts
+@@ -0,0 +1,15 @@
++/**
++ * OS Optics shell network policy (OS Optics patch series, see os-optics-harness desktop/README.md).
++ * The shell itself contacts no outside service. On Windows and Linux, Chromium's spell checker downloads Hunspell
++ * dictionaries from Google's servers for the system languages; OS Optics turns the spell checker off there (the
++ * macOS spell checker is the system's own and downloads nothing). Imported by main.ts before the app is ready, so
++ * every session, including the default one, is configured when it is created.
++ */
++import { app } from 'electron'
++
++if (process.platform !== 'darwin') {
++  app.on('session-created', (session) => {
++    session.setSpellCheckerEnabled(false)
++    try { session.setSpellCheckerLanguages([]) } catch (error) { console.warn('OS Optics desktop: spell checker languages', error) }
++  })
++}

@@ -1,0 +1,16 @@
+{
+ "schema": "os-optics-agent.import-status",
+ "v": 1,
+ "action": "rollback",
+ "state": "failed",
+ "import_id": "1",
+ "error": {
+  "code": "IMPORT_ROLLBACK_NOT_LATEST",
+  "params": {
+   "import_id": "1",
+   "latest": "2",
+   "message": "only the latest import (2) can be undone, not 1"
+  }
+ },
+ "finished_at": "20261216-031914"
+}

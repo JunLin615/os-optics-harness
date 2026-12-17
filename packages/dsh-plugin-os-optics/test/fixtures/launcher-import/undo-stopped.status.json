@@ -1,0 +1,14 @@
+{
+ "schema": "os-optics-agent.import-status",
+ "v": 1,
+ "action": "rollback",
+ "state": "failed",
+ "import_id": "1",
+ "error": {
+  "code": "IMPORT_FAILED",
+  "params": {
+   "message": "PermissionError: [Errno 13] The process cannot access the file because it is being used: '/fixture/用户 数据/OS Optics/workspace/.os-optics/live/designs/设计 A/design.json'"
+  }
+ },
+ "finished_at": "20261216-043439"
+}

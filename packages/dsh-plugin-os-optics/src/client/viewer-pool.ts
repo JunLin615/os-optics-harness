@@ -68,11 +68,13 @@
  */
 import { cell, type Cell, type Observable } from './observable.ts'
 import { BRIDGE_VERSION, newNonce } from './viewer-auth.ts'
+import type { ViewerLayout } from './viewer-layout.ts'
 import { boundarySource, PROBE_TIMEOUT_MS, type ProbeResult, type ViewerFrameHandle } from './viewer-frame.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
-  acceptViewerMessage, selectMessage,
-  type SelectionDetail, type ViewerContextMessage, type ViewerInbound, type ViewerMessageLike, type ViewerOutbound, type ViewerRejection,
+  acceptViewerMessage, DESIGN_SCOPE_CAPABILITY, selectMessage,
+  type SelectionDetail, type ViewerContextMessage, type ViewerDownload, type ViewerExample, type ViewerInbound, type ViewerMessageLike,
+  type ViewerOutbound, type ViewerRejection, type ViewerScope,
 } from './viewer-protocol.ts'
 
 /** Connection state shown for the focused Session. */
@@ -124,6 +126,20 @@ export interface FocusTarget {
   /** Current working directory when it differs from the workspace (e.g. a worktree). */
   readonly workingDirectory?: string | undefined
   readonly branch?: string | undefined
+  /**
+   * Sessions the focused one was rewound from, nearest first (at most LINEAGE_MAX): a Live page with the `scope`
+   * capability takes their runs as this Session's design too (C2).
+   */
+  readonly lineage?: readonly string[] | undefined
+  /**
+   * The top-level conversation when the focused Session is a helper it started (`liveConversation`): the Live page
+   * is scoped to that conversation's design. Absent when the Session is its own conversation.
+   */
+  readonly conversationId?: string | undefined
+  /** The conversation's bound design (round 8), sent to a Viewer that announced `design-scope`. */
+  readonly design?: string | undefined
+  /** The user's Viewer scope choice (`workspace`: browse every design); absent = the default for `design`. */
+  readonly scope?: ViewerScope | undefined
 }
 
 /** Why the descriptor an entry was loaded for could not be verified. */
@@ -163,6 +179,16 @@ export interface PoolEntry {
   readonly authFailure: AuthFailure | undefined
   /** Page kind the Viewer announced in its last `ready` (`live`, `audit`, `classic`, ...). */
   readonly page: string | undefined
+  /** Bridge capabilities the Viewer announced in its last `ready` (feature checks such as `examples`). */
+  readonly capabilities: readonly string[]
+  /** The Viewer posted `ready` since this entry's document was (re)created, so `page` and `capabilities` are its own. */
+  readonly announced: boolean
+  /** The example its default `os-optics.example.show` opens, as its last `ready` named it (C9). */
+  readonly example: ViewerExample | undefined
+  /** The layout the Viewer echoed in its last `ready` (contract C4), if it named one. */
+  readonly layout: ViewerLayout | undefined
+  /** Counts the `ready` messages this entry took (any document); with `layout`, tells a new echo from an old one. */
+  readonly announceSeq: number
   /** Context id the focus context was last sent for through `os-optics.select`. */
   readonly selectContextId: string | undefined
   readonly lastUsed: number
@@ -202,6 +228,11 @@ export interface PoolSnapshot {
   readonly selectionDetail: SelectionDetail | undefined
   readonly accepted: number
   readonly rejected: Readonly<Partial<Record<ViewerRejection, number>>>
+  /**
+   * Saves the user asked for from the visible Viewer that were not made (a third one while one waited for its turn,
+   * or the Viewer stopped being shown or connected before its turn): the pane says so briefly (C8, never silent).
+   */
+  readonly savesNotMade: number
   /** Outcome of the last endpoint read (`ok`, `missing:<code>`, `error:<message>`), for diagnostics. */
   readonly lastRead: string | undefined
   /** Reads whose result was discarded because the focus changed while they ran. */
@@ -215,8 +246,8 @@ export interface PoolSnapshot {
 
 /** Everything the pool needs from its environment. */
 export interface ViewerPoolDeps {
-  /** Reader for one Session's endpoint file. */
-  readonly readEndpoint: (sessionId: string, signal: AbortSignal) => Promise<EndpointRead>
+  /** Reader for the endpoint file of the focused Session's workspace (`viewerEndpointPath`). */
+  readonly readEndpoint: (focus: FocusTarget, signal: AbortSignal) => Promise<EndpointRead>
   /**
    * `alive` when an HTTP response arrives from the URL's own origin (any status),
    * `redirect` when the URL redirected out of its origin (never followed), `dead` on a network failure
@@ -240,7 +271,22 @@ export interface ViewerPoolDeps {
    * many ms ago; an older one is refreshed (and, while it is, nothing is sent).
    */
   readonly proofTtlMs?: number
+  /**
+   * Save a file the visible, authenticated Viewer handed over (C8, `os-optics.download`, already checked); without
+   * it such messages are refused.
+   */
+  readonly save?: (file: ViewerDownload) => void
+  /** Run `fn` after `ms` (tests pass a manual one); returns a cancel function. Defaults to setTimeout. */
+  readonly schedule?: (fn: () => void, ms: number) => () => void
 }
+
+/** The bridge capability of a Viewer page that hands files to the workbench to save (C8). */
+export const DOWNLOAD_CAPABILITY = 'download'
+/**
+ * One save per this many ms at most: a Viewer cannot open a run of save dialogs. A save asked for sooner waits for its
+ * turn (one at a time); a further one meanwhile is not made, and the pane says so.
+ */
+export const DOWNLOAD_MIN_INTERVAL_MS = 1000
 
 /** Default and maximum pool size from the brief. */
 export const VIEWER_POOL_CAPACITY = 4
@@ -394,6 +440,7 @@ export class ViewerPool {
       selectionDetail: undefined,
       accepted: 0,
       rejected: {},
+      savesNotMade: 0,
       lastRead: undefined,
       staleReads: 0,
       evictions: [],
@@ -416,6 +463,8 @@ export class ViewerPool {
     this.abort.abort()
     this.focusAbort?.abort()
     if (this.timer !== undefined) clearTimeout(this.timer)
+    this.pendingSave?.cancel()
+    this.pendingSave = undefined
     this.frames.clear()
     this.challenges.clear()
     this.verifying.clear()
@@ -567,10 +616,17 @@ export class ViewerPool {
       return true
     }
     if (!entry.authed) return this.reject('unauthenticated')
+    if (message.type === 'os-optics.download') return this.receiveDownload(entry, snapshot, message)
     if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
       const contextAware = entry.contextAware || message.capabilities.includes('context')
-      this.updateEntry(entry.url, { page: message.page, contextAware })
+      // A select sent before this document announced `design-scope` lacked `design` and `scope`: send it again.
+      const rescope = message.capabilities.includes(DESIGN_SCOPE_CAPABILITY)
+        && !(entry.announced && entry.capabilities.includes(DESIGN_SCOPE_CAPABILITY))
+      this.updateEntry(entry.url, {
+        page: message.page, contextAware, capabilities: message.capabilities, announced: true, layout: message.layout,
+        announceSeq: entry.announceSeq + 1, example: message.example, ...(rescope ? { selectContextId: undefined } : {}),
+      })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) this.sendContext()
       return true
@@ -620,6 +676,75 @@ export class ViewerPool {
   }
 
   // ---- internals ----
+
+  private lastSave = Number.NEGATIVE_INFINITY
+  /** The one save waiting for its turn (DOWNLOAD_MIN_INTERVAL_MS after the last), and how to cancel its timer. */
+  private pendingSave: { readonly url: string; readonly file: ViewerDownload; readonly cancel: () => void } | undefined
+
+  /**
+   * A file the Viewer hands over to be saved (C8): only from the visible, connected Viewer that proved itself, that
+   * announced `download`, as the verified instance when it names one. Saves are at least DOWNLOAD_MIN_INTERVAL_MS
+   * apart: one asked for sooner waits for its turn (and is made then if that Viewer is still the visible, connected
+   * one); a further one meanwhile is refused. A save the user asked for from the visible Viewer that is not made is
+   * counted in `savesNotMade`, which the pane shows: never silently dropped.
+   */
+  private receiveDownload(entry: PoolEntry, snapshot: PoolSnapshot, message: Extract<ViewerInbound, { type: 'os-optics.download' }>): boolean {
+    if (message.instanceId !== undefined && message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
+    if (entry.url !== snapshot.visibleUrl) return this.reject('not-focused')
+    const save = this.deps.save
+    if (save === undefined || !entry.capabilities.includes(DOWNLOAD_CAPABILITY)) return this.reject('download-refused')
+    if (entry.state !== 'connected') return this.notMade('not-ready')
+    const wait = this.lastSave + DOWNLOAD_MIN_INTERVAL_MS - this.now()
+    if (wait <= 0 && this.pendingSave === undefined) {
+      this.saveNow(save, message.file)
+      return true
+    }
+    if (this.pendingSave !== undefined) return this.notMade('download-refused')
+    const url = entry.url
+    const cancel = this.schedule(() => { this.flushPendingSave() }, Math.max(0, wait))
+    this.pendingSave = { url, file: message.file, cancel }
+    this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
+    return true
+  }
+
+  /** The waiting save, at its turn: made if its Viewer is still the visible, connected, proved one. */
+  private flushPendingSave(): void {
+    const pending = this.pendingSave
+    if (pending === undefined) return
+    const wait = this.lastSave + DOWNLOAD_MIN_INTERVAL_MS - this.now()
+    if (wait > 0) {
+      this.pendingSave = { ...pending, cancel: this.schedule(() => { this.flushPendingSave() }, wait) }
+      return
+    }
+    this.pendingSave = undefined
+    const snapshot = this.cell.getSnapshot()
+    const entry = snapshot.entries.find(e => e.url === pending.url)
+    const save = this.deps.save
+    if (save === undefined || entry === undefined || snapshot.visibleUrl !== pending.url || entry.state !== 'connected' || !entry.authed
+      || !entry.capabilities.includes(DOWNLOAD_CAPABILITY)) {
+      this.notMade('download-refused')
+      return
+    }
+    this.saveNow(save, pending.file)
+  }
+
+  private saveNow(save: (file: ViewerDownload) => void, file: ViewerDownload): void {
+    this.lastSave = this.now()
+    this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
+    save(file)
+  }
+
+  /** A save the user asked for that is not made: refused, and counted for the pane's notice. */
+  private notMade(reason: ViewerRejection): false {
+    this.cell.update(s => ({ ...s, savesNotMade: s.savesNotMade + 1 }))
+    return this.reject(reason)
+  }
+
+  private schedule(fn: () => void, ms: number): () => void {
+    if (this.deps.schedule !== undefined) return this.deps.schedule(fn, ms)
+    const timer = setTimeout(fn, ms)
+    return () => { clearTimeout(timer) }
+  }
 
   private nextContextId(): string {
     this.contextCounter += 1
@@ -697,8 +822,9 @@ export class ViewerPool {
 
   /**
    * Send the focus context to the visible, authenticated Viewer once per
-   * context id: the Session's branch and working directory through
-   * `os-optics.select`, and, to a Viewer that announced the `context`
+   * context id: the Session's branch, working directory, id and lineage
+   * through `os-optics.select` (a Viewer without the `scope` capability
+   * ignores the last two), and, to a Viewer that announced the `context`
    * capability, the full `os-optics.context`.
    */
   private sendContext(): void {
@@ -707,7 +833,10 @@ export class ViewerPool {
     if (entry === undefined || entry.state !== 'connected' || !entry.authed || s.focus === undefined || s.contextId === undefined) return
     const f = s.focus
     if (entry.selectContextId !== s.contextId) {
-      const select = selectMessage(undefined, { branch: f.branch, context: f.workingDirectory ?? f.workspacePath })
+      const select = selectMessage(undefined, {
+        branch: f.branch, context: f.workingDirectory ?? f.workspacePath, session: f.conversationId ?? f.sessionId, lineage: f.lineage,
+        designScope: entry.capabilities.includes(DESIGN_SCOPE_CAPABILITY), design: f.design, scope: f.scope,
+      })
       if (select === undefined || this.post(select)) this.updateEntry(entry.url, { selectContextId: s.contextId })
     }
     if (!entry.contextAware || entry.contextId === s.contextId) return
@@ -934,7 +1063,7 @@ export class ViewerPool {
         ? e
         : {
           ...e, endpoint, origin: endpoint.origin, frameKey: e.frameKey + 1, state: 'connecting',
-          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
+          ...UNVERIFIED, proven: undefined, contextAware: false, page: undefined, capabilities: [], announced: false, example: undefined, layout: undefined, authFailure: undefined, lastUsed: now, blocked: undefined,
         })),
     }))
     this.frames.delete(endpoint.url)
@@ -971,7 +1100,7 @@ export class ViewerPool {
     }
     const entry: PoolEntry = {
       url: endpoint.url, origin: endpoint.origin, endpoint, frameKey: 1, state: 'connecting',
-      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, lastUsed: now, contextAware: false,
+      ...UNVERIFIED, proven: undefined, loadSeq: 0, readySeq: 0, authFailure: undefined, page: undefined, capabilities: [], announced: false, example: undefined, layout: undefined, announceSeq: 0, lastUsed: now, contextAware: false,
       confirmed: undefined, refuted: [], blocked: undefined,
     }
     this.connectingSince.set(endpoint.url, now)
@@ -1058,7 +1187,7 @@ export class ViewerPool {
     }
     let result: EndpointRead
     try {
-      result = await this.deps.readEndpoint(focus.sessionId, signal)
+      result = await this.deps.readEndpoint(focus, signal)
     } catch (error) {
       result = { kind: 'error', message: error instanceof Error ? error.message : String(error) }
     }
@@ -1365,4 +1494,6 @@ function sameFocus(a: FocusTarget | undefined, b: FocusTarget | undefined): bool
   if (a === undefined || b === undefined) return a === b
   return a.sessionId === b.sessionId && a.workspaceId === b.workspaceId && a.workspacePath === b.workspacePath
     && a.workspaceName === b.workspaceName && a.workingDirectory === b.workingDirectory && a.branch === b.branch
+    && (a.lineage ?? []).join('\n') === (b.lineage ?? []).join('\n')
+    && a.conversationId === b.conversationId && a.design === b.design && a.scope === b.scope
 }

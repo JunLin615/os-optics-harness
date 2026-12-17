@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JunLin615 <ljjjun123@gmail.com>
+Date: Wed, 16 Dec 2026 12:00:00 +0300
+Subject: [PATCH 13/13] Agent preset names wrap in Settings instead of
+ shrinking to an ellipsis
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A preset that publishes its own name (the OS Optics design-team presets) showed as "OS…" beside its badge and id
+on the Agent presets page at the app's usual window sizes. The name now wraps at word boundaries and the badge moves to
+the next line when there is no room; built-in names, which fit, look as before.
+---
+ .../src/client/AgentPresetSection.module.css              | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/packages/client/ui-agent-preset/src/client/AgentPresetSection.module.css b/packages/client/ui-agent-preset/src/client/AgentPresetSection.module.css
+index e3817df5072ddec777efc4dcde00ed0a93718da8..f0ea1b5db6ee499746a2a265ac02123c0c94c92f 100644
+--- a/packages/client/ui-agent-preset/src/client/AgentPresetSection.module.css
++++ b/packages/client/ui-agent-preset/src/client/AgentPresetSection.module.css
+@@ -215,6 +215,9 @@
+   flex: 1;
+   min-width: 0;
+   display: flex;
++  /* OS Optics: a published name longer than the room beside its badge and id wraps (and the badge moves to the next
++     line) instead of shrinking to an ellipsis; "OS Optics lead" with its "New task default" badge showed as "OS…". */
++  flex-wrap: wrap;
+   align-items: center;
+   gap: 6px;
+ }
+@@ -224,9 +227,8 @@
+   font-size: 15px;
+   font-weight: 600;
+   line-height: 1.4;
+-  overflow: hidden;
+-  text-overflow: ellipsis;
+-  white-space: nowrap;
++  /* OS Optics: wrap at word boundaries, breaking a single word only when it alone is wider than the card. */
++  overflow-wrap: break-word;
+ }
+ 
+ /* Bounded to four lines. A preset publishes its own description, so one long

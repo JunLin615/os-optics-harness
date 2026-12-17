@@ -3,59 +3,67 @@
  *
  * Its Loader row makes the client-modules registry publish the browser bundle at `./client`. On the Host it adds
  * the OS Optics project skill provider (`project-skills.ts`), which lists the skills a project keeps private to
- * OS Optics in `<project>/.os-optics/skills`, and the user's design mode (`design-mode.ts`): the volatile
- * `designMode` field the workbench header edits, kept in step with `os-optics-kit mode` and the default preset.
- * While that mode is autonomous, the runtime guard (`autonomy-guard.ts`) denies the blocking question tool to every
- * agent, so no design waits on a human answer; the user can still send instructions at any time.
+ * OS Optics in `<project>/.os-optics/skills`, and the one OS Optics policy (`policy.ts`, wired by `policy-host.ts`):
+ * the user's design mode (stored only in the Kit settings file, read and written by the header through one route),
+ * the default preset for new sessions, and Agent Teams mode for new Autonomous lead sessions. The policy's runtime
+ * guard (`autonomy-guard.ts`) denies the blocking question tool to every agent while the mode is autonomous, so no
+ * design waits on a human answer (the user can still send instructions at any time), and keeps staff off the shared
+ * task board. The workbench's "Test connection" runs on the Host (`connection-test.ts`), where the route's stored
+ * key lives, behind one exact route on the runtime's authenticated `/api` channel. Beside it: "Use for new chats"
+ * (`default-model.ts`) and the in-app import of an older OS Optics folder (`import-routes.ts`: request, status,
+ * continuation, undo). The agent the user talks to is asked for short progress updates while it works
+ * (`progress-updates.ts`, a backport of DSH's own). Every model shell call carries host-attested identity
+ * (`identity-env.ts`: `DSH_OSO_*`, which the Kit stamps on its team record), and the team observer
+ * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, starts one
+ * independent review itself (through the Kit and the runtime's subagent service) when the lead ignores the checkpoint
+ * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent. "Stop whole
+ * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive. Each
+ * conversation writes one registered optical design (`design-binding.ts`: the `design` tool, its route, and a new
+ * design registered automatically at the first design write of a conversation that has none), and every command it
+ * runs carries that binding. The project
+ * Viewers route (`workspace-viewer.ts`) lists the projects workbench windows show, for the OS Optics launcher to serve.
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
-import {
-  DesignModeSync, type SyncState, MODES, normalizeMode, readSettings, settingsPath, writeSettings, LEAD_PRESET,
-  type DesignMode,
-} from './design-mode.ts'
-import { installAutonomyGuard, type GuardContext } from './autonomy-guard.ts'
+import { MODES, currentMode } from './policy.ts'
+import { installPolicy, type PolicyHostContext } from './policy-host.ts'
+import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
+import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
+import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, type ObserverContext } from './team-observer.ts'
+import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner } from './design-binding.ts'
+import { installRunPublish, type RunPublishContext } from './run-publish.ts'
+import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
+import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
+import { installImport, type ImportHostContext } from './import-routes.ts'
+import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
+import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
+import { installDesignStop, isDesignStopped, type DesignStopHostContext } from './design-stop.ts'
+import { installWorkspaceViewer, type WorkspaceViewerHostContext } from './workspace-viewer.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
 
-/** The setting the workbench header edits; saved in the profile without a remount. */
+/**
+ * This plugin's own settings row (hidden: the header and the policy are its interface). `policyPreset` is the
+ * policy's provenance marker for the default preset; `designMode` is the 0.3.0 profile mirror of the design mode,
+ * deprecated: read once to move a User-Directed choice to the Kit settings file, then cleared.
+ */
 export const Config = z.object({
   designMode: z.union(MODES.map(mode => z.const(mode))).volatile()
-    .description('Design mode: autonomous (default) or user-directed.'),
+    .description('Deprecated: the design mode lives in the OS Optics Kit settings file. Read once for migration.'),
+  policyPreset: z.string().volatile()
+    .description('The default preset the OS Optics policy last set for new sessions (its provenance marker).'),
 })
-
-/** Registry row whose volatile `selectedDefault` is the user's default preset for new sessions. */
-const REGISTRY_ENTRY = 'agent-preset-registry'
-/** How often the Kit settings file is checked for changes made by `os-optics-kit mode`. */
-const FILE_POLL_MS = 1000
 
 interface Volatile<T> { get(): T }
 
 export interface HostConfig {
-  readonly designMode: Volatile<DesignMode | undefined>
+  readonly designMode?: Volatile<unknown>
+  readonly policyPreset?: Volatile<unknown>
 }
 
 interface SkillsService {
   registerProvider(factory: (control: Control) => ProjectSkillProvider): unknown
-}
-
-interface SettingsDescriptor {
-  ns: string
-  schema: unknown
-  value: unknown
-}
-
-interface SettingsService {
-  configure(presentation: { auto?: boolean }, owner?: unknown): () => void
-  describe(): SettingsDescriptor[]
-  update(ns: string, patch: object): Promise<void>
-  mutate(ns: string, ops: readonly ({ op: 'set'; path: readonly string[]; value: unknown }
-                                   | { op: 'unset'; path: readonly string[] })[]): Promise<void>
-}
-
-interface AgentPresetsService {
-  list(): Promise<{ id: string; broken?: unknown }[]>
 }
 
 interface HostContext {
@@ -63,34 +71,68 @@ interface HostContext {
   readonly logger: Logger & { warn(message: string, ...args: unknown[]): void }
   on(event: 'fs/observed', listener: (target: { displayPath?: string }, observation: unknown,
                                       actor: { name?: unknown } | undefined) => void): unknown
-  on(event: 'loader/volatile-update', listener: () => void): unknown
   readonly fiber: unknown
-  inject(names: string[], callback: (ctx: HostContext & { settings: SettingsService;
-                                                          agentPresets: AgentPresetsService }) => void): unknown
+  inject(names: string[], callback: (ctx: HostContext & {
+    settings: { configure(presentation: { auto?: boolean }, owner?: unknown): () => void }
+    agentPresets: { composedPreset(ctx: unknown): string | undefined }
+  }) => void): unknown
   effect(execute: () => () => void): unknown
 }
 
-/** Whether a settings descriptor is this plugin's (its form has `designMode`). */
-function ownsDesignMode(descriptor: SettingsDescriptor): boolean {
-  const dict = (descriptor.schema as { dict?: Record<string, unknown> } | undefined)?.dict
-  return dict !== undefined && Object.hasOwn(dict, 'designMode')
+/** `os-optics-kit node log HEAD` in a workspace, through the same Kit the team observer runs (never a shell). */
+function kitNodeLog(hostEnv: NodeJS.ProcessEnv): KitHeadRunner {
+  return async (workspace, env) => {
+    const command = await resolveKitCommand({ env: hostEnv })
+    if ('missing' in command) return { exit: 'KIT_NOT_FOUND', stdout: '' }
+    const done = await runKitProcess(command.file, [...command.args, 'node', 'log', 'HEAD', '--workspace', workspace],
+      { cwd: workspace, env: kitProcessEnv(env, command) })
+    return { exit: done.exit, stdout: done.stdout }
+  }
 }
 
 export function apply(ctx: HostContext, config: HostConfig): void {
   let provider: ProjectSkillProvider | undefined
-  let designMode: DesignModeSync | undefined
-  // What a stopped sync knew (the services restarted): the next sync carries on from it.
-  let carried: SyncState | undefined
-  // Volatile commits are dispatched to this plugin's own fiber.
-  ctx.on('loader/volatile-update', () => { void designMode?.sync() })
   ctx.skills.registerProvider((control) => {
     provider = new ProjectSkillProvider(ctx.logger, control)
     return provider
   })
-  installAutonomyGuard(ctx as unknown as GuardContext, {
-    synced: () => designMode?.current,
-    saved: () => normalizeMode(config.designMode.get()),
+  // "Use for new chats" (Start view) sets the default model only after Test connection passed for it here.
+  const passes = new RecentPasses()
+  installConnectionTest(ctx as unknown as ConnectionHostContext, process.env, (result) => { passes.record(result) })
+  installDefaultModel(ctx as unknown as DefaultModelHostContext, passes)
+  // In-app import of an older OS Optics folder: request, status, continuation of older conversations, undo.
+  installImport(ctx as unknown as ImportHostContext, process.env)
+  // Product identity (name, version, runtime, default workspace) for the client's brand surfaces.
+  installProductInfo(ctx as unknown as ProductInfoHostContext, process.env)
+  // Project Viewers: the projects workbench windows show, listed for the OS Optics launcher (workspace-viewer.ts).
+  installWorkspaceViewer(ctx as unknown as WorkspaceViewerHostContext, process.env)
+  // The one OS Optics policy: design-mode route, default preset, Agent Teams mode for new Autonomous lead sessions.
+  installPolicy(ctx as unknown as PolicyHostContext, config, process.env)
+  let presets: { composedPreset(ctx: unknown): string | undefined } | undefined
+  installAutonomyGuard(ctx as unknown as GuardContext, policySources(process.env, (agent) => {
+    const agentCtx = (agent as { ctx?: unknown }).ctx
+    return agentCtx === undefined ? undefined : presets?.composedPreset(agentCtx)
+  }))
+  // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
+  installProgressUpdates(ctx as unknown as ProgressHostContext)
+  // "Stop whole design": stop a conversation's lead and every helper it still runs, and hold late wakes until the user
+  // writes again (`isDesignStopped` is the record the team observer reads).
+  installDesignStop(ctx as unknown as DesignStopHostContext)
+  // An ordinary successful Engine run (`os-optics project run --out-dir D`) is shown in the conversation's Viewer:
+  // the Kit publishes it once, bound to the conversation's design (`python -m os_optics_kit.live.adopt`). Installed
+  // before the design binding, so its pre-execute listener is outside the gate's: it captures a call after every gate
+  // decided (`await next()` first), when a registration of that very call is already visible.
+  installRunPublish(ctx as unknown as RunPublishContext, { bindings: designBindings })
+  // The design binding: each conversation writes one registered design (`design` tool, route, automatic registration
+  // before the first write); its shell calls and the host's Kit calls carry it (`DSH_OSO_DESIGN_*`) and run in its
+  // working folder (`working-directory/access`).
+  installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env) })
+  // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
+  // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
+  const team = installTeamObserver(ctx as unknown as ObserverContext, {
+    modeInForce: () => currentMode(process.env), isStopped: isDesignStopped, bindings: designBindings,
   })
+  installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
   ctx.on('fs/observed', (target, _observation, actor) => {
     const tool = actor !== undefined && 'name' in actor ? actor.name : undefined
     if ((tool === 'write' || tool === 'edit') && typeof target?.displayPath === 'string') {
@@ -99,47 +141,9 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   })
 
   ctx.inject(['settings', 'agentPresets'], (child) => {
-    // The header is the place to change it; keep the generated Settings page from showing a bare field.
+    // The header is the place to change the design mode; keep the generated Settings page from showing bare fields.
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
-    const path = settingsPath()
-    // This plugin's own settings row: its Loader entry id, else (older loaders) the row whose form has designMode.
-    const entryId = (ctx.fiber as { entry?: { options?: { id?: unknown } } } | undefined)?.entry?.options?.id
-    const own = (): string | undefined => typeof entryId === 'string'
-      ? entryId
-      : child.settings.describe().find(ownsDesignMode)?.ns
-    const sync = new DesignModeSync({
-      readVolatile: () => normalizeMode(config.designMode.get()),
-      writeVolatile: async (mode) => {
-        const ns = own()
-        if (ns !== undefined) await child.settings.update(ns, { designMode: mode })
-      },
-      readFile: () => readSettings(path),
-      writeFile: mode => writeSettings(path, mode),
-      selectedDefault: () => {
-        const registry = child.settings.describe().find(row => row.ns === REGISTRY_ENTRY)
-        if (registry === undefined) return null
-        const value = (registry.value as { selectedDefault?: unknown } | undefined)?.selectedDefault
-        return typeof value === 'string' ? value : undefined
-      },
-      setDefault: change => child.settings.mutate(REGISTRY_ENTRY, 'set' in change
-        ? [{ op: 'set', path: ['selectedDefault'], value: change.set }]
-        : [{ op: 'unset', path: ['selectedDefault'] }]),
-      leadAvailable: async () => (await child.agentPresets.list())
-        .some(preset => preset.id === LEAD_PRESET && preset.broken === undefined),
-      warn: (message, ...args) => ctx.logger.warn(message, ...args),
-    }, carried)
-    carried = undefined
-    designMode = sync
-    void sync.sync()
-    child.effect(() => {
-      const timer = setInterval(() => { void sync.poll() }, FILE_POLL_MS)
-      timer.unref?.()
-      return () => {
-        clearInterval(timer)
-        sync.dispose()
-        carried = sync.state
-        if (designMode === sync) designMode = undefined
-      }
-    })
+    presets = child.agentPresets
+    child.effect(() => () => { if (presets === child.agentPresets) presets = undefined })
   })
 }
