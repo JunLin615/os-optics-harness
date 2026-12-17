@@ -5,7 +5,8 @@
  * - while the lead and a helper work, the chat card says so and offers **Stop whole design**; the runtime's own
  *   "Stop generating" stops only the lead, in one click, and the bar then says honestly that the helper still works;
  * - **Stop whole design** (keyboard) stops the helper too: the bar reports it, the helper's turn ends, and its late
- *   result starts no new step; the user's next message continues and the bar goes away;
+ *   result starts no new step; the run status reads "Stopped" (also after a reload), never "Finished" (Harness #38);
+ *   the user's next message continues and the bar goes away;
  * - Chinese, dark, a compact window and the minimized pill: the same, with Chinese words;
  * - a conversation without helpers gets no bar and its Stop stays one click without any dialog.
  */
@@ -18,6 +19,7 @@ import { startWorkbenchRuntime } from '../harness/runtime.mjs'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { designStopEn, designStopZh } from '../../src/client/design-stop-locales.ts'
+import { designBindingEn, designBindingZh } from '../../src/client/design-binding-locales.ts'
 
 test.describe.configure({ mode: 'serial' })
 test.setTimeout(240_000)
@@ -103,7 +105,9 @@ test('lead and helper: the runtime\'s Stop stops the lead in one click, the bar 
     await expect(bar).toHaveAttribute('data-os-optics-design-stop', 'stopped', { timeout: 30_000 })
     await expect(bar).toContainText(designStopEn['stop.stoppedCount.one'])
     await expect(bar.getByRole('button')).toHaveCount(0)
-    await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'finished')
+    // Harness #38: a stopped design reads "Stopped", never "Finished".
+    await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'stopped')
+    await expect(runStatus).toHaveText(designBindingEn['status.stopped'])
     await expect.poll(() => running(rt.sessionTrace(child.sessionId)), { timeout: 30_000 }).toBe(false)
     const childEnd = rt.sessionTrace(child.sessionId).filter(r => r.type === 'turn/end').at(-1) as { data?: { reason?: unknown } }
     expect(childEnd.data?.reason).toEqual({ kind: 'aborted', reason: { kind: 'user' } })
@@ -112,12 +116,18 @@ test('lead and helper: the runtime\'s Stop stops the lead in one click, the bar 
     await page.waitForTimeout(4000)
     expect(stepsAfter(rt.sessionTrace(lead), leadMark)).toEqual([])
     expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.designStop().state)).toBe('stopped')
+    await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'stopped')
     await shot(page, 'en-stopped')
+    // Reopened (a reload of the workbench): still "Stopped", not "Finished".
+    await page.reload()
+    await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', lead, { timeout: 30_000 })
+    await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'stopped', { timeout: 15_000 })
 
     // The next message continues the design; the bar goes away.
     const resumeMark = lastSeq(rt.sessionTrace(lead))
     await submitBrief(page, 'Carry on.')
     await expect(bar).toHaveCount(0, { timeout: 30_000 })
+    await expect(runStatus).not.toHaveAttribute('data-os-optics-run-status', 'stopped')
     await expect.poll(() => stepsAfter(rt.sessionTrace(lead), resumeMark).length, { timeout: 30_000 }).toBeGreaterThan(0)
     await page.context().close()
   } finally {
@@ -151,6 +161,7 @@ test('Chinese, dark, a compact window and the minimized pill', async ({ browser 
 
     await page.locator('[data-os-optics-restore]').click()
     await expect(bar).toContainText(designStopZh['stop.stoppedCount.one'], { timeout: 15_000 })
+    await expect(page.locator('[data-os-optics-chat-header] [data-os-optics-run-status]')).toHaveText(designBindingZh['status.stopped'])
     await shot(page, 'zh-dark-stopped')
     await page.context().close()
   } finally {
