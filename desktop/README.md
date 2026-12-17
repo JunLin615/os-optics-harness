@@ -39,7 +39,7 @@ hard-coded in the patches: they come from `product.json` through the generated f
 | 3 | No update feed, no mandatory-update policy | `scripts/oso-updates.mjs`: a build has an update feed only when an OS Optics HTTPS feed is configured (`product.json` `updateFeed`, or `OSO_DESKTOP_UPDATE_FEED` for one build). `*.deepseek.com` is refused. There is no mandatory-update policy without such a feed and an explicit policy origin. Signed and unsigned builds follow the same rule. Unsigned builds on every platform, Windows included, use the local unsigned package environment, so the upstream requirement for a policy origin is gone. "Check for Updates" is shown only when the app has an update configuration, and only then does the window's preload offer the update-channel bridge (`src/oso-update-flag.ts`): without a feed there is no channel row in Settings, no channel toast and no hidden nightly unlock on the version row. |
 | 4 | Remote configuration off | The desktop Host bundle inserts `@deepseek-ai/dsh-remote-config` enabled upstream; the patch inserts it disabled. The composition's desktop layer disables it too. |
 | 5 | Desktop supervisor | See "Runtime" below. `src/oso-supervisor.ts` (including the workbench plugin install that is trusted only when the installed files equal the tarball's, step 5), `main.ts` wiring (including `OSO_DESKTOP_RELAUNCH`), the Host's `patchFiles` from `OSO_DESKTOP_PATCH_FILES`, and the payload as an `extraResources` entry in `resources/<payloadResource>` (`product.json`). |
-| 6 | Welcome and copy | The upstream welcome window (same frame, CSS and IPC) shows OS Optics: the OS Optics wordmark, "Welcome to OS Optics", a description that wraps inside the fixed 600×700 window, and **Get started**. It names neither the runtime nor its vendor: DeepSeek Harness is credited in the About dialog, Settings → Current version and the licence notices (patch 1). It has no DeepSeek sign-in and no DeepSeek API-key page; models are configured in Settings. Every localized string that names the upstream product names OS Optics (`src/oso-locale.ts`; welcome copy in English and Chinese, English welcome copy for the other six languages). The startup error for a busy address no longer names "DSH" or `dsh web`, and the About dialog shows the OS Optics version and "Built on DeepSeek Harness <runtime version>". The welcome check tolerates the disabled DeepSeek account service. The shell sends no product analytics. |
+| 6 | Welcome and copy | The upstream welcome window (same frame, CSS and IPC) shows OS Optics: the OS Optics wordmark, "Welcome to OS Optics", a description that wraps inside the fixed 600×700 window, and **Get started**. It names neither the runtime nor its vendor: DeepSeek Harness is credited in the About dialog, the workbench About → Technical details and the licence notices (patch 1). It has no DeepSeek sign-in and no DeepSeek API-key page; models are configured in Settings. Every localized string that names the upstream product names OS Optics (`src/oso-locale.ts`; welcome copy in English and Chinese, English welcome copy for the other six languages). The startup error for a busy address no longer names "DSH" or `dsh web`, and the About dialog shows the OS Optics version and "Built on DeepSeek Harness <runtime version>". The welcome check tolerates the disabled DeepSeek account service. The shell sends no product analytics. |
 | 7 | Product title in local builds | The `local` client profile keeps `DSH_CLIENT_TITLE`, so the window title and the client chrome say "OS Optics" instead of "DSH Local Build". |
 | 8 | Build from a source export | The packager accepts the upstream commit from `DSH_DESKTOP_BUILD_COMMIT`, because the build tree is a `git archive` export, not a checkout. |
 | 9 | No outside requests from the shell | On Windows and Linux, Chromium's spell checker downloads Hunspell dictionaries from Google; the patch turns it off there. macOS uses the system spell checker. The Linux smoke found this request. |
@@ -54,14 +54,18 @@ hard-coded in the patches: they come from `product.json` through the generated f
 | 18 | Windows package set reads manifests beside the tarball | `prepare:packages` (`apps/desktop/scripts/prepare-package-set.ts`) read each packed manifest with its own `tar -xOzf <absolute tarball> package/package.json`. On the Windows runner Git Bash's GNU tar comes first on PATH and reads the colon in `D:\a\_temp\…` as a remote host, so the Windows x64 build stopped with "tar (child): Cannot connect to D: resolve failed". The script now uses `packedManifest` from upstream's `scripts/release/tarball.ts`, which runs tar in the tarball's folder with the file name only (as its `tarballFiles`, already used here, does) and applies the same check; its local copy and the `capture` import are gone. Only error texts change: a failed tar call names the file without its folder, and a tarball without a manifest object reads "<tarball> has no manifest". `tarball.ts` and its other callers are unchanged. |
 | 19 | Welcome once | Upstream shows the welcome as a sign-in gate at every start without an account or a stored key. OS Optics has no sign-in there (patch 6), so that gate showed the same greeting, a separate window with only **Get started**, at every start until a model key was stored: to users of the example without a key, users who set a model up later and gateway users without a stored key; closing it quit the app on Windows and Linux. The welcome now shows once per userData: **Get started** opening the workspace writes `<userData>/desktop/oso-welcome-seen` (beside the locale cache, written the same way, `src/oso-welcome.ts`), and later starts open the workspace directly, where the workbench's own Start view greets while no model works. Quitting at the welcome shows it again at the next start; a marker that cannot be read or written only shows the welcome again. An existing install shows it once more after the upgrade. |
 | 20 | Team preset names in the app language | The composition declares the four design-team presets with English names and descriptions ([dsh/README.md](../dsh/README.md)), and the runtime translates only its own shipped presets: a Chinese app showed "OS Optics lead" in the session header, the composer chip, the picker and Settings from the first session. Every one of those surfaces reads preset copy through `presetDisplayText` (re-exported by `ui-agent-preset`'s `locales.ts`); the patch re-exports a wrapper (`src/client/oso-team-copy.ts`) that gives the team presets dictionary copy, registered with the agent-preset dictionaries: Chinese OS Optics 主智能体, 参谋, 战术指挥官 and 智能秘书 with Chinese descriptions, the published English elsewhere. A field is translated only while the preset with that id still publishes exactly the English text the composition declares, so a user's own preset is never relabelled; every other preset goes to the upstream fold. The web profile of the portable bundle runs the published client and shows the declared English names. |
+| 21 | Startup window | Upstream creates the main window hidden and shows it only when the workspace (or the welcome) opens. With the OS Optics launcher and the Host in front of that, nothing was on screen for seconds on a warm Linux computer and much longer on a cold Windows one, so people launched again or thought the app had not started. The app now shows its window right after the single-instance lock, before anything slow (`src/oso-startup.ts`): a script-free OS Optics page (the mark, the name, "Starting OS Optics…", Chinese for a Chinese app, in the theme the app last used) that the main window then takes over, so the application loads into the same window and the workspace opens in it. The launcher's import notice is drawn in that window. A failure before the workspace opens replaces the page with an OS Optics error state: what failed (the launcher's own words when it gave them), what to do, the details in a selectable field and the log folder; the recovery dialog still offers restart or quit. Closing the window before the workspace quits the start (a launcher that is preparing is stopped the documented way); only while an import runs does closing hide it. A second launch shows nothing and brings the window forward. See "Startup" below for the theme cache and the timing file. |
+| 22 | Boot page | The client's boot page (`packages/client/web` `boot-page.ts`), the application's first frame, drew "HARNESS", "Loading plugins…" and, on a failure, an English "Failed to load plugins" with the plugin ids. It now draws what the startup window draws: the OS Optics mark and name and "Starting OS Optics…" then "Opening the workspace…", in the app's language (`boot-copy.ts`: the desktop preload hands the page the app's language, else the browser's decides; Chinese and English) and the app's theme from the first frame (the system scheme, which the desktop sets to the app's theme, until the client's theme bootstrap runs). A failure reads "OS Optics could not open the workspace" with what to do, the entries that did not load, the details in a focusable, selectable block and a **Copy details** button; it shows even when the desktop's recovery dialog reports it too. The root keeps only its class and `data-dsh-boot`, which the UI renderer hydrates from. The web app's e2e specs that waited for the old words wait for the new ones. The portable bundle's web profile runs the published client and keeps the runtime's page. |
 
 Generated at apply time from `product.json`, so the patches carry no product values:
 
 - `apps/desktop/oso-product.json`;
 - `apps/desktop/src/oso-product.ts`;
+- `apps/desktop/src/oso-mark.ts` (the icon's shapes, which the startup window draws);
 - `apps/desktop/installer/oso-product.h` (the name the Windows installer's native helper shows);
 - `packages/client/ui-primitives/src/client/OsoMark.tsx` (the icon as React, basic SVG shapes only);
 - `packages/client/ui-agent-preset/src/client/oso-product.ts` (the product name in the agent-preset copy);
+- `packages/client/web/src/oso-product.ts` (the product name and the icon's shapes on the boot page);
 - the name fields of `apps/web/public/manifest.webmanifest`.
 
 Brand images are copied from `brand/files/` (see `brand/brand.json`). Apply refuses to run if the icon changed
@@ -101,9 +105,9 @@ names and emoji arrive exactly. Other output and unknown kinds are ignored.
    fails after 180 s without it, counted from the start and again from each `OSO_DESKTOP_IMPORTING {"action",
    "elapsed_s"}` line: the launcher prints one at once and then every few seconds while it imports from an older folder
    (or undoes an import) before it is ready, so a long import keeps the start alive and the app never stops the
-   supervisor in the middle of one. While those lines arrive, a small window says "Importing from the older folder…"
-   ("Undoing the import…"; Chinese for a Chinese app), since nothing else is on screen yet; it is a script-free page
-   and closing it only hides it.
+   supervisor in the middle of one. While those lines arrive, the startup window says "Importing from the older
+   folder…" ("Undoing the import…"; Chinese for a Chinese app), and closing it only hides it. The small separate
+   notice window of earlier versions remains only for a start whose startup window is gone.
 2. Main applies `ready.env` after the login-shell import, so a user's `DSH_*`, `PYTHON*`, `CLAUDE_CONFIG_DIR` or
    `CODEX_HOME` cannot override it.
 3. Main sets `DSH_HOME` and `DSH_AGENTS_HOME` before the desktop paths are resolved.
@@ -141,6 +145,26 @@ Supervisor output is logged to `<userData>/logs/supervisor.log`, and plugin inst
 gives the Viewer exactly that origin as its parent (`--parent-origin dsh-app://app`). The Kit admits only that exact
 origin as a frame ancestor: a sibling host (`dsh-app://shell`, `dsh-app://appx`, `dsh-app://app.evil`), a port, a
 path or another scheme is refused. It still accepts the scheme-only `dsh-app:` that older launchers pass.
+
+### Startup
+
+The window is on screen before the login-shell read, the launcher and the Host (patch 21), in this order: Electron
+ready, the startup page painted, then the slow steps. The page has no script and loads nothing (its content security
+policy allows inline style only); it stops its spinner under reduced motion and its top band moves the window on
+Windows and macOS. It uses the app's language (the locale cache, else the system languages) and the theme the app last
+used: the app writes the theme to `<userData>/desktop/oso-theme` (beside the locale cache, `0600` in a `0700`
+folder) whenever it changes, and a missing or unreadable file only leaves the first frame on the system theme. The app
+has no hidden launch (no flag, no hidden login item): only the instance that holds the single-instance lock shows a
+window, and a second launch focuses it. The sequence is startup page, then the client's boot page (patch 22, the same
+look), then the workspace; with the welcome still unseen (patch 19) the welcome window opens instead and the startup
+window hides behind it.
+
+`OSO_DESKTOP_TIMING_FILE=<absolute path>` appends one JSON line per milestone
+(`{"schema":"os-optics-harness.desktop-startup-timing","event","ms","pid","at"}`, `ms` since the process started); the
+same milestones go to the log as `OS Optics desktop: startup <event> at <ms> ms`. The events are `main-loaded`,
+`app-ready`, `feedback-window-created`, `feedback-shown` (the first feedback), `login-shell-read`, `supervisor-ready`,
+`app-document-loading`, `app-document-loaded`, `plugin-checked`, `host-ready`, `app-mounted` (the application replaced
+the boot page: the first usable frame), `workspace-shown` or `welcome-shown`, and `startup-failed`.
 
 ## Building
 
@@ -306,6 +330,15 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   main-process wiring. The team-name test (`test/team-preset-names.test.mjs`) runs patch 20's `oso-team-copy.ts`,
   checks its English copy against the generated composition (`dsh/composition/os-optics-team-gui.patch.yml`), and with
   the applied tree runs it over the real fold and the shipped dictionaries.
+  The startup tests (`test/startup.test.mjs`) run patch 21's `oso-startup.ts` and `oso-startup-ipc.ts` from the
+  series with stand-in windows: the window shown before a slow start ends and taken over by the main window, the
+  starting page in English and Chinese, light and dark (no script, request or percentage), the error state with the
+  launcher's words, details and log folder (escaped, bounded), closing (quits, except during an import), a second
+  launch, the theme cache, the timing file and the preload's first-usable-frame report; with the applied tree they
+  check the main-process wiring and run the tree's single-instance lock. The boot-page tests
+  (`test/boot-page.test.mjs`) run patch 22's `boot-copy.ts` from the series, and with the applied tree run the real
+  `boot-page.ts` over a stand-in DOM (name, mark, language, progress, the failure report and its copy button, none of
+  upstream's words) and check its theme stylesheet and the web entry.
   The plugin-install tests (`test/plugin-install.test.mjs`) run patch 5's `installOsoPlugin` from the series with a
   stand-in CLI that keeps a same-version package folder the way the package manager does: tar reading (ustar, pax,
   GNU long names), the file comparison, the manifest and lockfile check, upgrade, repair of a profile whose marker
@@ -365,6 +398,8 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 | `prepare:packages` reads packed manifests and file lists beside the tarball, by file name, so Git Bash tar is not handed a drive path (patch 18) | `npm test` with the installed tree: the tree's own script run with its tsx for win-x64 on stand-in tarballs under a `D:` folder (one file name with spaces), with a recording `tar` stand-in that refuses an absolute or drive-style archive the way MSYS tar does; the Windows runner's Git Bash tar only in the Windows desktop jobs |
 | The welcome names OS Optics and no runtime in every language, the About dialog keeps the runtime credit (patch 6) | `npm test` (copy from the series; with the tree, the entry page's strings in all eight languages); the Linux smoke checks the rendered window |
 | The welcome shows once per userData: Get started marks it, later starts open the workspace (patch 19) | `npm test` (the mark and its failures from the series; with the tree, `openInitialWindow` and the Get started action); the Linux smoke checks the mark after Get started; a second start of a packaged app only by hand |
+| The startup window shows before the slow steps and carries the start to the workspace; error state with details and log folder; close, second launch, theme cache, timing file (patch 21) | `npm test` (from the series with stand-in windows; with the tree, the main-process wiring and the single-instance lock); first-feedback and usable times measured on Linux with the timing file, by hand; Windows and macOS not run here |
+| The boot page shows OS Optics in the app's language and theme and a localized failure with copyable details (patch 22) | `npm test` (copy from the series; with the tree, the real page over a stand-in DOM, the stylesheet and the web entry); the upstream client specs (`packages/client/web/tests/boot*.spec.ts`) in the tree with its vitest, by hand; the rendered page only in a desktop build |
 | Team preset names and descriptions in the app language, guarded by the published English text (patch 20) | `npm test` (from the series, English copy equal to the generated composition; with the tree, the real fold and the shipped dictionaries); the rendered client only in a desktop build |
 | Build and tests independent of Git line-ending settings | `npm test` (`GIT_CONFIG_*` simulation); a `core.autocrlf=true` clone by hand |
 | Linux build and behaviour | Linux build plus smoke, run by hand, not in CI (about 7 minutes on 16 CPUs, 1 GB artifact) |
