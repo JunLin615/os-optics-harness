@@ -18,7 +18,7 @@ const journal = join(teamDir, 'journal.jsonl')
 const events = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).length : 0)
 const append = (event) => {
   mkdirSync(teamDir, { recursive: true })
-  const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID } }
+  const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID, ...(env.DSH_OSO_ROOT_SESSION_ID === undefined ? {} : { root: env.DSH_OSO_ROOT_SESSION_ID }) } }
   appendFileSync(journal, JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, seq: events() + 1, ...event, ...actor }) + '\n')
 }
 const say = value => process.stdout.write(JSON.stringify(value) + '\n')

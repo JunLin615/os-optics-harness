@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
-  STAFF_PRESET, bindingOf, checkpointText, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
+  STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
   findOnPath, kitAnswer, limitReason, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
@@ -520,14 +520,21 @@ test('runtime: no correction when the checkpoint is not ignored, in User-Directe
   await call(decided, 'S-lead', 'os-optics-kit team ledger add strategy "continue alone"')
   await call(decided, 'S-lead', 'os-optics-kit tolerance r')
   assert.deepEqual(await step(decided, 'S-lead'), [])
-  // A helper already exists, or the team record has a review or task.
+  // A helper already exists, or the team record has a review or task this conversation opened.
   const helped = correctiveRuntime({ descendants: [{ kind: 'child', id: 'S-c', path: 'commander' }] })
   assert.deepEqual(await ignoreCheckpoint(helped), [])
   const recorded = correctiveRuntime()
   mkdirSync(join(recorded.workspace, '.os-optics/team'), { recursive: true })
   writeFileSync(join(recorded.workspace, '.os-optics/team/journal.jsonl'),
-    `${JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'task', action: 'open', name: 'relay' })}\n`)
+    `${JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'task', action: 'open', name: 'relay', actor: { session: 'S-lead', root: 'S-lead' } })}\n`)
   assert.deepEqual(await ignoreCheckpoint(recorded), [])
+  // Another conversation's task in a shared workspace is not this conversation's help: it is corrected.
+  const shared = correctiveRuntime()
+  mkdirSync(join(shared.workspace, '.os-optics/team'), { recursive: true })
+  writeFileSync(join(shared.workspace, '.os-optics/team/journal.jsonl'),
+    `${JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'task', action: 'open', name: 'relay', actor: { session: 'S-other', root: 'S-other' } })}\n`)
+  assert.deepEqual(await ignoreCheckpoint(shared), [CORRECTIVE_KIND])
+  assert.equal(shared.starts.length, 1)
   // User-Directed mode: no checkpoint, no correction.
   const directed = correctiveRuntime({ mode: 'user-directed' })
   for (const command of ['os-optics-kit node commit --branch a', 'os-optics-kit node commit --branch b', 'os-optics-kit tolerance r']) {
@@ -633,4 +640,32 @@ test('a Kit command the host runs for the lead carries exactly the lead\'s ident
     PATH: '/bin', DSH_HOME: '/h', DSH_SESSION_ID: 'S-lead', DSH_OSO_ROOT_SESSION_ID: 'S-lead', DSH_OSO_PRESET: 'os-optics-lead',
     DSH_OSO_CONTEXT: 'root', DSH_OSO_REVIEW_EXPECTED: '1',
   })
+})
+
+test('help counts only what this conversation opened; the requirement remembers who recorded it', () => {
+  const event = (body: Record<string, unknown>, root?: string) => JSON.stringify({
+    schema: 'os-optics-kit.team.event', schema_version: 1, ...body, ...(root === undefined ? {} : { actor: { session: `${root}-s`, root } }),
+  })
+  const facts = journalFacts([
+    event({ type: 'ledger', id: 'L1', kind: 'requirement', text: 'x' }, 'conv-1'),
+    event({ type: 'review', action: 'start', id: 'R1', kind: 'optical' }, 'conv-1'),
+    event({ type: 'task', action: 'open', name: 't1' }, 'conv-1'),
+    event({ type: 'review', action: 'start', id: 'R2', kind: 'optical' }),
+    event({ type: 'ledger', id: 'L2', kind: 'requirement', text: 'later' }, 'conv-2'),
+  ].join('\n'))
+  assert.equal(ownKitHelp(facts, 'conv-1'), 2)
+  assert.equal(ownKitHelp(facts, 'conv-2'), 0, "another conversation's review and task, or an unattested one, are not its help")
+  assert.deepEqual(facts.requirement, { root: 'conv-1' })
+  // Without an attested root the session id stands for the conversation.
+  const bare = journalFacts(JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start', id: 'R1', kind: 'optical', actor: { session: 'conv-3' } }))
+  assert.equal(ownKitHelp(bare, 'conv-3'), 1)
+})
+
+test("a review focused on this conversation's request quotes it verbatim within the Kit's 2000-character limit", () => {
+  const short = conversationFocus('Design a 4x expander at 1064 nm.', 'conv-2')
+  assert.ok(short.endsWith('\n\nDesign a 4x expander at 1064 nm.'))
+  assert.match(short, /quoted verbatim by OS Optics/)
+  const long = conversationFocus('y'.repeat(5000), 'conv-2')
+  assert.equal(long.length, 2000)
+  assert.match(long, /\[cut here; the full message is the first message of conversation conv-2\]$/)
 })

@@ -515,6 +515,21 @@ export function dispatchDecision(input: {
 
 // ------------------------------------------------------------------------------------------------ journal
 
+/** The Kit's limit for a review focus (characters). */
+const FOCUS_MAX = 2000
+
+/**
+ * The focus of a host-started review in a workspace whose requirement another conversation recorded: this
+ * conversation's first user message, verbatim (cut at the Kit's focus limit, saying so), never a summary.
+ */
+export function conversationFocus(brief: string, root: string): string {
+  const head = 'This conversation\'s request: the user\'s first message in it, quoted verbatim by OS Optics (the '
+    + 'workspace\'s recorded requirement comes from another conversation):\n\n'
+  const cut = `\n\n[cut here; the full message is the first message of conversation ${root}]`
+  const room = FOCUS_MAX - head.length
+  return head + (brief.length <= room ? brief : brief.slice(0, room - cut.length) + cut)
+}
+
 /** The few team-record facts this module reads. */
 export interface JournalFacts {
   readonly exists: boolean
@@ -523,6 +538,28 @@ export interface JournalFacts {
   /** Kit tasks opened (any task event names one). */
   readonly tasks: ReadonlySet<string>
   readonly reviews: ReadonlyMap<string, { kind: string; stages: ReadonlySet<string> }>
+  /**
+   * The conversation (attested root, else session) that opened each review and each task; undefined when the event
+   * carries no attestation. A shared workspace holds several conversations' records.
+   */
+  readonly reviewRoots: ReadonlyMap<string, string | undefined>
+  readonly taskRoots: ReadonlyMap<string, ReadonlySet<string | undefined>>
+  /** Whether the original requirement is recorded, and by which conversation (undefined: unattested). */
+  readonly requirement: { readonly root: string | undefined } | undefined
+}
+
+/** The help a conversation (`root`) itself opened in the team record: its reviews and tasks (attested only). */
+export function ownKitHelp(facts: JournalFacts, root: string): number {
+  let count = 0
+  for (const opener of facts.reviewRoots.values()) if (opener === root) count++
+  for (const openers of facts.taskRoots.values()) if (openers.has(root)) count++
+  return count
+}
+
+function actorRoot(event: Record<string, unknown>): string | undefined {
+  const actor = event.actor as { root?: unknown; session?: unknown } | undefined
+  if (typeof actor?.root === 'string' && actor.root !== '') return actor.root
+  return typeof actor?.session === 'string' && actor.session !== '' ? actor.session : undefined
 }
 
 /** Parse the Kit team journal; events of another schema are ignored. */
@@ -531,13 +568,18 @@ export function journalFacts(text: string | undefined): JournalFacts {
   const closedTasks = new Set<string>()
   const tasks = new Set<string>()
   const reviews = new Map<string, { kind: string; stages: Set<string> }>()
+  const reviewRoots = new Map<string, string | undefined>()
+  const taskRoots = new Map<string, Set<string | undefined>>()
+  let requirement: { root: string | undefined } | undefined
   for (const line of (text ?? '').split('\n')) {
     if (line.trim() === '') continue
     let event: Record<string, unknown>
     try { event = JSON.parse(line) as Record<string, unknown> } catch { continue }
     if (event.schema !== JOURNAL_SCHEMA || event.schema_version !== 1) continue
+    if (event.type === 'ledger' && event.kind === 'requirement' && requirement === undefined) requirement = { root: actorRoot(event) }
     if (event.type === 'task' && typeof event.name === 'string') {
       tasks.add(event.name)
+      taskRoots.set(event.name, (taskRoots.get(event.name) ?? new Set()).add(actorRoot(event)))
       if (event.action === 'close') closedTasks.add(event.name)
       if (event.action === 'instance' && event.phase === 'end' && typeof event.label === 'string') {
         const ends = instanceEnds.get(event.name) ?? new Set<string>()
@@ -546,11 +588,14 @@ export function journalFacts(text: string | undefined): JournalFacts {
       }
     }
     if (event.type === 'review' && typeof event.id === 'string') {
-      if (event.action === 'start' && typeof event.kind === 'string') reviews.set(event.id, { kind: event.kind, stages: new Set() })
+      if (event.action === 'start' && typeof event.kind === 'string') {
+        reviews.set(event.id, { kind: event.kind, stages: new Set() })
+        reviewRoots.set(event.id, actorRoot(event))
+      }
       if (event.action === 'submit' && typeof event.stage === 'string') reviews.get(event.id)?.stages.add(event.stage)
     }
   }
-  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews }
+  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews, reviewRoots, taskRoots, requirement }
 }
 
 /** Whether the team record shows the end of `helper`'s work on `binding`. */
@@ -999,7 +1044,8 @@ export class TeamObserver {
         signal, checkpoint: state.checkpoint === 'none' ? 'none' : this.delivered.has(root) ? 'delivered' : 'queued',
         attempted: false, decided: state.decided,
         helpers: (await this.descendants(root)).length + (this.dispatching.get(root)?.size ?? 0),
-        kitHelp: journal.reviews.size + journal.tasks.size,
+        // only help this conversation opened: a shared workspace also holds other conversations' reviews and tasks
+        kitHelp: ownKitHelp(journal, root),
       })
       act = verdict.act
       if (!act) return
@@ -1073,15 +1119,21 @@ export class TeamObserver {
                         message: typeof refusal?.message === 'string' ? refusal.message.slice(0, 300)
                           : done.exit === 0 ? 'no JSON answer' : lastLine(done.stderr) } }
     }
-    if (!journal.exists) {
-      const brief = await this.firstUserMessage(agent.id)
+    // The review judges against this conversation's own request: recorded as the requirement when the workspace has
+    // none, else (another conversation recorded the workspace's requirement) quoted verbatim as the review's focus.
+    const brief = await this.firstUserMessage(agent.id)
+    const focus: string[] = []
+    if (journal.requirement === undefined) {
       if (brief === undefined) return { limit: { code: 'NO_USER_BRIEF' } }
       const init = await kit(['team', 'init', '--text', brief, '--source', FIRST_MESSAGE_SOURCE])
       if (init.limit !== undefined && !(init.limit.code === 'KIT_FAILED' && init.limit.kitCode === 'REQUIREMENT_EXISTS')) {
         return { limit: init.limit }
       }
+    } else if (journal.requirement.root !== agent.id) {
+      if (brief === undefined) return { limit: { code: 'NO_USER_BRIEF' } }
+      focus.push('--focus', conversationFocus(brief, agent.id))
     }
-    const started = await kit(['team', 'review', 'start', 'optical'])
+    const started = await kit(['team', 'review', 'start', 'optical', ...focus])
     if (started.limit !== undefined) return { limit: started.limit }
     const id = started.answer?.id
     const prompt = started.answer?.prompt

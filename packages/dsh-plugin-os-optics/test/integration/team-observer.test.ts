@@ -252,6 +252,30 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.ok(results(trace, 'bash').length >= 14, 'the lead kept working after the restart')
   })
 
+  test('a second stubborn conversation in the same workspace gets its own reviewer: another conversation\'s review is not its help', async () => {
+    const ws = await workspace(rt, 'shared')
+    const first = await start(rt, ws, 'team-solo')
+    await reviewed(rt, first, /it was not independently reviewed/)
+    assert.equal(rt.childTraces(first).length, 1)
+    const second = await start(rt, ws, 'team-solo')
+    const trace = await reviewed(rt, second, /it was not independently reviewed/)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
+    const corrective = notices(trace, CORRECTIVE_KIND)
+    assert.equal(corrective.length, 1, JSON.stringify(corrective))
+    const children = rt.childTraces(second)
+    assert.equal(children.length, 1, 'the second conversation\'s own reviewer')
+    assert.equal(children[0]!.trace[0]?.agentPreset, 'os-optics-staff')
+    assert.equal(rt.childTraces(first).length, 1, 'the first conversation keeps its one reviewer')
+    // The workspace's requirement is the first conversation's: the second review is focused on this conversation's
+    // own first message, verbatim, and is opened as this conversation's lead; no second init.
+    const kit = shimLog(ws).filter(e => e.env.DSH_SESSION_ID === second && e.argv[0] === 'team' && ['init', 'review'].includes(e.argv[1] ?? '') && e.env.DSH_OSO_PRESET === 'os-optics-lead')
+    assert.deepEqual(kit.map(e => e.argv.slice(0, 4).join(' ')), ['team review start optical'])
+    const focus = kit[0]!.argv[kit[0]!.argv.indexOf('--focus') + 1] ?? ''
+    assert.ok(focus.endsWith(briefOf('team-solo')), focus)
+    assert.match(focus, /quoted verbatim by OS Optics/)
+    assert.deepEqual(await audit(rt, second), [])
+  })
+
   test('a lead that delegates after its checkpoint gets no host-started review', async () => {
     const ws = await workspace(rt, 'checkpoint-delegate')
     const id = await start(rt, ws, 'team-checkpoint-delegate')
@@ -449,5 +473,14 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     assert.ok(existsSync(join(ws.path, '.os-optics/team/reviews/R1/brief-initial.md')))
     assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
     assert.deepEqual(await audit(rt, id), [])
+    // A second stubborn conversation in the same workspace gets its own reviewer, focused on its own request.
+    const second = await start(rt, ws, 'team-solo-evaluate')
+    await settled(rt, second, /the evaluated design is delivered/)
+    assert.equal(rt.childTraces(second).length, 1, 'the second conversation\'s own reviewer')
+    const after = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const starts = after.filter(e => e.type === 'review' && e.action === 'start')
+    assert.deepEqual(starts.map(e => [e.id, e.actor?.root]), [['R1', id], ['R2', second]])
+    assert.ok(String(starts[1].focus ?? '').endsWith(briefOf('team-solo-evaluate')), JSON.stringify(starts[1]))
+    assert.equal(after.filter(e => e.type === 'ledger' && e.kind === 'requirement').length, 1)
   })
 })
