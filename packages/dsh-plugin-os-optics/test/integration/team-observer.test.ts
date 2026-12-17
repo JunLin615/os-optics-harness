@@ -659,3 +659,160 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     assert.deepEqual(await audit(rt, id), [])
   })
 })
+
+/**
+ * Review coverage against the REAL Kit (no runtime, no model): the agents' Kit steps are real `os-optics-kit team`
+ * commands with the identity the host attests (two distinct fresh `os-optics-staff` reviewers submitting their initial
+ * judgement, reading the history and submitting the final one), and the observer's delivery check asks the same Kit
+ * (`team status --workspace`) whether they cover the lead's work. Negatives: one reviewer for both kinds, the lead's
+ * own review, a mandate change after the reviews, reviews another conversation opened. With a Kit that knows design
+ * scope (`PYTHONPATH=<os-optics-kit r8-k1>/tools`), the same run inside a bound design.
+ */
+describe('team observer, review coverage judged by the real Kit', { timeout: TIMEOUT, skip: KIT_BIN_DIR === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding a real os-optics-kit' : false }, () => {
+  const KIT = join(KIT_BIN_DIR, 'os-optics-kit')
+  const DESIGN = 'd-0a1b2c3d4e5f'
+  type Who = { session: string; root?: string; preset: string; context: string; parent?: string }
+  const lead = (root = 'S-lead'): Who => ({ session: root, root, preset: 'os-optics-lead', context: 'root' })
+  const staff = (session: string, root = 'S-lead'): Who => ({ session, root, parent: root, preset: 'os-optics-staff', context: 'fresh' })
+
+  function kitEnv(home: string, who: Who, design?: { workspace: string }): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {}
+    for (const [key, value] of Object.entries(process.env)) if (!key.startsWith('DSH_')) env[key] = value
+    Object.assign(env, { HOME: home, OS_OPTICS_USER_SETTINGS: join(home, 'settings.json'), DSH_SESSION_ID: who.session,
+                         DSH_OSO_PRESET: who.preset, DSH_OSO_CONTEXT: who.context })
+    if (who.root !== undefined) env.DSH_OSO_ROOT_SESSION_ID = who.root
+    if (who.parent !== undefined) { env.DSH_OSO_PARENT_SESSION_ID = who.parent; env.DSH_OSO_AGENT_NAME = who.session }
+    if (design !== undefined) Object.assign(env, { DSH_OSO_DESIGN_ID: DESIGN, DSH_OSO_DESIGN_WORKSPACE: design.workspace })
+    return env
+  }
+  function kit(ws: string, who: Who, args: string[], design = false): any {
+    const out = execFileSync(KIT, args, { cwd: ws, env: kitEnv(join(ws, '..', 'home'), who, design ? { workspace: ws } : undefined), encoding: 'utf8' })
+    return JSON.parse(out.trim().split('\n').at(-1)!)
+  }
+  /** A review the way a fresh staff reviewer does it: initial judgement, the history, the final judgement. */
+  function review(ws: string, who: Who, id: string, design = false): void {
+    writeFileSync(join(ws, `${id}-${who.session}.md`), `judgement of ${id} by ${who.session}\n`)
+    kit(ws, who, ['team', 'review', 'submit', '--stage', 'initial', id, `${id}-${who.session}.md`], design)
+    kit(ws, who, ['team', 'review', 'history', id], design)
+    kit(ws, who, ['team', 'review', 'submit', '--stage', 'final', id, `${id}-${who.session}.md`], design)
+  }
+
+  /** A fake runtime around the real observer: lead S-lead with a design helper S-c in workspace `ws`. */
+  async function observerIn(ws: string, bound: boolean) {
+    const { installTeamObserver, runKitProcess } = await import('../../src/team-observer.ts')
+    const listeners = new Map<string, (...args: any[]) => any>()
+    const agents = new Map<string, any>([
+      ['S-lead', { id: 'S-lead', status: 'running', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }],
+      ['S-c', { id: 'S-c', status: 'idle', inbox: { nextTurn: [], nextStep: [] }, session: { header: { id: 'S-c', origin: 'subagent', parentSession: 'S-lead', agentPreset: 'os-optics-commander' } }, ctx: {} }],
+    ])
+    const services: Record<string, unknown> = {
+      agents: { get: (id: string) => agents.get(id) },
+      sessions: { get: (id: string) => agents.get(id)?.session },
+      agentPresets: { composedPreset: () => undefined },
+      workingDirectory: { get: () => ws },
+      subagents: { listDescendants: async () => [{ kind: 'child', id: 'S-c', path: 'commander' }], resolveName: async () => 'S-x', namesOf: () => ({ self: 'x' }) },
+      sessionQuery: { observeSession: async () => ({ events: [], inheritedEventCount: 0, [Symbol.dispose]() {} }) },
+    }
+    const kitCalls: string[][] = []
+    const env: NodeJS.ProcessEnv = { ...kitEnv(join(ws, '..', 'home'), lead()), PATH: [KIT_BIN_DIR, process.env.PATH ?? ''].join(':') }
+    for (const key of Object.keys(env)) if (key.startsWith('DSH_')) delete env[key]
+    installTeamObserver({ get: (name: string) => services[name], on: ((event: string, listener: any) => { listeners.set(event, listener) }) as any }, {
+      modeInForce: async () => 'autonomous', env,
+      runKit: async (bin, args, options) => { kitCalls.push([...args]); return runKitProcess(bin, args, options) },
+      ...(bound ? { bindings: { bindingFor: (id: string) => (id === 'S-lead' ? { workspace: ws, design: DESIGN, origin: 'agent' as const, bound_at: 'x' } : undefined) } } : {}),
+    })
+    const call = async (command: string, output = '{"status":"COMPLETED"}') => {
+      await listeners.get('tools/post-execute')!({ name: 'bash', arguments: { command }, agent: agents.get('S-lead') },
+        { isError: false, value: { exitCode: 0, stdout: { text: output } }, content: [] }, async () => ({ kind: 'accept' }))
+    }
+    const step = async () => (await listeners.get('agent/pre-step')!({ agent: agents.get('S-lead') }, async () => ({ kind: 'enter', messages: [] }))).messages
+    const stop = async () => {
+      const steered: any[] = []
+      await listeners.get('agent/turn-stopping')!({ agent: { ...agents.get('S-lead'), steer: (m: unknown) => { steered.push(m) } }, turn: 1 })
+      return steered as { source: { summary: string }; content: { text: string }[] }[]
+    }
+    // Delegated design work after the delivered checkpoint (stand-in commands: the observer reads only their text).
+    await call('os-optics-kit node commit --branch a')
+    await call('os-optics-kit node commit --branch b')
+    assert.equal((await step()).length, 1, 'the checkpoint')
+    await call('os-optics project run deliverable/p.json --out-dir results/runs/a')
+    return { stop, kitCalls }
+  }
+
+  function workspaceDir(label: string): string {
+    const root = mkdtempSync(join(tmpdir(), `oso-cover-${label}-`))
+    mkdirSync(join(root, 'home'))
+    mkdirSync(join(root, 'ws'))
+    return join(root, 'ws')
+  }
+
+  async function scenario(label: string, act: (ws: string) => void, bound = false) {
+    const ws = workspaceDir(label)
+    const o = await observerIn(ws, bound)
+    kit(ws, lead(), ['team', 'init', '--text', 'Design a 4f relay for 532 nm.', '--source', 'user'], bound)
+    act(ws)
+    return { ws, said: await o.stop(), kitCalls: o.kitCalls }
+  }
+
+  test('two distinct fresh reviewers that submitted initial and final judgements cover the work', async () => {
+    const { ws, said, kitCalls } = await scenario('covered', (ws) => {
+      assert.equal(kit(ws, lead(), ['team', 'review', 'start', 'optical']).id, 'R1')
+      assert.equal(kit(ws, lead(), ['team', 'review', 'start', 'mission']).id, 'R2')
+      review(ws, staff('S-ro'), 'R1')
+      review(ws, staff('S-rm'), 'R2')
+    })
+    assert.deepEqual(said, [])
+    assert.deepEqual(kitCalls, [['team', 'status', '--workspace', ws]])
+  })
+
+  test('opened but unsubmitted reviews, one reviewer for both kinds, a self-review, a later mandate change, another conversation', async () => {
+    const cases: [string, (ws: string) => void, RegExp][] = [
+      ['opened only', (ws) => { kit(ws, lead(), ['team', 'review', 'start', 'optical']); kit(ws, lead(), ['team', 'review', 'start', 'mission']) },
+       /optical review R1 not finished \(pending\); mission review R2 not finished \(pending\)/],
+      ['one reviewer', (ws) => {
+        kit(ws, lead(), ['team', 'review', 'start', 'optical']); kit(ws, lead(), ['team', 'review', 'start', 'mission'])
+        review(ws, staff('S-ro'), 'R1'); review(ws, staff('S-ro'), 'R2')
+      }, /mission review R2 not independent \([^)]*reviewer-not-fresh/],
+      ['self-review', (ws) => {
+        kit(ws, lead(), ['team', 'review', 'start', 'optical']); kit(ws, lead(), ['team', 'review', 'start', 'mission'])
+        review(ws, lead(), 'R1'); review(ws, staff('S-rm'), 'R2')
+      }, /optical review R1 not independent \([^)]*self-review/],
+      ['mandate change', (ws) => {
+        kit(ws, lead(), ['team', 'review', 'start', 'optical']); kit(ws, lead(), ['team', 'review', 'start', 'mission'])
+        review(ws, staff('S-ro'), 'R1'); review(ws, staff('S-rm'), 'R2')
+        kit(ws, lead(), ['team', 'ledger', 'add', 'criterion', 'RMS spot below 5 um'])
+      }, /the mandate changed after optical review R1/],
+      ['another conversation', (ws) => {
+        kit(ws, lead('S-other'), ['team', 'review', 'start', 'optical']); kit(ws, lead('S-other'), ['team', 'review', 'start', 'mission'])
+        review(ws, staff('S-o1', 'S-other'), 'R1'); review(ws, staff('S-o2', 'S-other'), 'R2')
+        // This conversation opened one of its own too (so the Kit is asked), and left it unfinished.
+        kit(ws, lead(), ['team', 'review', 'start', 'optical'])
+      }, /optical review R3 not finished \(pending\)/],
+    ]
+    for (const [label, act, why] of cases) {
+      const { said } = await scenario(label.replace(/\W+/g, '-'), act)
+      assert.equal(said.length, 1, label)
+      assert.match(said[0]!.source.summary, /^Delivery check: unreviewed scope/, label)
+      assert.match(said[0]!.content[0]!.text, why, `${label}: ${said[0]!.content[0]!.text}`)
+    }
+  })
+
+  test('inside a bound design: the design\'s own team record, its reviews cover, the workspace-wide one is untouched', async (t) => {
+    const probe = workspaceDir('probe')
+    let scoped = false
+    try {
+      kit(probe, lead(), ['team', 'init', '--text', 'probe', '--source', 'user'], true)
+      scoped = kit(probe, lead(), ['team', 'status', '--workspace', probe], true).design === DESIGN
+    } catch { scoped = false }
+    if (!scoped) { t.skip('this Kit has no design scope (round-8 K1); set PYTHONPATH to its tools'); return }
+    const { ws, said } = await scenario('bound', (ws) => {
+      kit(ws, lead(), ['team', 'review', 'start', 'optical'], true)
+      kit(ws, lead(), ['team', 'review', 'start', 'mission'], true)
+      review(ws, staff('S-ro'), 'R1', true)
+      review(ws, staff('S-rm'), 'R2', true)
+    }, true)
+    assert.deepEqual(said, [])
+    assert.ok(existsSync(join(ws, '.os-optics/designs', DESIGN, 'team', 'journal.jsonl')))
+    assert.equal(existsSync(join(ws, '.os-optics/team/journal.jsonl')), false)
+  })
+})
