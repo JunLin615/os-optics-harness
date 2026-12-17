@@ -524,8 +524,11 @@ export interface ActionDeps {
   newId(): string
   /** Session ids that run a turn now (live Agents with status `running`). */
   running(): readonly string[]
-  /** The Kit's head node of a design (`node log`), host-run; undefined when unavailable. */
-  kitHead?(workspace: string, binding: DesignBinding | undefined): Promise<HeadNode | undefined>
+  /**
+   * The Kit's head node of a design (`node log`), host-run with the caller's identity and that design's binding (no
+   * binding: the workspace's unscoped tree); undefined when unavailable.
+   */
+  kitHead?(workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | undefined>
 }
 
 type Fail = Extract<ActionResult, { ok: false }>
@@ -629,12 +632,12 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     if (id === LEGACY_DESIGN) {
       const legacy = legacySummary(workspace)
       if (legacy === undefined) return fail(action, 'DESIGN_NOT_FOUND', 'this workspace has no historical records')
-      return { ok: true, action, binding: current ?? null, design: legacy, head: await head(deps, workspace, undefined) }
+      return { ok: true, action, binding: current ?? null, design: legacy, head: await head(deps, workspace, undefined, caller) }
     }
     const record = readDesign(workspace, id)
     if (record === undefined) return fail(action, 'DESIGN_NOT_FOUND', `no design ${JSON.stringify(id)} in this workspace`, { candidates: all() })
     const shown: DesignBinding = { workspace, design: record.id, origin: 'inherited', bound_at: record.created_at }
-    return { ok: true, action, binding: current ?? null, design: summaryOf(workspace, record, deps), head: await head(deps, workspace, shown) }
+    return { ok: true, action, binding: current ?? null, design: summaryOf(workspace, record, deps), head: await head(deps, workspace, shown, caller) }
   }
 
   if (action === 'variant') {
@@ -733,12 +736,12 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   })
 }
 
-async function head(deps: ActionDeps, workspace: string, binding: DesignBinding | undefined): Promise<HeadNode | null> {
+async function head(deps: ActionDeps, workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | null> {
   const files = headOf(workspace, binding?.design)
   if (files?.node === undefined) return null
   const base: HeadNode = { node_id: files.node, ...(files.branch === undefined ? {} : { branch: files.branch }) }
   try {
-    const kit = await deps.kitHead?.(workspace, binding)
+    const kit = await deps.kitHead?.(workspace, binding, caller)
     // Only the Kit's answer for this very node (an older Kit reads another tree: its answer is not this design's).
     if (kit !== undefined && kit.node_id === files.node) return { ...kit, ...base }
   } catch { /* the files' answer stands */ }
@@ -908,8 +911,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     running: () => {
       try { return (agents()?.list() ?? []).filter(a => a.status === 'running').map(a => a.id) } catch { return [] }
     },
-    kitHead: options.kitLog === undefined ? undefined : async (workspace, binding) => {
-      const facts = { header: { id: 'os-optics-host' }, root: 'os-optics-host', designEnv: store.envOf(binding) }
+    kitHead: options.kitLog === undefined ? undefined : async (workspace, binding, caller) => {
+      // The shown design's binding (none: the unscoped tree), never the caller's own.
+      const facts = { header: caller.header, root: caller.root, designEnv: store.envOf(binding) }
       const done = await options.kitLog!(workspace, hostCallEnv(env, facts))
       return done.exit === 0 ? kitLogHead(done.stdout) : undefined
     },

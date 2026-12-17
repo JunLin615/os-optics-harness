@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import {
   BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, TOOL_PARAMETERS, autoFields, clip, designCommand, designDir,
   installDesignBinding, isDesignWrite, kitLogHead, listDesigns, matchDesigns, overridesBindingEnv, readDesign, runAction,
-  type ActionDeps, type ActionRequest, type ActionResult, type Caller,
+  type ActionDeps, type ActionRequest, type ActionResult, type Caller, type KitHeadRunner,
 } from '../../src/design-binding.ts'
 import {
   BINDING_ENV, DESIGN_BINDING_PATH, DESIGN_ID_PATTERN, REGISTERED_ID_PATTERN, TITLE_MAX, bindingEnv,
@@ -357,7 +357,7 @@ test('busy: a helper never rebinds its conversation, and nobody rebinds while on
 type Listener = (exec: any, next: () => Promise<any>) => Promise<any>
 interface FakeAgent { id: string; status: string; session: { header: HeaderLike & { cwd?: string } } }
 
-function host(options: { data?: string; mode?: DesignMode; firstMessage?: string } = {}) {
+function host(options: { data?: string; mode?: DesignMode; firstMessage?: string; kitLog?: KitHeadRunner } = {}) {
   let preExecute: Listener | undefined
   let tool: any
   let route: any
@@ -390,7 +390,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     },
   }
   installDesignBinding(ctx as never, options.data === undefined ? {} : { OS_OPTICS_DATA_DIR: options.data },
-    { store, mode: async () => options.mode ?? 'autonomous' })
+    { store, mode: async () => options.mode ?? 'autonomous', ...(options.kitLog === undefined ? {} : { kitLog: options.kitLog }) })
   const addAgent = (id: string, cwd: string, parent?: string, status = 'running'): FakeAgent => {
     const agent: FakeAgent = { id, status, session: { header: { id, cwd, ...(parent === undefined ? {} : { origin: 'subagent', parentSession: parent }) } } }
     agents.set(id, agent)
@@ -516,4 +516,28 @@ test('ensureDesign: Host-started design work registers the conversation\'s desig
   assert.equal((await h.store.ensureDesign(helper))?.design, a?.design)
   // Without the Host wiring nothing is registered.
   assert.equal(await new DesignBindings().configure({}).ensureDesign({ id: 'S', session: { header: { id: 'S' } } }), undefined)
+})
+
+test('show runs the Kit with the caller\'s identity and the SHOWN design\'s binding (none for history), never rebinding', async () => {
+  const ws = tmp()
+  const seen: NodeJS.ProcessEnv[] = []
+  const h = host({ kitLog: async (_workspace, env) => {
+    seen.push(env)
+    return { exit: 0, stdout: JSON.stringify({ status: 'COMPLETED', nodes: [{ node_id: env.DSH_OSO_DESIGN_ID === undefined ? '123456' : 'abcdef12', message: 'm' }] }) }
+  } })
+  const lead = h.addAgent('S-lead', ws)
+  const def = h.tool()
+  const mine = (await def.execute({ action: 'new', title: 'Mine' }, { agent: lead })).binding.design
+  const other = h.addAgent('S-other', ws)
+  const theirs = (await def.execute({ action: 'new', title: 'Theirs' }, { agent: other })).binding.design
+  tree(designDir(ws, theirs), 'abcdef12')
+  tree(join(ws, '.os-optics'), '123456')
+  const shown = await def.execute({ action: 'show', design: theirs }, { agent: lead })
+  assert.deepEqual(shown.head, { node_id: 'abcdef12', branch: 'main', message: 'm', nodes: 1 })
+  const history = await def.execute({ action: 'show', design: 'legacy' }, { agent: lead })
+  assert.deepEqual(history.head, { node_id: '123456', branch: 'main', message: 'm', nodes: 1 })
+  assert.equal(seen[0]!.DSH_OSO_DESIGN_ID, theirs)
+  assert.equal(seen[0]!.DSH_OSO_ROOT_SESSION_ID, 'S-lead')
+  assert.equal(seen[1]!.DSH_OSO_DESIGN_ID, undefined)
+  assert.equal(h.store.bindingFor('S-lead')?.design, mine)
 })
