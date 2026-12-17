@@ -54,7 +54,11 @@ export interface DeliveryFacts {
   readonly waiting: boolean
   /** Delivery checks already made in this conversation. */
   readonly checks: number
-  /** Review kinds a review this conversation opened after the last design work covers. */
+  /**
+   * Review kinds that are covered: the Kit's own `team status` shows a review of that kind this conversation started
+   * after its last design work, finished (`final`), independent, with no design commit and no mandate change since it
+   * started (`reviewCoverage`). Opening a review covers nothing.
+   */
   readonly covered: ReadonlySet<ReviewKind>
   /** Reviews this conversation opened at all (the lead or the host). */
   readonly ownReviews: number
@@ -101,6 +105,74 @@ export function deliveryDecision(f: DeliveryFacts): DeliveryVerdict {
   return { act: 'start', kinds: missing }
 }
 
+/** One row of `os-optics-kit team status` `observations.reviews` (the fields this module reads; all untrusted). */
+export interface KitReviewRow {
+  readonly id?: unknown
+  readonly kind?: unknown
+  readonly stage?: unknown
+  readonly started_by?: { readonly root?: unknown } | null
+  readonly independent?: unknown
+  readonly problems?: unknown
+  readonly commits_since_start?: unknown
+  readonly mandate_changes_since_start?: unknown
+}
+
+const count = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+
+/**
+ * Which review kinds the Kit's record covers for conversation `root`, and the unreviewed scope of the others (the
+ * workspace script `outcome.py` judges a delivery the same way). A kind is covered only by a row that this conversation
+ * started (`started_by.root`, root only), whose `stage` is `final`, that the Kit judged `independent` (one fresh
+ * staff writer per review, not the starter: a reviewer reused for both kinds or the lead's own review is not), with
+ * zero design commits and zero mandate changes since it started, and that was not already open at the conversation's
+ * last design work (`atWork`: uncommitted work such as an optimisation run is not in the Kit's counts).
+ * `rows === null` (the record could not be read): nothing is covered.
+ */
+export function reviewCoverage(rows: readonly unknown[] | null, root: string, atWork: ReadonlySet<string> = new Set()):
+{ covered: Set<ReviewKind>; gaps: string[] } {
+  const covered = new Set<ReviewKind>()
+  const gaps: string[] = []
+  if (rows === null) {
+    return { covered, gaps: ['the team record could not be read (os-optics-kit team status failed)'] }
+  }
+  const all = rows.filter((row): row is KitReviewRow => row !== null && typeof row === 'object' && !Array.isArray(row))
+  for (const kind of REVIEW_KINDS) {
+    const everyone = all.filter(row => row.kind === kind)
+    const mine = everyone.filter(row => typeof row.started_by?.root === 'string' && row.started_by.root === root)
+    const good = mine.filter(row => row.stage === 'final' && row.independent === true
+      && count(row.commits_since_start) !== undefined && count(row.mandate_changes_since_start) !== undefined)
+    const fresh = good.filter(row => count(row.commits_since_start) === 0 && count(row.mandate_changes_since_start) === 0
+      && !atWork.has(String(row.id)))
+    if (fresh.length > 0) { covered.add(kind); continue }
+    const id = (row: KitReviewRow): string => String(row.id)
+    for (const row of good) {
+      const later = count(row.commits_since_start)!
+      const changed = count(row.mandate_changes_since_start)!
+      if (later > 0) gaps.push(`${later} design commit(s) after ${kind} review ${id(row)}`)
+      if (changed > 0) gaps.push(`the mandate changed after ${kind} review ${id(row)} (${changed} change(s))`)
+      if (later === 0 && changed === 0) gaps.push(`${kind} review ${id(row)} was started before the last design work`)
+    }
+    for (const row of everyone) {
+      if (mine.includes(row) || good.length > 0) continue
+      const other = row.started_by?.root
+      gaps.push(typeof other === 'string' && other !== ''
+        ? `${kind} review ${id(row)} belongs to another conversation; not counted`
+        : `${kind} review ${id(row)} was started by an unknown conversation; not counted`)
+    }
+    if (everyone.length === 0) gaps.push(`no ${kind} review`)
+    for (const row of mine) {
+      if (good.includes(row)) continue
+      const problems = Array.isArray(row.problems) ? row.problems.filter(p => typeof p === 'string').join(', ') : ''
+      if (row.stage !== 'final') gaps.push(`${kind} review ${id(row)} not finished (${String(row.stage)})`)
+      else if (row.independent === false) gaps.push(`${kind} review ${id(row)} not independent (${problems})`)
+      else if (row.independent === true) gaps.push(`${kind} review ${id(row)}: the team record lacks the evidence that it covers this design and mandate`)
+      else gaps.push(`${kind} review ${id(row)}: the record lacks the evidence of who wrote it (${problems || 'unattested'})`)
+    }
+  }
+  return { covered, gaps }
+}
+
 /** One review the host started. */
 export interface StartedReview { readonly kind: ReviewKind; readonly review: string; readonly name: string }
 /** One review the host could not start, with the concrete reason sentence. */
@@ -131,11 +203,16 @@ export function surfaceReason(why: SurfaceWhy): string {
   }
 }
 
-/** The notice for a `surface` verdict: the unreviewed scope, why nothing was started, and what to say. */
-export function surfaceText(work: string, missing: readonly ReviewKind[], why: SurfaceWhy, ownReviews: boolean): string {
+/**
+ * The notice for a `surface` verdict: the unreviewed scope, why nothing was started, and what to say. `gaps` (from
+ * `reviewCoverage`) names the scope concretely when the Kit's record was consulted.
+ */
+export function surfaceText(work: string, missing: readonly ReviewKind[], why: SurfaceWhy, ownReviews: boolean,
+                            gaps?: readonly string[]): string {
+  const scope = gaps !== undefined && gaps.length > 0 ? gaps.slice(0, 8).join('; ') : missingText(missing, ownReviews)
   const lines = [
     opening(work),
-    `Unreviewed: ${missingText(missing, ownReviews)}. ${surfaceReason(why)[0]!.toUpperCase()}${surfaceReason(why).slice(1)}.`,
+    `Unreviewed: ${scope}. ${surfaceReason(why)[0]!.toUpperCase()}${surfaceReason(why).slice(1)}.`,
     SURFACE,
   ]
   if (why !== 'teams-off') lines.push(COMMISSION(missing))
