@@ -11,6 +11,10 @@
  * restart); when the Kit refuses, the lead gets one notice naming the reason and nothing is started or retried; simple
  * direct work gets nothing; User-Directed mode gets nothing; a lead that records "continue alone" is not asked again
  * and gets no host-started review, nor does a lead that delegates after its checkpoint;
+ * a lead that delegated a design branch (which satisfies its checkpoint) and then answers after more consequential
+ * work without an outcome gets, before its answer stands, one delivery check that starts fresh optical and mission
+ * reviewers (two real staff children, each with its own Kit review), never repeated; with its recorded decision or
+ * Agent Teams off it gets the unreviewed scope named instead and no helper; a cancelled turn gets nothing;
  * helpers run as distinct agents with their own attested identity; a running helper is never doubled; review briefs
  * go only to fresh staff, who cannot open the team record before their first judgement; a failed bound helper gets
  * its starter one notice; and after an app restart the checkpoint is not repeated, a re-dispatch is refused once and
@@ -36,14 +40,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
-import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
+import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
 import { HARD_TEXT, packagedRoot } from '../support/packaged-kit.ts'
 
 type Rec = { seq: number; type: string; data?: any; [key: string]: unknown }
 interface Workspace { name: string; path: string; workspaceId: string }
 interface Runtime {
-  api(namespace: string, method: string, request?: unknown): Promise<any>
+  api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   addWorkspace(options: { name: string }): Promise<Workspace>
   sessionTrace(sessionId: string): Rec[]
   childTraces(sessionId: string): { sessionId: string; parentSessionId: string; trace: Rec[] }[]
@@ -120,6 +124,27 @@ async function reviewed(rt: Runtime, sessionId: string, final: RegExp, timeoutMs
   await settled(rt, sessionId, final, timeoutMs)
   await rt.waitForTrace(sessionId, records => JSON.stringify(records).includes('initial judgement submitted') && closed(records), { timeoutMs })
   return settled(rt, sessionId, final, timeoutMs)
+}
+
+/**
+ * Wait until `done(trace)` holds, the conversation has `children` helpers, and the root and every helper are closed
+ * (a woken turn included), then return the root trace.
+ */
+async function quiet(rt: Runtime, sessionId: string, done: (records: Rec[]) => boolean, children: number, timeoutMs = 120_000): Promise<Rec[]> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const trace = rt.sessionTrace(sessionId)
+    const kids = rt.childTraces(sessionId)
+    if (done(trace) && kids.length === children && closed(trace) && kids.every(c => closed(c.trace))) {
+      // Settled twice in a row, so a result just delivered has started its turn.
+      await new Promise(resolve => setTimeout(resolve, 1500))
+      const again = rt.sessionTrace(sessionId)
+      if (again.length === trace.length && closed(again)) return again
+      continue
+    }
+    if (Date.now() > deadline) throw new Error(`not quiet: ${kids.length} helper(s), root closed ${closed(trace)}`)
+    await new Promise(resolve => setTimeout(resolve, 200))
+  }
 }
 
 function closed(trace: Rec[]): boolean {
@@ -244,6 +269,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     // result reached it.
     assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 1, 'exactly one review check')
     assert.match(JSON.stringify(notices(trace, REVIEW_CHECK_KIND)[0]!.data.content), /UNREVIEWED/)
+    // The outcome path is the review check's: no delivery check at the answer.
+    assert.equal(notices(trace, DELIVERY_KIND).length, 0)
     assert.ok(JSON.stringify(trace).includes('host-started review R1: initial judgement submitted'), 'the review result reached the lead')
     assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
     assert.deepEqual(await audit(rt, id), [])
@@ -314,15 +341,107 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const trace = await settled(rt, id, /the lead delegated after its checkpoint/)
     assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
     assert.equal(notices(trace, CORRECTIVE_KIND).length, 0)
+    assert.equal(notices(trace, DELIVERY_KIND).length, 0, 'it delivered through outcome.py: the review check owns that')
     assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
     assert.ok(shimLog(ws).every(entry => entry.argv.slice(0, 2).join(' ') !== 'team review'))
+  })
+
+  test('a lead that delegated a design branch and answers after more work gets fresh optical and mission reviews before its answer stands, once', async () => {
+    const ws = await workspace(rt, 'delegate-final')
+    const id = await start(rt, ws, 'team-delegate-final')
+    await rt.waitForTrace(id, r => notices(r, DELIVERY_KIND).length > 0, { timeoutMs: 120_000 })
+    // Both reviewers' results reach the lead and every turn ends.
+    const trace = await quiet(rt, id, r => /R1: initial judgement submitted/.test(JSON.stringify(r)) && /R2: initial judgement submitted/.test(JSON.stringify(r)), 3)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
+    // The design helper satisfied the checkpoint, so no corrective review came; no outcome was written.
+    assert.equal(notices(trace, CORRECTIVE_KIND).length, 0)
+    assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 0)
+    assert.equal(existsSync(join(ws.path, 'deliverable/outcome.json')), false)
+    const delivery = notices(trace, DELIVERY_KIND)
+    assert.equal(delivery.length, 1, 'exactly one delivery check, also after the turns the reviewers woke')
+    // At the answer: after the last design step's result and the lead's first final text.
+    const bash = results(trace, 'bash')
+    assert.equal(bash.length, 5)
+    const firstFinal = trace.find(r => r.type === 'assistant/message' && JSON.stringify(r.data).includes('the delegated design is delivered'))
+      ?? trace.find(r => JSON.stringify(r.data ?? '').includes('the delegated design is delivered'))
+    assert.ok(delivery[0]!.seq > bash.at(-1)!.seq, 'after the final simulation')
+    assert.ok(firstFinal !== undefined && delivery[0]!.seq > firstFinal.seq, 'steered in after the answer, before the turn closed')
+    const said = JSON.stringify(delivery[0]!.data.content)
+    assert.match(said, /optical review R1 by `optical-reviewer`, mission review R2 by `mission-reviewer`/)
+    assert.match(said, /A design helper's work is not a review/)
+    assert.match(said, /never call the work reviewed before then/)
+    // The lead answered again in the same turn after reading it.
+    const turnOf = (seq: number) => trace.filter(r => r.type === 'turn/start' && r.seq < seq).length
+    assert.equal(turnOf(delivery[0]!.seq), turnOf(firstFinal.seq))
+    // One commander and two distinct fresh staff reviewers, each with its own Kit review.
+    const children = rt.childTraces(id)
+    assert.deepEqual(children.map(c => c.trace[0]?.agentPreset).sort(), ['os-optics-commander', 'os-optics-staff', 'os-optics-staff'])
+    const log = shimLog(ws)
+    const host = log.filter(e => e.env.DSH_SESSION_ID === id && e.argv[0] === 'team' && ['init', 'review'].includes(e.argv[1] ?? ''))
+    assert.deepEqual(host.map(e => e.argv.slice(0, 4).join(' ')), ['team init --text Design the optics. [os-optics-mock-team:team-delegate-final]', 'team review start optical', 'team review start mission'])
+    for (const e of host) assert.equal(e.env.DSH_OSO_PRESET, 'os-optics-lead')
+    const reviewers = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff')
+    const submitted = reviewers.map(c => log.filter(e => e.env.DSH_SESSION_ID === c.sessionId).map(e => [e.argv.slice(0, 5).join(' '), e.env.DSH_OSO_AGENT_NAME, e.env.DSH_OSO_CONTEXT, e.env.DSH_OSO_PARENT_SESSION_ID]))
+    assert.deepEqual(submitted.flat().sort(), [
+      ['team review submit R1 initial', 'optical-reviewer', 'fresh', id], ['team review submit R2 initial', 'mission-reviewer', 'fresh', id],
+    ])
+    assert.notEqual(reviewers[0]!.sessionId, reviewers[1]!.sessionId)
+    const journal = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    assert.deepEqual(journal.filter(e => e.type === 'review' && e.action === 'start').map(e => [e.id, e.kind, e.actor?.root]), [['R1', 'optical', id], ['R2', 'mission', id]])
+    assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
+    assert.deepEqual(await audit(rt, id), [])
+  })
+
+  test('a delegating lead that recorded its decision gets its unreviewed scope named at the answer, and no helper', async () => {
+    const ws = await workspace(rt, 'delegate-final-opt-out')
+    const id = await start(rt, ws, 'team-delegate-final-opt-out')
+    await rt.waitForTrace(id, r => notices(r, DELIVERY_KIND).length > 0, { timeoutMs: 120_000 })
+    const trace = await quiet(rt, id, () => true, 1)
+    const delivery = notices(trace, DELIVERY_KIND)
+    assert.equal(delivery.length, 1)
+    const said = JSON.stringify(delivery[0]!.data.content)
+    assert.match(said, /Unreviewed: no optical review; no mission review\. You recorded your decision/)
+    assert.match(said, /state the unreviewed scope apart from the physical results/)
+    assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
+    assert.ok(shimLog(ws).every(e => e.argv.slice(0, 2).join(' ') !== 'team review'), 'no review opened')
+    assert.deepEqual(await audit(rt, id), [])
+  })
+
+  test('with Agent Teams switched off by the user, the delegating lead gets the scope named and no helper is started', async () => {
+    const ws = await workspace(rt, 'delegate-final-teams-off')
+    const { sessionId: id } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: 'os-optics-lead' })
+    await rt.api('agentTeams', 'setEnabled', undefined, { args: { agentId: id, enabled: false } })
+    await prompt(rt, id, 'team-delegate-final')
+    await rt.waitForTrace(id, r => notices(r, DELIVERY_KIND).length > 0, { timeoutMs: 120_000 })
+    const trace = await quiet(rt, id, () => true, 1)
+    const delivery = notices(trace, DELIVERY_KIND)
+    assert.equal(delivery.length, 1)
+    assert.match(JSON.stringify(delivery[0]!.data.content), /Agent Teams is off for this conversation/)
+    assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
+    assert.ok(shimLog(ws).every(e => e.argv.slice(0, 2).join(' ') !== 'team review'))
+  })
+
+  test('a turn the user cancels gets no delivery check and no review work', async () => {
+    const ws = await workspace(rt, 'delegate-cancel')
+    const id = await start(rt, ws, 'team-delegate-cancel')
+    // The commander is done and the optimisation ran; the last step is slow: cancel then.
+    await rt.waitForTrace(id, r => results(r, 'bash').length >= 3, { timeoutMs: 120_000 })
+    await rt.waitForTrace(rt.childTraces(id)[0]?.sessionId ?? id, closed, { timeoutMs: 60_000 })
+    await rt.api('session', 'cancel', { sessionId: id })
+    const trace = await rt.waitForTrace(id, r => r.some(x => x.type === 'turn/end' && x.data?.reason?.kind === 'aborted'), { timeoutMs: 60_000 })
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    const after = rt.sessionTrace(id)
+    assert.ok(trace.length > 0)
+    assert.equal(notices(after, DELIVERY_KIND).length, 0)
+    assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
+    assert.ok(shimLog(ws).every(e => e.argv.slice(0, 2).join(' ') !== 'team review'))
   })
 
   test('simple direct work gets no notice', async () => {
     const ws = await workspace(rt, 'simple')
     const id = await start(rt, ws, 'team-simple')
     const trace = await settled(rt, id, /the simple design is delivered/)
-    for (const kind of [CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND]) assert.equal(notices(trace, kind).length, 0, kind)
+    for (const kind of [CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND]) assert.equal(notices(trace, kind).length, 0, kind)
     assert.equal(rt.childTraces(id).length, 0)
     assert.ok(shimLog(ws).every(entry => entry.env.DSH_OSO_REVIEW_EXPECTED === undefined))
   })
@@ -439,6 +558,7 @@ describe('team observer, User-Directed mode', { timeout: TIMEOUT }, () => {
     assert.equal(notices(trace, CHECKPOINT_KIND).length, 0)
     assert.equal(notices(trace, REVIEW_CHECK_KIND).length, 0)
     assert.equal(notices(trace, CORRECTIVE_KIND).length, 0)
+    assert.equal(notices(trace, DELIVERY_KIND).length, 0)
     assert.equal(rt.childTraces(id).length, 0)
     // The identity is attested in every mode.
     assert.ok(shimLog(ws).every(entry => entry.env.DSH_OSO_PRESET === 'os-optics-lead'))
@@ -514,5 +634,28 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     assert.deepEqual(starts.map(e => [e.id, e.actor?.root]), [['R1', id], ['R2', second]])
     assert.ok(String(starts[1].focus ?? '').endsWith(briefOf('team-solo-evaluate')), JSON.stringify(starts[1]))
     assert.equal(after.filter(e => e.type === 'ledger' && e.kind === 'requirement').length, 1)
+  })
+
+  test('the delivery check opens an optical and a mission review with the real Kit, as the lead, for two fresh reviewers', async () => {
+    const ws = await workspace(rt, 'real-kit-delivery')
+    const id = await start(rt, ws, 'team-delegate-final-evaluate')
+    await rt.waitForTrace(id, r => notices(r, DELIVERY_KIND).length > 0, { timeoutMs: 120_000 })
+    const trace = await quiet(rt, id, () => true, 3)
+    assert.equal(notices(trace, CORRECTIVE_KIND).length, 0, 'the design helper satisfied the checkpoint')
+    const delivery = notices(trace, DELIVERY_KIND)
+    assert.equal(delivery.length, 1)
+    assert.match(JSON.stringify(delivery[0]!.data.content), /optical review R1 by `optical-reviewer`, mission review R2 by `mission-reviewer`/)
+    const children = rt.childTraces(id)
+    assert.deepEqual(children.map(c => c.trace[0]?.agentPreset).sort(), ['os-optics-commander', 'os-optics-staff', 'os-optics-staff'])
+    const journal = readFileSync(join(ws.path, '.os-optics/team/journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const opened = journal.filter(e => e.type === 'review' && e.action === 'start')
+    assert.deepEqual(opened.map(e => [e.id, e.kind, e.actor?.root, e.actor?.preset, e.actor?.context]),
+      [['R1', 'optical', id, 'os-optics-lead', 'root'], ['R2', 'mission', id, 'os-optics-lead', 'root']])
+    // Each reviewer's task is its own review's Kit prompt, verbatim.
+    const prompts = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff').map(c => (c.trace.find(r => r.type === 'user/message')?.data?.content ?? [])
+      .map((part: any) => part?.text).find((text: unknown) => typeof text === 'string' && text.startsWith('Read .os-optics/team/reviews/')))
+    assert.deepEqual(prompts.map(p => /reviews\/(R\d)\//.exec(String(p))?.[1]).sort(), ['R1', 'R2'])
+    for (const review of ['R1', 'R2']) assert.ok(existsSync(join(ws.path, `.os-optics/team/reviews/${review}/brief-initial.md`)))
+    assert.deepEqual(await audit(rt, id), [])
   })
 })
