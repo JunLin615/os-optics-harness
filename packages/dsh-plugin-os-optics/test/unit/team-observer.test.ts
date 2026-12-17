@@ -1241,6 +1241,31 @@ test('Engine runs of a Project are design work; other Engine verbs and the Kit l
   assert.equal(classify({ command: 'os-optics project run p.json', ok: false, output: '' }, none).signal, undefined)
 })
 
+test('simple direct Engine iteration (two plain project runs) gets no checkpoint, no review and no review expectation', async () => {
+  const f = deliveryRuntime()
+  await call(f, 'S-lead', 'os-optics project run lens.json --out-dir results/runs/a')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  await call(f, 'S-lead', 'os-optics project run lens.json --out-dir results/runs/b')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  assert.deepEqual(await stopTurn(f), [])
+  assert.equal(f.starts.length, 0)
+  assert.equal(f.kitCalls.length, 0)
+  assert.equal(f.observer.reviewExpected('S-lead'), false)
+  assert.equal(wantsCheckpoint({ mode: 'autonomous', preset: 'os-optics-lead', isRoot: true, alreadyNotified: false,
+                                 signal: { kind: 'engine', detail: 'an Engine project run of the design' } }), false)
+})
+
+test('an Engine run after finished reviews is design work they do not cover', async () => {
+  const { f } = await coverageCase([kitRow('R1', 'optical'), kitRow('R2', 'mission')])
+  assert.deepEqual(await stopTurn(f), [])
+  await call(f, 'S-lead', 'os-optics project run lens.json --out-dir results/runs/c')
+  assert.deepEqual(await step(f, 'S-lead'), [], 'no corrective review from an Engine run')
+  const said = await stopTurn(f)
+  assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+  assert.match(said[0]!.content[0]!.text, /optical review R1 was started before the last design work/)
+  assert.equal(f.starts.length, 0)
+})
+
 test('an archived conversation is never woken by a helper-failed notice (Harness #38), and gets no delivery check', async () => {
   const archived: string[] = []
   const f = deliveryRuntime()

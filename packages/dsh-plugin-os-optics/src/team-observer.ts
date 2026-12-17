@@ -236,7 +236,7 @@ export function wantsCheckpoint(input: {
   mode: DesignMode; preset: string | undefined; isRoot: boolean; alreadyNotified: boolean; signal: Signal | undefined
 }): boolean {
   return input.mode === 'autonomous' && input.preset === LEAD_PRESET && input.isRoot && !input.alreadyNotified
-    && input.signal !== undefined && input.signal.kind !== 'terminal'
+    && input.signal !== undefined && input.signal.kind !== 'terminal' && input.signal.kind !== 'engine'
 }
 
 /** The checkpoint notice: it names the signal and asks for a decision; it is not an order. */
@@ -348,7 +348,8 @@ export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.mode !== 'autonomous') return { act: false, why: 'mode' }
   if (f.preset !== LEAD_PRESET) return { act: false, why: 'preset' }
   if (!f.isRoot) return { act: false, why: 'not-root' }
-  if (f.signal === undefined) return { act: false, why: 'no-signal' }
+  // an Engine run is design work, not a costly signal
+  if (f.signal === undefined || f.signal.kind === 'engine') return { act: false, why: 'no-signal' }
   if (f.checkpoint === 'none') return { act: false, why: 'no-checkpoint' }
   if (f.checkpoint === 'queued') return { act: false, why: 'not-delivered' }
   if (f.attempted) return { act: false, why: 'attempted' }
@@ -1135,8 +1136,10 @@ export class TeamObserver {
           if (id === root) state.workAtOutcome = state.work
           continue
         }
-        state.substantive = true
-        this.substantive.add(root)
+        if (signal.kind !== 'engine') {
+          state.substantive = true
+          this.substantive.add(root)
+        }
         if (!reviewer) {
           state.work++
           state.workDetail = signal.detail
@@ -1325,6 +1328,12 @@ export class TeamObserver {
     // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
     if (!isSubagent(agent.session.header) && this.delivered.has(root) && isStrategyDecision(call)) state.decided = true
     if (signal === undefined) return
+    // An Engine run is design work (it stales earlier reviews), never on its own a sign that the design outgrew a quick
+    // one: simple direct iteration gets no checkpoint, no corrective review and no review expectation.
+    if (signal.kind === 'engine') {
+      await this.recordWork(agent, root, state, signal)
+      return
+    }
     if (signal.kind !== 'terminal') {
       state.substantive = true
       this.substantive.add(root)
