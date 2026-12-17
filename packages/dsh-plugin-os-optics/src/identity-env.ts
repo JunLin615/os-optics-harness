@@ -15,8 +15,10 @@
  * - `DSH_OSO_REVIEW_EXPECTED`: `1` once the team observer (`team-observer.ts`) saw substantive design work in this
  *   conversation, so the delivery record asks for independent reviews.
  * - The design binding (`design-binding.ts`, `BINDING_ENV`): `DSH_OSO_DESIGN_ID`, `_WORKSPACE`, `_VARIANT`, `_BASE`,
- *   `_SOURCE` of the design this agent writes; none of them when the conversation has no design yet (the runtime
- *   discards ambient `DSH_*` values, and `hostCallEnv` removes inherited ones).
+ *   `_SOURCE` of the design this agent writes, and `_DIR`, the absolute working folder of its working copy (where its
+ *   project files, runs and deliverable go; the tool gate keeps its shell calls and file writes there); none of them
+ *   when the conversation has no design yet (the runtime discards ambient `DSH_*` values, and `hostCallEnv` removes
+ *   inherited ones).
  *
  * The OS Optics Kit stamps these on its team journal (`actor`), so a record shows which agent did each step and
  * whether a review came from a fresh helper. They are the host's word against honest mistakes, not a security

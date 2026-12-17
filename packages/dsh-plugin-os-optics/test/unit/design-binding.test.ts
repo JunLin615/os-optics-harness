@@ -22,6 +22,7 @@ import {
 } from '../../src/design-binding-contract.ts'
 import { hostCallEnv, type HeaderLike } from '../../src/identity-env.ts'
 import type { DesignMode } from '../../src/policy.ts'
+import { fakeSeeder } from '../fixtures/design-seed/fake.ts'
 
 const roots: string[] = []
 function tmp(): string {
@@ -39,6 +40,7 @@ function deps(store: DesignBindings, options: { mode?: DesignMode; running?: str
     now: () => new Date(Date.UTC(2026, 11, 17, 12, 0, counter++)),
     newId: () => `d-${(counter++).toString(16).padStart(12, '0')}`,
     running: () => options.running ?? [],
+    seed: fakeSeeder(),
   }
 }
 const lead = (id: string, workspace: string): Caller => ({ id, header: { id }, root: id, workspace })
@@ -282,7 +284,7 @@ test('variant: a working copy of the bound design from its head node; the baseli
   assert.match(named.variant!, /^v-[0-9a-f]{6}$/)
   // A helper's variant binds that helper only.
   const helper: Caller = { id: 'S-helper', header: { id: 'S-helper', origin: 'subagent', parentSession: 'S-lead' }, root: 'S-lead', workspace: ws }
-  const own = ok(await run(d, helper, { action: 'variant', name: 'narrow', base: 'abcdef12' })).binding!
+  const own = ok(await run(d, helper, { action: 'variant', name: 'narrow', base: 'abcdef1234' })).binding!
   assert.equal(own.variant, 'narrow')
   assert.equal(store.bindingFor('S-lead')?.variant, named.variant)
 })
@@ -292,6 +294,7 @@ test('derive: a new design with its source (a design and node, or legacy history
   const store = new DesignBindings().configure({})
   const d = deps(store)
   const src = ok(await run(d, lead('S-1', ws), { action: 'new', title: 'Base lens', spec: 'f=50' })).binding!.design
+  tree(designDir(ws, src), 'abcdef12')
   const derived = ok(await run(d, lead('S-2', ws), { action: 'derive', source: `${src}@abcdef12`, title: 'Faster lens' }))
   const record = readDesign(ws, derived.binding!.design)!
   assert.deepEqual(record.source, { design: src, node: 'abcdef12' })
