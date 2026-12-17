@@ -76,6 +76,10 @@ test('design writes: Kit, Engine and workspace-script commands that change somet
     'os-optics project run p.json --out-dir runs/a', 'python -m os_optics project evaluate p.json',
     'os-optics workspace run', 'python scripts/evaluate.py --branch wide', 'python scripts/outcome.py write --status DELIVERED',
     'echo ok; os-optics-kit node ref wide abcdef12', 'python -m os_optics_kit.live.adopt runs/a',
+    // every launcher of a Windows install (the run publisher recognises the same names)
+    'os-optics.cmd project run p.json --out-dir run', 'os-optics.bat project run p.json --out-dir run',
+    '& "C:\\OS Optics\\bin\\os-optics.ps1" project run p.json --out-dir run',
+    '& "C:/OS Optics/bin/os-optics.cmd" project run p.json --out-dir run', 'os-optics-kit.bat node commit p.json -m x',
   ]) assert.equal(designCommand(command), true, command)
   for (const command of [
     'echo 什么是球差', 'ls -la', 'os-optics-kit --help', 'os-optics-kit node log', 'os-optics-kit node show HEAD',

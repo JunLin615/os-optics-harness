@@ -1448,7 +1448,7 @@ test('review scope (pure): rows without basis are listed as unreviewed scope; ot
   assert.deepEqual([...old.covered], [])
   assert.deepEqual(old.gaps, [
     'optical review R1 records no review basis (recorded before review scopes): it is not counted for the baseline',
-    'mission review R2 records no review basis (recorded before review scopes): it is not counted for the baseline'])
+    'mission review R2 started before the baseline had a committed version: commit it, then a new review can cover it; not counted'])
   const foreign = reviewCoverage([designReview('R1', 'optical', BASE_BASIS, 'S-lead', { started_by: { session: 'S-lead', root: 'S-lead', design: 'd-ffffffffffff' } }),
                                   designReview('R2', 'mission', BASE_BASIS, 'S-lead', { started_by: { session: 'S-lead', root: 'S-lead' } })],
                                  'S-lead', new Set(), { design: DESIGN })

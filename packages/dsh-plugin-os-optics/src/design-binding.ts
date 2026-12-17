@@ -925,8 +925,8 @@ export const designBindings = new DesignBindings()
 // ------------------------------------------------------------------------------------------------ design writes
 
 const SEP = String.raw`(?:^|[\s;&|(\x60'"/\\=])`
-const KIT_CALL = new RegExp(String.raw`${SEP}(?:os-optics-kit(?:\.exe|\.cmd)?|os_optics_kit(?:\.[\w.]+)?)(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
-const ENGINE_CALL = new RegExp(String.raw`${SEP}(?:os-optics(?:\.exe|\.cmd)?|-m\s+os_optics)(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
+const KIT_CALL = new RegExp(String.raw`${SEP}(?:os-optics-kit(?:\.exe|\.cmd|\.bat|\.ps1)?|os_optics_kit(?:\.[\w.]+)?)(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
+const ENGINE_CALL = new RegExp(String.raw`${SEP}(?:os-optics(?:\.exe|\.cmd|\.bat|\.ps1)?|-m\s+os_optics)(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
 const SCRIPT_CALL = new RegExp(String.raw`${SEP}(evaluate|merit|outcome|post|sweep)\.py(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
 const HELP = /(?:^|\s)(?:-h|--help|--version|help)(?=\s|$)/
 
@@ -1320,9 +1320,10 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     const only = matches[0]!
     const own = deps.store.ownBinding(caller.id)
     // Continuing what this conversation already holds keeps it, unless another conversation took it over since: then
-    // this explicit continue takes it back (a new binding time).
-    const keep = own !== undefined && own.design === only.id && own.workspace === workspace && own.variant === undefined
-      && await deps.store.takenOver(caller.id) === undefined
+    // this explicit continue takes it back (a new binding time). A binding it only inherited (a side conversation
+    // opened from another one) is not its own: an explicit continue binds it anew, so it takes the working copy over.
+    const keep = own !== undefined && own.origin !== 'inherited' && own.design === only.id
+      && own.workspace === workspace && own.variant === undefined && await deps.store.takenOver(caller.id) === undefined
     try {
       return done(keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, workspace, only, origin))
     } catch (error) {

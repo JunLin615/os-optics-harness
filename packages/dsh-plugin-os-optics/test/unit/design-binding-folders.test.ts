@@ -551,6 +551,16 @@ test('take over: a later explicit continue of the same working copy by another c
   // An inherited copy (a rewind of A) never takes over.
   h.store.bind('S-rewind', { ...h.store.ownBinding('S-a')!, origin: 'inherited', bound_at: '2099-01-01T00:00:00.000Z' })
   allowed(await h.call(a, 'bash', { command: 'true', workdir: dir }))
+  // A side conversation holding only an inherited copy of A's binding: its explicit continue is a binding of its own
+  // (no silent second writer of the same folder), so it takes the working copy over from A.
+  const side = h.addAgent('S-side', ws)
+  h.store.bind('S-side', { ...h.store.ownBinding('S-a')!, origin: 'inherited', bound_at: '2000-01-01T00:00:00.000Z' })
+  const sided = await h.design(side, { action: 'continue', design: id })
+  assert.equal(sided.ok, true, JSON.stringify(sided))
+  assert.notEqual(sided.binding.origin, 'inherited')
+  assert.equal(sided.binding.dir, dir)
+  allowed(await h.call(side, 'bash', { command: 'true', workdir: dir }))
+  denied(await h.call(a, 'bash', { command: 'true', workdir: dir }), 'DESIGN_TAKEN_OVER')
 })
 
 test('realExisting resolves the links of the existing part only', () => {

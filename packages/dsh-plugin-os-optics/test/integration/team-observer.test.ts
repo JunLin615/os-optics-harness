@@ -1056,7 +1056,7 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
     assert.deepEqual(await next.stop(), [])
   })
 
-  test('reviews recorded before review scopes (no basis node) are surfaced as unreviewed scope', async () => {
+  test('reviews started before the working copy had a committed version (no basis node) are surfaced as unreviewed scope', async () => {
     const ws = workspace('nobasis')
     writeFileSync(join(ws, '.oso-shim', 'head-node'), '')
     reviewed(ws, 'S-lead')
@@ -1064,7 +1064,7 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
     shim(ws, { session: 'S-lead', root: 'S-lead' }, ['team', 'review', 'start', 'optical'])
     const said = await o.stop()
     assert.equal(said.length, 1)
-    assert.match(said[0]!.content[0]!.text, /optical review R1 records no review basis \(recorded before review scopes\)/)
-    assert.match(said[0]!.content[0]!.text, /mission review R2 records no review basis/)
+    assert.match(said[0]!.content[0]!.text, /optical review R1 started before the baseline had a committed version: commit it, then a new review can cover it/)
+    assert.match(said[0]!.content[0]!.text, /mission review R2 started before the baseline had a committed version/)
   })
 })

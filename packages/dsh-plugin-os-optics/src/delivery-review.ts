@@ -138,13 +138,15 @@ const copyName = (branch: string | null): string => (branch === null ? 'the base
 function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): string | undefined {
   const id = String(row.id)
   const basis = row.basis
-  if (basis === null || basis === undefined || typeof basis !== 'object' || Array.isArray(basis)
-    || typeof basis.node !== 'string' || basis.node === '') {
-    return `${kind} review ${id} records no review basis (recorded before review scopes): it is not counted for ${copyName(scope.variant ?? null)}`
+  const wanted = scope.variant === undefined || scope.variant === '' ? null : scope.variant
+  if (basis === null || basis === undefined || typeof basis !== 'object' || Array.isArray(basis)) {
+    return `${kind} review ${id} records no review basis (recorded before review scopes): it is not counted for ${copyName(wanted)}`
   }
   const branch = typeof basis.branch === 'string' && basis.branch !== '' ? basis.branch : null
-  const wanted = scope.variant === undefined || scope.variant === '' ? null : scope.variant
   if (branch !== wanted) return `${kind} review ${id} reviewed ${copyName(branch)}, not ${copyName(wanted)}: not counted`
+  if (typeof basis.node !== 'string' || basis.node === '') {
+    return `${kind} review ${id} started before ${copyName(wanted)} had a committed version: commit it, then a new review can cover it; not counted`
+  }
   return undefined
 }
 
