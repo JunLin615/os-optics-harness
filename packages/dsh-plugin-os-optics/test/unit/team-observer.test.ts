@@ -313,7 +313,24 @@ test('runtime: one review check per outcome content, at most two per conversatio
   assert.deepEqual(await write('UNREVIEWED', 'd'), [])
 })
 
-test('runtime: a bound conversation\'s outcome is read in its design\'s workspace, not the call\'s folder', async () => {
+test('runtime: a bound conversation\'s outcome is read in its working copy\'s folder, never the workspace\'s deliverable', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'oso-bound-dir-'))
+  const folder = join(ws, 'designs/lens-0123ab/variants/wide')
+  const f = fakeRuntime('autonomous', [], { options: { bindings: { bindingFor: () => ({ workspace: ws, design: 'd-0123456789ab', variant: 'wide', origin: 'agent', bound_at: 'x', dir: folder }) } } })
+  // Another design's (or a legacy) outcome in the workspace's own deliverable/: not this conversation's.
+  mkdirSync(join(ws, 'deliverable'))
+  writeFileSync(join(ws, 'deliverable/outcome.json'), JSON.stringify({ schema_version: 2, review: { status: 'UNREVIEWED', unreviewed_scope: ['x'] } }))
+  await call(f, 'S-lead', 'python scripts/outcome.py write', '{"status":"WRITTEN"}')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  mkdirSync(join(folder, 'deliverable'), { recursive: true })
+  writeFileSync(join(folder, 'deliverable/outcome.json'), JSON.stringify({ schema_version: 2, review: { status: 'PARTIAL', unreviewed_scope: ['no mission review'] } }))
+  await call(f, 'S-lead', 'python scripts/outcome.py write', '{"status":"WRITTEN"}')
+  const said = await step(f, 'S-lead')
+  assert.deepEqual(said.map(m => m.source.kind), [REVIEW_CHECK_KIND])
+  assert.match(String((said[0]!.source as { summary?: unknown }).summary), /PARTIAL/)
+})
+
+test('runtime: a binding written before working folders (no dir) keeps its design\'s workspace outcome', async () => {
   const other = mkdtempSync(join(tmpdir(), 'oso-bound-ws-'))
   const f = fakeRuntime('autonomous', [], { options: { bindings: { bindingFor: () => ({ workspace: other, design: 'd-0123456789ab', origin: 'agent', bound_at: 'x' }) } } })
   mkdirSync(join(other, 'deliverable'))
@@ -1175,7 +1192,8 @@ test('bound conversation: the design\'s own journal and Kit status (with the bin
     assert.equal(c.cwd, f.workspace)
   }
   // The same in the design's own journal: covered by the Kit's judgement of the design's reviews.
-  const g = deliveryRuntime({ status: () => statusOf([kitRow('R1', 'optical'), kitRow('R2', 'mission')]),
+  const designRow = (id: string, kind: string) => kitRow(id, kind, { started_by: { session: 'S-lead', root: 'S-lead', design: DESIGN }, basis: { branch: null, node: 'abc123', project_hash: 'osc1:x' } })
+  const g = deliveryRuntime({ status: () => statusOf([designRow('R1', 'optical'), designRow('R2', 'mission')]),
                               options: { bindings: { bindingFor: id => (id === 'S-lead' ? { workspace: g.workspace, design: DESIGN, origin: 'agent', bound_at: 'x' } : undefined) } } })
   await delegateThenWork(g)
   const team = join(g.workspace, '.os-optics/designs', DESIGN, 'team')
@@ -1391,4 +1409,75 @@ test('runtime: a reviewer\'s own runs are not design work; a delivery check befo
   const after = await stopTurn(g)
   assert.deepEqual(after.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'], 'new work: named; the one attempt was made')
   assert.equal(g.starts.length + g.kitCalls.length, 0)
+})
+
+// ---- review scope of a bound working copy (Decision 2): design, branch and basis of each review
+
+const BASE_BASIS = { branch: null, node: 'aaa111', project_hash: 'osc1:base' }
+/** A finished independent review of design DESIGN, started by conversation `root` on `basis`. */
+const designReview = (id: string, kind: string, basis: unknown = BASE_BASIS, root = 'S-lead', over: Record<string, unknown> = {}) =>
+  kitRow(id, kind, { started_by: { session: root, root, preset: 'os-optics-lead', context: 'root', design: DESIGN }, basis, ...over })
+
+test('review scope (pure): a variant never inherits its baseline\'s reviews; its own fresh reviews and an unchanged continuation pass', () => {
+  const baseline = [designReview('R1', 'optical'), designReview('R2', 'mission')]
+  // The baseline reviewed twice: covered for the baseline, by any conversation of the design (deliberate continuation).
+  assert.deepEqual([...reviewCoverage(baseline, 'S-lead', new Set(), { design: DESIGN }).covered], ['optical', 'mission'])
+  assert.deepEqual([...reviewCoverage(baseline, 'S-next', new Set(), { design: DESIGN }).covered], ['optical', 'mission'])
+  // The same reviews for variant aspheric: not covered, named as the baseline's.
+  const aspheric = reviewCoverage(baseline, 'S-lead', new Set(), { design: DESIGN, variant: 'aspheric' })
+  assert.deepEqual([...aspheric.covered], [])
+  assert.deepEqual(aspheric.gaps, ['optical review R1 reviewed the baseline, not variant aspheric: not counted',
+                                   'mission review R2 reviewed the baseline, not variant aspheric: not counted'])
+  // Two distinct fresh reviewers of the variant itself: covered (beside the baseline's history, still listed for the baseline).
+  const own = [...baseline, designReview('R3', 'optical', { branch: 'aspheric', node: 'bbb222', project_hash: 'osc1:v' }),
+               designReview('R4', 'mission', { branch: 'aspheric', node: 'bbb222', project_hash: 'osc1:v' })]
+  assert.deepEqual([...reviewCoverage(own, 'S-lead', new Set(), { design: DESIGN, variant: 'aspheric' }).covered], ['optical', 'mission'])
+  assert.deepEqual([...reviewCoverage(own, 'S-lead', new Set(), { design: DESIGN, variant: 'wide' }).covered], [], 'an unrelated branch')
+  // A commit on the branch after the review, or a changed mandate: not current.
+  const later = reviewCoverage([designReview('R1', 'optical', BASE_BASIS, 'S-first', { commits_since_start: 1 }),
+                                designReview('R2', 'mission', BASE_BASIS, 'S-first', { mandate_changes_since_start: 2 })], 'S-next', new Set(), { design: DESIGN })
+  assert.deepEqual([...later.covered], [])
+  assert.deepEqual(later.gaps, ['1 design commit(s) after optical review R1', 'the mandate changed after mission review R2 (2 change(s))'])
+})
+
+test('review scope (pure): rows without basis are listed as unreviewed scope; other designs and unattested starters never count', () => {
+  const { basis: _dropped, ...noBasis } = designReview('R5', 'optical')
+  assert.deepEqual([...reviewCoverage([noBasis], 'S-lead', new Set(), { design: DESIGN }).covered], [], 'a row without the basis field')
+  const old = reviewCoverage([designReview('R1', 'optical', null), designReview('R2', 'mission', { branch: null, node: null })],
+                             'S-lead', new Set(), { design: DESIGN })
+  assert.deepEqual([...old.covered], [])
+  assert.deepEqual(old.gaps, [
+    'optical review R1 records no review basis (recorded before review scopes): it is not counted for the baseline',
+    'mission review R2 records no review basis (recorded before review scopes): it is not counted for the baseline'])
+  const foreign = reviewCoverage([designReview('R1', 'optical', BASE_BASIS, 'S-lead', { started_by: { session: 'S-lead', root: 'S-lead', design: 'd-ffffffffffff' } }),
+                                  designReview('R2', 'mission', BASE_BASIS, 'S-lead', { started_by: { session: 'S-lead', root: 'S-lead' } })],
+                                 'S-lead', new Set(), { design: DESIGN })
+  assert.deepEqual([...foreign.covered], [])
+  assert.deepEqual(foreign.gaps, ['optical review R1 belongs to another design; not counted',
+                                  'mission review R2 was started without an attested design; not counted'])
+  // A review open at the conversation's last design work does not cover it, whoever started it.
+  assert.deepEqual([...reviewCoverage([designReview('R1', 'optical', BASE_BASIS, 'S-first')], 'S-next', new Set(['R1']), { design: DESIGN }).covered], [])
+  // Unbound: unchanged (this conversation's own rows, basis not needed).
+  assert.deepEqual([...reviewCoverage([kitRow('R1', 'optical'), kitRow('R2', 'mission')], 'S-lead').covered], ['optical', 'mission'])
+})
+
+test('runtime: a lead bound to variant aspheric of a design whose baseline was reviewed twice gets the unreviewed scope named', async () => {
+  const rows = [designReview('R1', 'optical'), designReview('R2', 'mission')]
+  const f = deliveryRuntime({ status: () => statusOf(rows), options: { bindings: {
+    bindingFor: id => (id === 'S-lead' ? { workspace: f.workspace, design: DESIGN, variant: 'aspheric', origin: 'user', bound_at: 'x', dir: join(f.workspace, 'designs/x/variants/aspheric') } : undefined),
+  } } })
+  await delegateThenWork(f)
+  // This conversation opened its own reviews in the design's journal (so the Kit is asked), not finished yet.
+  const team = join(f.workspace, '.os-optics/designs', DESIGN, 'team')
+  mkdirSync(team, { recursive: true })
+  writeFileSync(join(team, 'journal.jsonl'), ['optical', 'mission'].map((kind, i) => JSON.stringify({
+    schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start', id: `R${i + 3}`, kind, actor: { session: 'S-lead', root: 'S-lead', design: DESIGN, variant: 'aspheric' },
+  })).join('\n') + '\n')
+  const said = await stopTurn(f)
+  assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+  assert.match(said[0]!.content[0]!.text, /optical review R1 reviewed the baseline, not variant aspheric/)
+  assert.match(said[0]!.content[0]!.text, /mission review R2 reviewed the baseline, not variant aspheric/)
+  assert.equal(f.starts.length, 0, 'no new dispatch: the scope is named')
+  assert.equal(f.kitCalls[0]!.env.DSH_OSO_DESIGN_DIR, join(f.workspace, 'designs/x/variants/aspheric'))
+  assert.deepEqual(await stopTurn(f), [], 'no retry')
 })
