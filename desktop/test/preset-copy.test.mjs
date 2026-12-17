@@ -95,10 +95,10 @@ async function shippedDictionaries(t) {
   const directory = temporaryDirectory(t, 'oso-desktop-preset-locales-')
   const source = join(appliedTree, ...CLIENT)
   for (const name of ['guide-locales.ts', 'oso-copy.ts', 'oso-product.ts']) copyFileSync(join(source, name), join(directory, name))
-  // locales.ts re-exports the display fold from the preset registry package, which this folder does not have; the
-  // dictionaries themselves import only guide-locales.ts.
+  // locales.ts re-exports the display fold from the preset registry package (patch 20 wraps it in oso-team-copy.ts),
+  // which this folder does not have; the dictionaries themselves import only guide-locales.ts.
   const locales = readFileSync(join(source, 'locales.ts'), 'utf8')
-    .split('\n').filter(line => !/^export \{[^}]*\} from '@deepseek-ai\//u.test(line)).join('\n')
+    .split('\n').filter(line => !/^export \{[^}]*\} from '(?:@deepseek-ai\/|\.\/oso-team-copy\.ts')/u.test(line)).join('\n')
   writeFileSync(join(directory, 'locales.ts'), locales)
   return {
     locales: await import(pathToFileURL(join(directory, 'locales.ts')).href),
@@ -138,9 +138,10 @@ test('the shipped agent-preset copy names OS Optics in every language and keeps 
       }
     })
   }
-  // The client registers the copy, not the upstream dictionaries, as the settings.agentPreset namespace.
+  // The client registers the copy, not the upstream dictionaries, as the settings.agentPreset namespace (patch 20 adds
+  // the team presets' keys around it: team-preset-names.test.mjs).
   const index = readFileSync(join(appliedTree, ...CLIENT, 'index.ts'), 'utf8')
   const registrations = [...index.matchAll(/ctx\.locale\.register\('settings\.agentPreset', ([^\n]*)\)/gu)].map(match => match[1])
   assert.equal(registrations.length, 1)
-  assert.match(registrations[0], /^osoPresetDictionaries\(\{[^}]*\}\)/u)
+  assert.match(registrations[0], /^(?:osoTeamDictionaries\()?osoPresetDictionaries\(\{[^}]*\}\)/u)
 })
