@@ -39,7 +39,32 @@ export type DesignStopView =
     readonly rootSessionId: string
     /** Helpers the last stop from this page ended (undefined after a reload: the count is not known here). */
     readonly stoppedHelpers: number | undefined
+    /** When the Host recorded the stop (a durable stop names it; absent from an earlier Host). */
+    readonly stoppedAt?: string | undefined
   }
+
+/**
+ * What the conversation's team is doing now, from the same status answer (the Command Center's activity line):
+ * whether the lead is inside a turn and how many helpers are. Never inferred from anything else.
+ */
+export interface DesignActivity {
+  readonly rootSessionId: string
+  readonly rootRunning: boolean
+  readonly activeCount: number
+  readonly names: readonly string[]
+}
+
+/** The status answer, with the durable stop time an answer may carry (`stoppedAt`, additive). */
+export type StatusWithTime = DesignStatusAnswer & { readonly stoppedAt?: string | undefined }
+
+/**
+ * The activity a status answer reports, or undefined when nothing in the conversation runs.
+ * @param status - the last status answer.
+ */
+export function designActivity(status: DesignStatusAnswer | undefined): DesignActivity | undefined {
+  if (status === undefined || (!status.rootRunning && status.activeCount === 0)) return undefined
+  return { rootSessionId: status.rootSessionId, rootRunning: status.rootRunning, activeCount: status.activeCount, names: helperNames(status.active) }
+}
 
 export const HIDDEN: DesignStopView = { state: 'hidden' }
 
@@ -55,7 +80,7 @@ export const IDLE_REFRESH_MS = 15_000
  * @param busy - a stop request is in flight.
  * @param error - the last stop request failed.
  */
-export function designStopView(status: DesignStatusAnswer | undefined, stop: DesignStopAnswer | undefined,
+export function designStopView(status: StatusWithTime | undefined, stop: DesignStopAnswer | undefined,
   busy: boolean, error: boolean): DesignStopView {
   if (status === undefined) return HIDDEN
   const lastStop = stop !== undefined && stop.rootSessionId === status.rootSessionId ? stop : undefined
@@ -67,7 +92,10 @@ export function designStopView(status: DesignStatusAnswer | undefined, stop: Des
     }
   }
   if (status.stopped) {
-    return { state: 'stopped', rootSessionId: status.rootSessionId, stoppedHelpers: lastStop?.counts.stopped }
+    return {
+      state: 'stopped', rootSessionId: status.rootSessionId, stoppedHelpers: lastStop?.counts.stopped,
+      ...(status.stoppedAt === undefined ? {} : { stoppedAt: status.stoppedAt }),
+    }
   }
   return HIDDEN
 }
@@ -94,7 +122,7 @@ export interface DesignStopDeps {
 }
 
 async function call(fetcher: typeof fetch, action: 'status' | 'stop', rootSessionId: string):
-  Promise<DesignStatusAnswer | DesignStopAnswer | undefined> {
+  Promise<StatusWithTime | DesignStopAnswer | undefined> {
   try {
     const response = await fetcher(DESIGN_STOP_ROUTE, {
       method: 'POST',
@@ -104,7 +132,11 @@ async function call(fetcher: typeof fetch, action: 'status' | 'stop', rootSessio
       cache: 'no-store',
     })
     if (!response.ok) return undefined
-    return parseDesignStopAnswer(await response.json())
+    const body: unknown = await response.json()
+    const answer = parseDesignStopAnswer(body)
+    // A durable stop's time (additive field): kept beside the checked answer.
+    const at = (body as { stoppedAt?: unknown } | null)?.stoppedAt
+    return answer?.kind === 'status' && typeof at === 'string' && at.length <= 64 ? { ...answer, stoppedAt: at } : answer
   } catch {
     return undefined
   }
@@ -112,6 +144,8 @@ async function call(fetcher: typeof fetch, action: 'status' | 'stop', rootSessio
 
 export interface DesignStopControls {
   readonly view: Observable<DesignStopView>
+  /** What the focused conversation's lead and helpers are doing now (undefined: nothing runs, or not known). */
+  readonly activity?: Observable<DesignActivity | undefined>
   /** Stop the focused conversation's whole design (no-op while a stop runs or when nothing is focused). */
   stop(): Promise<void>
 }
@@ -120,10 +154,10 @@ export interface DesignStopControls {
  * Follow the focused conversation's team into `target`.
  * @returns the controls, `refresh` and `dispose`.
  */
-export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView>):
+export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView>, activityTarget?: Cell<DesignActivity | undefined>):
   DesignStopControls & { refresh(): Promise<void>; dispose(): void } {
   let disposed = false
-  let status: DesignStatusAnswer | undefined
+  let status: StatusWithTime | undefined
   let stopAnswer: DesignStopAnswer | undefined
   let busy = false
   let error = false
@@ -135,6 +169,10 @@ export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView
     const root = deps.root.getSnapshot()
     const next = status !== undefined && status.rootSessionId === root ? designStopView(status, stopAnswer, busy, error) : HIDDEN
     if (JSON.stringify(next) !== JSON.stringify(target.getSnapshot())) target.set(next)
+    if (activityTarget !== undefined) {
+      const activity = status !== undefined && status.rootSessionId === root ? designActivity(status) : undefined
+      if (JSON.stringify(activity) !== JSON.stringify(activityTarget.getSnapshot())) activityTarget.set(activity)
+    }
   }
   const refresh = async (): Promise<void> => {
     const root = deps.root.getSnapshot()
@@ -188,6 +226,7 @@ export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView
   void refresh()
   return {
     view: target,
+    ...(activityTarget === undefined ? {} : { activity: activityTarget }),
     stop,
     refresh,
     dispose: () => {
@@ -273,14 +312,17 @@ export function installDesignStopClient(faces: DesignStopClientFaces): DesignSto
     faces.sessionStatus.subscribe(syncActivity),
   ]
   const view = faces.cell<DesignStopView>(HIDDEN)
-  const bound = bindDesignStop({ fetcher: faces.fetcher, root, activity, ...(faces.visible === undefined ? {} : { visible: faces.visible }) }, view)
+  const team = faces.cell<DesignActivity | undefined>(undefined)
+  const bound = bindDesignStop({ fetcher: faces.fetcher, root, activity, ...(faces.visible === undefined ? {} : { visible: faces.visible }) }, view, team)
   return {
     view,
+    activity: team,
     stop: () => bound.stop(),
     dispose: () => {
       for (const off of offs) off()
       bound.dispose()
       view.set(HIDDEN)
+      team.set(undefined)
     },
   }
 }

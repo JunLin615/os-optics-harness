@@ -54,8 +54,10 @@ import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
 import { startEn, startZh, type StartDict } from './start-locales.ts'
 import { START_CSS } from './start-styles.ts'
 import { registerBrand } from './brand.tsx'
-import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
+import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignActivity, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
+import { HIDDEN as DESIGN_BINDING_HIDDEN, installDesignBindingClient, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
+import { DESIGN_BINDING_CSS } from './design-binding-styles.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
 import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
 import { startAfterNewSession, watchNewSession } from './new-session.ts'
@@ -152,6 +154,10 @@ export interface OsOpticsWorkbenchApi {
   importStatus(): ImportStatusView | undefined
   /** The "Stop whole design" bar's state for the focused conversation (`design-stop.ts`). */
   designStop(): DesignStopView
+  /** The header's design control state for the focused conversation (`design-binding.ts`). */
+  designBinding(): DesignBindingView
+  /** What the focused conversation's lead and helpers are doing now (the Command Center's activity line). */
+  designActivity(): DesignActivity | undefined
 }
 
 declare global {
@@ -197,7 +203,7 @@ export function apply(ctx: Context): void {
   ctx.effect(() => {
     const style = document.createElement('style')
     style.dataset.plugin = '@os-optics/dsh-plugin-os-optics'
-    style.textContent = `${WORKBENCH_CSS}\n${START_CSS}\n${DESIGN_STOP_CSS}`
+    style.textContent = `${WORKBENCH_CSS}\n${START_CSS}\n${DESIGN_STOP_CSS}\n${DESIGN_BINDING_CSS}`
     document.head.appendChild(style)
     return () => { style.remove() }
   }, 'os-optics: styles')
@@ -319,20 +325,45 @@ export function apply(ctx: Context): void {
 
   // ---- "Stop whole design": the focused conversation's helpers and the stop for all of them (design-stop.ts) ----
   const designStopView = cell<DesignStopView>(DESIGN_STOP_HIDDEN)
+  const designActivity = cell<DesignActivity | undefined>(undefined)
   let stopDesign: () => Promise<void> = async () => undefined
+  const teamFaces = (): DesignStopClientFaces => ({
+    fetcher: (input, init) => globalThis.fetch(input, init),
+    focus,
+    sessions: ctx.sessions.list as unknown as DesignStopClientFaces['sessions'],
+    sessionStatus: ctx.uiSession.sessionStatus as unknown as DesignStopClientFaces['sessionStatus'],
+    visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+    cell,
+  })
   ctx.effect(() => {
-    const bound = installDesignStopClient({
-      fetcher: (input, init) => globalThis.fetch(input, init),
-      focus,
-      sessions: ctx.sessions.list as unknown as DesignStopClientFaces['sessions'],
-      sessionStatus: ctx.uiSession.sessionStatus as unknown as DesignStopClientFaces['sessionStatus'],
-      visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
-      cell,
-    })
+    const bound = installDesignStopClient(teamFaces())
     const off = bound.view.subscribe(() => { designStopView.set(bound.view.getSnapshot()) })
+    const offActivity = bound.activity?.subscribe(() => { designActivity.set(bound.activity?.getSnapshot()) })
     stopDesign = () => bound.stop()
-    return () => { off(); bound.dispose(); designStopView.set(DESIGN_STOP_HIDDEN); stopDesign = async () => undefined }
+    return () => {
+      off(); offActivity?.(); bound.dispose(); designStopView.set(DESIGN_STOP_HIDDEN); designActivity.set(undefined)
+      stopDesign = async () => undefined
+    }
   }, 'os-optics: design stop')
+
+  // ---- The focused conversation's design (header control; `design-binding.ts`) ----
+  const designBindingView = cell<DesignBindingView>(DESIGN_BINDING_HIDDEN)
+  let binding: DesignBindingControls | undefined
+  ctx.effect(() => {
+    const bound = installDesignBindingClient(teamFaces())
+    binding = bound
+    const off = bound.view.subscribe(() => { designBindingView.set(bound.view.getSnapshot()) })
+    return () => { off(); bound.dispose(); binding = undefined; designBindingView.set(DESIGN_BINDING_HIDDEN) }
+  }, 'os-optics: design binding')
+  const designBinding: DesignBindingControls = {
+    view: designBindingView,
+    list: () => binding?.list() ?? Promise.resolve(),
+    continueWith: (design) => binding?.continueWith(design) ?? Promise.resolve(),
+    create: (title, spec) => binding?.create(title, spec) ?? Promise.resolve(),
+    variant: () => binding?.variant() ?? Promise.resolve(),
+    browse: (on) => { binding?.browse(on) },
+    dismiss: () => { binding?.dismiss() },
+  }
 
   // ---- Events tail over the same Remote; read-only, never written back ----
   const tailFiles = (sessionId: SessionId): TailFiles => {
@@ -424,7 +455,8 @@ export function apply(ctx: Context): void {
     onboarding,
     workspaceTitles: brand.workspaceTitles,
     product: brand.product,
-    designStop: { view: designStopView, stop: () => stopDesign() },
+    designStop: { view: designStopView, activity: designActivity, stop: () => stopDesign() },
+    designBinding,
   }
 
   const diagnostics = (): string => {
@@ -521,6 +553,8 @@ export function apply(ctx: Context): void {
       return s.state === 'ready' ? s.view : undefined
     },
     designStop: () => designStopView.getSnapshot(),
+    designBinding: () => designBindingView.getSnapshot(),
+    designActivity: () => designActivity.getSnapshot(),
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)

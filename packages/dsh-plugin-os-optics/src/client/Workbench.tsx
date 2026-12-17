@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, VIEWER_POOL_CAPACITY, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
-import { computeInsets, LINEAGE_MAX, liveConversation, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
+import { computeInsets, DESIGN_SCOPE_CAPABILITY, LINEAGE_MAX, liveConversation, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
@@ -42,7 +42,9 @@ import {
 import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
 import type { ProductState } from './product-client.ts'
 import { aboutView, type AboutFact } from './about.ts'
-import { HIDDEN as DESIGN_STOP_HIDDEN, type DesignStopControls, type DesignStopView } from './design-stop.ts'
+import { HIDDEN as DESIGN_STOP_HIDDEN, type DesignActivity, type DesignStopControls, type DesignStopView } from './design-stop.ts'
+import { boundDesignOf, HIDDEN as DESIGN_BINDING_HIDDEN, teamActivityText, viewerScopeOf, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
+import { DesignBindingControl } from './DesignBindingControl.tsx'
 import { DesignStopBar } from './DesignStopBar.tsx'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
 import { projectViewerPane } from './project-viewer-pane.ts'
@@ -51,7 +53,7 @@ import { projectViewerPane } from './project-viewer-pane.ts'
 export const SESSION_SLOT = 'osOptics.workbench.session'
 
 /** Run status shown in the chat header and the minimized pill. */
-export type RunStatus = 'no-session' | 'ready' | 'running' | 'needs-input' | 'finished' | 'failed'
+export type RunStatus = 'no-session' | 'ready' | 'running' | 'needs-input' | 'finished' | 'failed' | 'stopped'
 
 /** Translate function over the workbench dictionary. */
 export type WorkbenchT = (key: keyof WorkbenchDict) => string
@@ -107,6 +109,8 @@ export interface WorkbenchControls {
   readonly product?: Observable<ProductState>
   /** "Stop whole design" for the focused conversation's helpers (`design-stop.ts`, `DesignStopBar.tsx`). */
   readonly designStop?: DesignStopControls
+  /** The focused conversation's design in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
+  readonly designBinding?: DesignBindingControls
 }
 
 /** Owner props the panel passes to its session child. */
@@ -137,6 +141,8 @@ const NO_VIEWER_SNAPSHOT: PoolSnapshot = {
 const NO_VIEWER: Observable<PoolSnapshot> = { getSnapshot: () => NO_VIEWER_SNAPSHOT, subscribe: () => () => undefined }
 const NO_DESIGN_STOP: Observable<DesignStopView> = { getSnapshot: () => DESIGN_STOP_HIDDEN, subscribe: () => () => undefined }
 const NO_PROJECT_VIEWER: Observable<ProjectViewerStatus | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
+const NO_BINDING: Observable<DesignBindingView> = { getSnapshot: () => DESIGN_BINDING_HIDDEN, subscribe: () => () => undefined }
+const NO_ACTIVITY: Observable<DesignActivity | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
 
 /** 16-px line icons for the header's compact controls (the text label stays the accessible name). */
 const ICON_PATHS = {
@@ -208,7 +214,19 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const sessionId = focus.target?.sessionId
   // While the conversation's helpers still work, its run is not over, whatever the lead's own turn did (design-stop.ts).
   const helpers = useObservable(controls.designStop?.view ?? NO_DESIGN_STOP)
-  const status: RunStatus = helpers.state === 'working' && (focus.status === 'finished' || focus.status === 'ready') ? 'running' : focus.status
+  // A design the user stopped stays "Stopped" (held until the user's next message), never "Finished" (Harness #38).
+  const idle = focus.status === 'finished' || focus.status === 'ready'
+  const status: RunStatus = helpers.state === 'working' && idle ? 'running' : helpers.state === 'stopped' && idle ? 'stopped' : focus.status
+  const team = useObservable(controls.designStop?.activity ?? NO_ACTIVITY)
+  // ---- The conversation's design (header control) and what the Viewer is asked to show ----
+  const binding = useObservable(controls.designBinding?.view ?? NO_BINDING)
+  const [bindingOpen, setBindingOpen] = useState(false)
+  const boundDesign = boundDesignOf(binding)
+  const viewerScope = viewerScopeOf(binding)
+  const viewerTarget = useMemo(() => (focus.target === undefined || (boundDesign === undefined && viewerScope === undefined)
+    ? focus.target
+    : { ...focus.target, ...(boundDesign === undefined ? {} : { design: boundDesign }), ...(viewerScope === undefined ? {} : { scope: viewerScope }) }),
+  [focus.target, boundDesign, viewerScope])
 
   // ---- View (owner decision): Command Center by default, Engineering View or Chat Only by choice, per workspace ----
   // Only the user changes it (the header switch, or the same Viewer layout chosen in another window of this profile;
@@ -260,7 +278,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
       controls.publishPool(undefined)
     }
   }, [controls, pool])
-  useEffect(() => { pool?.focus(focus.target) }, [pool, focus.target])
+  useEffect(() => { pool?.focus(viewerTarget) }, [pool, viewerTarget])
   const viewer = useObservable(pool?.snapshot ?? NO_VIEWER)
   // ---- Project Viewer lease (C10): held with the pool, so Chat Only gives it back at once ----
   const lease = useMemo(() => (pool === undefined ? undefined : controls.createViewerLease?.()), [controls, pool])
@@ -444,6 +462,13 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   // Shown as plain text only (React escapes it); the follower already stripped controls and capped it.
   const agentReason = follow.active?.reason
   const showReason = agentReason !== undefined && !follow.pinned
+  // Command Center, before this conversation's own first scene: what its lead and helpers are doing now (the Host's
+  // status answer only; nothing is shown while nothing runs). The Viewer's connection state stays its own.
+  const root = focus.target === undefined ? undefined : focus.target.conversationId ?? focus.target.sessionId
+  const ownScene = viewer.selectionDetail?.scope === 'own'
+  const activityText = activeLayout === 'presentation' && team !== undefined && team.rootSessionId === root && !ownScene
+    ? teamActivityText(team, t)
+    : undefined
   return (
     <div
       className="osw-root"
@@ -463,7 +488,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
         data-os-optics-header=""
         // A header popover (About, the agent's reason) hangs over the stage: the header layer then rises above the Start
         // view and every stage overlay (styles.ts, "Layers").
-        data-os-optics-popover={aboutOpen || (showReason && reasonOpen) ? 'open' : undefined}
+        data-os-optics-popover={aboutOpen || bindingOpen || (showReason && reasonOpen) ? 'open' : undefined}
       >
         <div className="osw-hgroup osw-hlead">
           <div className="osw-brand" data-os-optics-brand="" title={t('product.workbench')}>
@@ -490,6 +515,17 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
           </button>
         </div>
         <div className="osw-hgroup osw-hstatus">
+          {controls.designBinding === undefined
+            ? null
+            : (
+              <DesignBindingControl
+                controls={controls.designBinding}
+                t={t}
+                open={bindingOpen}
+                setOpen={(open) => { setBindingOpen(open); if (open) { setAboutOpen(false); setReasonOpen(false) } }}
+                canBrowse={!chatOnly && connected === true && visible?.capabilities.includes(DESIGN_SCOPE_CAPABILITY) === true}
+              />
+            )}
           {selection !== null
             ? (
               <span className="osw-selection" data-os-optics-selection={selection} title={`${t('viewer.selection')}: ${selection}`}>
@@ -519,7 +555,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 aria-controls={reasonOpen ? 'os-optics-layout-reason' : undefined}
                 aria-label={`${t('layout.reason')}: ${agentReason}`}
                 title={`${t('layout.reason')}: ${agentReason}`}
-                onClick={() => { setReasonOpen(open => !open); setAboutOpen(false) }}
+                onClick={() => { setReasonOpen(open => !open); setAboutOpen(false); setBindingOpen(false) }}
                 onKeyDown={(event) => { if (event.key === 'Escape' && reasonOpen) { event.preventDefault(); setReasonOpen(false) } }}
               >
                 <HeaderIcon name="agent" />
@@ -638,7 +674,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             title={t('about.title')}
             aria-expanded={aboutOpen}
             aria-controls={aboutOpen ? 'os-optics-about' : undefined}
-            onClick={() => { setAboutOpen(open => !open); setReasonOpen(false) }}
+            onClick={() => { setAboutOpen(open => !open); setReasonOpen(false); setBindingOpen(false) }}
           >
             <HeaderIcon name="about" />
             <span className="osw-btn-text">{t('about.open')}</span>
@@ -733,6 +769,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
                 onboarding={controls.onboarding}
                 project={projectViewer}
+                activity={activityText}
               />
             </>
           )}
@@ -922,7 +959,7 @@ const SAVE_NOTICE_MS = 6000
  * Entries render in insertion order and are only hidden, never moved, so a
  * cached Viewer keeps its document when it becomes visible again.
  */
-function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project }: {
+function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project, activity }: {
   pool: ViewerPool
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
@@ -933,6 +970,8 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   onboarding: OnboardingControls
   /** What the OS Optics launcher says about the focused project's own Viewer (C10), when known. */
   project?: ProjectViewerStatus | undefined
+  /** The team activity line (Command Center, before the first scene), when something runs. */
+  activity?: string | undefined
 }): ReactNode {
   const { state } = snapshot
   const workspaces = useSyncExternalStore(onboarding.workspaces.subscribe, onboarding.workspaces.getSnapshot)
@@ -1007,6 +1046,14 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
         <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
       ))}
       <p className="osw-save-notice" role="status" data-os-optics-save-notice="" hidden={!noticeShown}>{noticeShown ? t('viewer.saveNotMade') : ''}</p>
+      {activity === undefined
+        ? null
+        : (
+          <p className="osw-activity" role="status" aria-label={`${t('activity.region')}: ${activity}`} data-os-optics-activity="">
+            <span className="osw-dot" />
+            <span>{activity}</span>
+          </p>
+        )}
       <div className="osw-viewer-overlay" data-os-optics-viewer-overlay={state} hidden={overlay === undefined} aria-live="polite">
         <span className="osw-overlay-text" data-os-optics-viewer-text="">{overlay}</span>
         {pane.retry !== undefined

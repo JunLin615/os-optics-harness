@@ -6,7 +6,7 @@
  *   workbench -> Viewer  os-optics.auth.challenge {nonce, instance_id}
  *   Viewer -> workbench  os-optics.auth.proof     {nonce, instance_id, proof}
  *   Viewer -> workbench  os-optics.ready          {instance_id, page}        after the proof
- *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?, session?, lineage?}
+ *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?, session?, lineage?, design?, scope?}
  *   workbench -> Viewer  os-optics.insets         {top, right, bottom, left}
  *   workbench -> Viewer  os-optics.theme          {theme: 'light' | 'dark'}
  *   workbench -> Viewer  os-optics.locale         {locale: 'en' | 'zh-CN'}   (os-optics-kit#163)
@@ -43,6 +43,11 @@
  * selection echoes `scope`: 'off' | 'waiting' | 'own' | 'reference'. A Viewer without the capability ignores both
  * fields and shows every design of the workspace (the workbench says so).
  *
+ * Design scope (round 8): a Viewer whose `ready` lists `capabilities: ["design-scope"]` also takes `design` (the
+ * conversation's bound design id, or null when it has none) and `scope` (`design` | `conversation` | `workspace`) in
+ * `os-optics.select`, and scopes its stage, design tree, details and links to them; `workspace` is read-only browsing
+ * of every design. A Viewer without the capability gets neither key (its select is exactly what it was).
+ *
  * Host-mediated save (contract C8): a Viewer framed without downloads (the Desktop sandbox) hands a file the user
  * saves to the workbench instead: `os-optics.download {filename, mime, data}` (base64), from the Live page that
  * announced `capabilities: ["download"]`. It is the one inbound message allowed above VIEWER_MESSAGE_MAX_BYTES (up to
@@ -66,6 +71,13 @@ export interface SelectionDetail {
 
 /** The `scope` capability (C2): the Live page shows the design of the conversation `os-optics.select` names. */
 export const SCOPE_CAPABILITY = 'scope'
+/** The `design-scope` capability (round 8): the Viewer takes `design` and `scope` in `os-optics.select`. */
+export const DESIGN_SCOPE_CAPABILITY = 'design-scope'
+/** What a design-scoped Viewer shows: the bound design, this conversation's runs, or every design (read-only). */
+export const VIEWER_SCOPES = ['design', 'conversation', 'workspace'] as const
+export type ViewerScope = typeof VIEWER_SCOPES[number]
+/** A design id (the Kit tree's branch grammar, `design-binding-contract.ts` DESIGN_ID_PATTERN). */
+const DESIGN_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/
 /** At most this many rewound-from Sessions go in `lineage`. */
 export const LINEAGE_MAX = 8
 /** The scope states a Live page echoes. */
@@ -167,6 +179,10 @@ export interface ViewerSelectMessage {
   readonly session?: string
   /** Sessions it was rewound from, nearest first (C2 scope). */
   readonly lineage?: readonly string[]
+  /** The conversation's bound design, null when it has none (`design-scope` Viewers only). */
+  readonly design?: string | null
+  /** What the Viewer shows (`design-scope` Viewers only). */
+  readonly scope?: ViewerScope
 }
 
 /**
@@ -382,6 +398,23 @@ export interface SelectContext {
   readonly context?: string | undefined
   readonly session?: string | undefined
   readonly lineage?: readonly string[] | undefined
+  /** The Viewer announced `design-scope`: `design` and `scope` go in the message (absent otherwise). */
+  readonly designScope?: boolean | undefined
+  /** The conversation's bound design id (undefined or invalid: none). */
+  readonly design?: string | undefined
+  /** The user's scope choice; the default is `design` with a design, `conversation` without. */
+  readonly scope?: ViewerScope | undefined
+}
+
+/**
+ * The scope a design-scoped select names: the user's choice, except `design` without a design (then `conversation`).
+ * @param design - the bound design id, if any.
+ * @param scope - the user's choice, if any.
+ */
+export function selectScope(design: string | undefined, scope: ViewerScope | undefined): ViewerScope {
+  if (scope === 'workspace') return scope
+  if (scope === 'conversation') return scope
+  return design === undefined ? 'conversation' : 'design'
 }
 
 /**
@@ -405,7 +438,9 @@ export function selectMessage(nodeId: string | undefined, context: SelectContext
       if (valid(id) && id !== session && !lineage.includes(id)) lineage.push(id)
     }
   }
-  if (nodeId === undefined && branch === undefined && where === undefined && session === undefined) return undefined
+  const scoped = context.designScope === true
+  const design = scoped && typeof context.design === 'string' && DESIGN_ID.test(context.design) ? context.design : undefined
+  if (nodeId === undefined && branch === undefined && where === undefined && session === undefined && !scoped) return undefined
   return {
     type: 'os-optics.select',
     v: BRIDGE_VERSION,
@@ -414,6 +449,7 @@ export function selectMessage(nodeId: string | undefined, context: SelectContext
     ...(where === undefined ? {} : { context: where }),
     ...(session === undefined ? {} : { session }),
     ...(lineage.length === 0 ? {} : { lineage }),
+    ...(scoped ? { design: design ?? null, scope: selectScope(design, context.scope) } : {}),
   }
 }
 

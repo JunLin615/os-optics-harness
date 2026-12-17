@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  acceptViewerMessage, computeInsets, DOWNLOAD_MAX_BYTES, LINEAGE_MAX, liveConversation, parseExample, rewindLineage, SCOPE_STATES, selectionLabel, selectMessage, VIEWER_MESSAGE_MAX_BYTES,
+  acceptViewerMessage, computeInsets, DESIGN_SCOPE_CAPABILITY, DOWNLOAD_MAX_BYTES, selectScope, VIEWER_SCOPES, LINEAGE_MAX, liveConversation, parseExample, rewindLineage, SCOPE_STATES, selectionLabel, selectMessage, VIEWER_MESSAGE_MAX_BYTES,
   viewerLocale,
 } from '../../src/client/viewer-protocol.ts'
 
@@ -213,4 +213,31 @@ test('C8: a download message is checked field by field, and may exceed the size 
   for (const d of refused) assert.notEqual(reason(d), 'accepted', JSON.stringify(d).slice(0, 80))
   // Size: the decoded bytes, at most DOWNLOAD_MAX_BYTES.
   assert.equal(reason({ filename: 'a.txt', mime: 'text/plain', data: 'A'.repeat(Math.ceil((DOWNLOAD_MAX_BYTES + 1) / 3) * 4) }), 'too-large')
+})
+
+test('design scope (round 8): a design-scoped select names the design (or null) and the scope; an earlier Viewer gets neither', () => {
+  const base = { context: '/w', session: 'S' }
+  // An earlier Viewer: exactly the earlier message, whatever the workbench knows about the design.
+  assert.deepEqual(selectMessage(undefined, { ...base, design: 'd-0123456789ab', scope: 'workspace' }),
+    { type: 'os-optics.select', v: 1, context: '/w', session: 'S' })
+  assert.deepEqual(selectMessage(undefined, { ...base, designScope: false, design: 'd-0123456789ab' }),
+    { type: 'os-optics.select', v: 1, context: '/w', session: 'S' })
+  // Bound: the design and the default scope `design`; the user's browse choice wins.
+  assert.deepEqual(selectMessage(undefined, { ...base, designScope: true, design: 'd-0123456789ab' }),
+    { type: 'os-optics.select', v: 1, context: '/w', session: 'S', design: 'd-0123456789ab', scope: 'design' })
+  assert.deepEqual(selectMessage(undefined, { ...base, designScope: true, design: 'd-0123456789ab', scope: 'workspace' }),
+    { type: 'os-optics.select', v: 1, context: '/w', session: 'S', design: 'd-0123456789ab', scope: 'workspace' })
+  assert.deepEqual(selectMessage(undefined, { ...base, designScope: true, design: 'd-0123456789ab', scope: 'conversation' }),
+    { type: 'os-optics.select', v: 1, context: '/w', session: 'S', design: 'd-0123456789ab', scope: 'conversation' })
+  // Unbound (or an id outside the grammar): design null, scope `conversation` (never `design` without one).
+  for (const design of [undefined, 'D-UPPER', '../x', '']) {
+    assert.deepEqual(selectMessage(undefined, { ...base, designScope: true, design, scope: 'design' }),
+      { type: 'os-optics.select', v: 1, context: '/w', session: 'S', design: null, scope: 'conversation' }, String(design))
+  }
+  assert.deepEqual(selectMessage(undefined, { ...base, designScope: true, scope: 'workspace' }),
+    { type: 'os-optics.select', v: 1, context: '/w', session: 'S', design: null, scope: 'workspace' })
+  assert.equal(selectScope(undefined, undefined), 'conversation')
+  assert.equal(selectScope('d-1', undefined), 'design')
+  assert.deepEqual([...VIEWER_SCOPES], ['design', 'conversation', 'workspace'])
+  assert.equal(DESIGN_SCOPE_CAPABILITY, 'design-scope')
 })
