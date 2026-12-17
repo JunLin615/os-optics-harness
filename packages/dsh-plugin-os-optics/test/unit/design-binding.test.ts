@@ -352,6 +352,46 @@ test('busy: a helper never rebinds its conversation, and nobody rebinds while on
   assert.equal(listDesigns(ws).length, 2)
 })
 
+test('a helper\'s variant never outlives its conversation\'s design: new, continue, derive and a cold reload all move it', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const helperHeader = { id: 'S-h', origin: 'subagent', parentSession: 'S-lead' }
+  const header = (id: string): HeaderLike | undefined => (id === 'S-h' ? helperHeader : id === 'S-lead' ? { id } : undefined)
+  const store = new DesignBindings().configure({ dataDir: data, header })
+  const helper: Caller = { id: 'S-h', header: helperHeader, root: 'S-lead', workspace: ws }
+  const a = ok(await run(deps(store), lead('S-lead', ws), { action: 'new', title: 'A 45 mm', spec: '' })).binding!.design
+  const takeVariant = async (): Promise<void> => {
+    ok(await run(deps(store), helper, { action: 'variant', name: 'wide' }))
+    assert.equal(store.bindingFor('S-h')?.variant, 'wide')
+  }
+  await takeVariant()
+  // The idle helper's lead moves the conversation: the helper follows it, without the old variant.
+  const b = ok(await run(deps(store), lead('S-lead', ws), { action: 'new', title: 'B 50 mm', spec: '' })).binding!.design
+  assert.notEqual(b, a)
+  assert.equal(store.bindingFor('S-h')?.design, b)
+  assert.equal(store.bindingFor('S-h')?.variant, undefined)
+  assert.equal(store.ownBinding('S-h'), undefined)
+  assert.equal(store.envOf(store.bindingFor('S-h')).DSH_OSO_DESIGN_ID, b)
+  await takeVariant()
+  ok(await run(deps(store), lead('S-lead', ws), { action: 'continue', design: a }))
+  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [a, undefined])
+  await takeVariant()
+  const c = ok(await run(deps(store), lead('S-lead', ws), { action: 'derive', source: a, title: 'C' })).binding!.design
+  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [c, undefined])
+  // A variant of the design the conversation is on stays (the lead's own variant changes nothing for it).
+  await takeVariant()
+  ok(await run(deps(store), lead('S-lead', ws), { action: 'variant', name: 'fast' }))
+  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [c, 'wide'])
+  // A stale helper binding read back from the file (the lead moved while the helper's parent was not known): ignored.
+  const file = join(data, ...BINDINGS_FILE)
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  doc.sessions['S-h'] = { ...doc.sessions['S-h'], design: a }
+  writeFileSync(file, JSON.stringify(doc))
+  const cold = new DesignBindings().configure({ dataDir: data, header })
+  assert.equal(cold.ownBinding('S-h')?.design, a)
+  assert.deepEqual([cold.bindingFor('S-h')?.design, cold.bindingFor('S-h')?.variant], [c, 'fast'])
+})
+
 // ------------------------------------------------------------------------------------------------ Host wiring
 
 type Listener = (exec: any, next: () => Promise<any>) => Promise<any>
@@ -502,6 +542,18 @@ test('the route: status, list, new, continue, variant, derive; busy while the co
   h.agents.get('S-helper')!.status = 'idle'
   h.agents.get('S-lead')!.status = 'running'
   assert.equal((await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id })).status, 409)
+  h.agents.get('S-lead')!.status = 'idle'
+  // A helper that took a variant follows the conversation when the user moves it to another design.
+  const helperDef = h.tool()
+  const taken = await helperDef.execute({ action: 'variant', name: 'helper-v' }, { agent: h.agents.get('S-helper') })
+  assert.equal(taken.ok, true, JSON.stringify(taken))
+  assert.deepEqual([h.store.bindingFor('S-helper')?.design, h.store.bindingFor('S-helper')?.variant], [id, 'helper-v'])
+  const moved = await h.post({ action: 'new', rootSessionId: 'S-lead', title: 'Another' })
+  assert.equal(moved.status, 200)
+  assert.notEqual(moved.body.binding.design, id)
+  assert.deepEqual([h.store.bindingFor('S-helper')?.design, h.store.bindingFor('S-helper')?.variant], [moved.body.binding.design, undefined])
+  assert.equal(hostCallEnv({}, { header: { id: 'S-helper', origin: 'subagent', parentSession: 'S-lead' }, root: 'S-lead' }).DSH_OSO_DESIGN_ID,
+    moved.body.binding.design)
 })
 
 test('ensureDesign: Host-started design work registers the conversation\'s design once, as the gate would', async () => {

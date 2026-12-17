@@ -180,6 +180,11 @@ interface StoreOptions {
 
 interface AgentRef { readonly id: string; readonly session: { readonly header: HeaderLike } }
 
+/** Whether two bindings name the same design (same workspace and id; the variant may differ). */
+function sameDesign(a: DesignBinding, b: DesignBinding): boolean {
+  return a.workspace === b.workspace && a.design === b.design
+}
+
 function isBinding(value: unknown): value is DesignBinding {
   if (value === null || typeof value !== 'object') return false
   const b = value as Record<string, unknown>
@@ -244,13 +249,24 @@ export class DesignBindings {
     return header !== undefined && isSubagent(header) ? header.parentSession : undefined
   }
 
-  /** A Session's binding: its own, else (a helper) its parent's, up the subagent chain. Synchronous. */
+  /**
+   * A Session's binding: its own, else (a helper) its parent's, up the subagent chain. Synchronous. A helper's own
+   * binding (its variant) counts only while it is of the design its conversation is bound to: once the conversation
+   * moved to another design, the helper follows it (it never keeps writing the old design).
+   */
   bindingFor(sessionId: string): DesignBinding | undefined {
+    const chain: string[] = []
     let current: string | undefined = sessionId
-    for (let depth = 0; current !== undefined && depth < 64; depth++) {
-      const own = this.own.get(current)
-      if (own !== undefined) return own
+    for (let depth = 0; current !== undefined && depth < 64 && !chain.includes(current); depth++) {
+      chain.push(current)
       current = this.parentOf(current)
+    }
+    const root = this.own.get(chain.at(-1)!)
+    for (const id of chain) {
+      const own = this.own.get(id)
+      if (own === undefined) continue
+      if (root !== undefined && own !== root && !sameDesign(own, root)) continue
+      return own
     }
     return undefined
   }
@@ -340,6 +356,10 @@ export class DesignBindings {
   /** Record a Session's own binding (persisted). */
   bind(sessionId: string, binding: DesignBinding): void {
     this.own.set(sessionId, binding)
+    // Helpers below it that hold a variant of another design are stale now: they follow this binding again.
+    for (const [id, own] of [...this.own]) {
+      if (id !== sessionId && !sameDesign(own, binding) && this.descendsFrom(id, sessionId)) this.own.delete(id)
+    }
     this.resolved.add(sessionId)
     this.save()
   }
