@@ -313,6 +313,15 @@ test('runtime: one review check per outcome content, at most two per conversatio
   assert.deepEqual(await write('UNREVIEWED', 'd'), [])
 })
 
+test('runtime: a bound conversation\'s outcome is read in its design\'s workspace, not the call\'s folder', async () => {
+  const other = mkdtempSync(join(tmpdir(), 'oso-bound-ws-'))
+  const f = fakeRuntime('autonomous', [], { options: { bindings: { bindingFor: () => ({ workspace: other, design: 'd-0123456789ab', origin: 'agent', bound_at: 'x' }) } } })
+  mkdirSync(join(other, 'deliverable'))
+  writeFileSync(join(other, 'deliverable/outcome.json'), JSON.stringify({ schema_version: 2, review: { status: 'UNREVIEWED', unreviewed_scope: ['no optical review'] } }))
+  await call(f, 'S-lead', 'python scripts/outcome.py write', '{"status":"WRITTEN"}')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [REVIEW_CHECK_KIND])
+})
+
 test('runtime: a failed bound helper gets its starter one notice; an unbound or finished one none', async () => {
   const f = fakeRuntime()
   const end = f.listeners.get('subagent/end')!

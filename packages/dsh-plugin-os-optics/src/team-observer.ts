@@ -1622,7 +1622,8 @@ export class TeamObserver {
   private async checkDelivery(agent: LiveAgent, state: RootState, cwd: unknown): Promise<void> {
     if (state.reviewDigests.size >= MAX_REVIEW_CHECKS || this.stopped(agent.id)) return
     if (this.preset(agent) !== LEAD_PRESET || await this.options.modeInForce() !== 'autonomous') return
-    const dir = this.workspace(agent, cwd)
+    // A bound design's outcome is in its workspace (where the workspace script writes it), else the call's folder.
+    const dir = (await this.designOf(agent))?.workspace ?? this.workspace(agent, cwd)
     if (dir === undefined) return
     let bytes: Buffer
     try { bytes = await readFile(join(dir, OUTCOME)) } catch { return }
