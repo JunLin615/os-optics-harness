@@ -1,0 +1,42 @@
+/**
+ * Strings of the "Stop whole design" bar (`DesignStopBar.tsx`). Spread into the workbench dictionary (`locales.ts`),
+ * so the bar keeps the workbench namespace; other locales fall back to English as the rest of the workbench does.
+ * `{n}` is replaced by the bar.
+ */
+export const designStopEn = {
+  'stop.region': 'Design team',
+  'stop.teamWorking.one': 'The lead and 1 helper are working',
+  'stop.teamWorking.other': 'The lead and {n} helpers are working',
+  'stop.helpersStill.one': '1 helper is still working',
+  'stop.helpersStill.other': '{n} helpers are still working',
+  'stop.whole': 'Stop whole design',
+  'stop.wholeShort': 'Stop all',
+  'stop.wholeHint': 'Stops the lead and every helper still working in this conversation. Nothing is archived or deleted: the work so far stays, and your next message continues the design. "Stop generating" in the message box stops only the lead.',
+  'stop.stopping': 'Stopping…',
+  'stop.notStopped.one': '1 helper has not stopped yet.',
+  'stop.notStopped.other': '{n} helpers have not stopped yet.',
+  'stop.failed': 'The stop could not be sent. Try again.',
+  'stop.stopped': 'Whole design stopped. Send a message to continue.',
+  'stop.stoppedCount.one': 'Whole design stopped: 1 helper stopped. Send a message to continue.',
+  'stop.stoppedCount.other': 'Whole design stopped: {n} helpers stopped. Send a message to continue.',
+}
+
+export type DesignStopDict = typeof designStopEn
+
+export const designStopZh: DesignStopDict = {
+  'stop.region': '设计团队',
+  'stop.teamWorking.one': '主助手和 1 个协作助手正在工作',
+  'stop.teamWorking.other': '主助手和 {n} 个协作助手正在工作',
+  'stop.helpersStill.one': '还有 1 个协作助手在工作',
+  'stop.helpersStill.other': '还有 {n} 个协作助手在工作',
+  'stop.whole': '停止整个设计',
+  'stop.wholeShort': '全部停止',
+  'stop.wholeHint': '停止此对话中的主助手和所有仍在工作的协作助手。不会归档或删除任何内容：已完成的工作都会保留，发送下一条消息即可继续设计。消息框中的“停止生成”只停止主助手。',
+  'stop.stopping': '正在停止…',
+  'stop.notStopped.one': '还有 1 个协作助手尚未停止。',
+  'stop.notStopped.other': '还有 {n} 个协作助手尚未停止。',
+  'stop.failed': '停止请求未能发出，请重试。',
+  'stop.stopped': '整个设计已停止。发送消息即可继续。',
+  'stop.stoppedCount.one': '整个设计已停止：已停止 1 个协作助手。发送消息即可继续。',
+  'stop.stoppedCount.other': '整个设计已停止：已停止 {n} 个协作助手。发送消息即可继续。',
+}

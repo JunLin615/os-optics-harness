@@ -51,6 +51,7 @@ function deepSeekCardName(): string {
 const models = await runtimeDictionaries('@deepseek-ai/dsh-client-ui-settings-models')
 const workspace = await runtimeDictionaries('@deepseek-ai/dsh-client-ui-workspace')
 const general = await runtimeDictionaries('@deepseek-ai/dsh-client-ui-settings-general')
+const conversation = await runtimeDictionaries('@deepseek-ai/dsh-client-ui-conversation')
 const deepSeek = deepSeekCardName()
 
 /** Runtime controls the copy names, by where the runtime defines their labels. */
@@ -71,6 +72,7 @@ const RUNTIME: Readonly<Record<string, readonly [Pair, string] | 'deepseek'>> = 
   workspaces: [workspace, 'section.workspaces'],
   archived: [workspace, 'row.archived'],
   settings: [general, 'title'],
+  stopGenerating: [conversation, 'input.stop'],
   deepSeekCard: 'deepseek',
 }
 
@@ -106,6 +108,7 @@ const NAMES: Readonly<Record<string, readonly string[]>> = {
   'test.hint.not-configured': ['modelsPage'],
   'test.hint.missing-key': ['modelsPage', 'apply'],
   'test.hint.unknown-model': ['fetchModels'],
+  'stop.wholeHint': ['stopGenerating'],
 }
 
 /** Titles of documents the copy points to (not UI controls). */

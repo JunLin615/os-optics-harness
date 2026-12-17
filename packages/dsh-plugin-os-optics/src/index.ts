@@ -16,7 +16,8 @@
  * (`identity-env.ts`: `DSH_OSO_*`, which the Kit stamps on its team record), and the team observer
  * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, starts one
  * independent review itself (through the Kit and the runtime's subagent service) when the lead ignores the checkpoint
- * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent.
+ * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent. "Stop whole
+ * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive.
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
@@ -30,6 +31,7 @@ import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from 
 import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
+import { installDesignStop, type DesignStopHostContext } from './design-stop.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -93,6 +95,9 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   }))
   // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
   installProgressUpdates(ctx as unknown as ProgressHostContext)
+  // "Stop whole design": stop a conversation's lead and every helper it still runs, and hold late wakes until the user
+  // writes again (`isDesignStopped` is the record the team observer reads).
+  installDesignStop(ctx as unknown as DesignStopHostContext)
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   const team = installTeamObserver(ctx as unknown as ObserverContext, { modeInForce: () => currentMode(process.env) })
   installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
