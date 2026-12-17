@@ -5,8 +5,11 @@
 //
 //   (a) engines.dsh is an exact version == the harness pin (dsh/package.json) == every @deepseek-ai/dsh* devDependency
 //       == installed @deepseek-ai/dsh == dsh-app-boot == `dsh --version`
-//   (b) generated client slot catalog: `main` keyed/root, `sidebar.panellist` list/root with owner props size+active,
-//       the `conversation.content` Factory declares conversation.composer.bar (and the other children we rely on)
+//   (b) the Conversation seat (contract C6): `main` keyed/root in the generated client slot catalog; AppFrame's main
+//       outlet falls back to the reserved key `conversation`; ui-conversation registers that key at the default priority;
+//       the pinned SlotCore lets the workbench's own registration shadow it and falls back to it on abdication and
+//       dispose; `sidebar.panellist.actions` (the More menu's import row) is list/root; the `conversation.content`
+//       Factory declares conversation.composer.bar (and the other children we rely on)
 //   (c) the conversation.content Factory still accepts our { variant, phase, hero, onWorkspaceSelected } occurrence (tsc on a probe)
 //   (d) Desktop origin: the runtime still treats dsh-app://app/ as the Desktop app origin; prints the stub's frame-ancestors
 //   (e) the build's external module table == the shell's platform module table; the versions the shell provides,
@@ -16,6 +19,7 @@ import { createRequire } from 'node:module'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { WORKBENCH_MAIN_KEY, workbenchMainEntry } from '../src/client/workbench-seat.ts'
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const requireFromPkg = createRequire(join(PKG_DIR, 'package.json'))
@@ -86,16 +90,67 @@ await guarded('b', 'slot catalog', async () => {
   const main = byKey.get('main')
   record('b', "'main' is keyed/root", main?.kind === 'keyed' && main?.scope === 'root', main ? `kind=${main.kind} scope=${main.scope}` : 'slot missing')
 
-  const panel = byKey.get('sidebar.panellist')
-  const panelProps = (panel?.ownerProps ?? []).flatMap(interfaceMembers)
-  record('b', "'sidebar.panellist' is list/root", panel?.kind === 'list' && panel?.scope === 'root', panel ? `kind=${panel.kind} scope=${panel.scope}` : 'slot missing')
-  record('b', "'sidebar.panellist' owner props include size, active", ['size', 'active'].every(p => panelProps.includes(p)), `owner props: ${panelProps.join(', ') || '(none)'}`)
+  const actions = byKey.get('sidebar.panellist.actions')
+  record('b', "'sidebar.panellist.actions' is list/root", actions?.kind === 'list' && actions?.scope === 'root', actions ? `kind=${actions.kind} scope=${actions.scope}` : 'slot missing')
 
   const children = entries.filter(e => declarer(e) === 'conversation.content').map(e => e.key).sort()
   const needed = ['conversation.composer.bar', 'conversation.session']
   record('b', "factory 'conversation.content' declares the composer bar and session", needed.every(k => children.includes(k)),
     `declares: ${children.join(', ') || '(none)'}`)
   record('b', 'catalog size', null, `${entries.length} slots in ${file.slice(PKG_DIR.length + 1)}`)
+})
+
+/** Parse a runtime source file (TS/TSX) and return every call expression in it. */
+function callsIn(file) {
+  const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ES2022, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const calls = []
+  const visit = node => { if (ts.isCallExpression(node)) calls.push(node); ts.forEachChild(node, visit) }
+  visit(sf)
+  return calls
+}
+const calleeName = call => (ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : ts.isIdentifier(call.expression) ? call.expression.text : undefined)
+const objectProps = node => new Map((node && ts.isObjectLiteralExpression(node) ? node.properties : [])
+  .filter(p => ts.isPropertyAssignment(p) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)))
+  .map(p => [p.name.text, p.initializer]))
+
+await guarded('b', 'conversation seat', async () => {
+  // AppFrame renders one main cell: the selected global panel's key, else the reserved Conversation key.
+  const frame = join(pkgDir('@deepseek-ai/dsh-client-ui-layout'), 'src/client/AppFrame.tsx')
+  const outlet = callsIn(frame).find(c => calleeName(c) === 'renderSlot' && c.arguments[0] && ts.isStringLiteral(c.arguments[0]) && c.arguments[0].text === 'main')
+  const entryKey = objectProps(outlet?.arguments[2]).get('entryKey')
+  const fallback = entryKey && ts.isBinaryExpression(entryKey) && entryKey.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && ts.isStringLiteral(entryKey.right)
+    ? entryKey.right.text : undefined
+  record('b', `AppFrame's main outlet falls back to key '${WORKBENCH_MAIN_KEY}' (selectPanel(null))`, fallback === WORKBENCH_MAIN_KEY,
+    outlet ? `entryKey: ${entryKey?.getText() ?? '(none)'}` : `no renderSlot('main', …) in ${frame.slice(frame.indexOf('@deepseek-ai'))}`)
+
+  // ui-conversation's ConversationPanel takes that key at the default priority, which the workbench shadows.
+  const apply = join(pkgDir('@deepseek-ai/dsh-client-ui-conversation'), 'src/client/apply.ts')
+  const regs = callsIn(apply).filter(c => calleeName(c) === 'register').map(c => objectProps(c.arguments[0]))
+    .filter(p => p.get('name') && ts.isStringLiteral(p.get('name')) && p.get('name').text === 'main')
+  const keys = regs.map(p => p.get('key')?.getText() ?? '(no key)')
+  const priority = regs.length === 1 ? (regs[0].get('priority')?.getText() ?? 'default (0)') : undefined
+  record('b', `ui-conversation registers 'main' key '${WORKBENCH_MAIN_KEY}' at the default priority`,
+    regs.length === 1 && keys[0] === `'${WORKBENCH_MAIN_KEY}'` && priority === 'default (0)', `main registrations: ${keys.join(', ') || '(none)'}; priority ${priority ?? 'n/a'}`)
+
+  // The pinned SlotCore: the lowest priority renders, an abdicated (crashed) entry falls back, a disposed one too.
+  const bundle = join(pkgDir('@deepseek-ai/dsh-client-ui-slots'), 'lib/client.js')
+  let exported
+  const before = globalThis.window
+  globalThis.window = { __ModuleLoader__: { load: ({ factory }) => { exported = factory(() => ({})) } } }
+  try { await import(pathToFileURL(bundle).href) } finally { globalThis.window = before }
+  const core = new exported.SlotCore()
+  core.register({ name: 'root', children: { main: { kind: 'keyed', scope: 'root' } } }, () => 'Root')
+  core.register({ name: 'main', key: WORKBENCH_MAIN_KEY, children: { 'main.conversation': { kind: 'single', scope: 'session-maybe' } } }, () => 'ConversationPanel')
+  const off = core.register({ ...workbenchMainEntry('osOptics.workbench.session', () => ({})) }, () => 'Workbench')
+  const seat = () => core.entriesOfSlot('main').find(e => e.options.key === WORKBENCH_MAIN_KEY)
+  const steps = [seat()?.component()]
+  core.reportEntryError('main', seat(), new Error('smoke: crash'), { abdicate: true })
+  steps.push(seat()?.component())
+  off()
+  core.register({ ...workbenchMainEntry('osOptics.workbench.session', () => ({})) }, () => 'Workbench')
+  steps.push(seat()?.component())
+  record('b', 'SlotCore: the workbench shadows the conversation; a crash falls back to it; a new registration takes the seat again',
+    steps.join(' > ') === 'Workbench > ConversationPanel > Workbench', `seat: ${steps.join(' > ')}`)
 })
 
 // ---------- (c) conversation.content Factory contract (TypeScript) ----------

@@ -98,8 +98,11 @@ export interface OnboardingDeps {
   readonly pool: () => ViewerPool | undefined
   /** Workspace directory of the focused Session, if any. */
   readonly focusedWorkspacePath: () => string | undefined
-  /** Keep the workbench shown through the host navigation an entry point starts. */
-  readonly keepWorkbench: () => void
+  /**
+   * Show the workbench before the host navigation an entry point starts: it leaves a global page (Plugins, Schedules)
+   * and does nothing on the Conversation seat, where every Session navigation lands anyway.
+   */
+  readonly showWorkbench: () => void
   /** The focused Session's workspace directory, observed (defaults to a snapshot of `focusedWorkspacePath`). */
   readonly focusedPath?: Observable<string | undefined>
   readonly fetcher?: typeof fetch
@@ -220,7 +223,7 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
   const openProject = async (workspaceId: string): Promise<boolean> => {
     const target = known(workspaceId)
     if (target === undefined || navigation === undefined) return false
-    deps.keepWorkbench()
+    deps.showWorkbench()
     try {
       await navigation.openWorkspace(target)
     } catch {
@@ -260,7 +263,7 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
     focusedPath: deps.focusedPath ?? cell<string | undefined>(deps.focusedWorkspacePath()),
     openConversation: (sessionId) => {
       if (navigation === undefined) return false
-      deps.keepWorkbench()
+      deps.showWorkbench()
       navigation.openSession(sessionId as Parameters<UiWorkspace['openSession']>[0])
       start.update(s => ({ ...s, open: false }))
       return true
@@ -290,7 +293,7 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
     draft: (kind, workspaceId, vars) => {
       if (navigation === undefined) return 'unavailable'
       // `append` never discards text the user already typed into that Session's composer.
-      deps.keepWorkbench()
+      deps.showWorkbench()
       navigation.startSession(known(workspaceId), { prompt: draftText(kind, deps.t, vars), whenDraftExists: 'append' })
       start.update(s => ({ ...s, open: false }))
       return 'drafted'
@@ -316,7 +319,7 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
       const target = known(workspaceId)
       // The Viewer belongs to a Workspace's Session: open one when none is focused (no draft, no model call).
       if (deps.focusedWorkspacePath() === undefined && target !== undefined && navigation !== undefined) {
-        deps.keepWorkbench()
+        deps.showWorkbench()
         try { await navigation.openWorkspace(target) } catch { return 'unavailable' }
       }
       const pool = deps.pool()
