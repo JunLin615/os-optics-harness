@@ -27,7 +27,7 @@ import { LEAD_PRESET, TUNING } from '../../src/policy.ts'
 import { DESIGN_MODE_PATH } from '../../src/policy-contract.ts'
 
 type Rec = { seq: number; time: number; type: string; data?: any }
-type MockEntry = { seq: number; classification: string; toolNames: string[]; start?: number; end?: number; path?: string }
+type MockEntry = { seq: number; classification: string; toolNames: string[]; start?: number; end?: number; path?: string; brief?: string }
 interface Runtime {
   root: string
   dshHome: string
@@ -172,7 +172,8 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     const trace = await turnEnded(rt, sessionId)
     assert.equal(teamMode(trace), false)
     assert.equal(trace.filter(r => r.type === 'team/mode').length, 2, 'the policy\'s on and the user\'s off, nothing after')
-    const first = requestsSince(rt, mark)[0]
+    // This Session's own first request (helpers of the previous test may still be answering under load).
+    const first = requestsSince(rt, mark).find(r => r.brief?.includes('Design a relay lens pair') === true)
     assert.ok(first !== undefined && !first.toolNames.some(t => TEAM_TOOLS.includes(t)), 'no team tools')
   })
 
@@ -275,7 +276,8 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     const mark = lastSeq(rt)
     await prompt(rt, sessionId, 'Design a relay lens pair. [os-optics-mock:harmless-tool]')
     await turnEnded(rt, sessionId)
-    const first = requestsSince(rt, mark)[0]
+    // This Session's own first request (helpers of the previous test may still be answering under load).
+    const first = requestsSince(rt, mark).find(r => r.brief?.includes('Design a relay lens pair') === true)
     assert.ok(first !== undefined && !first.toolNames.some(t => TEAM_TOOLS.includes(t)), 'no team tools')
     await until(() => settingsRow(rt, 'agent-preset-registry'), v => v?.selectedDefault === undefined, 'default given back')
     // The question tool is not denied in User-Directed (the guard reads the same mode).
