@@ -194,4 +194,54 @@ describe('Stop whole design in the product composition', { timeout: TIMEOUT }, (
     assert.ok(read.includes('SLEEPER') || read.includes('sleeper'), `the helper's held result is read now: ${read.slice(0, 2000)}`)
     assert.equal((await route(rt, 'status', lead)).body.stopped, false)
   })
+
+  test('Harness #38: Stop, then Stop and archive, undo and reopen: the stop holds, no observer wake, never a completed design', async () => {
+    // A lead with a helper bound to a Kit task (so the team observer would notify the lead when it stops) that blocks
+    // in a shell call, and the lead itself blocks in one.
+    const lead = await create(rt)
+    const child = scriptMarker({ steps: [[sh('sleep 300')]], final: 'TASK DONE.' })
+    await prompt(rt, lead, `Design a relay. ${scriptMarker({
+      steps: [[{ tool: 'subagent', args: { description: 'Team helper relay', name: 'relay', agent_preset: 'os-optics-commander',
+        prompt: `Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it. ${child}` } }], [sh('sleep 300')]],
+      final: 'LEAD DONE.',
+    })}`)
+    const helper = await until(() => rt.childTraces(lead).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'bash')),
+      c => c !== undefined, 'the helper is in its shell call')
+    await until(() => rt.sessionTrace(lead), t => t.filter(r => r.type === 'tool/call' && r.data?.name === 'bash').length === 1, 'the lead is in its shell call')
+    // 1. The runtime's own Stop on the lead: its turn ends, the helper keeps working.
+    const stopMark = lastSeqOf(rt.sessionTrace(lead))
+    await rt.api('session', 'cancel', { sessionId: lead })
+    await rt.waitForTrace(lead, t => ends(t, stopMark).length >= 1 && !running(t), { timeoutMs: 30_000 })
+    assert.equal(running(rt.sessionTrace(helper!.sessionId)), true, 'the helper still works after the lead\'s Stop')
+    // 2. Stop and archive: the runtime stops the helper; the plugin records a user stop of the conversation.
+    const archiveMark = lastSeqOf(rt.sessionTrace(lead))
+    await rt.api('workspace', 'archiveSession', { sessionId: lead, stopActivity: true })
+    await rt.waitForTrace(helper!.sessionId, t => !running(t), { timeoutMs: 30_000 })
+    await new Promise(r => setTimeout(r, 4000))
+    const archived = rt.sessionTrace(lead)
+    const wakes = ends(archived, archiveMark)
+    process.stdout.write(`# #38 evidence: lead turns after Stop and archive: ${JSON.stringify(wakes)}; plugin notices: ${
+      JSON.stringify(archived.filter(r => r.seq > archiveMark && r.type === 'user/message').map(r => r.data?.source?.kind))}\n`)
+    // Any later turn is a held wake (`blocked`, no step, no model request); none comes from the team observer's
+    // "helper stopped" notice (it never wakes an archived or stopped conversation).
+    assert.deepEqual(steps(archived, archiveMark), [])
+    assert.ok(wakes.every(r => r?.kind === 'blocked'), JSON.stringify(wakes))
+    assert.ok(wakes.length <= 1, `at most the runtime's own settlement wake: ${JSON.stringify(wakes)}`)
+    assert.equal(JSON.stringify(archived.slice(archived.findIndex(r => r.seq > archiveMark))).includes('os-optics-team-child-failed'), false)
+    const held = await route(rt, 'status', lead)
+    assert.equal(held.body.stopped, true)
+    assert.equal(typeof held.body.stoppedAt, 'string')
+    // 3. Undo archive and reopen later: still stopped (never "completed"), nothing woke.
+    const undoMark = lastSeqOf(rt.sessionTrace(lead))
+    await rt.api('workspace', 'unarchiveSession', { sessionId: lead })
+    await new Promise(r => setTimeout(r, 3000))
+    assert.deepEqual(ends(rt.sessionTrace(lead), undoMark), [], 'no turn after the undo')
+    const reopened = await route(rt, 'status', lead)
+    assert.deepEqual([reopened.body.stopped, reopened.body.stoppedAt, reopened.body.rootRunning], [true, held.body.stoppedAt, false])
+    // 4. The user's next message continues the conversation.
+    const resumeMark = lastSeqOf(rt.sessionTrace(lead))
+    await prompt(rt, lead, 'CONTINUE-AFTER-UNDO: carry on.')
+    await rt.waitForTrace(lead, t => steps(t, resumeMark).length >= 1 && !running(t), { timeoutMs: 60_000 })
+    assert.equal((await route(rt, 'status', lead)).body.stopped, false)
+  })
 })
