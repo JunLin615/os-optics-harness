@@ -220,7 +220,7 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
       const present = stored !== undefined
       const current = selected()
       if (current === null) return
-      const adopted = legacyMarker({ legacyPresent: present, selected: current, marker: marker() })
+      const adopted = legacyMarker({ legacy, selected: current, marker: marker() })
       if (adopted !== marker()) await writeOwn([{ op: 'set', path: [MARKER_FIELD], value: adopted }])
       const plan = legacyModeMigration({ legacy, file: await readSettings(settingsPath(env)) })
       if (plan.write !== undefined && !await writeSettings(settingsPath(env), plan.write)) return

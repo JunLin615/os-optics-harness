@@ -203,13 +203,17 @@ test('migration from 0.3.0: a User-Directed mirror moves to the file once; the f
                    { write: undefined, done: false }, 'tried again once the file can be read')
   assert.deepEqual(legacyModeMigration({ legacy: 'user-directed', file: ok({ schema: 'other' }) }),
                    { write: undefined, done: false }, 'a foreign file is never rewritten')
-  // The 0.3.0 plugin wrote the lead without a marker: beside its mirror, the lead is the policy's.
-  assert.equal(legacyMarker({ legacyPresent: true, selected: LEAD_PRESET, marker: undefined }), LEAD_PRESET)
-  assert.equal(legacyMarker({ legacyPresent: true, selected: 'standard', marker: undefined }), undefined)
-  assert.equal(legacyMarker({ legacyPresent: false, selected: LEAD_PRESET, marker: undefined }), undefined,
+  // The 0.3.0 plugin wrote the lead without a marker in Autonomous: beside that mirror, the lead is the policy's.
+  assert.equal(legacyMarker({ legacy: 'autonomous', selected: LEAD_PRESET, marker: undefined }), LEAD_PRESET)
+  assert.equal(legacyMarker({ legacy: 'autonomous', selected: 'standard', marker: undefined }), undefined)
+  assert.equal(legacyMarker({ legacy: undefined, selected: LEAD_PRESET, marker: undefined }), undefined,
                'without the old plugin\'s trace, a lead default is the user\'s')
+  // In User-Directed the 0.3.0 plugin had given the default back: a lead there is the user's pick and survives.
+  const kept = legacyMarker({ legacy: 'user-directed', selected: LEAD_PRESET, marker: undefined })
+  assert.equal(kept, undefined)
+  assert.deepEqual(run({ selected: LEAD_PRESET, marker: kept }, ['user-directed']), { selected: LEAD_PRESET, marker: undefined })
   // A migrated lead is then given back in User-Directed like any policy write.
-  const marker = legacyMarker({ legacyPresent: true, selected: LEAD_PRESET, marker: undefined })
+  const marker = legacyMarker({ legacy: 'autonomous', selected: LEAD_PRESET, marker: undefined })
   assert.deepEqual(run({ selected: LEAD_PRESET, marker }, ['user-directed']), { selected: undefined, marker: undefined })
 })
 

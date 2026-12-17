@@ -272,11 +272,13 @@ export function legacyModeMigration(input: { legacy: DesignMode | undefined; fil
 }
 
 /**
- * The marker for a profile the 0.3.0 plugin managed: it wrote the lead to `selectedDefault` without a marker, so a
- * lead found there beside the old `designMode` field is the policy's, not a deliberate pick.
+ * The marker for a profile the 0.3.0 plugin managed: in Autonomous it wrote the lead to `selectedDefault` without a
+ * marker, so a lead found there beside an old `designMode: autonomous` is the policy's. In User-Directed that plugin
+ * had given the default back, so a lead beside `designMode: user-directed` (or an unreadable old value) is the user's
+ * own pick and stays theirs.
  */
-export function legacyMarker(input: { legacyPresent: boolean; selected: string | undefined;
+export function legacyMarker(input: { legacy: DesignMode | undefined; selected: string | undefined;
                                       marker: string | undefined }): string | undefined {
-  if (input.marker !== undefined || !input.legacyPresent) return input.marker
+  if (input.marker !== undefined || input.legacy !== 'autonomous') return input.marker
   return input.selected === LEAD_PRESET ? LEAD_PRESET : undefined
 }

@@ -145,18 +145,33 @@ test('without the lead preset nothing is written', async () => {
   } finally { rt.close() }
 })
 
-test('migration: the 0.3.0 User-Directed mirror moves to the Kit file once, and its lead stays policy-owned', async () => {
+test('migration: the 0.3.0 User-Directed mirror moves to the Kit file once, and a lead the user picked there stays', async () => {
+  // 0.3.0 gave its lead back when the mode switched to User-Directed, so a lead beside that mirror is the user's pick.
   const rt = runtime({ designMode: 'user-directed', selected: LEAD_PRESET })
   try {
     await rt.host.checkPreset()
     assert.equal(JSON.parse(readFileSync(rt.env.OS_OPTICS_USER_SETTINGS, 'utf8')).design_mode, 'user-directed')
     assert.equal(rt.own.designMode, undefined, 'the old field is cleared')
-    assert.equal(rt.registry.selectedDefault, undefined, 'the old plugin\'s lead is given back in User-Directed')
+    assert.equal(rt.registry.selectedDefault, LEAD_PRESET, 'the user\'s own lead default is kept')
+    assert.equal(rt.own.policyPreset, undefined, 'and not adopted as the policy\'s')
     // Once: a later `os-optics-kit mode clear` holds.
     rt.setMode(undefined)
     await rt.host.checkPreset()
     assert.equal(JSON.parse(readFileSync(rt.env.OS_OPTICS_USER_SETTINGS, 'utf8')).design_mode, undefined)
     assert.equal(rt.registry.selectedDefault, LEAD_PRESET)
+  } finally { rt.close() }
+})
+
+test('migration: the lead the 0.3.0 plugin wrote in Autonomous becomes policy-owned and is given back in User-Directed', async () => {
+  const rt = runtime({ designMode: 'autonomous', selected: LEAD_PRESET })
+  try {
+    await rt.host.checkPreset()
+    assert.equal(rt.own.designMode, undefined, 'the old field is cleared')
+    assert.equal(rt.own.policyPreset, LEAD_PRESET, 'adopted as the policy\'s')
+    assert.equal(rt.registry.selectedDefault, LEAD_PRESET)
+    rt.setMode('user-directed')
+    await rt.host.checkPreset()
+    assert.equal(rt.registry.selectedDefault, undefined)
   } finally { rt.close() }
 })
 
