@@ -8,6 +8,7 @@
 //       otherwise                 -> one tool call for the scenario, finish_reason "tool_calls"
 //   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap;
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
+//   (d) scripted team runs: the LAST user message with `[os-optics-mock-team:<name>]` runs SCRIPTS[name] step by step.
 //   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
 //   `finish_reason` (`noTool`, `finish`); a `once` scenario calls its tool only until the first tool result.
 //   optional `[os-optics-mock-script:<base64url JSON>]` (see `scriptMarker`) replaces the scenario with a script:
@@ -173,6 +174,123 @@ function progressDelegation(word, agentPreset) {
   }
 }
 
+/** Marker of a multi-step scripted run (see SCRIPTS); the last user message carrying one selects the script. */
+const TEAM_SCRIPT_MARKER = /\[os-optics-mock-team:([a-z0-9-]+)\]/i
+const sh = command => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
+const helper = (name, prompt, extra = {}) => ({ tool: 'subagent', args: { description: `Team helper ${name}`, name, prompt, ...extra } })
+const COMMANDER_BRIEF = 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it. Work in the current workspace.'
+const REVIEW_BRIEF = 'Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in the current workspace.'
+
+/**
+ * Multi-step scripts for the team observer (test/integration/team-observer.test.ts): each answer makes the next
+ * step's tool call, counted by the assistant tool calls since the marker message; then the final text. A step may
+ * delay its answer (`delayMs`); a script with `http` answers that HTTP status to every request.
+ */
+export const SCRIPTS = Object.freeze({
+  'team-solo': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      sh('os-optics-kit optimize spec.json'),
+      sh('os-optics-kit tolerance run.json'),
+      sh('os-optics-kit sensitivity run.json'),
+      sh('os-optics-kit team ledger add criterion "spot radius below 5 um"'),
+      sh('os-optics-kit node commit --branch c -m "third route"'),
+      sh('os-optics-kit dfx check project.json'),
+      sh('os-optics-kit cad export project.json --step out.step'),
+      sh('os-optics-kit candidates --requirement requirement.json'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: the design is delivered; it was not independently reviewed (unreviewed scope reported).',
+  },
+  'team-simple': {
+    steps: [sh('os-optics-kit case run lens.json'), sh('python3 scripts/outcome.py write --review NOT_REQUIRED')],
+    final: 'MOCK-FINAL: the simple design is delivered.',
+  },
+  'team-opt-out': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      sh('os-optics-kit team ledger add strategy "two small routes; continue alone"'),
+      sh('os-optics-kit tolerance run.json'),
+      sh('python3 scripts/outcome.py write --review NOT_REQUIRED'),
+    ],
+    final: 'MOCK-FINAL: delivered alone, as recorded.',
+  },
+  'team-delegate': {
+    steps: [
+      sh('os-optics-kit team init --text "relay design"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-slow]`, { agent_preset: 'os-optics-commander' }),
+      helper('commander-2', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-slow]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team review start optical'),
+      { tool: 'subagent_fork', args: { description: 'Review by fork', name: 'review-fork', prompt: `${REVIEW_BRIEF} [os-optics-mock-team:staff-review]` } },
+      helper('review-bare', `${REVIEW_BRIEF} [os-optics-mock-team:staff-review]`),
+      helper('reviewer', `${REVIEW_BRIEF} [os-optics-mock-team:staff-review]`, { agent_preset: 'os-optics-staff' }),
+    ],
+    final: 'MOCK-FINAL: the team is working.',
+  },
+  'commander-slow': {
+    steps: [{ ...sh('os-optics-kit node show --project lens.json'), delayMs: 8000 }],
+    final: 'MOCK-FINAL: commander finished the relay task.',
+  },
+  'commander-quick': {
+    steps: [sh('os-optics-kit node show --project lens.json')],
+    final: 'MOCK-FINAL: commander reported on the relay task.',
+  },
+  'staff-review': {
+    steps: [
+      { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
+      sh('os-optics-kit team review submit R1 initial --file judgement.md'),
+      { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
+    ],
+    final: 'MOCK-FINAL: review R1 initial judgement submitted.',
+  },
+  'team-restart-1': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+    ],
+    final: 'MOCK-FINAL: the commander is on the relay task.',
+  },
+  'team-restart-2': {
+    steps: [
+      helper('commander-again', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      { tool: 'send_message', args: { agent: 'commander', message: 'Continue the relay task after the restart.' } },
+      sh('os-optics-kit tolerance run.json'),
+    ],
+    final: 'MOCK-FINAL: resumed the commander after the restart.',
+  },
+  'team-child-fails': {
+    steps: [helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:helper-fails]`, { agent_preset: 'os-optics-commander' })],
+    final: 'MOCK-FINAL: the lead noted the helper outcome.',
+  },
+  'helper-fails': { steps: [], http: 500, final: 'unused' },
+})
+
+/** The scripted answer for a request whose user messages carry a script marker, else undefined. */
+export function classifyScript(messages, lastRole, toolResult) {
+  let at = -1
+  let name = null
+  messages.forEach((m, i) => {
+    if (m?.role !== 'user') return
+    const hit = TEAM_SCRIPT_MARKER.exec(contentText(m.content))
+    if (hit) { at = i; name = hit[1].toLowerCase() }
+  })
+  if (at < 0) return undefined
+  const scenario = `script:${name}`
+  if (!Object.hasOwn(SCRIPTS, name)) {
+    return { classification: 'unexpected', scenario, lastRole, toolResult, text: `MOCK-UNEXPECTED: unknown script ${name}.` }
+  }
+  const script = SCRIPTS[name]
+  if (script.http !== undefined) return { classification: 'http-error', scenario, status: script.http, lastRole, toolResult }
+  const done = messages.slice(at + 1)
+    .filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+  const step = script.steps[done]
+  if (step === undefined) return { classification: 'final', scenario, text: script.final, lastRole, toolResult, delayMs: 0, finish: 'stop' }
+  return { classification: 'tool-call', scenario, toolName: step.tool, toolArgs: step.args, lastRole, toolResult, delayMs: step.delayMs ?? 0 }
+}
+
 function contentText(c) {
   if (typeof c === 'string') return c
   if (Array.isArray(c)) return c.map(p => (typeof p === 'string' ? p : (p?.text ?? ''))).join('')
@@ -193,6 +311,8 @@ export function classify(body) {
   const toolResult = lastRole === 'tool' ? contentText(last.content) : null
   const system = messages.filter(m => m?.role === 'system' || m?.role === 'developer').map(m => contentText(m.content)).join('\n')
   if (/concise title/i.test(system)) return { classification: 'title', scenario: null, text: TITLE_TEXT, lastRole, toolResult }
+  const scripted = classifyScript(messages, lastRole, toolResult)
+  if (scripted !== undefined) return scripted
 
   const script = scriptOf(messages)
   if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }

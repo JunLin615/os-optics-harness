@@ -12,13 +12,18 @@
  * key lives, behind one exact route on the runtime's authenticated `/api` channel. Beside it: "Use for new chats"
  * (`default-model.ts`) and the in-app import of an older OS Optics folder (`import-routes.ts`: request, status,
  * continuation, undo). The agent the user talks to is asked for short progress updates while it works
- * (`progress-updates.ts`, a backport of DSH's own).
+ * (`progress-updates.ts`, a backport of DSH's own). Every model shell call carries host-attested identity
+ * (`identity-env.ts`: `DSH_OSO_*`, which the Kit stamps on its team record), and the team observer
+ * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, keeps a Kit task or
+ * review to a single helper, and keeps reviews independent.
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
-import { MODES } from './policy.ts'
+import { MODES, currentMode } from './policy.ts'
 import { installPolicy, type PolicyHostContext } from './policy-host.ts'
 import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
+import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
+import { installTeamObserver, type ObserverContext } from './team-observer.ts'
 import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
 import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
 import { installImport, type ImportHostContext } from './import-routes.ts'
@@ -87,6 +92,9 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   }))
   // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
   installProgressUpdates(ctx as unknown as ProgressHostContext)
+  // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
+  const team = installTeamObserver(ctx as unknown as ObserverContext, { modeInForce: () => currentMode(process.env) })
+  installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
   ctx.on('fs/observed', (target, _observation, actor) => {
     const tool = actor !== undefined && 'name' in actor ? actor.name : undefined
     if ((tool === 'write' || tool === 'edit') && typeof target?.displayPath === 'string') {

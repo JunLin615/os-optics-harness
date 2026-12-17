@@ -84,6 +84,17 @@ const HUMAN_SOURCE_KINDS: ReadonlySet<string> = new Set([
   'model-selection', // notice of a human model switch
 ])
 
+/**
+ * Notices the OS Optics plugin itself writes (`team-observer.ts`: organisation checkpoint, delivery review check,
+ * failed-helper notice). They are automated, never a person acting, so they are never human input here.
+ */
+export const PLUGIN_NOTICE_KINDS: ReadonlySet<string> = new Set([
+  'os-optics-team-checkpoint', 'os-optics-review-check', 'os-optics-team-child-failed',
+])
+for (const kind of PLUGIN_NOTICE_KINDS) {
+  if (HUMAN_SOURCE_KINDS.has(kind) || kind === 'user') throw new Error(`unattended audit: plugin notice ${kind} counted as human input`)
+}
+
 /** Records written only by a person acting on the run, whenever they occur. */
 const HUMAN_RECORDS: ReadonlySet<string> = new Set(['command/run', 'plugin:action-cards/decision', 'approval/asked', 'approval/decided'])
 

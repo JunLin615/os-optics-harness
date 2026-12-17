@@ -314,38 +314,60 @@ export async function startWorkbenchRuntime({
     }
     writeViewerEndpoint()
 
-    // (6) dsh web on an OS-assigned loopback port.
-    child = spawn(process.execPath, [DSH_BIN, 'web', ...overlays.flatMap(file => ['--patch', file]), '--no-open', '--port', '0'], {
-      cwd: workspace,
-      env: { ...env, ...extraEnv, [MOCK_KEY_ENV]: 'mock-not-a-secret' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true, // own process group, so stop() also reaps tool subprocesses
-    })
-    exitHook = () => { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }
-    process.on('exit', exitHook)
+    // (6) dsh web on an OS-assigned loopback port; `launch()` runs again for `restart()` on the same home.
     let stdoutText = ''
     let stderrText = ''
-    child.stdout.setEncoding('utf8')
-    child.stderr.setEncoding('utf8')
-    child.stdout.on('data', d => { stdoutText += d; writeFileSync(stdoutFile, redactToken(stdoutText)) })
-    child.stderr.on('data', d => { stderrText += d; writeFileSync(stderrFile, redactToken(stderrText)) })
-    const exited = new Promise(res => child.once('exit', (code, signal) => res({ code, signal })))
-    const url = await new Promise((resolveUrl, rejectUrl) => {
-      const timer = setTimeout(() => rejectUrl(new Error(`dsh web printed no URL within ${READY_TIMEOUT_MS} ms`)), READY_TIMEOUT_MS)
-      const check = () => {
-        const m = /dsh web: (http\S+)/.exec(stdoutText)
-        if (m) { clearTimeout(timer); child.stdout.off('data', check); resolveUrl(m[1]) }
-      }
-      child.stdout.on('data', check)
-      exited.then(({ code, signal }) => { clearTimeout(timer); rejectUrl(new Error(`dsh web exited early (${code ?? signal})`)) })
-    }).catch(e => { throw new Error(`${e.message}\n--- stdout ---\n${redactToken(stdoutText)}\n--- stderr ---\n${redactToken(stderrText)}`) })
-    const origin = new URL(url).origin
+    let exited
+    let url
+    let origin
+    let cookie
+    const launch = async () => {
+      const proc = spawn(process.execPath, [DSH_BIN, 'web', ...overlays.flatMap(file => ['--patch', file]), '--no-open', '--port', '0'], {
+        cwd: workspace,
+        env: { ...env, ...extraEnv, [MOCK_KEY_ENV]: 'mock-not-a-secret' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true, // own process group, so stop() also reaps tool subprocesses
+      })
+      child = proc
+      if (exitHook) process.off('exit', exitHook)
+      exitHook = () => { try { process.kill(-proc.pid, 'SIGKILL') } catch { /* gone */ } }
+      process.on('exit', exitHook)
+      let out = ''
+      proc.stdout.setEncoding('utf8')
+      proc.stderr.setEncoding('utf8')
+      proc.stdout.on('data', d => { out += d; stdoutText += d; writeFileSync(stdoutFile, redactToken(stdoutText)) })
+      proc.stderr.on('data', d => { stderrText += d; writeFileSync(stderrFile, redactToken(stderrText)) })
+      exited = new Promise(res => proc.once('exit', (code, signal) => res({ code, signal })))
+      const procExited = exited
+      url = await new Promise((resolveUrl, rejectUrl) => {
+        const timer = setTimeout(() => rejectUrl(new Error(`dsh web printed no URL within ${READY_TIMEOUT_MS} ms`)), READY_TIMEOUT_MS)
+        const check = () => {
+          const m = /dsh web: (http\S+)/.exec(out)
+          if (m) { clearTimeout(timer); proc.stdout.off('data', check); resolveUrl(m[1]) }
+        }
+        proc.stdout.on('data', check)
+        procExited.then(({ code, signal }) => { clearTimeout(timer); rejectUrl(new Error(`dsh web exited early (${code ?? signal})`)) })
+      }).catch(e => { throw new Error(`${e.message}\n--- stdout ---\n${redactToken(stdoutText)}\n--- stderr ---\n${redactToken(stderrText)}`) })
+      origin = new URL(url).origin
 
-    // (7) token exchange -> auth cookie.
-    const exchange = await fetch(url, { redirect: 'manual' })
-    const cookies = exchange.headers.getSetCookie().map(c => c.split(';')[0]).filter(c => c.startsWith('dsh-auth-'))
-    if (exchange.status !== 303 || cookies.length === 0) throw new Error(`token exchange: expected 303 + dsh-auth cookie, got ${exchange.status}`)
-    const cookie = cookies.join('; ')
+      // (7) token exchange -> auth cookie.
+      const exchange = await fetch(url, { redirect: 'manual' })
+      const cookies = exchange.headers.getSetCookie().map(c => c.split(';')[0]).filter(c => c.startsWith('dsh-auth-'))
+      if (exchange.status !== 303 || cookies.length === 0) throw new Error(`token exchange: expected 303 + dsh-auth cookie, got ${exchange.status}`)
+      cookie = cookies.join('; ')
+    }
+    /** Stop `dsh web` (SIGTERM to its group, SIGKILL after the grace period) and reap the group. */
+    const halt = async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { process.kill(-child.pid, 'SIGTERM') } catch { /* gone */ }
+        const t = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }, STOP_GRACE_MS)
+        await exited
+        clearTimeout(t)
+      }
+      // Reap anything left in the group (tool subprocesses) even after a clean dsh exit.
+      try { process.kill(-child.pid, 'SIGKILL') } catch { /* group empty */ }
+    }
+    await launch()
 
     const apiRaw = async (namespace, method, request, { args } = {}) => {
       const payloadArgs = args ?? (request === undefined ? {} : { request })
@@ -454,9 +476,9 @@ export async function startWorkbenchRuntime({
       root,
       dshHome,
       workspace,
-      url,
-      origin,
-      cookie,
+      get url() { return url },
+      get origin() { return origin },
+      get cookie() { return cookie },
       version,
       registration,
       endpointFile,
@@ -483,16 +505,18 @@ export async function startWorkbenchRuntime({
       childTraces,
       waitForTrace,
       dshLog: () => redactToken(`${stdoutText}${stderrText}`),
+      /**
+       * Stop `dsh web` and start it again on the same home, workspace, mock model and Viewer stub (a new port and
+       * auth cookie; `api` follows them). Sessions persist on disk, as after an app restart.
+       */
+      async restart() {
+        if (stopping !== undefined) throw new Error('restart: the runtime was stopped')
+        await halt()
+        await launch()
+      },
       stop() {
         stopping ??= (async () => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try { process.kill(-child.pid, 'SIGTERM') } catch { /* gone */ }
-            const t = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }, STOP_GRACE_MS)
-            await exited
-            clearTimeout(t)
-          }
-          // Reap anything left in the group (tool subprocesses) even after a clean dsh exit.
-          try { process.kill(-child.pid, 'SIGKILL') } catch { /* group empty */ }
+          await halt()
           process.off('exit', exitHook)
           await mock.stop()
           await viewer.stop()

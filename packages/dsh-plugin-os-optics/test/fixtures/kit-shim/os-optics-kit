@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+// PATH shim for `os-optics-kit` in the team-observer integration test (never a real Kit).
+// It appends its argv, working directory and the host-attested DSH_* identity to `.oso-shim/kit.jsonl` in the
+// working directory, keeps the few Kit team journal events the observer reads (`.os-optics/team/journal.jsonl`),
+// and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const argv = process.argv.slice(2)
+const cwd = process.cwd()
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('DSH_') && key !== 'DSH_HOME'))
+mkdirSync(join(cwd, '.oso-shim'), { recursive: true })
+appendFileSync(join(cwd, '.oso-shim', 'kit.jsonl'), JSON.stringify({ argv, cwd, env }) + '\n')
+
+const teamDir = join(cwd, '.os-optics', 'team')
+const journal = join(teamDir, 'journal.jsonl')
+const events = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).length : 0)
+const append = (event) => {
+  mkdirSync(teamDir, { recursive: true })
+  const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID } }
+  appendFileSync(journal, JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, seq: events() + 1, ...event, ...actor }) + '\n')
+}
+const say = value => process.stdout.write(JSON.stringify(value) + '\n')
+const [group, action, ...rest] = argv
+
+if (group === 'optimize') {
+  say({ status: 'COMPLETED', outcome: 'FAIL', targets: [{ target: 'spot_radius', assessment: 'UNMET' }] })
+} else if (group === 'team' && action === 'init') {
+  mkdirSync(teamDir, { recursive: true })
+  if (!existsSync(journal)) writeFileSync(journal, '')
+  append({ type: 'ledger', id: 'L1', kind: 'requirement', text: 'fixture' })
+  say({ status: 'COMPLETED' })
+} else if (group === 'team' && action === 'review' && rest[0] === 'start') {
+  append({ type: 'review', action: 'start', id: 'R1', kind: rest[1] ?? 'optical', dir: '.os-optics/team/reviews/R1' })
+  say({ status: 'COMPLETED', id: 'R1', path: '.os-optics/team/reviews/R1/brief-initial.md',
+        prompt: `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${cwd}.` })
+} else if (group === 'team' && action === 'review' && rest[0] === 'submit') {
+  append({ type: 'review', action: 'submit', id: rest[1], stage: rest[2] })
+  say({ status: 'COMPLETED', id: rest[1], stage: rest[2] })
+} else if (group === 'team' && action === 'task' && rest[0] === 'instance') {
+  append({ type: 'task', action: 'instance', name: rest[1], label: rest[2], phase: rest.includes('--end') ? 'end' : 'start' })
+  say({ status: 'COMPLETED' })
+} else {
+  say({ status: 'COMPLETED' })
+}
