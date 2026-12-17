@@ -321,6 +321,22 @@ export class DesignBindings {
     }
   }
 
+  private registrar: ((agent: AgentRef) => Promise<DesignBinding | undefined>) | undefined
+
+  /** How {@link ensureDesign} registers a design (set by `installDesignBinding`). */
+  useRegistrar(registrar: ((agent: AgentRef) => Promise<DesignBinding | undefined>) | undefined): void { this.registrar = registrar }
+
+  /**
+   * The agent's binding, registering a new design for its conversation first when it has none: for design work the
+   * Host itself starts on a conversation's behalf (a host-started review), exactly as the gate does before an
+   * agent's first design write. Without the Host wiring (unit tests): `ensureBinding`.
+   */
+  async ensureDesign(agent: AgentRef): Promise<DesignBinding | undefined> {
+    const bound = await this.ensureBinding(agent)
+    if (bound !== undefined || this.registrar === undefined) return bound
+    return this.registrar(agent)
+  }
+
   /** Record a Session's own binding (persisted). */
   bind(sessionId: string, binding: DesignBinding): void {
     this.own.set(sessionId, binding)
@@ -934,7 +950,19 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     } catch { /* no title source */ }
     return undefined
   }
-  const registering = new Map<string, Promise<unknown>>()
+  const registering = new Map<string, Promise<DesignBinding | undefined>>()
+  // One registration per conversation, even when two of its agents (or the Host) write at once.
+  const register = async (caller: Caller): Promise<DesignBinding | undefined> => {
+    let pending = registering.get(caller.root)
+    if (pending === undefined) {
+      pending = autoRegister(deps, caller, () => firstMessage(caller.root)).finally(() => registering.delete(caller.root))
+      registering.set(caller.root, pending)
+    }
+    const bound = await pending
+    if (bound !== undefined) ctx.logger?.info?.(`os-optics design binding: conversation ${caller.root} is bound to design ${bound.design}`)
+    return bound
+  }
+  store.useRegistrar(async agent => register(callerOf(agent as LiveAgent)))
 
   // The gate: no command sets the binding itself; the first design write of an unbound conversation registers one.
   ctx.on('tools/pre-execute', async (exec, next) => {
@@ -952,14 +980,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     try {
       const caller = callerOf(agent)
       if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
-      // One registration per conversation, even when two of its agents write at once.
-      let pending = registering.get(caller.root)
-      if (pending === undefined) {
-        pending = autoRegister(deps, caller, () => firstMessage(caller.root)).finally(() => registering.delete(caller.root))
-        registering.set(caller.root, pending)
-      }
-      const bound = await pending as DesignBinding | undefined
-      if (bound !== undefined) ctx.logger?.info?.(`os-optics design binding: conversation ${caller.root} registered design ${bound.design}`)
+      await register(caller)
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
     }

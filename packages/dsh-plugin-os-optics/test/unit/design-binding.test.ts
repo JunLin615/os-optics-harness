@@ -503,3 +503,17 @@ test('the route: status, list, new, continue, variant, derive; busy while the co
   h.agents.get('S-lead')!.status = 'running'
   assert.equal((await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id })).status, 409)
 })
+
+test('ensureDesign: Host-started design work registers the conversation\'s design once, as the gate would', async () => {
+  const ws = tmp()
+  const h = host({ firstMessage: 'Laser beam expander 10x' })
+  h.addAgent('S-lead', ws)
+  const helper = h.addAgent('S-helper', ws, 'S-lead')
+  const [a, b] = await Promise.all([h.store.ensureDesign(helper), h.store.ensureDesign(helper)])
+  assert.equal(a?.design, b?.design)
+  assert.equal(h.store.ownBinding('S-lead')?.design, a?.design)
+  assert.deepEqual(listDesigns(ws).map(r => r.title), ['Laser beam expander 10x'])
+  assert.equal((await h.store.ensureDesign(helper))?.design, a?.design)
+  // Without the Host wiring nothing is registered.
+  assert.equal(await new DesignBindings().configure({}).ensureDesign({ id: 'S', session: { header: { id: 'S' } } }), undefined)
+})
