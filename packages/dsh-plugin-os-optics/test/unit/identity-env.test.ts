@@ -1,9 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  CONTEXT_KEY, CONTRIBUTOR, NAME_KEY, PARENT_KEY, PRESET_KEY, REVIEW_EXPECTED_KEY, ROOT_KEY, VARIABLES,
-  identityVariables, installIdentityEnv, rootSessionId, type AgentLike, type HeaderLike, type IdentityContext,
+  BINDING_KEYS, CONTEXT_KEY, CONTRIBUTOR, NAME_KEY, PARENT_KEY, PRESET_KEY, REVIEW_EXPECTED_KEY, ROOT_KEY, VARIABLES,
+  hostCallEnv, identityVariables, installIdentityEnv, rootSessionId, useBindingSource, type AgentLike, type HeaderLike,
+  type IdentityContext,
 } from '../../src/identity-env.ts'
+import { BINDING_ENV } from '../../src/design-binding-contract.ts'
 
 const lead: HeaderLike = { id: 'S-lead', agentPreset: 'os-optics-lead', isSeeded: false }
 const commander: HeaderLike = { id: 'S-cmd', origin: 'subagent', parentSession: 'S-lead', agentPreset: 'os-optics-commander', isSeeded: false }
@@ -90,4 +92,69 @@ test('the contributor declares DSH_ keys only, none reserved, and resolves only 
   const degraded = registered!.resolve({ agent: { id: 'S-staff', session: { header: staff }, ctx: {} } })
   assert.equal(degraded[PRESET_KEY], 'os-optics-staff')
   assert.equal(degraded[NAME_KEY], undefined)
+})
+
+const boundEnv = {
+  [BINDING_ENV.design]: 'd-0123456789ab', [BINDING_ENV.workspace]: '/w/ws', [BINDING_ENV.variant]: 'v-wide',
+  [BINDING_ENV.base]: 'abcdef12', [BINDING_ENV.source]: 'd-aaaaaaaaaaaa@abcdef12',
+}
+
+test('the five binding variables are declared, and present only for a bound agent', () => {
+  assert.deepEqual([...BINDING_KEYS], ['DSH_OSO_DESIGN_ID', 'DSH_OSO_DESIGN_WORKSPACE', 'DSH_OSO_DESIGN_VARIANT',
+    'DSH_OSO_DESIGN_BASE', 'DSH_OSO_DESIGN_SOURCE'])
+  for (const key of BINDING_KEYS) assert.ok(Object.hasOwn(VARIABLES, key), key)
+  const bound = identityVariables({ header: lead, root: 'S-lead', designEnv: boundEnv })
+  for (const key of BINDING_KEYS) assert.equal(bound[key], boundEnv[key])
+  for (const designEnv of [undefined, null, {}, { [BINDING_ENV.workspace]: '/w/ws' }]) {
+    const unbound = identityVariables({ header: lead, root: 'S-lead', designEnv })
+    for (const key of BINDING_KEYS) assert.equal(unbound[key], undefined, `${key} ${JSON.stringify(designEnv)}`)
+  }
+})
+
+test('hostCallEnv drops inherited binding values and carries the agent\'s own binding, or none when unbound', () => {
+  const base = { PATH: '/bin', DSH_OSO_DESIGN_ID: 'd-ffffffffffff', DSH_OSO_DESIGN_VARIANT: 'stale', DSH_SESSION_ID: 'x' }
+  const dispose = useBindingSource(id => (id === 'S-lead' ? boundEnv : {}))
+  try {
+    const bound = hostCallEnv(base, { header: lead, root: 'S-lead' })
+    assert.equal(bound.PATH, '/bin')
+    assert.equal(bound.DSH_SESSION_ID, 'S-lead')
+    for (const key of BINDING_KEYS) assert.equal(bound[key], boundEnv[key])
+    const other = hostCallEnv(base, { header: { id: 'S-other' }, root: 'S-other' })
+    for (const key of BINDING_KEYS) assert.equal(other[key], undefined, key)
+    // An explicit fact wins over the lookup: null = unbound, a value = that design (the run publisher's `show`).
+    const cleared = hostCallEnv(base, { header: lead, root: 'S-lead', designEnv: null })
+    for (const key of BINDING_KEYS) assert.equal(cleared[key], undefined, key)
+    const explicit = hostCallEnv(base, { header: { id: 'S-other' }, root: 'S-other', designEnv: { [BINDING_ENV.design]: 'd-111111111111', [BINDING_ENV.workspace]: '/w' } })
+    assert.equal(explicit.DSH_OSO_DESIGN_ID, 'd-111111111111')
+    assert.equal(explicit.DSH_OSO_DESIGN_VARIANT, undefined)
+  } finally {
+    dispose()
+  }
+  // A source that throws: unbound, never an exception.
+  const disposeBad = useBindingSource(() => { throw new Error('gone') })
+  try {
+    assert.equal(hostCallEnv(base, { header: lead, root: 'S-lead' }).DSH_OSO_DESIGN_ID, undefined)
+  } finally {
+    disposeBad()
+  }
+})
+
+test('the shell contributor resolves the calling agent\'s binding (a helper: its own lookup answer)', () => {
+  let registered: { resolve(e: { agent?: AgentLike }): Record<string, string> } | undefined
+  const ctx: IdentityContext = {
+    get: name => (name === 'sessions' ? { get: (id: string) => ({ header: [lead, commander].find(h => h.id === id) }) } : undefined),
+    on: () => {},
+    inject: (_names, callback) => { callback({ ...ctx, shellEnv: { register: (c) => { registered = c; return () => {} } } }) },
+  }
+  installIdentityEnv(ctx)
+  const dispose = useBindingSource(id => (id === 'S-cmd' ? boundEnv : {}))
+  try {
+    const helper = registered!.resolve({ agent: { id: 'S-cmd', session: { header: commander }, ctx: {} } })
+    assert.equal(helper.DSH_OSO_DESIGN_ID, 'd-0123456789ab')
+    assert.equal(helper.DSH_OSO_DESIGN_VARIANT, 'v-wide')
+    const leadEnv = registered!.resolve({ agent: { id: 'S-lead', session: { header: lead }, ctx: {} } })
+    for (const key of BINDING_KEYS) assert.equal(leadEnv[key], undefined, key)
+  } finally {
+    dispose()
+  }
 })
