@@ -278,4 +278,19 @@ describe('team observer, User-Directed mode', { timeout: TIMEOUT }, () => {
     // The identity is attested in every mode.
     assert.ok(shimLog(ws).every(entry => entry.env.DSH_OSO_PRESET === 'os-optics-lead'))
   })
+
+  test('after an app restart the conversation still expects a review: the first shell call already says so', async () => {
+    const ws = await workspace(rt, 'directed-restart')
+    const id = await start(rt, ws, 'team-directed-restart-1')
+    await settled(rt, id, /two routes are open/)
+    // The second branch is the signal; it shows from the next shell call on.
+    assert.ok(shimLog(ws).every(entry => entry.env.DSH_OSO_REVIEW_EXPECTED === undefined))
+    await rt.restart()
+    await prompt(rt, id, 'team-directed-restart-2')
+    const trace = await settled(rt, id, /the status after the restart/)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 0)
+    const log = shimLog(ws)
+    assert.deepEqual(log.at(-1)!.argv, ['status'])
+    assert.equal(log.at(-1)!.env.DSH_OSO_REVIEW_EXPECTED, '1', 'seeded from the stored calls before the first call ran')
+  })
 })

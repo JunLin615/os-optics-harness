@@ -93,6 +93,34 @@ export function shellCall(args: unknown, result: { isError: boolean; value?: unk
   return { command, ok: !result.isError && (exit === undefined || exit === 0), output: stdout }
 }
 
+/**
+ * The shell calls a Session's stored events record, in order: each `tool/call` with a `command` argument paired with
+ * its appended `tool/result`. A stored result keeps only the tool's text, so a non-zero exit is read from the bash
+ * tool's `[exit code: N]` marker. Used to rebuild a conversation's design signals after an app restart.
+ */
+export function storedShellCalls(events: readonly { readonly type: string; readonly data?: unknown; readonly surfaceOp?: unknown }[]): ShellCall[] {
+  const commands = new Map<string, string>()
+  const out: ShellCall[] = []
+  for (const event of events) {
+    if (event.type === 'tool/call') {
+      const data = event.data as { callId?: unknown; arguments?: unknown } | undefined
+      let args = data?.arguments
+      if (typeof args === 'string') { try { args = JSON.parse(args) } catch { args = undefined } }
+      const command = (args as { command?: unknown } | null | undefined)?.command
+      if (typeof data?.callId === 'string' && typeof command === 'string') commands.set(data.callId, command)
+    } else if (event.type === 'tool/result' && (event.surfaceOp === undefined || event.surfaceOp === 'append')) {
+      const message = (event.data as { message?: { toolCallId?: unknown; isError?: unknown; content?: unknown } } | undefined)?.message
+      const id = message?.toolCallId
+      const command = typeof id === 'string' ? commands.get(id) : undefined
+      if (command === undefined) continue
+      commands.delete(id as string)
+      const output = contentText(message?.content)
+      out.push({ command, ok: message?.isError !== true && !/\[exit code: (?!0\])-?\d+\]/.test(output), output })
+    }
+  }
+  return out
+}
+
 function contentText(content: unknown): string {
   if (!Array.isArray(content)) return ''
   return content.map(part => (typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
@@ -405,7 +433,7 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
 
 // ------------------------------------------------------------------------------------------------ runtime
 
-interface SessionEventLike { readonly type: string; readonly data?: unknown }
+interface SessionEventLike { readonly type: string; readonly data?: unknown; readonly surfaceOp?: unknown }
 interface LiveAgent extends AgentLike {
   readonly status?: string
   readonly inbox?: { readonly nextTurn?: readonly unknown[]; readonly nextStep?: readonly unknown[] }
@@ -496,7 +524,11 @@ export class TeamObserver {
     this.pending.set(agentId, list)
   }
 
-  /** Root state, seeded once from the root Session's own earlier notices (a restart never repeats them). */
+  /**
+   * Root state, seeded once per process from the conversation's stored history: the root Session's own earlier notices
+   * (a restart never repeats them) and the design signals of the shell calls the root and its helpers already made
+   * (so `DSH_OSO_REVIEW_EXPECTED` survives a restart in every mode).
+   */
   private state(root: string): Promise<RootState> {
     let state = this.roots.get(root)
     if (state === undefined) {
@@ -520,6 +552,17 @@ export class TeamObserver {
       if (kind === REVIEW_CHECK_KIND) {
         const digest = /\(outcome ([0-9a-f]{16})\)/.exec(contentText(message?.content))?.[1]
         state.reviewDigests.add(digest ?? `unknown-${state.reviewDigests.size}`)
+      }
+    }
+    const sessions = [root, ...(await this.descendants(root)).map(entry => entry.id as string)]
+    for (const id of sessions) {
+      for (const call of storedShellCalls(await this.ownEvents(id))) {
+        const { signal, branches } = classify(call, state.branches)
+        for (const branch of branches) state.branches.add(branch)
+        if (signal !== undefined && signal.kind !== 'terminal') {
+          state.substantive = true
+          this.substantive.add(root)
+        }
       }
     }
     return state
@@ -601,6 +644,9 @@ export class TeamObserver {
     if (agent === undefined) return { kind: 'allow' }
     const prompt = (exec.arguments as { prompt?: unknown } | null)?.prompt
     if (exec.name.startsWith('subagent') && typeof prompt === 'string') return this.guardDispatch(exec, agent, prompt)
+    // Seed the conversation before its first shell call after a restart resolves the shell environment
+    // (`DSH_OSO_REVIEW_EXPECTED` is read then).
+    if (typeof (exec.arguments as { command?: unknown } | null)?.command === 'string') await this.state(this.rootOf(agent))
     if (!isSubagent(agent.session.header)) return { kind: 'allow' }
     const binding = await this.binding(agent.id)
     if (binding?.review === undefined) return { kind: 'allow' }

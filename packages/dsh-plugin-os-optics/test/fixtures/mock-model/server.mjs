@@ -261,6 +261,17 @@ export const SCRIPTS = Object.freeze({
     ],
     final: 'MOCK-FINAL: resumed the commander after the restart.',
   },
+  'team-directed-restart-1': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+    ],
+    final: 'MOCK-FINAL: two routes are open.',
+  },
+  'team-directed-restart-2': {
+    steps: [sh('os-optics-kit status')],
+    final: 'MOCK-FINAL: the status after the restart.',
+  },
   'team-child-fails': {
     steps: [helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:helper-fails]`, { agent_preset: 'os-optics-commander' })],
     final: 'MOCK-FINAL: the lead noted the helper outcome.',

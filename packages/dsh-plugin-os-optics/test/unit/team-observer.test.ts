@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, NOTICE_KINDS, REVIEW_CHECK_KIND, STAFF_PRESET, bindingOf, checkpointText,
   childFailedText, classify, dispatchDecision, presetChoices, installTeamObserver, isolationDenial, journalFacts, recordedEnd,
-  reviewCheckText, wantsCheckpoint, type BoundHelper, type ObserverContext, type ShellCall, type Signal,
+  reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type ObserverContext, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
 import { PLUGIN_NOTICE_KINDS, unattendedViolations } from '../support/unattended-audit.ts'
 
@@ -308,4 +308,27 @@ test('runtime: a failed bound helper gets its starter one notice; an unbound or 
   end({ id: 'S-c', parentSessionId: 'S-lead', stopReason: 'aborted' })
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHILD_FAILED_KIND])
+})
+
+test('storedShellCalls pairs stored shell calls with their appended results and reads a failed exit', () => {
+  const call = (callId: string, command: unknown) => ({ type: 'tool/call', data: { name: 'bash', callId, arguments: { command } } })
+  const result = (id: string, text: string, extra: Record<string, unknown> = {}) =>
+    ({ type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: id, isError: false, content: [{ type: 'text', text }], ...extra } } })
+  const calls = storedShellCalls([
+    call('c1', 'os-optics-kit node commit --branch a -m one'), result('c1', '{"status":"COMPLETED"}'),
+    { type: 'tool/call', data: { name: 'bash', callId: 'c2', arguments: JSON.stringify({ command: 'os-optics-kit optimize spec.json' }) } },
+    { ...result('c2', 'partial'), surfaceOp: 'replace' }, result('c2', '{"targets":[{"assessment":"UNMET"}]}'),
+    call('c3', 'false'), result('c3', '[exit code: 1]'),
+    call('c4', 'true'), result('c4', 'ok', { isError: true }),
+    call('c5', 'echo ok'), result('c5', 'ok [exit code: 0]'),
+    { type: 'tool/call', data: { name: 'read', callId: 'c6', arguments: { path: 'x' } } }, result('c6', 'text'),
+  ])
+  assert.deepEqual(calls.map(c => [c.command, c.ok]), [
+    ['os-optics-kit node commit --branch a -m one', true],
+    ['os-optics-kit optimize spec.json', true],
+    ['false', false],
+    ['true', false],
+    ['echo ok', true],
+  ])
+  assert.match(calls[1]!.output, /UNMET/)
 })
