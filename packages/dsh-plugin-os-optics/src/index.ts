@@ -31,7 +31,7 @@ import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from 
 import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
-import { installDesignStop, type DesignStopHostContext } from './design-stop.ts'
+import { installDesignStop, isDesignStopped, type DesignStopHostContext } from './design-stop.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -99,7 +99,10 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // writes again (`isDesignStopped` is the record the team observer reads).
   installDesignStop(ctx as unknown as DesignStopHostContext)
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
-  const team = installTeamObserver(ctx as unknown as ObserverContext, { modeInForce: () => currentMode(process.env) })
+  // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
+  const team = installTeamObserver(ctx as unknown as ObserverContext, {
+    modeInForce: () => currentMode(process.env), isStopped: isDesignStopped,
+  })
   installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
   ctx.on('fs/observed', (target, _observation, actor) => {
     const tool = actor !== undefined && 'name' in actor ? actor.name : undefined
