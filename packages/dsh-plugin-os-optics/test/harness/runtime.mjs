@@ -436,14 +436,15 @@ export async function startWorkbenchRuntime({
 
     // Extra workspaces for multi-session scenarios, each with its own Viewer stub (or sharing one).
     const extraViewers = []
-    const addWorkspace = async ({ name, path, shareViewerWith } = {}) => {
+    // `viewerOptions`: startViewerStub options for its own Viewer (capabilities, page, ...).
+    const addWorkspace = async ({ name, path, shareViewerWith, viewerOptions } = {}) => {
       if (typeof name !== 'string' || !/^[a-z0-9-]{1,40}$/.test(name)) throw new Error(`addWorkspace: bad name ${JSON.stringify(name)}`)
       const dir = resolve(path ?? join(root, 'workspaces', name))
       mkdirSync(dir, { recursive: true })
       let ownViewer
       const wsReportFile = join(logs, `viewer-reports-${name}.jsonl`)
       if (shareViewerWith === undefined) {
-        ownViewer = await startViewerStub({ reportFile: wsReportFile })
+        ownViewer = await startViewerStub({ ...viewerOptions, reportFile: wsReportFile })
         extraViewers.push(ownViewer)
       }
       const handle = {
@@ -489,11 +490,11 @@ export async function startWorkbenchRuntime({
       api,
       apiRaw,
       // port 0 (default): a new OS-assigned port; a fixed port only for a deliberate same-port restart.
-      async restartViewer({ port = 0, sameInstance = false, capabilities, example } = {}) {
+      async restartViewer({ port = 0, sameInstance = false, capabilities, example, page } = {}) {
         const previous = viewer
         await previous.stop()
         viewer = await startViewerStub({
-          port, reportFile, capabilities, example,
+          port, reportFile, capabilities, example, page,
           instanceId: sameInstance ? previous.instanceId : undefined,
           secret: sameInstance ? previous.secret : undefined,
         })

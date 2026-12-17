@@ -50,10 +50,10 @@ Everything the run produces stays under `root`:
 | --- | --- |
 | `mock` | The `startMockModel` handle: `{ origin, port, baseURL, requests(), stop() }` |
 | `viewer` | A getter for the current stub handle: `{ origin, url, port, host, instanceId, reports(), requests(), stop() }`. `host` is always `127.0.0.1`. |
-| `restartViewer({ port = 0, sameInstance = false, capabilities })` | Stops the stub and starts a new one (announcing `capabilities` in its `ready`, default `['context']`) on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
+| `restartViewer({ port = 0, sameInstance = false, capabilities, page })` | Stops the stub and starts a new one (announcing `capabilities` in its `ready`, default `['context']`, and the page kind `page`, default `fixture`; `live` stands in for the Kit's Live page) on `127.0.0.1` with the same report file: a new OS-assigned port by default, or `port` for a deliberate same-port restart. It does **not** rewrite `viewer.json`; call `writeViewerEndpoint()` afterwards if the test needs that. |
 | `writeViewerEndpoint(overrides)` | Writes `<workspace>/.os-optics/run/viewer.json` atomically (tmp file, then rename). |
 | `removeViewerEndpoint()` | Deletes the endpoint file. |
-| `addWorkspace({ name, path?, shareViewerWith? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
+| `addWorkspace({ name, path?, shareViewerWith?, viewerOptions? })` | Creates the directory (default `root/workspaces/<name>`), starts its own Viewer stub on an OS-assigned port (with `viewerOptions` such as `capabilities` and `page`; or reuses another workspace's stub), writes its `viewer.json`, and registers it with `workspace/create`. Returns `{ name, path, workspaceId, endpointFile, viewer, writeViewerEndpoint() }`. Its reports go to `logs/viewer-reports-<name>.jsonl`. |
 
 `writeViewerEndpoint` details:
 
@@ -219,6 +219,7 @@ A zero-interaction assertion therefore needs all of the following:
   - `received {origin, message}`
   - `rejected {origin, reason, message}`, where `reason` is one of `source`, `origin`, `not-an-object`, `unknown-type`, `invalid-node_id`, `invalid-insets`, `invalid-theme` or `invalid-context`. The page also accepts the prototype `os-optics.context` message and echoes its `context_id` in `os-optics.selection` replies
   - `hostile-posted {outcomes}`
+  - With the `scope` capability the page takes `session` and `lineage` in `select` (prd17 C2) and echoes its scope in `os-optics.selection` (`waiting`, or `own` with the newest own case); `window.__osViewerStub.publish(session, case)` stands in for a `live run` that recorded `session`, and `scope()` reads the state
   - `navigate-attempt {via, to}` and `posted-to-top {nodeId}`. The page's `window.__osViewerStub.postToTop(nodeId)` posts a well-formed selection to `top` instead of `parent`, which breaks the protocol on purpose
   - `redirect-served` / `redirect-skipped {to, when, secFetchDest, secFetchMode}`, recorded by the server
   - `escape-attempt {vector, outcome}`

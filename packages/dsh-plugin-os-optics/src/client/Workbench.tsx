@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, VIEWER_POOL_CAPACITY, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
-import { computeInsets, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
+import { computeInsets, LINEAGE_MAX, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
@@ -415,6 +415,10 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const viewerState = viewer.state
   const restoreMode = layout.expandedMode
   const selection = selectionLabel(viewer.selection ?? null, viewer.selectionDetail)
+  // An earlier Kit's Live page cannot tell whose design a result is (no `scope` capability, C2): say so, so another
+  // conversation's result is not read as this one's
+  const unscoped = !chatOnly && visible !== undefined && visible.state === 'connected' && visible.authed && visible.announced
+    && visible.page === 'live' && !visible.capabilities.includes(SCOPE_CAPABILITY)
   const workspaceTitle = focus.target?.workspaceName === undefined
     ? undefined
     : workspaceTitleOf(titles, focus.target.workspacePath, focus.target.workspaceName)
@@ -432,6 +436,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
       data-layout-revision={layout.revision}
       data-layout-pinned={follow.pinned ? 'true' : 'false'}
       data-session-id={sessionId ?? ''}
+      data-os-optics-scope={viewer.selectionDetail?.scope}
       data-os-optics-start-visible={showStart ? 'true' : 'false'}
       style={style}
     >
@@ -473,6 +478,14 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 <HeaderIcon name="selection" />
                 <span className="osw-selection-label">{`${t('viewer.selection')}: `}</span>
                 <span className="osw-selection-value">{selection}</span>
+              </span>
+            )
+            : null}
+          {unscoped
+            ? (
+              <span className="osw-selection" data-os-optics-unscoped="" title={t('viewer.unscopedHint')}>
+                <HeaderIcon name="selection" />
+                <span className="osw-selection-value">{t('viewer.unscoped')}</span>
               </span>
             )
             : null}
@@ -719,6 +732,8 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   const conversation = useConversation(s => s)
   const summaryBlank = useSessions(s => (sessionId === undefined ? undefined : s.byId[sessionId]?.blank))
   const cwd = useSessions(s => (sessionId === undefined ? undefined : s.byId[sessionId]?.cwd))
+  // the Sessions this one was rewound from, as one string so the selector result compares by value
+  const lineageKey = useSessions(s => (sessionId === undefined ? '' : rewindLineage(sessionId, s.byId).join('\n')))
   const pending = useSessionStatus(s => (sessionId === undefined ? undefined : s.get(sessionId)?.pendingInteraction))
   const shell = session === undefined || conversation === undefined
     ? 'blank'
@@ -751,8 +766,8 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
     return typeof b === 'string' && b !== '' ? b : undefined
   })
   const target = useMemo<FocusTarget | undefined>(
-    () => (sessionId === undefined ? undefined : focusTarget(sessionId, cwd, workingDirectory, branch)),
-    [sessionId, cwd, workingDirectory, branch],
+    () => (sessionId === undefined ? undefined : focusTarget(sessionId, cwd, workingDirectory, branch, lineageKey === '' ? [] : lineageKey.split('\n'))),
+    [sessionId, cwd, workingDirectory, branch, lineageKey],
   )
   useEffect(() => { controls.reportFocus({ target, status }) }, [controls, target, status])
 
@@ -765,9 +780,10 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
 /**
  * Focus context from what the host exposes for a Session: its workspace
  * directory and name, its current working directory when that differs (a
- * worktree), and the worktree branch when the runtime reports one.
+ * worktree), the worktree branch when the runtime reports one, and the
+ * Sessions it was rewound from.
  */
-export function focusTarget(sessionId: string, cwd: string | undefined, workingDirectory?: string, branch?: string): FocusTarget {
+export function focusTarget(sessionId: string, cwd: string | undefined, workingDirectory?: string, branch?: string, lineage?: readonly string[]): FocusTarget {
   const base: { -readonly [K in keyof FocusTarget]: FocusTarget[K] } = { sessionId }
   if (cwd !== undefined && cwd !== '') {
     const name = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1)
@@ -776,6 +792,7 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
   }
   if (workingDirectory !== undefined && workingDirectory !== '' && workingDirectory !== cwd) base.workingDirectory = workingDirectory
   if (branch !== undefined) base.branch = branch
+  if (lineage !== undefined && lineage.length > 0) base.lineage = lineage.slice(0, LINEAGE_MAX)
   return base
 }
 

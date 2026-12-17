@@ -19,8 +19,10 @@
   // Contract C9: the example `os-optics.example.show` (no case) opens, announced in `ready` by a page with `examples`.
   const exampleText = document.querySelector('meta[name="os-optics-example"]')?.content ?? ''
   const example = exampleText === '' ? undefined : JSON.parse(exampleText)
+  // The page kind `ready` names (startViewerStub `page`; default 'fixture'): 'live' stands in for the Kit's Live page.
+  const pageKind = document.querySelector('meta[name="os-optics-page"]')?.content || 'fixture'
   const readyMessage = () => {
-    const ready = { type: 'os-optics.ready', v: 1, instance_id: instanceId, page: 'fixture', capabilities }
+    const ready = { type: 'os-optics.ready', v: 1, instance_id: instanceId, page: pageKind, capabilities }
     if (example !== undefined && capabilities.includes('examples')) ready.example = example
     return ready
   }
@@ -31,6 +33,25 @@
   let challengeSeq = 0
   let keepLayout = false
   const held = []
+  // C2 scope (a page with the `scope` capability): the focused conversation, and the runs "published" through the
+  // test hook as {session, case}, newest last. Own runs are those of the session or its lineage.
+  let scope = null
+  const published = []
+  function scopeState() {
+    if (scope === null) return { state: 'off', own: [] }
+    const mine = published.filter(r => r.session === scope.session || scope.lineage.includes(r.session))
+    return { state: mine.length === 0 ? 'waiting' : 'own', own: mine.map(r => r.case), case: mine.length === 0 ? null : mine[mine.length - 1].case }
+  }
+  function renderScope() {
+    const st = scopeState()
+    document.body.dataset.scope = st.state
+    document.body.dataset.scopeSession = scope === null ? '' : scope.session
+    document.body.dataset.scopeLineage = scope === null ? '' : scope.lineage.join(',')
+    document.body.dataset.scopeCase = st.case ?? ''
+    if (authed && parentOrigin !== null) {
+      window.parent.postMessage({ type: 'os-optics.selection', v: 1, instance_id: instanceId, page: pageKind, scope: st.state, ...(st.case ? { case: st.case } : {}) }, parentOrigin)
+    }
+  }
 
   // keepalive + text/plain: a simple request that survives a navigation and needs no preflight.
   function report(entry) {
@@ -45,6 +66,7 @@
 
   const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v)
   const optionalString = v => v === undefined || (typeof v === 'string' && v !== '' && v.length <= 300)
+  const optionalLineage = v => v === undefined || (Array.isArray(v) && v.length <= 8 && v.every(x => optionalString(x) && x !== undefined))
   function validate(data) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'not-an-object' }
     if (data.v !== 1) return { ok: false, reason: 'bad-version' }
@@ -52,7 +74,9 @@
       case 'os-optics.auth.challenge':
         return typeof data.nonce === 'string' && NONCE.test(data.nonce) && typeof data.instance_id === 'string' ? { ok: true } : { ok: false, reason: 'invalid-challenge' }
       case 'os-optics.select':
-        return ['node_id', 'branch', 'context'].every(k => optionalString(data[k])) && (data.node_id ?? data.branch ?? data.context) !== undefined
+        return ['node_id', 'branch', 'context', 'session'].every(k => optionalString(data[k])) && optionalLineage(data.lineage)
+          && (data.lineage === undefined || data.session !== undefined)
+          && (data.node_id ?? data.branch ?? data.context ?? data.session) !== undefined
           ? { ok: true }
           : { ok: false, reason: 'invalid-select' }
       case 'os-optics.insets':
@@ -106,6 +130,11 @@
         window.parent.postMessage(selectionReply(data.node_id, context), parentOrigin)
       }
       if (data.branch !== undefined || data.context !== undefined) document.body.dataset.selectContext = [data.context, data.branch].filter(Boolean).join(' · ')
+      // C2 scope, like the Kit's Live page: only a page that announced `scope` takes the conversation
+      if (data.session !== undefined && capabilities.includes('scope')) {
+        scope = { session: data.session, lineage: data.lineage ?? [] }
+        renderScope()
+      }
     } else if (data.type === 'os-optics.context') {
       context = data
       $('context').textContent = [data.session_id, data.workspace_name, data.branch].filter(Boolean).join(' · ')
@@ -160,6 +189,9 @@
   // the Viewer has now; `release` posts it later, after the focus has moved on.
   window.__osViewerStub = Object.freeze({
     context: () => (context === null ? null : { ...context }),
+    // C2: a run that recorded `session` arrives in design case `caseKey` (as `live run --session` would publish one).
+    publish: (session, caseKey) => { published.push({ session, case: caseKey }); renderScope(); return scopeState() },
+    scope: () => ({ ...(scope ?? { session: null, lineage: [] }), ...scopeState() }),
     authenticated: () => authed,
     hold: (nodeId, bare = false) => { held.push(selectionReply(nodeId, context, bare)); return held.length - 1 },
     release: (index) => {

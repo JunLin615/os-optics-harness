@@ -6,13 +6,14 @@
  *   workbench -> Viewer  os-optics.auth.challenge {nonce, instance_id}
  *   Viewer -> workbench  os-optics.auth.proof     {nonce, instance_id, proof}
  *   Viewer -> workbench  os-optics.ready          {instance_id, page}        after the proof
- *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?}
+ *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?, session?, lineage?}
  *   workbench -> Viewer  os-optics.insets         {top, right, bottom, left}
  *   workbench -> Viewer  os-optics.theme          {theme: 'light' | 'dark'}
  *   workbench -> Viewer  os-optics.locale         {locale: 'en' | 'zh-CN'}   (os-optics-kit#163)
  *   workbench -> Viewer  os-optics.layout         {layout: 'workspace' | 'presentation'}   (only to a Viewer whose
  *                                                 `ready` listed the `layout` capability; see viewer-layout.ts)
- *   Viewer -> workbench  os-optics.selection      {instance_id, page, node_id?, case?, attempt?, stream?, auto?}
+ *   Viewer -> workbench  os-optics.selection      {instance_id, page, node_id?, case?, attempt?, stream?, auto?,
+ *                                                 scope?}
  *
  * Inbound messages are accepted only from the framed window at the exact
  * endpoint origin; an opaque `"null"` origin never is. Which of them may act
@@ -35,6 +36,13 @@
  * `os-optics.example.show` without a case opens, so the Start view describes exactly that one. A malformed one is
  * ignored, never refused.
  *
+ * Conversation scope (prd17 C2): a Viewer whose `ready` lists `capabilities: ["scope"]` (the Kit Live page) shows
+ * the design of the conversation `os-optics.select` names: `session` (the focused Session's id) and `lineage` (at
+ * most LINEAGE_MAX Sessions it was rewound from, nearest first). Its own cases are the runs that recorded one of
+ * those ids; while it has none it shows a waiting card, never another conversation's result as its own. Its
+ * selection echoes `scope`: 'off' | 'waiting' | 'own' | 'reference'. A Viewer without the capability ignores both
+ * fields and shows every design of the workspace (the workbench says so).
+ *
  * Host-mediated save (contract C8): a Viewer framed without downloads (the Desktop sandbox) hands a file the user
  * saves to the workbench instead: `os-optics.download {filename, mime, data}` (base64), from the Live page that
  * announced `capabilities: ["download"]`. It is the one inbound message allowed above VIEWER_MESSAGE_MAX_BYTES (up to
@@ -52,7 +60,17 @@ export interface SelectionDetail {
   readonly attempt?: string
   readonly stream?: string
   readonly auto?: boolean
+  /** Live page with the `scope` capability: whose design it shows (SCOPE_STATES). */
+  readonly scope?: ScopeState
 }
+
+/** The `scope` capability (C2): the Live page shows the design of the conversation `os-optics.select` names. */
+export const SCOPE_CAPABILITY = 'scope'
+/** At most this many rewound-from Sessions go in `lineage`. */
+export const LINEAGE_MAX = 8
+/** The scope states a Live page echoes. */
+export const SCOPE_STATES = ['off', 'waiting', 'own', 'reference'] as const
+export type ScopeState = typeof SCOPE_STATES[number]
 
 /** The example a Viewer opens when asked for its default one (C9). */
 export interface ViewerExample {
@@ -145,6 +163,10 @@ export interface ViewerSelectMessage {
   readonly node_id?: string
   readonly branch?: string
   readonly context?: string
+  /** The focused Session (C2 scope). */
+  readonly session?: string
+  /** Sessions it was rewound from, nearest first (C2 scope). */
+  readonly lineage?: readonly string[]
 }
 
 /**
@@ -344,6 +366,8 @@ export function acceptViewerMessage(
       }
       if (record.auto !== undefined && typeof record.auto !== 'boolean') return { ok: false, reason: 'bad-field' }
       if (record.auto === true) detail.auto = true
+      // an unknown scope state (a newer Viewer) is ignored, never refused
+      if (typeof record.scope === 'string' && (SCOPE_STATES as readonly string[]).includes(record.scope)) detail.scope = record.scope as ScopeState
       return {
         ok: true,
         message: { type: 'os-optics.selection', instanceId: instance, nodeId: (nodeId ?? null) as string | null, contextId, detail },
@@ -352,24 +376,70 @@ export function acceptViewerMessage(
   }
 }
 
+/** What a select names besides a node: the focused Session's branch, working context, id and lineage. */
+export interface SelectContext {
+  readonly branch?: string | undefined
+  readonly context?: string | undefined
+  readonly session?: string | undefined
+  readonly lineage?: readonly string[] | undefined
+}
+
 /**
  * Build a validated `os-optics.select` message.
  * @param nodeId - design-tree node id, or undefined for a context-only select.
- * @param context - the focused Session's branch and working context, when known.
+ * @param context - the focused Session's branch, working context, id and lineage, when known. A value that is empty
+ *   or longer than BRIDGE_STRING_MAX is left out; `lineage` keeps its first LINEAGE_MAX distinct valid ids other
+ *   than `session`, and only with a `session`.
  * @returns the message, or undefined for an invalid node id or an empty message.
  */
-export function selectMessage(nodeId: string | undefined, context: { readonly branch?: string | undefined; readonly context?: string | undefined } = {}): ViewerSelectMessage | undefined {
+export function selectMessage(nodeId: string | undefined, context: SelectContext = {}): ViewerSelectMessage | undefined {
   if (nodeId !== undefined && !NODE_ID.test(nodeId)) return undefined
-  const branch = context.branch !== undefined && context.branch !== '' && context.branch.length <= BRIDGE_STRING_MAX ? context.branch : undefined
-  const where = context.context !== undefined && context.context !== '' && context.context.length <= BRIDGE_STRING_MAX ? context.context : undefined
-  if (nodeId === undefined && branch === undefined && where === undefined) return undefined
+  const valid = (x: unknown): x is string => typeof x === 'string' && x !== '' && x.length <= BRIDGE_STRING_MAX
+  const branch = valid(context.branch) ? context.branch : undefined
+  const where = valid(context.context) ? context.context : undefined
+  const session = valid(context.session) ? context.session : undefined
+  const lineage: string[] = []
+  if (session !== undefined) {
+    for (const id of context.lineage ?? []) {
+      if (lineage.length >= LINEAGE_MAX) break
+      if (valid(id) && id !== session && !lineage.includes(id)) lineage.push(id)
+    }
+  }
+  if (nodeId === undefined && branch === undefined && where === undefined && session === undefined) return undefined
   return {
     type: 'os-optics.select',
     v: BRIDGE_VERSION,
     ...(nodeId === undefined ? {} : { node_id: nodeId }),
     ...(branch === undefined ? {} : { branch }),
     ...(where === undefined ? {} : { context: where }),
+    ...(session === undefined ? {} : { session }),
+    ...(lineage.length === 0 ? {} : { lineage }),
   }
+}
+
+/** What `rewindLineage` reads of a Session row (the runtime's SessionSummary). */
+export interface LineageRow {
+  readonly parentId?: string | undefined
+  readonly origin?: string | undefined
+}
+
+/**
+ * The Sessions `sessionId` was rewound from, nearest first: its parent while it is a rewind child, then that one's,
+ * at most LINEAGE_MAX. A rewind child takes its source's place, so the Live page counts the source's runs as its
+ * design (C2). Subagent and side children are conversations of their own and stop the walk.
+ * @param sessionId - the focused Session.
+ * @param byId - the session store's rows.
+ * @returns the ids, nearest first (a source missing from the store ends the list after its id).
+ */
+export function rewindLineage(sessionId: string, byId: Readonly<Record<string, LineageRow | undefined>>): string[] {
+  const out: string[] = []
+  let row = byId[sessionId]
+  while (row !== undefined && row.origin === 'rewind' && typeof row.parentId === 'string' && row.parentId !== ''
+    && out.length < LINEAGE_MAX && row.parentId !== sessionId && !out.includes(row.parentId)) {
+    out.push(row.parentId)
+    row = byId[row.parentId]
+  }
+  return out
 }
 
 /**

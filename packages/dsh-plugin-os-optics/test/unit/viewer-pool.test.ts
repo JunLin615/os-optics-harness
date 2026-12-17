@@ -617,15 +617,43 @@ test('a Viewer without the context capability (the Kit) gets the focus context t
   await h.mountAndReady(url, 'v', [])
   assert.equal(h.snap().entries[0]!.contextAware, false)
   assert.equal(h.contexts(url).length, 0, 'no fixture context message to a Viewer that did not ask for it')
-  assert.deepEqual(h.selects(url), [{ type: 'os-optics.select', v: 1, branch: 'x', context: '/w/repo/.agents/worktrees/x' }])
+  assert.deepEqual(h.selects(url), [{ type: 'os-optics.select', v: 1, branch: 'x', context: '/w/repo/.agents/worktrees/x', session: 'A' }])
   assert.equal(h.select(url, 'bare'), true, 'a Viewer without the context capability may send bare selections')
   assert.equal(h.snap().selection, 'bare')
   // Another Session on the same Viewer: a new challenge first, then its context.
   h.pool.focus({ sessionId: 'B', workspacePath: '/w/repo' })
   await h.poll()
   assert.equal(h.challenges(url).length, 2)
-  assert.deepEqual(h.selects(url).at(-1), { type: 'os-optics.select', v: 1, context: '/w/repo' })
+  assert.deepEqual(h.selects(url).at(-1), { type: 'os-optics.select', v: 1, context: '/w/repo', session: 'B' })
   assert.equal(h.snap().selection, undefined)
+})
+
+test('the focused Session and its rewind lineage go to the Viewer as its conversation, once per focus (C2 scope)', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:56050/'
+  h.files.set('A', { kind: 'ok', text: endpointText(56050, 'v') })
+  h.files.set('B', { kind: 'ok', text: endpointText(56050, 'v') })
+  h.files.set('B2', { kind: 'ok', text: endpointText(56050, 'v') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/repo' })
+  await h.poll()
+  await h.mountAndReady(url, 'v', ['scope'])
+  assert.deepEqual(h.selects(url).map(m => [m.session, m.lineage]), [['A', undefined]])
+  // A -> B -> A: each focus names its own conversation, so the Live page shows that design and not the other's.
+  for (const [id, lineage] of [['B', undefined], ['A', undefined], ['B2', ['B']]] as const) {
+    h.pool.focus({ sessionId: id, workspacePath: '/w/repo', ...(lineage === undefined ? {} : { lineage }) })
+    await h.poll()
+    h.answer(url, h.challenges(url).at(-1)!, h.documents.get(url)!.seq)
+    await h.settle()
+    assert.deepEqual([h.selects(url).at(-1)!.session, h.selects(url).at(-1)!.lineage], [id, lineage])
+  }
+  const sent = h.selects(url).length
+  // The same focus again sends nothing; a changed lineage is a new context and goes out.
+  h.pool.focus({ sessionId: 'B2', workspacePath: '/w/repo', lineage: ['B'] })
+  await h.settle()
+  assert.equal(h.selects(url).length, sent)
+  h.pool.focus({ sessionId: 'B2', workspacePath: '/w/repo', lineage: ['B', 'A'] })
+  await h.settle()
+  assert.deepEqual(h.selects(url).at(-1)!.lineage, ['B', 'A'])
 })
 
 test('a selection the Viewer posts before answering the focus challenge belongs to the earlier focus and is refused', async () => {
@@ -653,7 +681,7 @@ test('a selection the Viewer posts before answering the focus challenge belongs 
   h.answer(url, h.challenges(url).at(-1)!, h.documents.get(url)!.seq)
   await h.settle()
   assert.equal(h.entryOf(url)!.authed, true)
-  assert.deepEqual(h.selects(url).at(-1), { type: 'os-optics.select', v: 1, context: '/w/b' })
+  assert.deepEqual(h.selects(url).at(-1), { type: 'os-optics.select', v: 1, context: '/w/b', session: 'B' })
   assert.equal(h.select(url, 'b-node'), true)
   assert.equal(h.snap().selection, 'b-node')
 })
@@ -1197,7 +1225,7 @@ test('a proof still being verified when a focus change sends a newer challenge a
   h.answer(url, c3, h.documents.get(url)!.seq)
   await h.settle()
   assert.equal(h.entryOf(url)!.authed, true)
-  assert.deepEqual(h.selects(url).slice(selects), [{ type: 'os-optics.select', v: 1, context: '/w/c' }])
+  assert.deepEqual(h.selects(url).slice(selects), [{ type: 'os-optics.select', v: 1, context: '/w/c', session: 'C' }])
 })
 
 test('a frame is displayed only while authenticated, or lost after its same document proved itself', async () => {
