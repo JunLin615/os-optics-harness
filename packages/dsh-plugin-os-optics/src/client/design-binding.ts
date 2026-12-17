@@ -210,6 +210,12 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
     // An unreadable answer or a refusal keeps the last view.
     if (reply.kind !== 'answer' || reply.rootSessionId !== asked) return
     apply(reply)
+    if (reply.binding === undefined) {
+      // Unbound: the control is offered only when the workspace has designs to continue (else nothing to choose).
+      const listed = await call(deps.fetcher, { action: 'list', rootSessionId: asked })
+      if (disposed || mine !== generation || root !== asked || current === undefined) return
+      if (listed.kind === 'answer' && listed.rootSessionId === asked) current = { ...current, designs: listed.designs ?? current.designs }
+    }
     publish()
   }
   const act = async (request: Record<string, unknown>): Promise<void> => {

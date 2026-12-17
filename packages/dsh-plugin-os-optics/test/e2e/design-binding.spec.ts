@@ -4,7 +4,7 @@
  * - the header names the focused conversation's design by its title, and its menu continues another design, starts a
  *   new one, copies the current one as a variant and browses every design in the Viewer; a refusal (the conversation
  *   is working) reads as a sentence; ids, branches and paths are never shown; an unbound conversation shows a quiet
- *   "No design yet", and a runtime without the route shows nothing at all;
+ *   "Choose design" only when the workspace has designs to continue, and a runtime without the route shows nothing;
  * - a Viewer that announces `design-scope` gets the bound design and the scope in `os-optics.select` (`workspace`
  *   while browsing); an earlier Viewer gets the earlier select only;
  * - the Command Center shows the lead's activity before the first scene, from the Host's status answer, and Chat Only
@@ -30,8 +30,8 @@ const SCHEMA = { schema: 'os-optics.design-binding', v: 1 }
 interface Design { id: string; title: string; spec: string; status: string }
 
 /** A contract-speaking stand-in for the Host route: one conversation state per root, every request recorded. */
-function fakeHost(initial: { design?: Design; variant?: string } = {}) {
-  const designs: Design[] = [
+function fakeHost(initial: { design?: Design; variant?: string; designs?: Design[] } = {}) {
+  const designs: Design[] = initial.designs ?? [
     { id: D1, title: '50 mm portrait lens', spec: 'f = 50 mm, F/1.4', status: 'idle' },
     { id: D2, title: 'Relay for the bench', spec: '', status: 'idle' },
   ]
@@ -95,11 +95,22 @@ const selects = () => rt.viewer.reports()
   .map(r => r.message as { session?: string; design?: string | null; scope?: string })
 
 test('no route (an earlier Host): nothing in the header', async ({ page }) => {
+  // An earlier Host has no design-binding route (404): the control stays away, and so does any error.
+  await page.route('**/api/os-optics.design-binding', route => route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' }))
   await openWorkbench(page, rt)
-  // The runtime under test has no design-binding route yet: the control stays away, and so does any error.
   await page.waitForTimeout(2500)
   await expect(control(page)).toHaveCount(0)
   expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.designBinding().state)).toBe('hidden')
+})
+
+test('unbound in a workspace with no design: nothing in the header (no setup step); the Viewer is told there is none', async ({ page }) => {
+  const host = fakeHost({ designs: [] })
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const session = await openWorkbench(page, rt)
+  await expect.poll(() => host.requests.some(r => r.action === 'list')).toBe(true)
+  await page.waitForTimeout(1000)
+  await expect(control(page)).toHaveCount(0)
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: null, scope: 'conversation' })
 })
 
 test('bound: the title in the header, the menu\'s choices reach the Host, a refusal reads as a sentence, no id is shown', async ({ page }) => {
@@ -166,7 +177,7 @@ test('bound: the title in the header, the menu\'s choices reach the Host, a refu
   for (const hidden of [D1, D2, D3, 'variant-1', '/w']) expect(header).not.toContain(hidden)
 })
 
-test('unbound, in Chinese: a quiet "no design yet", and the Viewer is told there is none', async ({ browser }) => {
+test('unbound, in Chinese, with designs to continue: a quiet "choose design", and the Viewer is told there is none', async ({ browser }) => {
   const context = await browser.newContext({ locale: 'zh-CN' })
   const page = await context.newPage()
   const host = fakeHost()

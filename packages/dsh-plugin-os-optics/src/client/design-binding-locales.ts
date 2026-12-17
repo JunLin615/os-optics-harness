@@ -5,8 +5,8 @@
  */
 export const designBindingEn = {
   'binding.menu': 'Design',
-  'binding.none': 'No design yet',
-  'binding.noneHint': 'This conversation is not working on a design yet. The assistant starts one when it first changes something, or pick one here.',
+  'binding.none': 'Choose design',
+  'binding.noneHint': 'This conversation is not working on a design yet. The assistant starts a new one when it first changes something, or continue one here.',
   'binding.currentHint': 'The design this conversation works on',
   'binding.variant': 'Working copy',
   'binding.continue': 'Continue another design',
@@ -40,8 +40,8 @@ export type DesignBindingDict = typeof designBindingEn
 
 export const designBindingZh: DesignBindingDict = {
   'binding.menu': '设计',
-  'binding.none': '尚无设计',
-  'binding.noneHint': '此对话还没有对应的设计。助手第一次修改设计时会新建一个，也可以在这里选择。',
+  'binding.none': '选择设计',
+  'binding.noneHint': '此对话还没有对应的设计。助手第一次修改设计时会新建一个，也可以在这里继续已有的设计。',
   'binding.currentHint': '此对话正在进行的设计',
   'binding.variant': '工作副本',
   'binding.continue': '继续另一个设计',

@@ -40,6 +40,9 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
   }, [open, panel])
   if (view.state === 'hidden') return null
   const bound = view.binding
+  // An unbound conversation gets the control only when the workspace has a design it could continue: no setup step,
+  // and nothing in the header of a first conversation (the assistant registers its design at its first change).
+  if (bound === undefined && otherDesigns(view.designs, undefined).length === 0) return null
   const name = view.design?.title ?? (bound === undefined ? undefined : t('binding.menu'))
   const label = name ?? t('binding.none')
   const variant = bound?.variant !== undefined
