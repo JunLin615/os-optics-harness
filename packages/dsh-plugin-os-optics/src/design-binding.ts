@@ -212,6 +212,25 @@ const isFile = (path: string): boolean => { try { return statSync(path).isFile()
 const isDir = (path: string): boolean => { try { return statSync(path).isDirectory() } catch { return false } }
 
 /**
+ * The workspace whose design working folders (`<workspace>/designs/...`, next to the design store
+ * `<workspace>/.os-optics/designs`) contain `path`, or undefined when `path` is not inside one.
+ */
+export function designWorkspaceOf(path: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const api = platform === 'win32' ? win32 : posix
+  if (!api.isAbsolute(path)) return undefined
+  const start = api.resolve(path)
+  let current = start
+  for (;;) {
+    const parent = api.dirname(current)
+    if (parent === current) return undefined
+    const name = api.basename(current)
+    const work = platform === 'win32' ? name.toLowerCase() === WORK_ROOT : name === WORK_ROOT
+    if (work && current !== start && isDir(api.join(parent, DESIGN_STORE_DIR, DESIGNS_DIR))) return parent
+    current = parent
+  }
+}
+
+/**
  * The folder a new registration gets: `designs/<designFolderName(title, id)>`, else the first of `-2`, `-3`, ... that
  * is neither on disk (the user's own folder) nor claimed by another registered design.
  */
@@ -1821,6 +1840,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   // `ensure(parent)`), so its sandbox root (`workingDirectory.get`) is that folder. It still writes the design's store
   // (`<workspace>/.os-optics/designs/<id>/`) and may take a variant (`<workspace>/designs/<folder>/variants/<v>`), as a
   // helper did before: the conversation's workspace is granted to it as a writable root, once per live Session.
+  // (The access listener below moves such a helper back to the workspace; this grant covers a move it could not make.)
   const granted = new WeakSet<object>()
   const grantWorkspace = (agent: LiveAgent, binding: DesignBinding): void => {
     const session = agent.session as unknown as object
@@ -1838,11 +1858,24 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   }
 
   // The effective folder: every `workingDirectory.ensure` of a bound Session (a shell call's default cwd, relative file
-  // paths, the file search, the project instructions, a helper's start folder) answers its working folder. `get` and
-  // `set` are untouched: the workspace stays the sandbox root and the directory the runtime context names.
+  // paths, the file search, the project instructions, a helper's start folder) answers its working folder. `get` stays
+  // the workspace: the sandbox root and the directory the runtime context names.
   ctx.on('working-directory/access', async (request, next) => {
     const current = await next()
-    if (request.path !== null) return current
+    if (request.path !== null) {
+      // A Host move into a design working folder (a helper the runtime starts in `ensure(parent)`) would make that
+      // folder the helper's sandbox root; on Windows the process sandbox grants that root only. The conversation's
+      // workspace stays the authorization boundary: the move is followed by one back to the workspace (queued behind
+      // this one), and the helper's tools still run in its working folder through `ensure`.
+      const workspace = designWorkspaceOf(current, platform)
+      const directories = service<{ set(agent: unknown, path: string): Promise<string> }>('workingDirectory')
+      if (workspace !== undefined && typeof directories?.set === 'function') {
+        directories.set(request.agent, workspace).catch((error: unknown) => {
+          ctx.logger?.warn(`os-optics design binding: could not keep ${workspace} as the working directory of ${request.agent.id}: ${errorText(error)}`)
+        })
+      }
+      return current
+    }
     return effectiveFolder(store, request.agent.id) ?? current
   })
 

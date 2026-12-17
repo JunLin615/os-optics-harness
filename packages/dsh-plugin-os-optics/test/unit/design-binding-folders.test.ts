@@ -76,12 +76,18 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
   const agents = new Map<string, FakeAgent>()
   const store = new DesignBindings()
   const warnings: string[] = []
+  const moves: [string, string][] = []
   const ctx = {
     logger: { warn: (m: string) => warnings.push(m), info: () => {} },
     get: (name: string): unknown => {
       if (name === 'agents') return { get: (id: string) => agents.get(id), list: () => [...agents.values()] }
       if (name === 'sessions') return { get: (id: string) => (agents.has(id) ? { header: agents.get(id)!.session.header } : undefined) }
-      if (name === 'workingDirectory') return { get: (session: { header: { cwd?: string } }) => session.header.cwd }
+      if (name === 'workingDirectory') {
+        return {
+          get: (session: { header: { cwd?: string } }) => session.header.cwd,
+          set: async (agent: FakeAgent, path: string) => { moves.push([agent.id, path]); return path },
+        }
+      }
       if (name === 'sessionQuery') {
         return { observeSession: async () => ({
           events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: options.firstMessage ?? 'Design a 50 mm portrait lens' }] } }],
@@ -125,7 +131,7 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
     const response: Response = await route.fetch(new Request('http://x/', { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
   }
-  return { store, agents, addAgent, call, design, post, warnings, ensure, contextText, context: () => context }
+  return { store, agents, addAgent, call, design, post, warnings, moves, ensure, contextText, context: () => context }
 }
 const allowed = (decision: any): void => assert.deepEqual(decision, { kind: 'allow' })
 const denied = (decision: any, code: string): string => {
@@ -499,6 +505,19 @@ test('the access listener: bound answers its folder, unbound and set pass throug
   assert.equal(await h.ensure(lead, null, '/elsewhere'), dir)
   // set (a path): untouched.
   assert.equal(await h.ensure(lead, join(ws, 'x'), join(ws, 'x')), join(ws, 'x'))
+  assert.deepEqual(h.moves, [])
+  // A Host move into a design working folder (a helper started in ensure(parent)) is followed by one back to the
+  // workspace, so the workspace stays the helper's sandbox root; its tools still run in the folder.
+  assert.equal(await h.ensure(helper, dir, dir), dir)
+  assert.deepEqual(h.moves, [['S-helper', ws]])
+  assert.equal(await h.ensure(helper), dir)
+  // The designs folder itself, or a folder without the design store, is not a working folder.
+  h.moves.length = 0
+  await h.ensure(helper, join(ws, 'designs'), join(ws, 'designs'))
+  const plain = tmp()
+  mkdirSync(join(plain, 'designs', 'x'), { recursive: true })
+  await h.ensure(helper, join(plain, 'designs', 'x'), join(plain, 'designs', 'x'))
+  assert.deepEqual(h.moves, [])
   // A missing folder: the runtime's own answer.
   rmSync(dir, { recursive: true, force: true })
   assert.equal(await h.ensure(lead), ws)
