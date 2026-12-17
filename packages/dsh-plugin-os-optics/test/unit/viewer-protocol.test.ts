@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  acceptViewerMessage, computeInsets, DOWNLOAD_MAX_BYTES, LINEAGE_MAX, parseExample, rewindLineage, SCOPE_STATES, selectionLabel, selectMessage, VIEWER_MESSAGE_MAX_BYTES,
+  acceptViewerMessage, computeInsets, DOWNLOAD_MAX_BYTES, LINEAGE_MAX, liveConversation, parseExample, rewindLineage, SCOPE_STATES, selectionLabel, selectMessage, VIEWER_MESSAGE_MAX_BYTES,
   viewerLocale,
 } from '../../src/client/viewer-protocol.ts'
 
@@ -84,6 +84,29 @@ test('select messages name the focused conversation and its lineage within bound
   assert.equal(selectMessage(undefined, { context: '/w', lineage: ['s-a'] })?.lineage, undefined)
   assert.equal(selectMessage(undefined, { session: 'x'.repeat(301) }), undefined, 'an over-long session is left out')
   assert.equal(selectMessage(undefined, { session: '' }), undefined)
+})
+
+test('a helper Session shows the design of the conversation that started it; other Sessions are their own', () => {
+  const byId = {
+    root: {},
+    helper: { parentId: 'root', origin: 'subagent' },
+    nested: { parentId: 'helper', origin: 'subagent' },
+    rewound: { parentId: 'root', origin: 'rewind' },
+    rhelper: { parentId: 'rewound', origin: 'subagent' },
+    side: { parentId: 'root', origin: 'side' },
+    orphan: { parentId: 'gone', origin: 'subagent' },
+    loop: { parentId: 'loop2', origin: 'subagent' },
+    loop2: { parentId: 'loop', origin: 'subagent' },
+  }
+  assert.equal(liveConversation('root', byId), 'root')
+  assert.equal(liveConversation('helper', byId), 'root')
+  assert.equal(liveConversation('nested', byId), 'root')
+  assert.equal(liveConversation('rhelper', byId), 'rewound', 'a helper of a rewind child rolls up to that child')
+  assert.equal(liveConversation('rewound', byId), 'rewound')
+  assert.equal(liveConversation('side', byId), 'side')
+  assert.equal(liveConversation('orphan', byId), 'gone', 'a parent missing from the store still names the conversation')
+  assert.equal(liveConversation('loop', byId), 'loop2')
+  assert.equal(liveConversation('unknown', byId), 'unknown')
 })
 
 test('a rewind child takes its sources\' conversation as lineage; a subagent or side child is its own (C2 scope)', () => {

@@ -424,6 +424,27 @@ export interface LineageRow {
 }
 
 /**
+ * The conversation whose design a Session shows on the Live page: a subagent child (a helper the conversation started)
+ * rolls up to the top-level conversation, the one the host names in `DSH_OSO_ROOT_SESSION_ID` and the Kit records
+ * the helper's runs under; any other Session (rewind and side children included) is its own.
+ * @param sessionId - the focused Session.
+ * @param byId - the session store's rows.
+ * @returns the conversation's Session id (`sessionId` itself unless it is a helper).
+ */
+export function liveConversation(sessionId: string, byId: Readonly<Record<string, LineageRow | undefined>>): string {
+  const seen = new Set<string>([sessionId])
+  let id = sessionId
+  let row = byId[id]
+  while (row !== undefined && row.origin === 'subagent' && typeof row.parentId === 'string' && row.parentId !== ''
+    && !seen.has(row.parentId)) {
+    id = row.parentId
+    seen.add(id)
+    row = byId[id]
+  }
+  return id
+}
+
+/**
  * The Sessions `sessionId` was rewound from, nearest first: its parent while it is a rewind child, then that one's,
  * at most LINEAGE_MAX. A rewind child takes its source's place, so the Live page counts the source's runs as its
  * design (C2). Subagent and side children are conversations of their own and stop the walk.

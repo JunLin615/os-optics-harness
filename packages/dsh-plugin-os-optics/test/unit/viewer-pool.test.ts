@@ -654,6 +654,13 @@ test('the focused Session and its rewind lineage go to the Viewer as its convers
   h.pool.focus({ sessionId: 'B2', workspacePath: '/w/repo', lineage: ['B', 'A'] })
   await h.settle()
   assert.deepEqual(h.selects(url).at(-1)!.lineage, ['B', 'A'])
+  // A helper Session of A names A's conversation (its runs are recorded under A).
+  h.files.set('A-helper', { kind: 'ok', text: endpointText(56050, 'v') })
+  h.pool.focus({ sessionId: 'A-helper', workspacePath: '/w/repo', conversationId: 'A' })
+  await h.poll()
+  h.answer(url, h.challenges(url).at(-1)!, h.documents.get(url)!.seq)
+  await h.settle()
+  assert.deepEqual([h.selects(url).at(-1)!.session, h.selects(url).at(-1)!.lineage], ['A', undefined])
 })
 
 test('a selection the Viewer posts before answering the focus challenge belongs to the earlier focus and is refused', async () => {

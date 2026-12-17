@@ -131,6 +131,11 @@ export interface FocusTarget {
    * capability takes their runs as this Session's design too (C2).
    */
   readonly lineage?: readonly string[] | undefined
+  /**
+   * The top-level conversation when the focused Session is a helper it started (`liveConversation`): the Live page
+   * is scoped to that conversation's design. Absent when the Session is its own conversation.
+   */
+  readonly conversationId?: string | undefined
 }
 
 /** Why the descriptor an entry was loaded for could not be verified. */
@@ -822,7 +827,7 @@ export class ViewerPool {
     const f = s.focus
     if (entry.selectContextId !== s.contextId) {
       const select = selectMessage(undefined, {
-        branch: f.branch, context: f.workingDirectory ?? f.workspacePath, session: f.sessionId, lineage: f.lineage,
+        branch: f.branch, context: f.workingDirectory ?? f.workspacePath, session: f.conversationId ?? f.sessionId, lineage: f.lineage,
       })
       if (select === undefined || this.post(select)) this.updateEntry(entry.url, { selectContextId: s.contextId })
     }
@@ -1482,4 +1487,5 @@ function sameFocus(a: FocusTarget | undefined, b: FocusTarget | undefined): bool
   return a.sessionId === b.sessionId && a.workspaceId === b.workspaceId && a.workspacePath === b.workspacePath
     && a.workspaceName === b.workspaceName && a.workingDirectory === b.workingDirectory && a.branch === b.branch
     && (a.lineage ?? []).join('\n') === (b.lineage ?? []).join('\n')
+    && a.conversationId === b.conversationId
 }

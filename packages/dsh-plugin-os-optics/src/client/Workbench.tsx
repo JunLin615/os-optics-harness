@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { frameDisplayable, VIEWER_POOL_CAPACITY, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
-import { computeInsets, LINEAGE_MAX, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
+import { computeInsets, LINEAGE_MAX, liveConversation, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
 import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
 import type { Observable } from './observable.ts'
@@ -727,8 +727,10 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   const conversation = useConversation(s => s)
   const summaryBlank = useSessions(s => (sessionId === undefined ? undefined : s.byId[sessionId]?.blank))
   const cwd = useSessions(s => (sessionId === undefined ? undefined : s.byId[sessionId]?.cwd))
-  // the Sessions this one was rewound from, as one string so the selector result compares by value
-  const lineageKey = useSessions(s => (sessionId === undefined ? '' : rewindLineage(sessionId, s.byId).join('\n')))
+  // A helper Session shows its conversation's design: the conversation it rolls up to, and the Sessions that one was
+  // rewound from, as one string so the selector result compares by value.
+  const conversationId = useSessions(s => (sessionId === undefined ? undefined : liveConversation(sessionId, s.byId)))
+  const lineageKey = useSessions(s => (conversationId === undefined ? '' : rewindLineage(conversationId, s.byId).join('\n')))
   const pending = useSessionStatus(s => (sessionId === undefined ? undefined : s.get(sessionId)?.pendingInteraction))
   const shell = session === undefined || conversation === undefined
     ? 'blank'
@@ -761,8 +763,8 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
     return typeof b === 'string' && b !== '' ? b : undefined
   })
   const target = useMemo<FocusTarget | undefined>(
-    () => (sessionId === undefined ? undefined : focusTarget(sessionId, cwd, workingDirectory, branch, lineageKey === '' ? [] : lineageKey.split('\n'))),
-    [sessionId, cwd, workingDirectory, branch, lineageKey],
+    () => (sessionId === undefined ? undefined : focusTarget(sessionId, cwd, workingDirectory, branch, lineageKey === '' ? [] : lineageKey.split('\n'), conversationId)),
+    [sessionId, cwd, workingDirectory, branch, lineageKey, conversationId],
   )
   useEffect(() => { controls.reportFocus({ target, status }) }, [controls, target, status])
 
@@ -778,7 +780,7 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
  * worktree), the worktree branch when the runtime reports one, and the
  * Sessions it was rewound from.
  */
-export function focusTarget(sessionId: string, cwd: string | undefined, workingDirectory?: string, branch?: string, lineage?: readonly string[]): FocusTarget {
+export function focusTarget(sessionId: string, cwd: string | undefined, workingDirectory?: string, branch?: string, lineage?: readonly string[], conversationId?: string): FocusTarget {
   const base: { -readonly [K in keyof FocusTarget]: FocusTarget[K] } = { sessionId }
   if (cwd !== undefined && cwd !== '') {
     const name = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1)
@@ -788,6 +790,7 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
   if (workingDirectory !== undefined && workingDirectory !== '' && workingDirectory !== cwd) base.workingDirectory = workingDirectory
   if (branch !== undefined) base.branch = branch
   if (lineage !== undefined && lineage.length > 0) base.lineage = lineage.slice(0, LINEAGE_MAX)
+  if (conversationId !== undefined && conversationId !== sessionId) base.conversationId = conversationId
   return base
 }
 
