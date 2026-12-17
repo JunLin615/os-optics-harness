@@ -45,6 +45,8 @@ for (const script of ['generate-team-gui.mjs', 'generate-lan-only-gui.mjs']) {
 }
 
 const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
+// Settings rows whose OS Optics defaults live in the plugin bundle patch (or nowhere), never in an overlay.
+const USER_EDITABLE_ROWS = ['subagent', 'agent-loop', 'agent-preset-registry', 'agent-team']
 const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
 // Staff keep only these standard-preset children (scripts/lib/team.mjs).
 const STAFF_CHILDREN = ['persona', 'agent-instructions', 'time-context', 'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search',
@@ -143,8 +145,12 @@ for (const { profile, groups } of CASES) {
     const remoteConfig = children(rows).filter((entry) => entry.name === '@deepseek-ai/dsh-remote-config' || entry.id === 'remote-config')
     assert.ok(remoteConfig.every((entry) => isDisabled(entry)), `remote-config rows enabled: ${JSON.stringify(remoteConfig)}`)
 
-    // The Host subagent row (Settings -> Subagent: helper cap, default depth) is the user's.
-    assert.deepEqual(row(rows, 'subagent'), row(baseRows, 'subagent'), 'the Host subagent row is untouched')
+    // Rows the user edits in Settings (depth and helper cap, parallel calls, default preset, Agent Teams) never sit
+    // in a --patch overlay, which would make the runtime refuse those Settings writes. OS Optics ships its defaults
+    // for them in the workbench plugin's bundle patch, below the profile (packages/dsh-plugin-os-optics/cordis.patch.yml).
+    for (const id of USER_EDITABLE_ROWS) {
+      assert.deepEqual(row(rows, id), row(baseRows, id), `the ${id} row is not set by an overlay`)
+    }
 
     if (profile === 'web') {
       const presets = rows.filter((r) => r.name === '@deepseek-ai/dsh-agent-preset')
@@ -184,13 +190,15 @@ for (const { profile, groups } of CASES) {
       assert.ok(staffIds.every((entry) => STAFF_CHILDREN.includes(entry)), `staff top-level children ${staffIds} stay within the allowlist`)
       assert.ok(!children(staff.config.plugins).some((entry) => entry.name === '@deepseek-ai/dsh-tool-subagent'), 'staff cannot delegate')
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-lead')), TEAM_ROLES)
-      // The team's delegation tools nest three levels; standard keeps the Host default.
-      for (const id of ['os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
-        const tools = children(row(rows, `preset-${id}`).config.plugins).filter((e) => e.name === '@deepseek-ai/dsh-tool-subagent')
-        assert.ok(tools.length > 0 && tools.every((e) => e.config.maxDepth === 3), `${id} delegation tools nest three levels`)
+      // One depth setting: no preset's delegation tool sets its own depth, so Settings -> Subagent governs the
+      // team like every other preset (role rights stay: staff have no delegation tool, allowlists above and below).
+      for (const preset of presets) {
+        const own = children(preset.config.plugins).filter((e) => e.name === '@deepseek-ai/dsh-tool-subagent' && e.config?.maxDepth !== undefined)
+        assert.deepEqual(own, [], `${preset.id} sets no delegation depth of its own`)
       }
-      assert.ok(children(row(rows, 'preset-standard').config.plugins).every((e) => e.config?.maxDepth === undefined),
-        'standard keeps the Host default depth')
+      for (const id of ['os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
+        assert.ok(children(row(rows, `preset-${id}`).config.plugins).some((e) => e.name === '@deepseek-ai/dsh-tool-subagent'), `${id} can delegate`)
+      }
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['os-optics-staff', 'os-optics-commander'])
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-secretary')), TEAM_ROLES)
       // Nobody answers a helper: no question tool, and plan mode hands the plan back instead of

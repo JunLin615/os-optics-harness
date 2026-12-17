@@ -10,7 +10,13 @@
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
 //   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
 //   `finish_reason` (`noTool`, `finish`); a `once` scenario calls its tool only until the first tool result.
+//   optional `[os-optics-mock-script:<base64url JSON>]` (see `scriptMarker`) replaces the scenario with a script:
+//   `{ steps: [[{ tool, args }, ...], ...], final }`; step N (N = assistant tool-call messages so far) answers ALL its
+//   calls in one response (one agent step), and after the last step the model answers `final`. A script can name the
+//   script of a helper it starts in that helper's prompt, so nested delegation is scripted per agent.
 // GET /v1/models answers an OpenAI model list.
+// GET /slow/<ms> answers after <ms> (max 60 s) and records `{ classification: 'slow', start, end }`, so a test can
+// see which calls were in flight together.
 //
 // Connection probes (the workbench's "Test connection"): a base URL `<origin>/probe/<name>/v1` answers every request
 // with one scripted behaviour, whatever the messages say (see PROBES). `slow-<ms>` delays every answer by <ms>.
@@ -31,6 +37,32 @@ const DELAY_MARKER = /\[os-optics-mock-delay:([0-9]{1,5})\]/i
 /** Optional: tag appended to the final text, so overlapping runs can be told apart. */
 const TAG_MARKER = /\[os-optics-mock-tag:([a-z0-9-]{1,32})\]/i
 export const MAX_DELAY_MS = 60_000
+/** Optional: a per-agent script of tool-call steps (see `scriptMarker`). */
+const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/
+
+/**
+ * The marker for a scripted agent.
+ * @param {{ steps: { tool: string, args: unknown }[][], final?: string }} script
+ * @returns {string}
+ */
+export function scriptMarker(script) {
+  return `[os-optics-mock-script:${Buffer.from(JSON.stringify(script), 'utf8').toString('base64url')}]`
+}
+
+function scriptOf(messages) {
+  for (const m of messages) {
+    if (m?.role !== 'user') continue
+    const hit = SCRIPT_MARKER.exec(contentText(m.content))
+    if (hit === null) continue
+    try {
+      const script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
+      return Array.isArray(script?.steps) ? script : null
+    } catch {
+      return null
+    }
+  }
+  return undefined
+}
 
 /** Scenario table: the tool call the mock makes, and the final text after the tool result. */
 export const SCENARIOS = Object.freeze({
@@ -124,6 +156,18 @@ export function classify(body) {
   const system = messages.filter(m => m?.role === 'system' || m?.role === 'developer').map(m => contentText(m.content)).join('\n')
   if (/concise title/i.test(system)) return { classification: 'title', scenario: null, text: TITLE_TEXT, lastRole, toolResult }
 
+  const script = scriptOf(messages)
+  if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }
+  if (script !== undefined) {
+    const step = messages.filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+    const calls = script.steps[step]
+    if (Array.isArray(calls) && calls.length > 0) {
+      return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
+               calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult }
+    }
+    return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop' }
+  }
+
   let scenario = DEFAULT_SCENARIO
   let unknownScenario = null
   for (const m of messages) {
@@ -203,6 +247,16 @@ function toolFrames(id, callId, name, args) {
     chunk(id, {}, 'tool_calls'),
     usageChunk(id),
   ]
+}
+/** One assistant message with several tool calls (one agent step). */
+function multiToolFrames(id, callIdPrefix, calls) {
+  const frames = [chunk(id, { role: 'assistant', content: null })]
+  calls.forEach((call, index) => {
+    frames.push(chunk(id, { tool_calls: [{ index, id: `${callIdPrefix}_${index}`, type: 'function', function: { name: call.name, arguments: '' } }] }))
+    frames.push(chunk(id, { tool_calls: [{ index, function: { arguments: JSON.stringify(call.args) } }] }))
+  })
+  frames.push(chunk(id, {}, 'tool_calls'), usageChunk(id))
+  return frames
 }
 function writeSse(res, frames) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
@@ -286,6 +340,15 @@ export async function startMockModel({ logFile } = {}) {
         await answerProbe(probe, req, res, chunks, n, base, record)
         return
       }
+      const slow = /^\/slow\/(\d{1,5})$/.exec(path)
+      if (req.method === 'GET' && slow !== null) {
+        const start = Date.now()
+        await new Promise(resolve => { setTimeout(resolve, Math.min(MAX_DELAY_MS, Number(slow[1]))) })
+        record({ ...base, classification: 'slow', scenario: null, toolNames: [], lastRole: null, toolResult: null, start, end: Date.now() })
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end(`slow ${slow[1]} done`)
+        return
+      }
       if (req.method === 'GET' && /\/models$/.test(path)) {
         record({ ...base, classification: 'models', scenario: null, toolNames: [], lastRole: null, toolResult: null })
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -305,12 +368,13 @@ export async function startMockModel({ logFile } = {}) {
           return
         }
         const frames = c.classification === 'tool-call'
-          ? toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs)
+          ? (c.calls !== undefined ? multiToolFrames(id, `call_os_optics_${n}`, c.calls) : toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs))
           : textFrames(id, c.text, c.finish)
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
           ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
+          ...(c.calls !== undefined ? { toolCalls: c.calls.map(call => call.name) } : {}),
           ...(c.delayMs > 0 ? { delayMs: c.delayMs } : {}),
         })
         if (body?.stream === false) {
