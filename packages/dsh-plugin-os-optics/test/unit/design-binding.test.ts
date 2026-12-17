@@ -14,6 +14,7 @@ import {
   BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, TOOL_PARAMETERS, autoFields, clip, designCommand, designDir,
   installDesignBinding, isDesignWrite, kitLogHead, listDesigns, matchDesigns, overridesBindingEnv, readDesign, runAction,
   type ActionDeps, type ActionRequest, type ActionResult, type Caller, type KitHeadRunner,
+  legacyExists,
 } from '../../src/design-binding.ts'
 import {
   BINDING_ENV, DESIGN_BINDING_PATH, DESIGN_ID_PATTERN, REGISTERED_ID_PATTERN, TITLE_MAX, bindingEnv,
@@ -60,6 +61,8 @@ function tree(dir: string, node: string, branch = 'main'): void {
   writeFileSync(join(dir, 'refs', 'HEAD'), `ref: refs/heads/${branch}\n`)
   writeFileSync(join(dir, 'refs', 'heads', branch), `${node}\n`)
   writeFileSync(join(dir, 'VERSION'), '{}\n')
+  mkdirSync(join(dir, 'nodes'), { recursive: true })
+  writeFileSync(join(dir, 'nodes', `${node}.json`), '{}\n')
 }
 
 // ------------------------------------------------------------------------------------------------ classification
@@ -294,6 +297,11 @@ test('derive: a new design with its source (a design and node, or legacy history
   assert.deepEqual(record.source, { design: src, node: 'abcdef12' })
   assert.equal(record.spec, 'f=50')
   assert.equal(store.envOf(store.bindingFor('S-2'))[BINDING_ENV.source], `${src}@abcdef12`)
+  refused(await run(d, lead('S-3', ws), { action: 'derive', source: 'legacy', title: 'Old' }), 'DESIGN_NOT_FOUND')
+  // An empty workspace tree (the launcher creates one for a project's Viewer) is no history either.
+  mkdirSync(join(ws, '.os-optics', 'refs', 'heads'), { recursive: true })
+  writeFileSync(join(ws, '.os-optics', 'VERSION'), '{}\n')
+  assert.equal(legacyExists(ws), false)
   refused(await run(d, lead('S-3', ws), { action: 'derive', source: 'legacy', title: 'Old' }), 'DESIGN_NOT_FOUND')
   tree(join(ws, '.os-optics'), 'abcdef12')
   const legacy = ok(await run(d, lead('S-3', ws), { action: 'derive', source: 'legacy', title: 'From history' }))

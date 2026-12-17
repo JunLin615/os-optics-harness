@@ -117,10 +117,11 @@ export function hasWrites(workspace: string, id: string): boolean {
 
 /** Whether the workspace holds unscoped (pre-binding) Kit records: the workspace-wide tree or team store. */
 export function legacyExists(workspace: string): boolean {
-  for (const name of ['VERSION', 'team']) {
-    try { statSync(join(workspace, DESIGN_STORE_DIR, name)); return true } catch { /* absent */ }
-  }
-  return false
+  // Real history only: a team record, or a node in the workspace-wide tree. An empty tree is no history (the
+  // launcher creates one for every project Viewer it starts).
+  const store = join(workspace, DESIGN_STORE_DIR)
+  try { if (statSync(join(store, 'team', 'journal.jsonl')).isFile()) return true } catch { /* absent */ }
+  try { return readdirSync(join(store, 'nodes')).some(name => name.endsWith('.json')) } catch { return false }
 }
 
 /** HEAD of a design's tree (or of the workspace-wide tree for `legacy`), read from its ref files. */
