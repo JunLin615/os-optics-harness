@@ -11,7 +11,7 @@ Subject: [PATCH 09/13] No outside requests from the shell: spell-check
  create mode 100644 apps/desktop/src/oso-network.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index e64b60ba683e336d03ee665a1349039dccb7c812..dfce8820cb2a100bd60a33bc8456d792c780f4b7 100644
+index 21f98a3c8b15577b9a37571cfb82af49208f8103..2df4524655ff8289b440cff0db186366d22a48fa 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -2,6 +2,7 @@

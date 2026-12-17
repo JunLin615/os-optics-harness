@@ -4,9 +4,9 @@
  * - the composer's empty-editor text, through the `conversation.input.placeholder` chain (the runtime's supported
  *   seam; its dictionaries cannot be overridden). Plan mode keeps the runtime's own plan text;
  * - Settings → General → "Current version" (`current-version`), shadowed at priority -1: "OS Optics <version>" from the
- *   launcher's `OS_OPTICS_VERSION` (read through the plugin Host route `os-optics.product`), and nothing else: the
- *   runtime it is built on is named in the workbench's About → Technical details, not promoted here. The runtime's
- *   row showed only its own version (0.3.0-rc.2);
+ *   launcher's `OS_OPTICS_VERSION` (read through the plugin Host route `os-optics.product`), and nothing else: no
+ *   runtime name or runtime version here or anywhere else in the product interface. The runtime's row showed only its
+ *   own version;
  * - the default workspace's display name: only the record whose folder is the OS Optics default workspace and whose
  *   title is a known default is renamed (through the runtime's `workspace/rename`) to the active locale's name, at
  *   most once per page start, runtime-named record or language switch of this client (`DefaultTitleKeeper`), so

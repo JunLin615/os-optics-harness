@@ -187,7 +187,7 @@ try {
       brandAlt: document.querySelector('img.brand')?.getAttribute('alt'),
     }))
     observations.welcome = text
-    // The runtime is credited in the About dialog, Settings and the licence notices, not on the welcome.
+    // The welcome names no runtime (nor does any product surface; the upstream licence and notices ship in resources/licenses).
     check('welcome names OS Optics, no DeepSeek sign-in and no runtime footer',
       text.title === product.productName && text.heading?.includes(product.productName) && !text.runtimeFooter
         && !/DeepSeek|Harness|深度求索/u.test(text.body) && !text.signIn && !text.apiKeyButton && text.brandAlt === product.productName, text)

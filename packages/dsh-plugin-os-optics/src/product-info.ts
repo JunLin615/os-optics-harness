@@ -2,12 +2,8 @@
  * Host half of the product identity (`product-contract.ts`): one exact GET route on the runtime's authenticated `/api`
  * channel (`ctx.connection.fetch.register`, as Test connection uses), answered from the Host environment the OS Optics
  * launcher sets. The browser cannot read `OS_OPTICS_VERSION` or the data folder itself.
- *
- * The runtime version is the plugin's own exact `engines.dsh` pin: the runtime refuses to load a plugin whose
- * `engines.dsh` it does not satisfy, and this repository keeps that pin equal to the runtime dependency
- * (`dsh/scripts/check-runtime-pins.mjs`), so a running plugin names the runtime it runs on.
  */
-import { readFileSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { PRODUCT_INFO_PATH, productInfoOf, type ProductInfo } from './product-contract.ts'
 
@@ -23,20 +19,6 @@ export interface ProductInfoHostContext {
     connection: { fetch: { register(route: FetchRoute): () => Promise<void> } }
     effect(execute: () => () => void): unknown
   }) => void): unknown
-}
-
-/**
- * The plugin's `engines.dsh` pin (the runtime it is admitted on), read from its own package.json.
- * @param manifestUrl - the package.json beside `lib/` (and `src/`).
- * @returns the version, or null when it cannot be read.
- */
-export function pinnedRuntimeVersion(manifestUrl: URL = new URL('../package.json', import.meta.url)): string | null {
-  try {
-    const manifest = JSON.parse(readFileSync(manifestUrl, 'utf8')) as { engines?: { dsh?: unknown } }
-    return typeof manifest.engines?.dsh === 'string' ? manifest.engines.dsh : null
-  } catch {
-    return null
-  }
 }
 
 /**
@@ -60,7 +42,7 @@ export function defaultWorkspaceOf(dataDir: string): string {
  * @returns the product info.
  */
 export function currentProductInfo(env: Readonly<Record<string, string | undefined>> = process.env): ProductInfo {
-  return productInfoOf(env, pinnedRuntimeVersion(), defaultWorkspaceOf)
+  return productInfoOf(env, defaultWorkspaceOf)
 }
 
 /**
