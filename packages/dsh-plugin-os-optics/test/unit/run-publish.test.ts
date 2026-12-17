@@ -4,9 +4,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  ADOPT_MODULE, KIT_PYTHON_ENV, installRunPublish, publishRequests, resolveKitPython, shellTokens, type PublishOutcome,
-  type RunPublishOptions,
+  ADOPT_MODULE, KIT_PYTHON_ENV, MAX_COMMAND_CHARS, MAX_TOKENS, commandKeepsRequirements, installRunPublish, publishRequests,
+  resolveKitPython, shellTokens, type PublishOutcome, type RunPublishOptions,
 } from '../../src/run-publish.ts'
+import type { DesignBinding } from '../../src/design-binding-contract.ts'
 
 test('the Engine runs a command line wrote: --out-dir and the Project, resolved against the call\'s folder', () => {
   const at = '/w'
@@ -32,6 +33,80 @@ test('the Engine runs a command line wrote: --out-dir and the Project, resolved 
   // A Windows path keeps its backslashes; a quoted operator is a word.
   assert.deepEqual(shellTokens('os-optics project run C:\\w\\p.json "a;b"'), [
     { word: 'os-optics' }, { word: 'project' }, { word: 'run' }, { word: 'C:\\w\\p.json' }, { word: 'a;b' }])
+})
+
+test('Windows launchers, quoted paths with spaces, the PowerShell call operator and one level of cmd / PowerShell', () => {
+  // Parsing is string work: the same on every platform; `win32` only picks Windows path rules for the folders.
+  const W = 'C:\\Work Space'
+  const win = (command: string) => publishRequests(command, W, 'win32')
+  const run = { runDir: 'C:\\Work Space\\run', project: 'C:\\Work Space\\p.json' }
+  for (const command of [
+    'os-optics.cmd project run p.json --out-dir run',
+    'os-optics.exe project run p.json --out-dir run',
+    'os-optics.bat project run p.json --out-dir=run',
+    '.\\os-optics.ps1 project run p.json --out-dir run',
+    'C:\\Tools\\OS-Optics.CMD project run p.json --out-dir run',
+    '"C:/OS Optics/bin/os-optics.cmd" project run p.json --out-dir run',
+    "'C:\\OS Optics\\bin\\os-optics.cmd' project run p.json --out-dir run",
+    '& "C:/OS Optics/bin/os-optics.cmd" project run p.json --out-dir run',
+    "& 'C:\\OS Optics\\bin\\os-optics.ps1' project run p.json --out-dir run",
+    '&"C:/OS Optics/bin/os-optics.cmd" project run p.json --out-dir run',
+    'cmd /c os-optics.cmd project run p.json --out-dir run',
+    'cmd.exe /d /C "os-optics.cmd project run p.json --out-dir run"',
+    'cmd /s /c ""C:\\OS Optics\\bin\\os-optics.cmd" project run p.json --out-dir run"',
+    'cmd /c ""C:\\OS Optics\\bin\\os-optics.cmd" project run p.json --out-dir run"',
+    'powershell -NoProfile -ExecutionPolicy Bypass -Command "& \'C:\\OS Optics\\bin\\os-optics.ps1\' project run p.json --out-dir run"',
+    'powershell.exe -Command & "C:/OS Optics/bin/os-optics.cmd" project run p.json --out-dir run',
+    "pwsh -NoLogo -c \"& 'C:/OS Optics/bin/os-optics.cmd' project run p.json --out-dir run\"",
+    'pwsh -WorkingDirectory sub -c "os-optics project run ..\\p.json --out-dir ..\\run"',
+  ]) assert.deepEqual(win(command), [run], command)
+  // Quoted values with spaces, relative and absolute; Windows absolute paths stay as given.
+  assert.deepEqual(win('& "C:/OS Optics/bin/os-optics.cmd" project run "my lens.json" --out-dir "runs/run 1"'),
+    [{ runDir: 'C:\\Work Space\\runs\\run 1', project: 'C:\\Work Space\\my lens.json' }])
+  assert.deepEqual(win('os-optics.cmd project run p.json "--out-dir=D:\\Runs\\a b"'),
+    [{ runDir: 'D:\\Runs\\a b', project: 'C:\\Work Space\\p.json' }])
+  assert.deepEqual(win('cd /d D:\\x && os-optics.cmd project run p.json --out-dir r'), [{ runDir: 'D:\\x\\r', project: 'D:\\x\\p.json' }])
+  assert.deepEqual(win('Set-Location -Path sub; os-optics project run p.json --out-dir r'),
+    [{ runDir: 'C:\\Work Space\\sub\\r', project: 'C:\\Work Space\\sub\\p.json' }])
+  // POSIX rules for the same text on Linux: relative to the call's folder.
+  assert.deepEqual(publishRequests('& "/opt/OS Optics/bin/os-optics" project run p.json --out-dir "a run"', '/w', 'linux'),
+    [{ runDir: '/w/a run', project: '/w/p.json' }])
+  // The status contract named on the line travels with the run.
+  assert.deepEqual(publishRequests('os-optics project run p.json --status-contract aggregate --out-dir r', '/w', 'linux'),
+    [{ runDir: '/w/r', project: '/w/p.json', statusContract: 'aggregate' }])
+  assert.deepEqual(publishRequests('os-optics project run p.json --status-contract=requirements --out-dir r', '/w', 'linux'),
+    [{ runDir: '/w/r', project: '/w/p.json', statusContract: 'requirements' }])
+  // Not the Engine's run, or more than one level of wrapping.
+  for (const command of ['os-optics-kit.cmd project run p.json --out-dir r', 'os-optics.py project run p.json --out-dir r',
+                         'cmd /c "cmd /c os-optics.cmd project run p.json --out-dir r"',
+                         'powershell -File os-optics.ps1 project run p.json --out-dir r',
+                         'cmd /c echo os-optics.cmd project run p.json --out-dir r',
+                         'pwsh -c "Write-Output \'os-optics project run p.json --out-dir r\'"']) {
+    assert.deepEqual(win(command), [], command)
+  }
+})
+
+test('parsing is bounded: a long line gives nothing, a command cut at the token bound is dropped', () => {
+  const tail = ' && os-optics project run p.json --out-dir r'
+  assert.deepEqual(publishRequests(`echo ${'x'.repeat(MAX_COMMAND_CHARS)}${tail}`, '/w', 'linux'), [])
+  const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(' ')
+  // The run is within the bound: found; it starts within the bound but is cut: dropped (never a truncated --out-dir).
+  // `echo` + n words + the 7 tokens of the tail.
+  assert.deepEqual(publishRequests(`echo ${words(MAX_TOKENS - 8)}${tail}`, '/w', 'linux'), [{ runDir: '/w/r', project: '/w/p.json' }])
+  assert.deepEqual(publishRequests(`echo ${words(MAX_TOKENS - 7)}${tail}`, '/w', 'linux'), [])
+  assert.equal(shellTokens(words(500)).length, MAX_TOKENS)
+})
+
+test('the status contract variable on the line: only `requirements` keeps the default contract', () => {
+  for (const command of ['os-optics project run p.json --out-dir r', 'OS_OPTICS_STATUS_CONTRACT=requirements os-optics project run p',
+                         "$env:OS_OPTICS_STATUS_CONTRACT = 'requirements'; os-optics project run p", 'set OS_OPTICS_STATUS_CONTRACT=requirements&& x']) {
+    assert.equal(commandKeepsRequirements(command), true, command)
+  }
+  for (const command of ['OS_OPTICS_STATUS_CONTRACT=aggregate os-optics project run p', 'export OS_OPTICS_STATUS_CONTRACT=execution; x',
+                         "$env:OS_OPTICS_STATUS_CONTRACT='aggregate'; x", 'unset OS_OPTICS_STATUS_CONTRACT; x',
+                         'OS_OPTICS_STATUS_CONTRACT=requirementsX x', 'OS_OPTICS_STATUS_CONTRACT=$C x']) {
+    assert.equal(commandKeepsRequirements(command), false, command)
+  }
 })
 
 test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s interpreter, the packaged bundle\'s', async () => {
@@ -87,25 +162,59 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
   mkdirSync(ws)
   const python = fakeKitPython(dir, options.answer, options.delayS)
   let listener: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  let before: ((exec: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
   const outcomes: PublishOutcome[] = []
+  const skipped: { runDir: string; reason: string }[] = []
   const warnings: string[] = []
   const lead = { id: 'S-lead', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }
   const helper = { id: 'S-h', session: { header: { id: 'S-h', origin: 'subagent', parentSession: 'S-lead', agentPreset: 'os-optics-commander' } }, ctx: {} }
   const sessions = new Map<string, unknown>([['S-lead', lead.session], ['S-h', helper.session]])
   const publisher = installRunPublish({
-    get: (name: string) => (name === 'sessions' ? { get: (id: string) => sessions.get(id) } : undefined),
-    on: (_event: string, l: any) => { listener = l },
+    get: (name: string) => (name === 'sessions' ? { get: (id: string) => sessions.get(id) }
+      : name === 'workingDirectory' ? { get: () => ws } : undefined),
+    on: (event: string, l: any) => { if (event === 'tools/pre-execute') before = l; else listener = l },
     logger: { warn: (m: string) => { warnings.push(m) }, info: () => {} },
   } as never, {
     env: { [KIT_PYTHON_ENV]: python, PATH: process.env.PATH, DSH_SESSION_ID: 'S-stale', DSH_OSO_DESIGN_ID: 'd-stalestale00' },
     onPublished: (o) => { outcomes.push(o) },
+    onSkipped: (skip) => { skipped.push(skip) },
     ...options,
   })
+  /** Post-execute only: a call the pre-execute capture did not see. */
   const call = async (command: string, value: Record<string, unknown> = {}, agent: unknown = lead, isError = false) =>
     listener!({ name: 'bash', arguments: { command }, agent }, { isError, value: { cwd: ws, exitCode: 0, ...value } },
               async () => ({ kind: 'accept', marker: 'unchanged' }))
-  return { dir, ws, python, publisher, call, outcomes, warnings, lead, helper }
+  let ids = 0
+  /**
+   * The whole call: pre-execute (after the gates allowed it), `during` (what the command did), post-execute with the
+   * bash tool's result, then every publication settled. Returns the pre-execute decision.
+   */
+  const run = async (command: string, opts: { exit?: number | null; value?: Record<string, unknown>; workdir?: string; agent?: unknown;
+                                               during?: () => void | Promise<void>; signal?: AbortSignal; decision?: unknown } = {}) => {
+    const exec = { name: 'bash', callId: `c${++ids}`, arguments: { command, ...(opts.workdir === undefined ? {} : { workdir: opts.workdir }) },
+                   agent: opts.agent ?? lead, ...(opts.signal === undefined ? {} : { signal: opts.signal }) }
+    const decision = await before!(exec, async () => opts.decision ?? { kind: 'allow' })
+    await opts.during?.()
+    await listener!({ ...exec }, { isError: false, value: { cwd: ws, exitCode: opts.exit === undefined ? 0 : opts.exit, ...opts.value } },
+                    async () => ({ kind: 'accept' }))
+    await publisher.idle()
+    return decision
+  }
+  return { dir, ws, python, publisher, call, run, outcomes, skipped, warnings, lead, helper }
 }
+
+/**
+ * A run directory as the Engine leaves it: `manifest.json` listing `simulation_result.json`, whose execution outcome is
+ * `execution`; `tag` makes the bytes differ from an earlier run in the same folder.
+ */
+function writeRun(runDir: string, execution = 'COMPLETED', tag = String(Math.random())): void {
+  mkdirSync(runDir, { recursive: true })
+  writeFileSync(join(runDir, 'simulation_result.json'), JSON.stringify({ outcome: { execution: { outcome: execution }, requirements: {} } }))
+  writeFileSync(join(runDir, 'manifest.json'), JSON.stringify({ schema: 'opensci.run-manifest', tag,
+    files: [{ name: 'project.json', role: 'project' }, { name: 'simulation_result.json', role: 'simulation_result' }],
+    status: { validation_status: execution === 'COMPLETED' ? 'FAIL' : 'UNKNOWN' } }))
+}
+const handed = (dir: string): string[] => calls(dir).map(c => c.argv[2]!)
 
 test('a successful `os-optics project run --out-dir` is handed to the Kit\'s publisher with the caller\'s identity', async () => {
   const p = publisherIn()
@@ -180,4 +289,100 @@ test('publication never holds the call; one in flight per run directory; a slow 
   await none.call('os-optics project run p.json --out-dir r')
   await none.publisher.idle()
   assert.match(String((none.outcomes[0] as { failed?: string }).failed), /no Python of the OS Optics Kit/)
+})
+
+// ---- which calls are handed over: fresh manifests, exit codes, contracts, cancellation, working folders, bindings
+
+test('a target missed (exit 1) or undetermined (exit 2) by a completed calculation is published; the run is fresh', async () => {
+  const p = publisherIn()
+  const a = join(p.ws, 'results/runs/a')
+  await p.run('os-optics project run p.json --out-dir results/runs/a', { exit: 1, during: () => writeRun(a) })
+  assert.deepEqual(handed(p.dir), [a])
+  assert.deepEqual(calls(p.dir)[0]!.argv, ['-m', ADOPT_MODULE, a, '--project', join(p.ws, 'p.json')])
+  // An earlier valid run in the same folder, rewritten by this call: fresh again.
+  await p.run('os-optics project run p.json --status-contract requirements --out-dir results/runs/a', { exit: 2, during: () => writeRun(a) })
+  assert.equal(handed(p.dir).length, 2)
+  // Exit 0: as before, when the call wrote the manifest.
+  await p.run('os-optics project run p.json --out-dir results/runs/b', { during: () => writeRun(join(p.ws, 'results/runs/b'), 'PARTIAL') })
+  assert.deepEqual(handed(p.dir).slice(2), [join(p.ws, 'results/runs/b')])
+})
+
+test('a real error, a stale or reused folder, another status contract and a cancelled call are never published', async () => {
+  const p = publisherIn()
+  const a = join(p.ws, 'r')
+  writeRun(a) // an earlier valid run of this folder
+  const cases: [string, Parameters<typeof p.run>[1], string][] = [
+    ['os-optics project run p.json --out-dir r', { exit: 3, during: () => writeRun(a, 'FAILED') }, 'a real error, a new FAILED manifest'],
+    ['os-optics project run p.json --out-dir r', { exit: 3 }, 'a real error, the earlier run left in place'],
+    ['os-optics project run p.json --out-dir r', { exit: 1, during: () => writeRun(a, 'FAILED') }, 'exit 1, execution not COMPLETED'],
+    ['os-optics project run p.json --out-dir r', { exit: 1, during: () => writeRun(a, 'PARTIAL') }, 'exit 1, execution PARTIAL'],
+    ['os-optics project run p.json --out-dir r', { exit: 1 }, 'exit 1, the manifest unchanged (stale)'],
+    ['os-optics project run p.json --out-dir r || true', {}, 'exit 0 of the line, the manifest unchanged'],
+    ['os-optics project run p.json --status-contract aggregate --out-dir r', { exit: 1, during: () => writeRun(a) }, '--status-contract aggregate'],
+    ['os-optics project run p.json --status-contract=execution --out-dir r', { exit: 1, during: () => writeRun(a) }, '--status-contract=execution'],
+    ['OS_OPTICS_STATUS_CONTRACT=aggregate os-optics project run p.json --out-dir r', { exit: 1, during: () => writeRun(a) }, 'the contract variable on the line'],
+    ['os-optics project run p.json --out-dir r', { exit: 1, during: () => writeRun(a), value: { aborted: true } }, 'cancelled'],
+    ['os-optics project run p.json --out-dir r', { exit: null, during: () => writeRun(a), value: { timedOut: true } }, 'timed out'],
+    ['os-optics project run p.json --out-dir r', { exit: 0, during: () => writeRun(a), signal: AbortSignal.abort() }, 'the caller cancelled'],
+    ['os-optics project run p.json --out-dir r', { exit: 4, during: () => writeRun(a) }, 'another exit code'],
+    ['os-optics project run p.json --out-dir r', { exit: 1, during: () => writeRun(a), decision: { kind: 'deny', reason: 'x' } }, 'a call a gate denied'],
+  ]
+  for (const [command, opts, label] of cases) {
+    await p.run(command, opts)
+    assert.deepEqual(calls(p.dir), [], label)
+  }
+  // The Host environment names another contract: exit 1 is not "a target missed".
+  const host = publisherIn({ env: { [KIT_PYTHON_ENV]: fakeKitPython(mkdtempSync(join(tmpdir(), 'oso-py-'))), OS_OPTICS_STATUS_CONTRACT: 'aggregate' } })
+  await host.run('os-optics project run p.json --out-dir r', { exit: 1, during: () => writeRun(join(host.ws, 'r')) })
+  assert.equal(host.outcomes.length, 0)
+  assert.match(host.skipped.map(s => s.reason).join('\n'), /status contract other than requirements/)
+  // A nonzero exit the pre-execute capture never saw: nothing (no evidence the call wrote the run).
+  writeRun(a)
+  await p.call('os-optics project run p.json --out-dir r', { exitCode: 1 })
+  await p.publisher.idle()
+  assert.deepEqual(calls(p.dir), [])
+})
+
+test('relative folders resolve against the call\'s workdir (itself against the Session\'s folder)', async () => {
+  const p = publisherIn()
+  mkdirSync(join(p.ws, 'designs/lens/main'), { recursive: true })
+  const runDir = join(p.ws, 'designs/lens/main/results/runs/a')
+  await p.run('& "/opt/OS Optics/bin/os-optics" project run "my lens.json" --out-dir results/runs/a', { exit: 1, workdir: 'designs/lens/main', during: () => writeRun(runDir) })
+  assert.deepEqual(calls(p.dir)[0]!.argv.slice(2), [runDir, '--project', join(p.ws, 'designs/lens/main/my lens.json')])
+  assert.equal(calls(p.dir)[0]!.cwd, join(p.ws, 'designs/lens/main'))
+})
+
+test('a bound call publishes only runs inside its working folder, under the binding captured before the call', async () => {
+  let current: DesignBinding | undefined
+  const p = publisherIn({ bindings: { bindingFor: id => (id === 'S-lead' ? current : undefined) } })
+  const folderA = join(p.ws, 'designs/a-123456/main')
+  const folderB = join(p.ws, 'designs/b-654321/main')
+  mkdirSync(folderA, { recursive: true })
+  mkdirSync(folderB, { recursive: true })
+  const bindingA: DesignBinding = { workspace: p.ws, design: 'd-aaaaaaaaaaaa', origin: 'agent', bound_at: 't1', dir: folderA }
+  const bindingB: DesignBinding = { workspace: p.ws, design: 'd-bbbbbbbbbbbb', variant: 'wide', origin: 'user', bound_at: 't2', dir: folderB }
+  current = bindingA
+  // Foreign: the workspace's shared results/, another design's folder, a link out of the folder.
+  symlinkSync(join(p.ws, 'shared'), join(folderA, 'scripts'))
+  mkdirSync(join(p.ws, 'shared'))
+  for (const [out, dir] of [['../../../results/runs/x', join(p.ws, 'results/runs/x')], [`${folderB}/results/r`, join(folderB, 'results/r')],
+                            ['scripts/r', join(p.ws, 'shared/r')]] as const) {
+    await p.run(`os-optics project run p.json --out-dir ${out}`, { workdir: folderA, during: () => writeRun(dir) })
+  }
+  assert.deepEqual(calls(p.dir), [])
+  assert.equal(p.skipped.filter(s => /outside the working folder/.test(s.reason)).length, 3)
+  // Inside: published with A's variables, also when the conversation is bound to B by the time the result comes.
+  const runA = join(folderA, 'results/runs/a')
+  await p.run('os-optics project run p.json --out-dir results/runs/a', { exit: 1, workdir: folderA, during: () => { writeRun(runA); current = bindingB } })
+  const [one] = calls(p.dir)
+  assert.equal(one!.argv[2], runA)
+  assert.equal(one!.env.DSH_OSO_DESIGN_ID, 'd-aaaaaaaaaaaa')
+  assert.equal(one!.env.DSH_OSO_DESIGN_DIR, folderA)
+  assert.equal(one!.env.DSH_OSO_DESIGN_VARIANT, undefined)
+  // The next call runs under B: B's folder and variables.
+  const runB = join(folderB, 'results/runs/a')
+  await p.run('os-optics project run p.json --out-dir results/runs/a', { workdir: folderB, during: () => writeRun(runB) })
+  assert.equal(calls(p.dir)[1]!.env.DSH_OSO_DESIGN_ID, 'd-bbbbbbbbbbbb')
+  assert.equal(calls(p.dir)[1]!.env.DSH_OSO_DESIGN_DIR, folderB)
+  assert.equal(calls(p.dir)[1]!.env.DSH_OSO_DESIGN_VARIANT, 'wide')
 })

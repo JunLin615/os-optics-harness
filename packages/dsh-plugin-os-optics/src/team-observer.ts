@@ -13,7 +13,8 @@
  *    and asking it to decide now: delegate, commission independent reviews from fresh staff, or continue alone and
  *    record why. Helpers never get it; User-Directed mode and other presets get none. The notice is found again in
  *    the root Session's own events after a restart, so it never repeats.
- * 2. **One delivery review check per outcome.** When the root lead writes `deliverable/outcome.json` and its `review`
+ * 2. **One delivery review check per outcome.** When the root lead writes `deliverable/outcome.json` (bound: in its
+ *    working copy's folder, the binding's `dir`; unbound: the call's folder) and its `review`
  *    block (outcome schema v2) says UNREVIEWED or PARTIAL, the lead gets one notice (`os-optics-review-check`) per
  *    outcome file content, at most two per conversation: commission the missing reviews, or finish and state the
  *    unreviewed scope apart from the physical results. This check itself starts nothing.
@@ -764,6 +765,7 @@ export function bindingVariables(binding: DesignBinding): Record<string, string>
     [BINDING_ENV.workspace]: binding.workspace,
     ...(binding.variant === undefined ? {} : { [BINDING_ENV.variant]: binding.variant }),
     ...(binding.base === undefined ? {} : { [BINDING_ENV.base]: binding.base }),
+    ...(binding.dir === undefined || binding.dir === '' ? {} : { [BINDING_ENV.dir]: binding.dir }),
   }
 }
 
@@ -1371,7 +1373,8 @@ export class TeamObserver {
     state.work++
     state.workDetail = signal.detail
     this.workCount.set(root, state.work)
-    state.reviewsAtWork = new Set(ownReviewKinds(await this.journal(agent), root).keys())
+    // Every review in the record now (bound: also another conversation's of the same design) predates this work.
+    state.reviewsAtWork = new Set((await this.journal(agent)).reviews.keys())
   }
 
   private inFlightDispatches(root: string): Set<unknown> {
@@ -1631,8 +1634,12 @@ export class TeamObserver {
   private async checkDelivery(agent: LiveAgent, state: RootState, cwd: unknown): Promise<void> {
     if (state.reviewDigests.size >= MAX_REVIEW_CHECKS || this.stopped(agent.id)) return
     if (this.preset(agent) !== LEAD_PRESET || await this.options.modeInForce() !== 'autonomous') return
-    // A bound design's outcome is in its workspace (where the workspace script writes it), else the call's folder.
-    const dir = (await this.designOf(agent))?.workspace ?? this.workspace(agent, cwd)
+    // A bound conversation's outcome is in its working copy's folder (`<dir>/deliverable/`, where the workspace script
+    // writes it); a binding without a folder (written before working folders; the Host fills it before use) keeps the
+    // design's workspace. Unbound: the call's folder.
+    const binding = await this.designOf(agent)
+    const dir = binding === undefined ? this.workspace(agent, cwd)
+      : binding.dir !== undefined && binding.dir !== '' ? binding.dir : binding.workspace
     if (dir === undefined) return
     let bytes: Buffer
     try { bytes = await readFile(join(dir, OUTCOME)) } catch { return }
@@ -1719,7 +1726,10 @@ export class TeamObserver {
       if (own.size > 0) {
         const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
         if (pre.act === 'none' && pre.why !== 'covered') return undefined
-        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork)
+        // Bound: the design's reviews of this working copy's branch (`reviewCoverage` scope).
+        const bound = await this.designOf(agent)
+        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork,
+          bound === undefined ? undefined : { design: bound.design, variant: bound.variant })
         if (cancelled()) return undefined
         covered = coverage.covered
         gaps = coverage.gaps

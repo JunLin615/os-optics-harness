@@ -55,9 +55,9 @@ export interface DeliveryFacts {
   /** Delivery checks already made in this conversation. */
   readonly checks: number
   /**
-   * Review kinds that are covered: the Kit's own `team status` shows a review of that kind this conversation started
-   * after its last design work, finished (`final`), independent, with no design commit and no mandate change since it
-   * started (`reviewCoverage`). Opening a review covers nothing.
+   * Review kinds that are covered: the Kit's own `team status` shows a review of that kind this conversation (bound: its
+   * design, on the bound working copy's branch) started after its last design work, finished (`final`), independent,
+   * with no design commit and no mandate change since it started (`reviewCoverage`). Opening a review covers nothing.
    */
   readonly covered: ReadonlySet<ReviewKind>
   /** Reviews this conversation opened at all (the lead or the host). */
@@ -110,26 +110,61 @@ export interface KitReviewRow {
   readonly id?: unknown
   readonly kind?: unknown
   readonly stage?: unknown
-  readonly started_by?: { readonly root?: unknown } | null
+  readonly started_by?: { readonly root?: unknown; readonly design?: unknown } | null
   readonly independent?: unknown
   readonly problems?: unknown
   readonly commits_since_start?: unknown
   readonly mandate_changes_since_start?: unknown
+  /** What the review covers (the Kit's `team review start` record): the branch (a variant's name; null = the
+   *  baseline), its head node at the start, and that node's Project hash. Absent or null on older records. */
+  readonly basis?: { readonly branch?: unknown; readonly node?: unknown; readonly project_hash?: unknown } | null
+}
+
+/** The working copy a bound conversation delivers: its design and variant (absent = the baseline). */
+export interface ReviewScope {
+  readonly design: string
+  readonly variant?: string | undefined
 }
 
 const count = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 
+const copyName = (branch: string | null): string => (branch === null ? 'the baseline' : `variant ${branch}`)
+
+/**
+ * Why a finished review row of the bound design does not apply to the working copy `scope` (undefined: it applies):
+ * no recorded basis (recorded before review scopes) or another branch.
+ */
+function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): string | undefined {
+  const id = String(row.id)
+  const basis = row.basis
+  if (basis === null || basis === undefined || typeof basis !== 'object' || Array.isArray(basis)
+    || typeof basis.node !== 'string' || basis.node === '') {
+    return `${kind} review ${id} records no review basis (recorded before review scopes): it is not counted for ${copyName(scope.variant ?? null)}`
+  }
+  const branch = typeof basis.branch === 'string' && basis.branch !== '' ? basis.branch : null
+  const wanted = scope.variant === undefined || scope.variant === '' ? null : scope.variant
+  if (branch !== wanted) return `${kind} review ${id} reviewed ${copyName(branch)}, not ${copyName(wanted)}: not counted`
+  return undefined
+}
+
 /**
  * Which review kinds the Kit's record covers for conversation `root`, and the unreviewed scope of the others (the
- * workspace script `outcome.py` judges a delivery the same way). A kind is covered only by a row that this conversation
- * started (`started_by.root`, root only), whose `stage` is `final`, that the Kit judged `independent` (one fresh
- * staff writer per review, not the starter: a reviewer reused for both kinds or the lead's own review is not), with
- * zero design commits and zero mandate changes since it started, and that was not already open at the conversation's
- * last design work (`atWork`: uncommitted work such as an optimisation run is not in the Kit's counts).
+ * workspace script `outcome.py` judges a delivery the same way). A kind is covered only by a row whose `stage` is
+ * `final`, that the Kit judged `independent` (one fresh staff writer per review, not the starter: a reviewer reused for
+ * both kinds or the lead's own review is not), with zero design commits and zero mandate changes since it started, and
+ * that was not already open at the conversation's last design work (`atWork`: uncommitted work such as an optimisation
+ * run is not in the Kit's counts).
+ *
+ * Whose rows count: unbound, the rows this conversation started (`started_by.root`, root only). Bound (`scope`), the
+ * rows of the bound design (`started_by.design`), by any of its conversations (a deliberate continuation of unchanged
+ * reviewed work passes), and only when the row's `basis` names a node on the bound working copy's own branch (a variant
+ * never inherits its baseline's reviews; a row without basis is listed as unreviewed scope). `commits_since_start`
+ * counts the commits on that branch.
  * `rows === null` (the record could not be read): nothing is covered.
  */
-export function reviewCoverage(rows: readonly unknown[] | null, root: string, atWork: ReadonlySet<string> = new Set()):
+export function reviewCoverage(rows: readonly unknown[] | null, root: string, atWork: ReadonlySet<string> = new Set(),
+                               scope?: ReviewScope):
 { covered: Set<ReviewKind>; gaps: string[] } {
   const covered = new Set<ReviewKind>()
   const gaps: string[] = []
@@ -137,16 +172,22 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
     return { covered, gaps: ['the team record could not be read (os-optics-kit team status failed)'] }
   }
   const all = rows.filter((row): row is KitReviewRow => row !== null && typeof row === 'object' && !Array.isArray(row))
+  const ours = (row: KitReviewRow): boolean => (scope === undefined
+    ? typeof row.started_by?.root === 'string' && row.started_by.root === root
+    : typeof row.started_by?.design === 'string' && row.started_by.design === scope.design)
   for (const kind of REVIEW_KINDS) {
     const everyone = all.filter(row => row.kind === kind)
-    const mine = everyone.filter(row => typeof row.started_by?.root === 'string' && row.started_by.root === root)
+    const mine = everyone.filter(ours)
     const good = mine.filter(row => row.stage === 'final' && row.independent === true
       && count(row.commits_since_start) !== undefined && count(row.mandate_changes_since_start) !== undefined)
-    const fresh = good.filter(row => count(row.commits_since_start) === 0 && count(row.mandate_changes_since_start) === 0
+    const scoped = scope === undefined ? good : good.filter(row => scopeGap(row, kind, scope) === undefined)
+    const fresh = scoped.filter(row => count(row.commits_since_start) === 0 && count(row.mandate_changes_since_start) === 0
       && !atWork.has(String(row.id)))
     if (fresh.length > 0) { covered.add(kind); continue }
     const id = (row: KitReviewRow): string => String(row.id)
     for (const row of good) {
+      const outside = scope === undefined ? undefined : scopeGap(row, kind, scope)
+      if (outside !== undefined) { gaps.push(outside); continue }
       const later = count(row.commits_since_start)!
       const changed = count(row.mandate_changes_since_start)!
       if (later > 0) gaps.push(`${later} design commit(s) after ${kind} review ${id(row)}`)
@@ -155,6 +196,13 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
     }
     for (const row of everyone) {
       if (mine.includes(row) || good.length > 0) continue
+      if (scope !== undefined) {
+        const other = row.started_by?.design
+        gaps.push(typeof other === 'string' && other !== ''
+          ? `${kind} review ${id(row)} belongs to another design; not counted`
+          : `${kind} review ${id(row)} was started without an attested design; not counted`)
+        continue
+      }
       const other = row.started_by?.root
       gaps.push(typeof other === 'string' && other !== ''
         ? `${kind} review ${id(row)} belongs to another conversation; not counted`

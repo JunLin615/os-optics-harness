@@ -6,6 +6,9 @@
  * With a Kit that has the publisher (`os_optics_kit.live.adopt`, round-8 K2; `PYTHONPATH=<os-optics-kit r8-k2>/tools`)
  * the real one runs: the run is PUBLISHED once, a second hand-over is ALREADY, a run made stale by an edit is
  * SKIPPED, and nothing is handed over for a failed call. Without it a stand-in Python records what the Host gave it.
+ * The whole call (pre-execute capture, the real Engine, post-execute): a completed run whose target is missed (exit 1)
+ * is handed over; the same under `--status-contract aggregate`, and a real error against a folder holding an earlier
+ * valid run, are not.
  * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics` and `os-optics-kit`).
  */
 import { describe, test } from 'node:test'
@@ -37,18 +40,31 @@ describe('run publication with the real Engine', { timeout: 300_000, skip: BIN =
     const done = spawnSync(join(BIN, 'os-optics'), args, { cwd: ws, env, encoding: 'utf8' })
     return { command: `os-optics ${args.join(' ')} > ${out}.log`, value: { cwd: ws, exitCode: done.status, stdout: { text: '' } } }
   }
-  function host(env: NodeJS.ProcessEnv) {
+  function host(env: NodeJS.ProcessEnv, ws?: string) {
     let listener: any
+    let before: any
     const outcomes: PublishOutcome[] = []
     const lead = { id: 'S-lead', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }
-    const publisher = installRunPublish({ get: () => undefined, on: (_e: string, l: unknown) => { listener = l } } as never,
+    const publisher = installRunPublish({ get: (name: string) => (name === 'workingDirectory' && ws !== undefined ? { get: () => ws } : undefined),
+                                          on: (e: string, l: unknown) => { if (e === 'tools/pre-execute') before = l; else listener = l } } as never,
       { env, onPublished: (o) => { outcomes.push(o) } })
     const after = async (command: string, value: Record<string, unknown>) => {
       await listener({ name: 'bash', arguments: { command }, agent: lead }, { isError: false, value }, async () => ({ kind: 'accept' }))
       await publisher.idle()
       return outcomes.at(-1)
     }
-    return { after, outcomes }
+    /** The whole call: pre-execute, the real Engine with `args` in `ws`, post-execute with its exit code. */
+    let n = 0
+    const whole = async (args: string[]) => {
+      const exec = { name: 'bash', callId: `c${++n}`, arguments: { command: `os-optics ${args.map(a => (a.includes(' ') ? `"${a}"` : a)).join(' ')}` }, agent: lead }
+      await before(exec, async () => ({ kind: 'allow' }))
+      const done = spawnSync(join(BIN, 'os-optics'), args, { cwd: ws, env, encoding: 'utf8' })
+      const count = outcomes.length
+      await listener(exec, { isError: false, value: { cwd: ws, exitCode: done.status, stdout: { text: '' } } }, async () => ({ kind: 'accept' }))
+      await publisher.idle()
+      return { exit: done.status, published: outcomes.slice(count) }
+    }
+    return { after, whole, outcomes }
   }
 
   test('a successful ordinary run is handed to the Kit\'s publisher, once per run, never for a failed call', async () => {
@@ -86,5 +102,34 @@ describe('run publication with the real Engine', { timeout: 300_000, skip: BIN =
     writeFileSync(join(ws, 'p.json'), JSON.stringify({ ...project, name: `${String(project.name ?? 'p')} edited` }, null, 1))
     const stale = await h.after(second.command, second.value)
     assert.equal((stale as any)?.answer?.status, 'SKIPPED', JSON.stringify(stale))
+  })
+
+  test('the whole call: a missed target of a completed run is handed over; another contract or a real error is not', async () => {
+    const { ws, env } = setup()
+    const python = await resolveKitPython({ env })
+    assert.ok(python !== undefined)
+    const real = spawnSync(python.file, ['-c', `import ${ADOPT_MODULE}`], { env }).status === 0
+    if (!real) {
+      const recorder = join(ws, '..', 'recorder')
+      writeFileSync(recorder, '#!/bin/sh\necho \'{"status":"PUBLISHED"}\'\n', { mode: 0o755 })
+      env[KIT_PYTHON_ENV] = recorder
+    }
+    // A target no lens meets: the calculation completes, the requirement is UNMET (exit 1 under `requirements`).
+    const project = JSON.parse(readFileSync(join(ws, 'p.json'), 'utf8'))
+    for (const target of project.targets ?? []) if ('maximum' in target) target.maximum = 1e-9
+    writeFileSync(join(ws, 'missed.json'), JSON.stringify(project, null, 1))
+    const h = host(env, ws)
+    const missed = await h.whole(['project', 'run', 'missed.json', '--progress', 'none', '--out-dir', 'runs/missed target'])
+    assert.equal(missed.exit, 1)
+    assert.deepEqual(missed.published.map(o => o.runDir), [join(ws, 'runs/missed target')])
+    if (real) assert.equal((missed.published[0] as any).answer?.status, 'PUBLISHED', JSON.stringify(missed.published[0]))
+    // The same miss under the aggregate contract: exit 1 says nothing about a requirement, nothing handed over.
+    const aggregate = await h.whole(['project', 'run', 'missed.json', '--progress', 'none', '--status-contract', 'aggregate', '--out-dir', 'runs/agg'])
+    assert.equal(aggregate.exit, 1)
+    assert.deepEqual(aggregate.published, [])
+    // A real error against the folder that holds the earlier valid run: that run is not handed over again.
+    const error = await h.whole(['project', 'run', 'no-such-project.json', '--progress', 'none', '--out-dir', 'runs/missed target'])
+    assert.notEqual(error.exit, 0)
+    assert.deepEqual(error.published, [])
   })
 })

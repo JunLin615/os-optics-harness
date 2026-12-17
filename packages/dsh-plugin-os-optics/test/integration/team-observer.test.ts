@@ -889,13 +889,144 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     } catch { scoped = false }
     if (!scoped) { t.skip('this Kit has no design scope (round-8 K1); set PYTHONPATH to its tools'); return }
     const { ws, said } = await scenario('bound', (ws) => {
+      // The design's committed Project is what the reviews start from (catalog-free: no network).
+      writeFileSync(join(ws, 'p.json'), '{"schema":"opensci.project","project_schema_version":"2.0","components":[]}\n')
+      assert.equal(kit(ws, lead(), ['node', 'commit', 'p.json', '-m', 'the design'], true).status, 'COMPLETED')
       kit(ws, lead(), ['team', 'review', 'start', 'optical'], true)
       kit(ws, lead(), ['team', 'review', 'start', 'mission'], true)
       review(ws, staff('S-ro'), 'R1', true)
       review(ws, staff('S-rm'), 'R2', true)
     }, true)
-    assert.deepEqual(said, [])
+    // A bound working copy counts only reviews that record their basis (the round-9 Kit, `team review start`). A Kit
+    // without it: the reviews stay listed as unreviewed scope, never a pass; with it: covered.
+    const rows = kit(ws, lead(), ['team', 'status', '--workspace', ws], true).observations?.reviews ?? []
+    if (rows.every((row: any) => typeof row.basis?.node !== 'string')) {
+      assert.equal(said.length, 1)
+      assert.match(said[0]!.content[0]!.text, /optical review R1 records no review basis \(recorded before review scopes\)/)
+      t.diagnostic('this Kit records no review basis (round-9 K1): checked the unscoped rows are surfaced, not passed')
+    } else {
+      assert.deepEqual(said, [])
+    }
     assert.ok(existsSync(join(ws, '.os-optics/designs', DESIGN, 'team', 'journal.jsonl')))
     assert.equal(existsSync(join(ws, '.os-optics/team/journal.jsonl')), false)
+  })
+})
+
+/**
+ * A bound working copy's review scope through the PATH shim (no runtime, no model, no real Kit): the shim's
+ * `team review start` records each review's basis (branch, head node) and its `team status` reports the rows, and the
+ * observer's delivery check asks it as the lead with the binding. The baseline of design D reviewed twice covers the
+ * baseline, never variant `aspheric`, whose unreviewed scope is named once with no new dispatch; two fresh reviewers of
+ * the variant then cover it; for a conversation continuing the baseline, the same branch's finished reviews count
+ * whoever started them; reviews without a basis node are named as unreviewed scope.
+ */
+describe('team observer, review scope of a bound working copy (Kit shim)', { timeout: TIMEOUT }, () => {
+  const DESIGN = 'd-0a1b2c3d4e5f'
+  const SHIM = join(SHIM_DIR, 'os-optics-kit')
+
+  function shim(ws: string, who: { session: string; root: string }, args: string[], variant?: string): any {
+    const env: NodeJS.ProcessEnv = { PATH: PATH, HOME: join(ws, '..'), DSH_SESSION_ID: who.session, DSH_OSO_ROOT_SESSION_ID: who.root,
+                                     DSH_OSO_DESIGN_ID: DESIGN, DSH_OSO_DESIGN_WORKSPACE: ws, ...(variant === undefined ? {} : { DSH_OSO_DESIGN_VARIANT: variant }) }
+    return JSON.parse(execFileSync(process.execPath, [SHIM, ...args], { cwd: ws, env, encoding: 'utf8' }).trim().split('\n').at(-1)!)
+  }
+  /** Reviews R<n> of each kind by fresh writers, started by `root` on `variant` (absent: the baseline). */
+  function reviewed(ws: string, root: string, variant?: string): void {
+    for (const kind of ['optical', 'mission']) {
+      const id = shim(ws, { session: root, root }, ['team', 'review', 'start', kind], variant).id
+      shim(ws, { session: `${root}-${kind}-reviewer`, root }, ['team', 'review', 'submit', id, 'initial'], variant)
+      shim(ws, { session: `${root}-${kind}-reviewer`, root }, ['team', 'review', 'submit', id, 'final'], variant)
+    }
+  }
+
+  async function lead(ws: string, root: string, variant?: string) {
+    const { installTeamObserver, runKitProcess } = await import('../../src/team-observer.ts')
+    const listeners = new Map<string, (...args: any[]) => any>()
+    const me = { id: root, status: 'running', session: { header: { id: root, agentPreset: 'os-optics-lead' } }, ctx: {} }
+    const services: Record<string, unknown> = {
+      agents: { get: (id: string) => (id === root ? me : undefined) },
+      sessions: { get: (id: string) => (id === root ? me.session : undefined) },
+      agentPresets: { composedPreset: () => undefined },
+      workingDirectory: { get: () => ws },
+      subagents: { listDescendants: async () => [], resolveName: async () => 'x', namesOf: () => ({ self: 'x' }) },
+      sessionQuery: { observeSession: async () => ({ events: [], inheritedEventCount: 0, [Symbol.dispose]() {} }) },
+    }
+    const dir = join(ws, 'designs/lens-2c3d4e', variant === undefined ? 'main' : `variants/${variant}`)
+    const kitCalls: { args: string[]; env: NodeJS.ProcessEnv }[] = []
+    installTeamObserver({ get: (name: string) => services[name], on: ((event: string, listener: any) => { listeners.set(event, listener) }) as any }, {
+      modeInForce: async () => 'autonomous', env: { PATH, HOME: join(ws, '..') },
+      runKit: async (bin, args, options) => { kitCalls.push({ args: [...args], env: options.env }); return runKitProcess(bin, args, options) },
+      bindings: { bindingFor: (id: string) => (id === root ? { workspace: ws, design: DESIGN, origin: 'user' as const, bound_at: 'x', dir, ...(variant === undefined ? {} : { variant }) } : undefined) },
+    })
+    const call = async (command: string) => {
+      await listeners.get('tools/post-execute')!({ name: 'bash', arguments: { command }, agent: me },
+        { isError: false, value: { exitCode: 0, stdout: { text: '{"status":"COMPLETED"}' } }, content: [] }, async () => ({ kind: 'accept' }))
+    }
+    const step = async () => (await listeners.get('agent/pre-step')!({ agent: me }, async () => ({ kind: 'enter', messages: [] }))).messages
+    const stop = async () => {
+      const steered: any[] = []
+      await listeners.get('agent/turn-stopping')!({ agent: { ...me, steer: (m: unknown) => { steered.push(m) } }, turn: 1 })
+      return steered as { source: { summary: string }; content: { text: string }[] }[]
+    }
+    // Delegated design work after the delivered checkpoint (the observer reads only the commands' text).
+    await call('os-optics-kit node commit --branch a')
+    await call('os-optics-kit node commit --branch b')
+    assert.equal((await step()).length, 1, 'the checkpoint')
+    await call('os-optics project run p.json --out-dir results/runs/a')
+    return { stop, kitCalls }
+  }
+
+  function workspace(label: string): string {
+    const root = mkdtempSync(join(tmpdir(), `oso-scope-${label}-`))
+    mkdirSync(join(root, 'ws', '.oso-shim'), { recursive: true })
+    writeFileSync(join(root, 'ws', '.oso-shim', 'head-node'), 'a1b2c3d4\n')
+    return join(root, 'ws')
+  }
+
+  test('variant aspheric does not inherit its baseline\'s two reviews: the scope is named once, nothing dispatched', async () => {
+    const ws = workspace('variant')
+    reviewed(ws, 'S-first')
+    const o = await lead(ws, 'S-lead', 'aspheric')
+    // This conversation opened reviews of its own (so the Kit is asked) that are still pending.
+    shim(ws, { session: 'S-lead', root: 'S-lead' }, ['team', 'review', 'start', 'optical'], 'aspheric')
+    const said = await o.stop()
+    assert.equal(said.length, 1)
+    assert.equal(said[0]!.source.summary, 'Delivery check: unreviewed scope (optical, mission)')
+    const text = said[0]!.content[0]!.text
+    assert.match(text, /optical review R1 reviewed the baseline, not variant aspheric: not counted/)
+    assert.match(text, /mission review R2 reviewed the baseline, not variant aspheric: not counted/)
+    assert.match(text, /optical review R3 not finished \(pending\)/)
+    assert.deepEqual(o.kitCalls.map(c => c.args), [['team', 'status', '--workspace', ws]], 'one status read; no review started')
+    assert.equal(o.kitCalls[0]!.env.DSH_OSO_DESIGN_VARIANT, 'aspheric')
+    assert.equal(o.kitCalls[0]!.env.DSH_OSO_DESIGN_DIR, join(ws, 'designs/lens-2c3d4e/variants/aspheric'))
+    assert.deepEqual(await o.stop(), [], 'no retry')
+  })
+
+  test('two fresh reviews of the variant cover it; an unchanged continuation of the reviewed baseline passes', async () => {
+    const ws = workspace('covered')
+    reviewed(ws, 'S-first')
+    const variant = await lead(ws, 'S-lead', 'aspheric')
+    reviewed(ws, 'S-lead', 'aspheric')
+    assert.deepEqual(await variant.stop(), [])
+    // Another conversation continues the baseline: finished reviews of the same design and branch with no commit
+    // since count whichever conversation started them (its own optical one, the first conversation's mission one);
+    // the baseline reviews that predate its work do not.
+    const next = await lead(ws, 'S-next')
+    const own = shim(ws, { session: 'S-next', root: 'S-next' }, ['team', 'review', 'start', 'optical']).id
+    shim(ws, { session: 'S-next-r', root: 'S-next' }, ['team', 'review', 'submit', own, 'final'])
+    shim(ws, { session: 'S-next', root: 'S-next' }, ['team', 'review', 'start', 'mission'])
+    reviewed(ws, 'S-first')
+    assert.deepEqual(await next.stop(), [])
+  })
+
+  test('reviews recorded before review scopes (no basis node) are surfaced as unreviewed scope', async () => {
+    const ws = workspace('nobasis')
+    writeFileSync(join(ws, '.oso-shim', 'head-node'), '')
+    reviewed(ws, 'S-lead')
+    const o = await lead(ws, 'S-lead')
+    shim(ws, { session: 'S-lead', root: 'S-lead' }, ['team', 'review', 'start', 'optical'])
+    const said = await o.stop()
+    assert.equal(said.length, 1)
+    assert.match(said[0]!.content[0]!.text, /optical review R1 records no review basis \(recorded before review scopes\)/)
+    assert.match(said[0]!.content[0]!.text, /mission review R2 records no review basis/)
   })
 })
