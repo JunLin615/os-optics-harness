@@ -2,12 +2,14 @@
 import type { PoolRefusal, ViewerState } from './viewer-pool.ts'
 import { headerEn, headerZh } from './workbench-locales.ts'
 import { designStopEn, designStopZh } from './design-stop-locales.ts'
+import { projectViewerEn, projectViewerZh } from './project-viewer-locales.ts'
 
 export const NS = 'osOptics.workbench'
 
 export const en = {
   ...headerEn,
   ...designStopEn,
+  ...projectViewerEn,
   'product.name': 'OS Optics',
   'product.workbench': 'Optical design workbench',
   'chat.title': 'OS Optics assistant',
@@ -202,6 +204,7 @@ export type WorkbenchDict = typeof en
 export const zh: WorkbenchDict = {
   ...headerZh,
   ...designStopZh,
+  ...projectViewerZh,
   'product.name': 'OS Optics',
   'product.workbench': '光学设计工作台',
   'chat.title': 'OS Optics 助手',

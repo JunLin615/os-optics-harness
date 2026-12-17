@@ -17,7 +17,8 @@
  * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, starts one
  * independent review itself (through the Kit and the runtime's subagent service) when the lead ignores the checkpoint
  * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent. "Stop whole
- * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive.
+ * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive. The project
+ * Viewers route (`workspace-viewer.ts`) lists the projects workbench windows show, for the OS Optics launcher to serve.
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
@@ -32,6 +33,7 @@ import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
 import { installDesignStop, isDesignStopped, type DesignStopHostContext } from './design-stop.ts'
+import { installWorkspaceViewer, type WorkspaceViewerHostContext } from './workspace-viewer.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -86,6 +88,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   installImport(ctx as unknown as ImportHostContext, process.env)
   // Product identity (name, version, runtime, default workspace) for the client's brand surfaces.
   installProductInfo(ctx as unknown as ProductInfoHostContext, process.env)
+  // Project Viewers: the projects workbench windows show, listed for the OS Optics launcher (workspace-viewer.ts).
+  installWorkspaceViewer(ctx as unknown as WorkspaceViewerHostContext, process.env)
   // The one OS Optics policy: design-mode route, default preset, Agent Teams mode for new Autonomous lead sessions.
   installPolicy(ctx as unknown as PolicyHostContext, config, process.env)
   let presets: { composedPreset(ctx: unknown): string | undefined } | undefined

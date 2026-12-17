@@ -57,6 +57,8 @@ import { registerBrand } from './brand.tsx'
 import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
 import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
+import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
+import { startAfterNewSession, watchNewSession } from './new-session.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -124,6 +126,8 @@ export interface OsOpticsWorkbenchApi {
   layout(): WorkbenchLayoutState
   /** Viewer state for the focused Session plus the window's iframe pool, or undefined while the panel is not mounted. */
   viewer(): WorkbenchViewerView | undefined
+  /** The OS Optics launcher's view of the focused project's own Viewer (C10), or undefined while not known. */
+  projectViewer(): ProjectViewerStatus | undefined
   /** Send `os-optics.select` (with the focused Session's branch and working context) to the authenticated Viewer. */
   selectNode(nodeId: string): boolean
   /** `ui.layout` follower state (pin, followed event, counters). */
@@ -285,9 +289,16 @@ export function apply(ctx: Context): void {
   ctx.inject(['uiWorkspace'], (child) => {
     workspaceNavigation = child.uiWorkspace
     child.effect(() => () => { workspaceNavigation = undefined }, 'os-optics: workspace navigation')
+    // An explicit New session shows that conversation in the chosen view, also when Start covered it (new-session.ts).
+    child.effect(() => watchNewSession(child.uiWorkspace, () => { newSessionRequested() }), 'os-optics: new session')
   })
+  const newSessionRequested = (): void => {
+    const now = onboarding.start.getSnapshot()
+    if (startAfterNewSession(now) !== now) onboarding.setOpen(false)
+  }
 
   let pool: ViewerPool | undefined
+  let viewerLease: WorkspaceViewerLease | undefined
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
   // ---- Start view: model route readiness, Test connection, drafts, example ----
@@ -408,6 +419,8 @@ export function apply(ctx: Context): void {
     // A file the Viewer hands over (C8) is saved from this page: the Viewer frames may not download themselves.
     createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) } }),
     publishPool: (next) => { pool = next },
+    createViewerLease: () => new WorkspaceViewerLease({ fetcher: (input, init) => globalThis.fetch(input, init) }),
+    publishViewerLease: (next) => { viewerLease = next },
     onboarding,
     workspaceTitles: brand.workspaceTitles,
     product: brand.product,
@@ -485,6 +498,7 @@ export function apply(ctx: Context): void {
     },
     layout: () => layout.getSnapshot(),
     viewer: () => (pool === undefined ? undefined : viewerView(pool)),
+    projectViewer: () => viewerLease?.status.getSnapshot(),
     selectNode: (nodeId) => {
       const target = focus.getSnapshot().target
       const message = selectMessage(nodeId, { branch: target?.branch, context: target?.workingDirectory ?? target?.workspacePath })
