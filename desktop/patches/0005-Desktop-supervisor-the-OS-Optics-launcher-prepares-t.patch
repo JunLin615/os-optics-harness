@@ -7,9 +7,9 @@ Subject: [PATCH 05/13] Desktop supervisor: the OS Optics launcher prepares the
 ---
  apps/desktop-host/src/index.ts                |  18 +-
  .../scripts/electron-builder-config.mjs       |  14 +
- apps/desktop/src/main.ts                      | 101 ++-
- apps/desktop/src/oso-supervisor.ts            | 619 ++++++++++++++++++
- 4 files changed, 743 insertions(+), 9 deletions(-)
+ apps/desktop/src/main.ts                      | 101 +-
+ apps/desktop/src/oso-supervisor.ts            | 894 ++++++++++++++++++
+ 4 files changed, 1018 insertions(+), 9 deletions(-)
  create mode 100644 apps/desktop/src/oso-supervisor.ts
 
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
@@ -237,10 +237,10 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
    if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
 diff --git a/apps/desktop/src/oso-supervisor.ts b/apps/desktop/src/oso-supervisor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1d204dace3ca4ec315ae7145c9e25b76a6555f4
+index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa9518b075
 --- /dev/null
 +++ b/apps/desktop/src/oso-supervisor.ts
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,894 @@
 +/**
 + * OS Optics desktop supervisor (OS Optics patch series, see os-optics-harness desktop/README.md).
 + *
@@ -268,8 +268,10 @@ index 0000000000000000000000000000000000000000..d1d204dace3ca4ec315ae7145c9e25b7
 + */
 +import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 +import { createHash, randomUUID } from 'node:crypto'
-+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-+import { join } from 'node:path'
++import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
++import { readFile } from 'node:fs/promises'
++import { isAbsolute, join, resolve } from 'node:path'
++import { gunzipSync } from 'node:zlib'
 +import { OSO_PRODUCT_DATA } from './oso-product.ts'
 +
 +/** Schema of the launcher's ready line. */
@@ -787,24 +789,213 @@ index 0000000000000000000000000000000000000000..d1d204dace3ca4ec315ae7145c9e25b7
 +  }
 +}
 +
++/** The profile file that records the digest of the package tarball last verified in place (a record, never a reason to skip). */
++export const OSO_PLUGIN_MARKER = '.os-optics-plugin.sha256'
++/** Prefix of the profile folder that holds the previous package files while a replacement runs. */
++export const OSO_PLUGIN_ASIDE_PREFIX = '.os-optics-plugin-replaced-'
++/** How the workbench package is in the profile after {@link installOsoPlugin}. */
++export type OsoPluginInstall = 'unchanged' | 'installed' | 'replaced'
++
++const TAR_BLOCK = 512
++const TAR_MAX_BYTES = 256 * 1024 * 1024
++
++/** @returns SHA-256 hex of the bytes. */
++function sha256(bytes: Uint8Array): string {
++  return createHash('sha256').update(bytes).digest('hex')
++}
++
++/** @returns The tar header text field (up to its first NUL). */
++function tarText(header: Buffer, offset: number, length: number): string {
++  const field = header.subarray(offset, offset + length)
++  const end = field.indexOf(0)
++  return field.toString('utf8', 0, end === -1 ? length : end)
++}
++
++/** @returns The tar header octal number field (NUL- or space-terminated, leading spaces allowed). */
++function tarNumber(header: Buffer, offset: number, length: number): number {
++  const text = tarText(header, offset, length).trim()
++  if (!/^[0-7]*$/u.test(text)) throw new Error(`invalid tar number field "${text}"`)
++  return text === '' ? 0 : Number.parseInt(text, 8)
++}
++
 +/**
-+ * SHA-256 of a file.
-+ * @param path - File.
-+ * @returns Hex digest.
++ * The files a package tarball places, read the way the package manager unpacks it: gzip, ustar name and prefix, pax
++ * `path` and `size` records, GNU long names, the first path segment (`package/`) dropped, folders and links
++ * skipped, a later entry for the same path replacing an earlier one.
++ * @param archive - The .tgz bytes.
++ * @returns Package-relative `/` paths to the SHA-256 of their bytes.
 + */
-+function fileDigest(path: string): Promise<string> {
-+  return new Promise((resolve, reject) => {
-+    const hash = createHash('sha256')
-+    createReadStream(path).on('error', reject).on('data', chunk => hash.update(chunk)).on('end', () => { resolve(hash.digest('hex')) })
-+  })
++export function osoTarballFiles(archive: Buffer): Map<string, string> {
++  const tar = gunzipSync(archive, { maxOutputLength: TAR_MAX_BYTES })
++  const files = new Map<string, string>()
++  let offset = 0
++  let paxPath: string | undefined
++  let paxSize: number | undefined
++  let longName: string | undefined
++  while (offset + TAR_BLOCK <= tar.length) {
++    const header = tar.subarray(offset, offset + TAR_BLOCK)
++    if (header.every(byte => byte === 0)) break
++    let sum = 8 * 0x20
++    for (let index = 0; index < TAR_BLOCK; index++) if (index < 148 || index >= 156) sum += header[index] ?? 0
++    if (sum !== tarNumber(header, 148, 8)) throw new Error(`tar header checksum mismatch at byte ${String(offset)}`)
++    const type = header[156] === 0 ? '0' : String.fromCharCode(header[156] ?? 0x30)
++    const size = paxSize ?? tarNumber(header, 124, 12)
++    paxSize = undefined
++    const body = tar.subarray(offset + TAR_BLOCK, offset + TAR_BLOCK + size)
++    if (body.length !== size) throw new Error('a tar entry is truncated')
++    offset += TAR_BLOCK + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
++    if (type === 'x' || type === 'g') {
++      for (let cursor = 0; cursor < body.length;) {
++        const space = body.indexOf(0x20, cursor)
++        const length = Number.parseInt(body.toString('utf8', cursor, space), 10)
++        if (space === -1 || !(length > 0) || cursor + length > body.length) throw new Error('invalid pax record')
++        const record = body.toString('utf8', space + 1, cursor + length - 1)
++        const equals = record.indexOf('=')
++        const key = record.slice(0, equals)
++        if (type === 'x' && key === 'path') paxPath = record.slice(equals + 1)
++        if (type === 'x' && key === 'size') paxSize = Number.parseInt(record.slice(equals + 1), 10)
++        cursor += length
++      }
++      continue
++    }
++    if (type === 'L') { longName = tarText(body, 0, body.length); continue }
++    if (type === 'K') continue
++    let name: string
++    if (longName !== undefined) name = longName
++    else if (paxPath !== undefined) name = paxPath
++    else {
++      const prefix = tarText(header, 345, 155)
++      const base = tarText(header, 0, 100)
++      name = prefix === '' ? base : `${prefix}/${base}`
++    }
++    longName = undefined
++    paxPath = undefined
++    if (type === '5' || type === '2' || type === '1') continue
++    if (type !== '0' && type !== '7') throw new Error(`unsupported tar entry type ${type} (${name})`)
++    const separator = name.search(/[\\/]/u)
++    const segments = (separator === -1 ? '' : name.slice(separator + 1)).split(/[\\/]+/u).filter(part => part !== '' && part !== '.')
++    if (segments.includes('..')) throw new Error(`tar entry outside the package: ${name}`)
++    if (segments.length === 0) continue
++    files.set(segments.join('/'), sha256(body))
++  }
++  return files
++}
++
++/** Every file below a package folder, as `/` paths, without its own node_modules (dependencies placed inside it). */
++function packageFileList(root: string, base: string, out: string[]): void {
++  for (const entry of readdirSync(base === '' ? root : join(root, ...base.split('/')), { withFileTypes: true })) {
++    const relative = base === '' ? entry.name : `${base}/${entry.name}`
++    if (relative === 'node_modules') continue
++    if (entry.isDirectory()) packageFileList(root, relative, out)
++    else out.push(relative)
++  }
++}
++
++/**
++ * How an installed package folder differs from a package tarball.
++ * @param expected - {@link osoTarballFiles} of the tarball.
++ * @param directory - The installed package folder.
++ * @returns `missing <path>`, `changed <path>`, `unreadable <path>` and `extra <path>` items, or one item for a missing
++ * folder; empty when the folder holds exactly the tarball's files with the tarball's bytes.
++ */
++export function osoPackageDifferences(expected: ReadonlyMap<string, string>, directory: string): string[] {
++  const found: string[] = []
++  try {
++    packageFileList(directory, '', found)
++  } catch (error) {
++    return [`no package folder (${String((error as NodeJS.ErrnoException).code ?? error)})`]
++  }
++  const present = new Set(found)
++  const differences: string[] = []
++  for (const [path, digest] of expected) {
++    if (!present.has(path)) { differences.push(`missing ${path}`); continue }
++    // a file that cannot be read (locked, no permission, a folder in its place) is not the tarball's: reinstall it
++    let actual: string
++    try { actual = sha256(readFileSync(join(directory, ...path.split('/')))) } catch (error) {
++      differences.push(`unreadable ${path} (${String((error as NodeJS.ErrnoException).code ?? error)})`)
++      continue
++    }
++    if (actual !== digest) differences.push(`changed ${path}`)
++  }
++  for (const path of found) if (!expected.has(path)) differences.push(`extra ${path}`)
++  return differences
++}
++
++/**
++ * Whether the profile's manifest and lockfile name this tarball, as `plugin add file:<tarball>` writes them: the
++ * dependency is `file:` this path, and the lockfile's package entry carries the tarball's sha512 integrity. A failed
++ * add, or the app installed at another path, can leave either naming another archive while the files are right.
++ * @param profile - Profile folder.
++ * @param tarball - Package tarball path.
++ * @param archive - Its bytes.
++ * @returns True when both name it; false when either does not or cannot be read.
++ */
++export function osoProfileRecordsTarball(profile: string, tarball: string, archive: Buffer): boolean {
++  try {
++    const manifest = JSON.parse(readFileSync(join(profile, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown> }
++    const spec = manifest.dependencies?.[OSO_PLUGIN_PACKAGE]
++    if (typeof spec !== 'string' || !spec.startsWith('file:')) return false
++    const target = spec.slice('file:'.length)
++    const named = isAbsolute(target) ? resolve(target) : resolve(profile, target)
++    const same = process.platform === 'win32' ? named.toLowerCase() === resolve(tarball).toLowerCase() : named === resolve(tarball)
++    if (!same) return false
++    // packages:\n  '<name>@file:<path>':\n    resolution: {integrity: sha512-…, tarball: file:<path>}
++    const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`
++    const lines = readFileSync(join(profile, 'pnpm-lock.yaml'), 'utf8').split(/\r?\n/u)
++    const key = lines.findIndex(line => line.startsWith(`  '${OSO_PLUGIN_PACKAGE}@file:`) || line.startsWith(`  ${OSO_PLUGIN_PACKAGE}@file:`))
++    if (key === -1) return false
++    for (const line of lines.slice(key + 1)) {
++      if (!line.startsWith('    ')) return false
++      const resolution = /^ {4}resolution: \{integrity: ([^,}\s]+)/u.exec(line)
++      if (resolution !== null) return resolution[1] === integrity
++    }
++    return false
++  } catch {
++    return false
++  }
++}
++
++/** @returns Resolves after the delay. */
++function delay(milliseconds: number): Promise<void> {
++  return new Promise(resolve => { setTimeout(resolve, milliseconds) })
++}
++
++/** Rename, retrying while Windows holds the folder briefly (an indexer or a virus scanner). */
++async function renameRetrying(from: string, to: string): Promise<void> {
++  for (let attempt = 1; ; attempt++) {
++    try {
++      renameSync(from, to)
++      return
++    } catch (error) {
++      const code = (error as NodeJS.ErrnoException).code
++      if (attempt >= 6 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error
++      await delay(100 * attempt)
++    }
++  }
++}
++
++/** Write the marker through a temporary file, so it is either the old record or the new one. */
++function writeOsoPluginMarker(marker: string, digest: string): void {
++  const temporary = `${marker}.${String(process.pid)}.tmp`
++  writeFileSync(temporary, `${digest}\n`)
++  renameSync(temporary, marker)
 +}
 +
 +/**
 + * Install the workbench plugin's package into the desktop profile with the runtime's own plugin command
 + * (`dsh plugin --profile desktop add file:<tarball> --offline --ignore-scripts`, run by the bundled Host CLI in
-+ * Electron's Node mode with the Host environment). Skipped when the profile already holds this exact package.
-+ * @param options - Profile, package, Electron executable, Host CLI entry, Host environment.
-+ * @returns Whether a new installation ran.
++ * Electron's Node mode with the Host environment), and check what it installed.
++ *
++ * Nothing runs when the installed package folder holds exactly the tarball's files and the profile's manifest and
++ * lockfile name the tarball. Otherwise the command runs, and success is recorded (the marker) only after the
++ * installed files equal the tarball's. The package manager decides that a package is already in place from its name,
++ * version and tarball path, not its bytes, so a rebuilt package of the same version at the same path (an app
++ * upgrade over an earlier build) would keep the earlier files while the command succeeds. A package folder that
++ * differs from the tarball is therefore moved aside before the command, which then places the tarball's files; on any
++ * failure the earlier folder is put back, the marker stays absent and the error says PLUGIN_INSTALL.
++ * @param options - Profile, package, Electron executable, Host CLI entry, Host environment, log folder.
++ * @returns `unchanged` (nothing ran), `installed` (the command ran) or `replaced` (an earlier package folder was
++ * replaced by the tarball's files).
 + */
 +export async function installOsoPlugin(options: {
 +  readonly profile: string
@@ -813,29 +1004,113 @@ index 0000000000000000000000000000000000000000..d1d204dace3ca4ec315ae7145c9e25b7
 +  readonly cli: string
 +  readonly environment: NodeJS.ProcessEnv
 +  readonly logDirectory: string
-+}): Promise<boolean> {
-+  const digest = await fileDigest(options.tarball)
-+  const marker = join(options.profile, '.os-optics-plugin.sha256')
-+  const installed = join(options.profile, 'node_modules', ...OSO_PLUGIN_PACKAGE.split('/'), 'package.json')
-+  if (existsSync(installed) && existsSync(marker) && readFileSync(marker, 'utf8').trim() === digest) return false
++}): Promise<OsoPluginInstall> {
++  const logPath = join(options.logDirectory, 'plugin-install.log')
++  const marker = join(options.profile, OSO_PLUGIN_MARKER)
++  const packageDirectory = join(options.profile, 'node_modules', ...OSO_PLUGIN_PACKAGE.split('/'))
++  const failure = (what: string): OsoSupervisorError =>
++    new OsoSupervisorError(`OS Optics desktop: installing the workbench plugin failed (${what}); see ${logPath}`, 'PLUGIN_INSTALL')
++  // A replacement that an earlier start did not finish leaves its moved-aside folder; it is never needed again.
++  try {
++    for (const name of readdirSync(options.profile)) {
++      if (name.startsWith(OSO_PLUGIN_ASIDE_PREFIX)) rmSync(join(options.profile, name), { recursive: true, force: true, maxRetries: 5 })
++    }
++  } catch {
++    // Only clean-up: a folder that cannot be removed now is removed at a later start.
++  }
++  let archive: Buffer | undefined
++  let expected: Map<string, string> | undefined
++  let unreadable: unknown
++  try {
++    archive = await readFile(options.tarball)
++    expected = osoTarballFiles(archive)
++  } catch (error) {
++    unreadable = error
++  }
++  const digest = archive === undefined ? undefined : sha256(archive)
++  const before = expected === undefined ? [] : osoPackageDifferences(expected, packageDirectory)
++  const recorded = archive !== undefined && osoProfileRecordsTarball(options.profile, options.tarball, archive)
++  if (archive !== undefined && digest !== undefined && expected !== undefined && before.length === 0 && recorded) {
++    if (!existsSync(marker) || readFileSync(marker, 'utf8').trim() !== digest) writeOsoPluginMarker(marker, digest)
++    return 'unchanged'
++  }
++  rmSync(marker, { force: true })
 +  mkdirSync(options.logDirectory, { recursive: true })
-+  const log = createWriteStream(join(options.logDirectory, 'plugin-install.log'), { flags: 'a' })
-+  log.write(`--- ${new Date().toISOString()} install ${options.tarball}\n`)
-+  await new Promise<void>((resolve, reject) => {
++  const log = createWriteStream(logPath, { flags: 'a' })
++  try {
++    log.write(`--- ${new Date().toISOString()} install ${options.tarball} sha256 ${digest ?? '-'}\n`)
++    if (archive === undefined || digest === undefined || expected === undefined) {
++      log.write(`the package cannot be read: ${String(unreadable)}\n`)
++      throw failure('the package cannot be read')
++    }
++    log.write(before.length === 0 ? 'installed files match; the profile does not name this package\n'
++      : `installed files differ: ${before.slice(0, 20).join(', ')}${before.length > 20 ? ', …' : ''}\n`)
++    const aside = before.length > 0 && existsSync(packageDirectory)
++      ? join(options.profile, `${OSO_PLUGIN_ASIDE_PREFIX}${randomUUID().slice(0, 8)}`)
++      : undefined
++    if (aside !== undefined) {
++      log.write(`moving the installed package folder aside to ${aside}\n`)
++      try {
++        await renameRetrying(packageDirectory, aside)
++      } catch (error) {
++        log.write(`the installed package folder cannot be moved: ${String(error)}\n`)
++        throw failure(`the installed package folder cannot be moved (${String((error as NodeJS.ErrnoException).code ?? error)})`)
++      }
++    }
++    try {
++      await runOsoPluginAdd(options, log, failure)
++      const after = osoPackageDifferences(expected, packageDirectory)
++      if (after.length > 0) {
++        log.write(`after the install the files still differ: ${after.slice(0, 20).join(', ')}${after.length > 20 ? ', …' : ''}\n`)
++        throw failure('the installed files differ from the package')
++      }
++    } catch (error) {
++      if (aside !== undefined) {
++        log.write(`restoring the earlier package folder from ${aside}\n`)
++        try {
++          rmSync(packageDirectory, { recursive: true, force: true, maxRetries: 5 })
++          await renameRetrying(aside, packageDirectory)
++        } catch (restoreError) {
++          // The start fails either way; the next start installs again and removes what is left aside.
++          log.write(`the earlier package folder could not be put back: ${String(restoreError)}\n`)
++        }
++      }
++      throw error
++    }
++    if (aside !== undefined) {
++      try {
++        rmSync(aside, { recursive: true, force: true, maxRetries: 5 })
++      } catch (error) {
++        log.write(`the earlier package folder stays at ${aside} until the next start: ${String(error)}\n`)
++      }
++    }
++    writeOsoPluginMarker(marker, digest)
++    if (!osoProfileRecordsTarball(options.profile, options.tarball, archive)) {
++      log.write('note: the profile manifest or lockfile does not name this package after the install\n')
++    }
++    log.write(`verified: the installed files equal the package (${String(expected.size)} files)\n`)
++    return aside === undefined ? 'installed' : 'replaced'
++  } finally {
++    await new Promise<void>(resolve => { log.end(resolve) })
++  }
++}
++
++/** Run the Host CLI's `plugin add` for the package; rejects with PLUGIN_INSTALL unless it exits 0. */
++function runOsoPluginAdd(options: { readonly profile: string; readonly tarball: string; readonly node: string; readonly cli: string;
++  readonly environment: NodeJS.ProcessEnv }, log: WriteStream, failure: (what: string) => OsoSupervisorError): Promise<void> {
++  return new Promise<void>((resolve, reject) => {
 +    const child = spawn(options.node, ['--expose-internals', options.cli, 'plugin', '--profile', 'desktop', 'add',
 +      `file:${options.tarball}`, '--offline', '--ignore-scripts'], {
 +      cwd: options.profile, env: { ...options.environment, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
 +    })
 +    child.stdout.pipe(log, { end: false })
 +    child.stderr.pipe(log, { end: false })
-+    child.once('error', reject)
-+    child.once('exit', (code, signal) => {
++    child.once('error', error => { log.write(`the Host CLI did not start: ${String(error)}\n`); reject(failure(`the Host CLI did not start: ${error.message}`)) })
++    child.once('close', (code, signal) => {
 +      if (code === 0) resolve()
-+      else reject(new OsoSupervisorError(`OS Optics desktop: installing the workbench plugin failed (${String(code ?? signal)}); see ${join(options.logDirectory, 'plugin-install.log')}`, 'PLUGIN_INSTALL'))
++      else reject(failure(String(code ?? signal)))
 +    })
 +  })
-+  writeFileSync(marker, `${digest}\n`)
-+  return true
 +}
 +
 +/**

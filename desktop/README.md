@@ -38,7 +38,7 @@ hard-coded in the patches: they come from `product.json` through the generated f
 | 2 | No `dsh://`, no dsh command | Removes the `protocols` entry, `setAsDefaultProtocolClient('dsh')` and its `open-url` handler, and the "Manage dsh Command…" menu item. Renames the uninstaller's registry keys so it never touches DeepSeek Harness Desktop's `Software\DeepSeekHarness\Command` or `Software\Classes\dsh`. |
 | 3 | No update feed, no mandatory-update policy | `scripts/oso-updates.mjs`: a build has an update feed only when an OS Optics HTTPS feed is configured (`product.json` `updateFeed`, or `OSO_DESKTOP_UPDATE_FEED` for one build). `*.deepseek.com` is refused. There is no mandatory-update policy without such a feed and an explicit policy origin. Signed and unsigned builds follow the same rule. Unsigned builds on every platform, Windows included, use the local unsigned package environment, so the upstream requirement for a policy origin is gone. "Check for Updates" is shown only when the app has an update configuration, and only then does the window's preload offer the update-channel bridge (`src/oso-update-flag.ts`): without a feed there is no channel row in Settings, no channel toast and no hidden nightly unlock on the version row. |
 | 4 | Remote configuration off | The desktop Host bundle inserts `@deepseek-ai/dsh-remote-config` enabled upstream; the patch inserts it disabled. The composition's desktop layer disables it too. |
-| 5 | Desktop supervisor | See "Runtime" below. `src/oso-supervisor.ts`, `main.ts` wiring (including `OSO_DESKTOP_RELAUNCH`), the Host's `patchFiles` from `OSO_DESKTOP_PATCH_FILES`, and the payload as an `extraResources` entry in `resources/<payloadResource>` (`product.json`). |
+| 5 | Desktop supervisor | See "Runtime" below. `src/oso-supervisor.ts` (including the workbench plugin install that is trusted only when the installed files equal the tarball's, step 5), `main.ts` wiring (including `OSO_DESKTOP_RELAUNCH`), the Host's `patchFiles` from `OSO_DESKTOP_PATCH_FILES`, and the payload as an `extraResources` entry in `resources/<payloadResource>` (`product.json`). |
 | 6 | Welcome and copy | The upstream welcome window (same frame, CSS and IPC) shows OS Optics: the OS Optics wordmark, "Welcome to OS Optics", a description that wraps inside the fixed 600×700 window, and **Get started**. It names neither the runtime nor its vendor: DeepSeek Harness is credited in the About dialog, Settings → Current version and the licence notices (patch 1). It has no DeepSeek sign-in and no DeepSeek API-key page; models are configured in Settings. Every localized string that names the upstream product names OS Optics (`src/oso-locale.ts`; welcome copy in English and Chinese, English welcome copy for the other six languages). The startup error for a busy address no longer names "DSH" or `dsh web`, and the About dialog shows the OS Optics version and "Built on DeepSeek Harness <runtime version>". The welcome check tolerates the disabled DeepSeek account service. The shell sends no product analytics. |
 | 7 | Product title in local builds | The `local` client profile keeps `DSH_CLIENT_TITLE`, so the window title and the client chrome say "OS Optics" instead of "DSH Local Build". |
 | 8 | Build from a source export | The packager accepts the upstream commit from `DSH_DESKTOP_BUILD_COMMIT`, because the build tree is a `git archive` export, not a checkout. |
@@ -108,8 +108,22 @@ names and emoji arrive exactly. Other output and unknown kinds are ignored.
    `CODEX_HOME` cannot override it.
 3. Main sets `DSH_HOME` and `DSH_AGENTS_HOME` before the desktop paths are resolved.
 4. Main passes `ready.patch_files` to the Host as its overlays.
-5. Main installs `ready.plugin` into the desktop profile with the Host CLI, offline and without install scripts.
-   This is skipped when the installed tarball's hash is unchanged.
+5. Main installs `ready.plugin` into the desktop profile with the Host CLI (`plugin --profile desktop add
+   file:<tarball> --offline --ignore-scripts`) and then checks what it installed (`installOsoPlugin`). Nothing runs
+   when the installed package folder holds exactly the tarball's files (same paths, same bytes, no others; its own
+   `node_modules` aside) and the profile's `package.json` and `pnpm-lock.yaml` name this tarball path and its
+   integrity; that check reads the tarball and the installed files, a few milliseconds. Otherwise the command runs,
+   and the install counts only when the installed files then equal the tarball's. The package manager's hoisted
+   linker decides that a package is already in place from its name, version and tarball path, not its bytes: an
+   upgrade over an earlier build ships the same `@os-optics/dsh-plugin-os-optics` version at the same path, and the
+   add then succeeded while it kept the earlier files, so the app showed plain chat with no workbench. A package folder
+   that differs from the tarball is therefore moved aside (`<profile>/.os-optics-plugin-replaced-*`) before the add,
+   which then places the tarball's files, and the earlier folder is deleted once the new files check out. A profile
+   left in that state by an earlier version is repaired the same way at its next start. `.os-optics-plugin.sha256`
+   only records the digest of the package last verified in place; it is never a reason to skip the check. When the
+   tarball cannot be read, the command fails or the files still differ, the start fails with `PLUGIN_INSTALL`
+   naming the log, no marker is left, and a folder moved aside is put back as it was. Other plugins, the profile's
+   settings and the user's data are not touched; only the package manager writes the manifest and lockfiles.
 6. Main registers `ready.workspace` before the window boots.
 7. On quit, main closes the supervisor's stdin; if the supervisor has not exited after a grace period, main sends
    SIGTERM, then SIGKILL. The app's `will-quit` holds the exit until the supervisor has gone (at most 10 s,
@@ -292,6 +306,16 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   main-process wiring. The team-name test (`test/team-preset-names.test.mjs`) runs patch 20's `oso-team-copy.ts`,
   checks its English copy against the generated composition (`dsh/composition/os-optics-team-gui.patch.yml`), and with
   the applied tree runs it over the real fold and the shipped dictionaries.
+  The plugin-install tests (`test/plugin-install.test.mjs`) run patch 5's `installOsoPlugin` from the series with a
+  stand-in CLI that keeps a same-version package folder the way the package manager does: tar reading (ustar, pax,
+  GNU long names), the file comparison, the manifest and lockfile check, upgrade, repair of a profile whose marker
+  names the new build over the earlier files, failures (`PLUGIN_INSTALL`, no marker, the earlier folder put back)
+  and a healthy start that runs nothing. `test/plugin-install-real.test.mjs` runs the same scenarios with the applied
+  tree's own `oso-supervisor.ts` and its pinned pnpm in temporary profiles (HOME, XDG, DSH_HOME, store all temporary;
+  `--offline`), and, with `OSO_DESKTOP_DSH_MODULES=<node_modules with the published @deepseek-ai/dsh of the pinned
+  tag>` (for example a portable bundle's `app/node_modules`), through the desktop Host CLI laid out as packaged
+  (`OSO_DESKTOP_REQUIRE_HOST_CLI=1` turns that skip into a failure). `OSO_DESKTOP_PLUGIN_TARBALL` (and
+  `OSO_DESKTOP_PLUGIN_OLD_TARBALL`) use real workbench tarballs instead of synthetic ones.
   Tests that need the applied tree run when `OSO_DESKTOP_TREE=<applied tree>` is set, after
   `pnpm install --frozen-lockfile --ignore-scripts --filter @deepseek-ai/dsh-desktop` for the builder-config tests.
   Set `OSO_DESKTOP_UPSTREAM_GIT=<clone>` for the upstream-brand comparison, and `OSO_DESKTOP_REQUIRE_TREE=1` to turn
@@ -333,6 +357,7 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 | No upstream brand image survives | `npm test` with the tree and the upstream clone (CI) |
 | Native identity follows the product (version, publisher, description), two versions on one runtime, no update-channel bridge without a feed | `npm test` with the tree (configuration); a Linux AppImage built and its packaged `package.json` and desktop entry inspected by hand |
 | Supervisor environment, ASCII machine lines, relaunch request and its quit decision | `npm test` (from the series, no tree needed) |
+| The workbench plugin is trusted only when its installed files equal the payload tarball's: an upgrade to a rebuilt package of the same name, version and path installs the new files, a profile left with the new marker over the earlier files is repaired at a normal start, a healthy start runs no CLI, failures leave no marker; other plugins, settings and credentials kept (patch 5) | `npm test` (from the series with a stand-in CLI; with the tree, the tree's pinned pnpm); the packaged Host CLI layout over the published runtime with `OSO_DESKTOP_DSH_MODULES`, by hand; a Windows upgrade over an earlier build only on Windows |
 | The macOS signing walk finds the same binaries with an open-file limit far below a folder's file count (patch 14) | `npm test` with the tree (the tree's own `@electron/osx-sign`, run on Linux); macOS itself not built here |
 | The macOS payload is left as verified by the builder's signing (patch 15) | `npm test` with the tree: the tree's own config, app-builder-lib filter and osx-sign signing loop with a codesign stand-in on a synthetic app, checked with build.mjs's SHA256SUMS check; real codesign and the packaged macOS app only in the macOS desktop jobs |
 | The macOS Intel runtime smoke gives LibreOffice 180 s per operation, with request deadlines that leave room for it (patch 16); other runtimes unchanged | `npm test` (values per runtime, and the node:http fetch against a local server); with the tree, the Office Kit's own setting, the bundle row the smoke restates, and both smokes' use of the module; macOS not run here |
