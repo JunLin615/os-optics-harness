@@ -32,7 +32,8 @@
  *    `team ledger add strategy`) and then does further costly work (another non-terminal signal, or is about to write
  *    the outcome), the host starts ONE independent optical review itself, through the same paths a lead would use: the
  *    Kit (`os-optics-kit team init --text <the user's first message, verbatim>` when there is no team record, then
- *    `team review start optical`, run in the conversation's workspace with the lead's attested identity) and the
+ *    `team review start optical`, run in the conversation's workspace with the lead's attested identity; in the
+ *    packaged app always its own Kit, never one found on PATH: `resolveKitCommand`) and the
  *    runtime's own subagent service (one fresh `os-optics-staff` child of the lead, the Kit's prompt verbatim, its
  *    result delivered to the lead). The lead gets one notice (`os-optics-team-corrective`) naming what was started
  *    and why; it keeps strategic control. When that is impossible (no Kit, a Kit refusal, no user brief, no staff
@@ -46,8 +47,8 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, readFile } from 'node:fs/promises'
-import { delimiter, join } from 'node:path'
+import { access, readFile, stat } from 'node:fs/promises'
+import { delimiter, join, resolve } from 'node:path'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 
@@ -272,7 +273,10 @@ export function childFailedText(name: string, binding: Binding, stopReason: stri
 
 // ------------------------------------------------------------------------------------------------ corrective review
 
-/** The Kit command the host runs for the corrective review (resolved on the Host process PATH). */
+/**
+ * The Kit command the host runs for the corrective review, as notices show it. How it is launched is
+ * `resolveKitCommand`'s choice: the packaged app's own Kit, else this name on the Host process PATH.
+ */
 export const KIT_COMMAND = 'os-optics-kit'
 /** The fresh-context subagent provider the product composition gives the `subagent` tool. */
 export const FRESH_PROVIDER = 'spawn'
@@ -330,6 +334,7 @@ export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
 /** Why the host could not start the corrective review: concrete and observable. */
 export type CorrectiveLimit =
   | { code: 'KIT_NOT_FOUND'; path: string }
+  | { code: 'KIT_NOT_FOUND'; packaged: string }
   | { code: 'KIT_FAILED'; command: string; exit: number | string | null; kitCode?: string; message?: string }
   | { code: 'NO_USER_BRIEF' }
   | { code: 'NO_WORKSPACE' }
@@ -343,6 +348,10 @@ export type CorrectiveLimit =
 export function limitReason(limit: CorrectiveLimit): string {
   switch (limit.code) {
     case 'KIT_NOT_FOUND':
+      if ('packaged' in limit) {
+        return `the OS Optics Kit packaged with this app is missing or cannot be run at ${limit.packaged} (from `
+          + `${PACKAGED_ROOT_ENV}); OS Optics does not fall back to another installation on PATH`
+      }
       return `the OS Optics Kit command \`${KIT_COMMAND}\` is not on the host's PATH (${limit.path === '' ? 'empty' : limit.path})`
     case 'KIT_FAILED': {
       const why = [limit.kitCode, limit.message].filter((part): part is string => typeof part === 'string' && part !== '')
@@ -693,14 +702,20 @@ export interface ObserverOptions {
   env?: NodeJS.ProcessEnv
   /** Runs a Kit command; a child process by default. */
   runKit?: KitRunner
+  /** The platform whose Kit layout and PATH rules apply; `process.platform` by default (tests force `win32`). */
+  platform?: NodeJS.Platform
 }
 
 const KIT_TIMEOUT_MS = 120_000
 
-/** Run one command without a shell and report its exit and output (never throws). */
+/**
+ * Run one command without a shell and report its exit and output (never throws). The arguments go to the program as
+ * an array; on Windows Node quotes each one for the program's C runtime (a `.exe` such as the bundle's Python), so
+ * spaces, quotes and shell characters in user text arrive unchanged.
+ */
 export const runKitProcess: KitRunner = (bin, args, options) => new Promise((resolve) => {
   execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: KIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024,
-                             windowsHide: true, encoding: 'utf8' }, (error, stdout, stderr) => {
+                             windowsHide: true, shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
     const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
     const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
       : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
@@ -708,21 +723,147 @@ export const runKitProcess: KitRunner = (bin, args, options) => new Promise((res
   })
 })
 
-/** The first executable `command` on `path` (Windows: also with the PATHEXT endings). */
-export async function findOnPath(command: string, path: string | undefined, platform = process.platform,
-                                 pathExt = process.env.PATHEXT): Promise<string | undefined> {
+/** Whether `file` is a regular file the host can start (POSIX: also executable). */
+export type KitFileCheck = (file: string, platform: NodeJS.Platform) => Promise<boolean>
+
+const runnableFile: KitFileCheck = async (file, platform) => {
+  try {
+    if (!(await stat(file)).isFile()) return false
+    if (platform !== 'win32') await access(file, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The first runnable `command` on `path` (Windows: also with the PATHEXT endings `.exe` and `.com`; never `.cmd` or
+ * `.bat`, which Windows can only run through cmd.exe, and user text must never pass through a shell).
+ */
+export async function findOnPath(command: string, path: string | undefined, platform: NodeJS.Platform = process.platform,
+                                 pathExt = process.env.PATHEXT, exists: KitFileCheck = runnableFile): Promise<string | undefined> {
   const endings = platform === 'win32' ? ['', ...(pathExt ?? '.EXE').split(';').filter(e => /^\.(exe|com)$/i.test(e))] : ['']
   for (const dir of (path ?? '').split(platform === 'win32' ? ';' : delimiter)) {
     if (dir === '') continue
     for (const ending of endings) {
       const candidate = join(dir, command + ending)
-      try {
-        await access(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK)
-        return candidate
-      } catch { /* next */ }
+      if (await exists(candidate, platform)) return candidate
     }
   }
   return undefined
+}
+
+/** The variable the OS Optics launcher sets to the packaged app's folder (`oso_launcher.py` `child_environment`). */
+export const PACKAGED_ROOT_ENV = 'OS_OPTICS_ROOT'
+/**
+ * The packaged Kit on Windows: the bundle's Python and these arguments, exactly as the bundle's own
+ * `bin\os-optics-kit.cmd` runs it (os-optics-agent `tools/oso_bundle.py` WINDOWS_WRAPPER). The `.cmd` itself cannot be
+ * started without cmd.exe, and the bundle ships no `.exe` launcher (pip's are removed: they embed absolute paths).
+ */
+export const PACKAGED_WINDOWS_PYTHON = ['runtime', 'python', 'python.exe'] as const
+export const PACKAGED_KIT_PREFIX: readonly string[] = Object.freeze(['-s', '-P', '-m', 'os_optics_kit'])
+/** The packaged Kit on POSIX: the bundle's own wrapper script (it sets up its Python environment itself). */
+export const PACKAGED_POSIX_WRAPPER = ['bin', 'os-optics-kit'] as const
+
+/** How the host starts the Kit. */
+export interface KitLaunch {
+  readonly file: string
+  /** Arguments before the Kit's own (the packaged Python's flags and module). */
+  readonly args: readonly string[]
+  readonly via: 'packaged' | 'path'
+  /** The packaged app's folder (`via: 'packaged'`). */
+  readonly root?: string
+  /** Variables removed from the Kit's environment (any spelling on Windows). */
+  readonly unsetEnv: readonly string[]
+  /** Variables always set. */
+  readonly setEnv: Readonly<Record<string, string>>
+  /** Variables set only when missing or empty. */
+  readonly defaultEnv: Readonly<Record<string, string>>
+}
+/** Why the host cannot start the Kit: the packaged file is missing, or nothing runnable is on PATH. */
+export type KitMissing = { readonly missing: 'packaged'; readonly file: string; readonly root: string }
+  | { readonly missing: 'path'; readonly path: string }
+export type KitCommand = KitLaunch | KitMissing
+
+/** An environment variable, read case-insensitively on Windows (as Windows itself does). */
+function envKey(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(env, name)) return name
+  if (platform !== 'win32') return undefined
+  const upper = name.toUpperCase()
+  return Object.keys(env).find(key => key.toUpperCase() === upper)
+}
+
+function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
+  const key = envKey(env, name, platform)
+  return key === undefined ? undefined : env[key]
+}
+
+/**
+ * How the host runs the Kit for the corrective review.
+ *
+ * - In the packaged app (`OS_OPTICS_ROOT` set by the OS Optics launcher) only the app's own Kit is used; PATH is never
+ *   searched, so another Kit installed on the machine cannot answer instead of it. On Windows that is the bundle's
+ *   Python with `-s -P -m os_optics_kit` and the environment the bundle's `.cmd` wrapper gives it (no PYTHONHOME or
+ *   PYTHONPATH; the data-folder defaults it sets when missing), started directly so the arguments never pass through
+ *   cmd.exe. On POSIX it is the bundle's `bin/os-optics-kit` wrapper, which does the same itself. When that file is
+ *   missing, the answer names it.
+ * - Otherwise (a standalone Harness) `os-optics-kit` on PATH: on Windows only an `.exe` or `.com` (see `findOnPath`).
+ *
+ * The file is joined with the host's own path rules, so a forced `platform` only picks the layout and the PATH rules.
+ */
+export async function resolveKitCommand(input: {
+  env: NodeJS.ProcessEnv; platform?: NodeJS.Platform; exists?: KitFileCheck
+}): Promise<KitCommand> {
+  const platform = input.platform ?? process.platform
+  const exists = input.exists ?? runnableFile
+  const env = input.env
+  const given = envValue(env, PACKAGED_ROOT_ENV, platform)
+  if (given !== undefined && given !== '') {
+    const root = resolve(given)
+    if (platform === 'win32') {
+      const file = join(root, ...PACKAGED_WINDOWS_PYTHON)
+      if (!(await exists(file, platform))) return { missing: 'packaged', file, root }
+      const dataDir = envValue(env, 'OS_OPTICS_DATA', platform)
+      const data = dataDir === undefined || dataDir === '' ? join(root, 'data') : dataDir
+      return {
+        file, args: PACKAGED_KIT_PREFIX, via: 'packaged', root,
+        unsetEnv: ['PYTHONHOME', 'PYTHONPATH'],
+        setEnv: { PYTHONNOUSERSITE: '1' },
+        defaultEnv: {
+          OPENSCI_CATALOG_DIR: join(data, 'opensci', 'catalog'),
+          OPENSCI_CATALOG_CHECK_INTERVAL: '0',
+          MPLBACKEND: 'Agg',
+          MPLCONFIGDIR: join(data, 'mpl'),
+          OS_OPTICS_USER_SKILLS: join(data, 'dsh', 'skills'),
+          OS_OPTICS_USER_SETTINGS: join(data, 'oso', 'settings.json'),
+        },
+      }
+    }
+    const file = join(root, ...PACKAGED_POSIX_WRAPPER)
+    if (!(await exists(file, platform))) return { missing: 'packaged', file, root }
+    return { file, args: [], via: 'packaged', root, unsetEnv: [], setEnv: {}, defaultEnv: {} }
+  }
+  const path = envValue(env, 'PATH', platform) ?? ''
+  const found = await findOnPath(KIT_COMMAND, path, platform, envValue(env, 'PATHEXT', platform), exists)
+  if (found === undefined) return { missing: 'path', path }
+  return { file: found, args: [], via: 'path', unsetEnv: [], setEnv: {}, defaultEnv: {} }
+}
+
+/** The Kit's environment: `base` (the lead's, from `hostCallEnv`) with the resolved command's changes. */
+export function kitProcessEnv(base: NodeJS.ProcessEnv, command: KitLaunch,
+                              platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base }
+  for (const name of command.unsetEnv) {
+    for (const key of Object.keys(env)) {
+      if (key === name || (platform === 'win32' && key.toUpperCase() === name.toUpperCase())) delete env[key]
+    }
+  }
+  for (const [name, value] of Object.entries(command.setEnv)) env[envKey(env, name, platform) ?? name] = value
+  for (const [name, value] of Object.entries(command.defaultEnv)) {
+    const key = envKey(env, name, platform)
+    if (key === undefined || env[key] === undefined || env[key] === '') env[key ?? name] = value
+  }
+  return env
 }
 
 interface RootState {
@@ -1102,14 +1243,20 @@ export class TeamObserver {
     if (maxDepth !== undefined && maxDepth < 1) return { limit: { code: 'DEPTH_LIMIT', maxDepth } }
 
     // The Kit, as the lead would run it: its workspace, its attested identity.
+    // The packaged app's own Kit, never another one on PATH (`resolveKitCommand`); argv goes to it as an array,
+    // without a shell.
     const env = this.options.env ?? process.env
-    const bin = await findOnPath(KIT_COMMAND, env.PATH ?? env.Path)
-    if (bin === undefined) return { limit: { code: 'KIT_NOT_FOUND', path: env.PATH ?? env.Path ?? '' } }
-    const kitEnv = hostCallEnv(env, { header: agent.session.header, root: agent.id, preset: LEAD_PRESET,
-                                      reviewExpected: this.reviewExpected(agent.id) })
+    const platform = this.options.platform ?? process.platform
+    const command = await resolveKitCommand({ env, platform })
+    if ('missing' in command) {
+      return { limit: command.missing === 'packaged' ? { code: 'KIT_NOT_FOUND', packaged: command.file }
+        : { code: 'KIT_NOT_FOUND', path: command.path } }
+    }
+    const kitEnv = kitProcessEnv(hostCallEnv(env, { header: agent.session.header, root: agent.id, preset: LEAD_PRESET,
+                                                    reviewExpected: this.reviewExpected(agent.id) }), command, platform)
     const run = this.options.runKit ?? runKitProcess
     const kit = async (args: string[]): Promise<{ answer?: Record<string, unknown>; limit?: CorrectiveLimit }> => {
-      const done = await run(bin, args, { cwd, env: kitEnv })
+      const done = await run(command.file, [...command.args, ...args], { cwd, env: kitEnv })
       const answer = kitAnswer(done.stdout)
       if (done.exit === 0 && answer !== undefined) return { answer }
       const refusal = (kitAnswer(done.stderr)?.error ?? undefined) as { code?: unknown; message?: unknown } | undefined

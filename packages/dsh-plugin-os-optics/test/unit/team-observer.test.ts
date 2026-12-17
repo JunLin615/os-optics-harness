@@ -1,16 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
-  findOnPath, kitAnswer, limitReason, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  PACKAGED_KIT_PREFIX, findOnPath, kitAnswer, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
 import { PLUGIN_NOTICE_KINDS, unattendedViolations } from '../support/unattended-audit.ts'
+import { HARD_TEXT, packagedRoot, plantGlobalKit } from '../support/packaged-kit.ts'
 import { contextOf, hostCallEnv, identityVariables, rootSessionId, type HeaderLike } from '../../src/identity-env.ts'
 
 const ok = (command: string, output = '{"status":"COMPLETED"}'): ShellCall => ({ command, ok: true, output })
@@ -422,7 +423,7 @@ test('the Kit is found on PATH only as an executable file', async () => {
 function correctiveRuntime(opts: {
   mode?: 'autonomous' | 'user-directed'; prior?: unknown[]; kit?: (args: readonly string[]) => KitRun
   descendants?: unknown[]; capacity?: { running: number; limit: number }; start?: (spec: any) => Promise<any>
-  presets?: (id: string) => Promise<{ broken?: unknown }>; firstMessage?: string | null
+  presets?: (id: string) => Promise<{ broken?: unknown }>; firstMessage?: string | null; options?: Partial<ObserverOptions>
 } = {}) {
   const kitCalls: { args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }[] = []
   const starts: any[] = []
@@ -449,6 +450,7 @@ function correctiveRuntime(opts: {
           ? { exit: 0, stdout: '{"status":"COMPLETED","id":"R1","prompt":"Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in /w."}\n', stderr: '' }
           : { exit: 0, stdout: '{"status":"COMPLETED","id":"L1"}\n', stderr: '' })
       },
+      ...opts.options,
     },
   })
   return { ...f, kitCalls, starts }
@@ -668,4 +670,166 @@ test("a review focused on this conversation's request quotes it verbatim within 
   const long = conversationFocus('y'.repeat(5000), 'conv-2')
   assert.equal(long.length, 2000)
   assert.match(long, /\[cut here; the full message is the first message of conversation conv-2\]$/)
+})
+
+// ---- launching the Kit: the packaged app's own Kit (os-optics-agent bundle layout), else PATH
+
+/** The stand-ins are `/bin/sh` scripts and POSIX modes decide what runs: those tests need a POSIX host. */
+const POSIX_HOST = { skip: process.platform === 'win32' ? 'the Kit stand-ins are POSIX shell scripts' : false }
+
+/** A fresh folder whose path has spaces, parentheses and Unicode, as an extracted "OS Optics 光学 (1)" archive. */
+function hardFolder(): string {
+  const parent = mkdtempSync(join(tmpdir(), 'oso-launch-'))
+  return join(parent, 'OS Optics 光学 (1)')
+}
+
+test('packaged Windows app: the bundle Python with the .cmd wrapper\'s flags, never the .cmd or a global Kit', async () => {
+  const root = packagedRoot(hardFolder(), 'win32')
+  const global = plantGlobalKit(join(dirname(root), 'global bin'), 'os-optics-kit.exe')
+  const env = { OS_OPTICS_ROOT: root, PATH: `${join(root, 'bin')};${dirname(global)}`, PATHEXT: '.COM;.EXE;.BAT;.CMD' }
+  const python = join(root, 'runtime', 'python', 'python.exe')
+  const resolved = await resolveKitCommand({ env, platform: 'win32' })
+  assert.ok(!('missing' in resolved), JSON.stringify(resolved))
+  assert.equal(resolved.file, python)
+  assert.deepEqual(resolved.args, ['-s', '-P', '-m', 'os_optics_kit'])
+  assert.deepEqual(resolved.args, PACKAGED_KIT_PREFIX)
+  assert.equal(resolved.via, 'packaged')
+  assert.equal(resolved.root, root)
+  // Windows reads variable names in any spelling.
+  const spelled = await resolveKitCommand({ env: { Os_Optics_Root: root, Path: dirname(global) }, platform: 'win32' })
+  assert.equal('missing' in spelled ? undefined : spelled.file, python)
+  // The same environment as the wrapper gives it: no PYTHONHOME or PYTHONPATH in any spelling, data defaults when
+  // missing, the launcher's own values kept.
+  const given = { PYTHONHOME: 'C:\\other', PythonPath: 'C:\\other\\lib', MPLBACKEND: 'QtAgg', DSH_SESSION_ID: 'S-lead',
+                  OS_OPTICS_DATA: join(root, 'user data') }
+  const withData = await resolveKitCommand({ env: { ...env, ...given }, platform: 'win32' })
+  assert.ok(!('missing' in withData))
+  const kitEnv = kitProcessEnv(given, withData, 'win32')
+  assert.deepEqual(kitEnv, {
+    MPLBACKEND: 'QtAgg', DSH_SESSION_ID: 'S-lead', OS_OPTICS_DATA: join(root, 'user data'), PYTHONNOUSERSITE: '1',
+    OPENSCI_CATALOG_DIR: join(root, 'user data', 'opensci', 'catalog'), OPENSCI_CATALOG_CHECK_INTERVAL: '0',
+    MPLCONFIGDIR: join(root, 'user data', 'mpl'), OS_OPTICS_USER_SKILLS: join(root, 'user data', 'dsh', 'skills'),
+    OS_OPTICS_USER_SETTINGS: join(root, 'user data', 'oso', 'settings.json'),
+  })
+  assert.equal(kitProcessEnv({}, resolved, 'win32').MPLCONFIGDIR, join(root, 'data', 'mpl'), 'the folder\'s data by default')
+})
+
+test('packaged app without its Kit: the missing packaged file is named, and no other Kit on PATH is used', POSIX_HOST, async () => {
+  const root = packagedRoot(hardFolder(), 'win32', { python: false })
+  const global = plantGlobalKit(join(dirname(root), 'global'), 'os-optics-kit.exe')
+  const resolved = await resolveKitCommand({ env: { OS_OPTICS_ROOT: root, PATH: dirname(global) }, platform: 'win32' })
+  const python = join(root, 'runtime', 'python', 'python.exe')
+  assert.deepEqual(resolved, { missing: 'packaged', file: python, root })
+  const reason = limitReason({ code: 'KIT_NOT_FOUND', packaged: python })
+  assert.ok(reason.includes(python), reason)
+  assert.match(reason, /packaged with this app is missing/)
+  assert.match(reason, /does not fall back to another installation on PATH/)
+  assert.doesNotMatch(reason, /is not on the host's PATH/)
+  // POSIX: the bundle's wrapper must be there and executable.
+  const posix = packagedRoot(hardFolder(), 'posix')
+  const wrapper = join(posix, 'bin', 'os-optics-kit')
+  const other = plantGlobalKit(join(dirname(posix), 'usr bin'), 'os-optics-kit')
+  chmodSync(wrapper, 0o644)
+  assert.deepEqual(await resolveKitCommand({ env: { OS_OPTICS_ROOT: posix, PATH: dirname(other) }, platform: 'linux' }),
+    { missing: 'packaged', file: wrapper, root: posix })
+  rmSync(wrapper)
+  assert.deepEqual(await resolveKitCommand({ env: { OS_OPTICS_ROOT: posix, PATH: dirname(other) }, platform: 'linux' }),
+    { missing: 'packaged', file: wrapper, root: posix })
+})
+
+test('packaged POSIX app: the bundle\'s own wrapper, unchanged environment, never a Kit on PATH', POSIX_HOST, async () => {
+  const root = packagedRoot(hardFolder(), 'posix')
+  const other = plantGlobalKit(join(dirname(root), 'usr bin'), 'os-optics-kit')
+  const resolved = await resolveKitCommand({ env: { OS_OPTICS_ROOT: root, PATH: `${dirname(other)}:${join(root, 'bin')}` }, platform: 'linux' })
+  assert.deepEqual(resolved, { file: join(root, 'bin', 'os-optics-kit'), args: [], via: 'packaged', root, unsetEnv: [], setEnv: {}, defaultEnv: {} })
+  assert.ok(!('missing' in resolved))
+  assert.deepEqual(kitProcessEnv({ PYTHONPATH: '/x', A: 'b' }, resolved, 'linux'), { PYTHONPATH: '/x', A: 'b' }, 'the wrapper clears it itself')
+})
+
+test('standalone Harness (no OS_OPTICS_ROOT): the Kit on PATH as before; on Windows only an .exe or .com, never .cmd/.bat', POSIX_HOST, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oso-standalone-'))
+  const posix = plantGlobalKit(join(dir, 'posix bin'), 'os-optics-kit')
+  for (const env of [{ PATH: `/nonexistent:${dirname(posix)}` }, { PATH: dirname(posix), OS_OPTICS_ROOT: '' }]) {
+    assert.deepEqual(await resolveKitCommand({ env, platform: 'linux' }),
+      { file: posix, args: [], via: 'path', unsetEnv: [], setEnv: {}, defaultEnv: {} })
+  }
+  assert.deepEqual(await resolveKitCommand({ env: { PATH: '/nonexistent-oso' }, platform: 'linux' }), { missing: 'path', path: '/nonexistent-oso' })
+  // Windows: a folder with only the .cmd and .bat wrappers holds no Kit the host may start; an .exe later on PATH does.
+  const wrappers = join(dir, 'OS Optics (1)', 'bin')
+  mkdirSync(wrappers, { recursive: true })
+  for (const name of ['os-optics-kit.cmd', 'os-optics-kit.bat']) writeFileSync(join(wrappers, name), '@echo off\r\n', { mode: 0o755 })
+  const pathExt = '.COM;.EXE;.BAT;.CMD;.VBS;.JS'
+  assert.deepEqual(await resolveKitCommand({ env: { Path: wrappers, PATHEXT: pathExt }, platform: 'win32' }), { missing: 'path', path: wrappers })
+  // (PATHEXT spells the endings in capitals; Windows matches file names in any case, Linux does not.)
+  const exe = plantGlobalKit(join(dir, 'Kit'), 'os-optics-kit.EXE')
+  const found = await resolveKitCommand({ env: { Path: `${wrappers};${dirname(exe)}`, PATHEXT: pathExt }, platform: 'win32' })
+  assert.deepEqual(found, { file: exe, args: [], via: 'path', unsetEnv: [], setEnv: {}, defaultEnv: {} })
+  assert.equal(await findOnPath('os-optics-kit', wrappers, 'win32', pathExt), undefined)
+})
+
+test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', POSIX_HOST, async () => {
+  // The real launch path (resolveKitCommand, kitProcessEnv, runKitProcess through execFile without a shell) with the
+  // Windows layout forced; the stand-in python.exe records what it got and answers through the Kit shim.
+  const root = packagedRoot(hardFolder(), 'win32')
+  const global = plantGlobalKit(join(dirname(root), 'global bin'), 'os-optics-kit.exe')
+  const env = {
+    OS_OPTICS_ROOT: root, PATH: `${join(root, 'bin')};${dirname(global)}`, PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    PYTHONHOME: '/elsewhere/python', PythonPath: '/elsewhere/lib', DSH_SESSION_ID: 'S-stale', DSH_OSO_PRESET: 'stale',
+    OS_OPTICS_DATA: join(root, 'data'), HOME: '/home/x',
+  }
+  const f = correctiveRuntime({ firstMessage: HARD_TEXT, options: { env, platform: 'win32', runKit: runKitProcess } })
+  assert.deepEqual(await ignoreCheckpoint(f), [CORRECTIVE_KIND])
+  assert.equal(f.starts.length, 1, 'the reviewer started: the Kit answered through the packaged Python')
+  const log = readFileSync(join(f.workspace, '.oso-shim', 'packaged.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(log.map(entry => entry.argv), [
+    [...PACKAGED_KIT_PREFIX, 'team', 'init', '--text', HARD_TEXT, '--source', FIRST_MESSAGE_SOURCE],
+    [...PACKAGED_KIT_PREFIX, 'team', 'review', 'start', 'optical'],
+  ])
+  for (const entry of log) {
+    assert.equal(realpathSync(entry.cwd), realpathSync(f.workspace))
+    assert.equal(entry.env.DSH_SESSION_ID, 'S-lead')
+    assert.equal(entry.env.DSH_OSO_ROOT_SESSION_ID, 'S-lead')
+    assert.equal(entry.env.DSH_OSO_PRESET, 'os-optics-lead')
+    assert.equal(entry.env.DSH_OSO_CONTEXT, 'root')
+    assert.equal(entry.env.OS_OPTICS_ROOT, root)
+    assert.equal(entry.env.PYTHONNOUSERSITE, '1')
+    assert.equal(entry.env.MPLCONFIGDIR, join(root, 'data', 'mpl'))
+    for (const name of Object.keys(entry.env)) assert.doesNotMatch(name, /^PYTHON(HOME|PATH)$/i)
+  }
+  // The Kit shim got the same text after the prefix, and the global Kit never ran.
+  const shim = readFileSync(join(f.workspace, '.oso-shim', 'kit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(shim[0].argv, ['team', 'init', '--text', HARD_TEXT, '--source', FIRST_MESSAGE_SOURCE])
+  assert.equal(existsSync(join(f.workspace, '.oso-shim', 'global-kit-ran')), false)
+
+  // A workspace whose requirement another conversation recorded: the --focus quoting this request arrives verbatim.
+  const g = correctiveRuntime({ firstMessage: HARD_TEXT, options: { env, platform: 'win32', runKit: runKitProcess } })
+  mkdirSync(join(g.workspace, '.os-optics', 'team'), { recursive: true })
+  writeFileSync(join(g.workspace, '.os-optics', 'team', 'journal.jsonl'), JSON.stringify({
+    schema: 'os-optics-kit.team.event', schema_version: 1, type: 'ledger', id: 'L1', kind: 'requirement', text: 'other',
+    actor: { session: 'S-other', root: 'S-other' },
+  }) + '\n')
+  assert.deepEqual(await ignoreCheckpoint(g), [CORRECTIVE_KIND])
+  const focused = readFileSync(join(g.workspace, '.oso-shim', 'packaged.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(focused.map(entry => entry.argv), [
+    [...PACKAGED_KIT_PREFIX, 'team', 'review', 'start', 'optical', '--focus', conversationFocus(HARD_TEXT, 'S-lead')],
+  ])
+  assert.ok(focused[0].argv.at(-1).endsWith(HARD_TEXT))
+  assert.equal(existsSync(join(g.workspace, '.oso-shim', 'global-kit-ran')), false)
+})
+
+test('runtime: a packaged app whose Kit is missing names the packaged file in the notice and runs nothing', async () => {
+  const root = packagedRoot(hardFolder(), 'win32', { python: false })
+  const global = plantGlobalKit(join(dirname(root), 'global bin'), 'os-optics-kit.exe')
+  const f = correctiveRuntime({ options: { env: { OS_OPTICS_ROOT: root, PATH: dirname(global) }, platform: 'win32', runKit: runKitProcess } })
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+  await step(f, 'S-lead')
+  await call(f, 'S-lead', 'os-optics-kit optimize s')
+  const notice = await step(f, 'S-lead') as unknown as { source: { kind: string }; content: { text: string }[] }[]
+  assert.deepEqual(notice.map(m => m.source.kind), [CORRECTIVE_KIND])
+  const text = notice[0]!.content[0]!.text
+  assert.ok(text.includes(join(root, 'runtime', 'python', 'python.exe')), text)
+  assert.doesNotMatch(text, /not on the host's PATH/)
+  assert.equal(f.starts.length, 0)
+  assert.equal(existsSync(join(f.workspace, '.oso-shim')), false, 'nothing ran')
 })

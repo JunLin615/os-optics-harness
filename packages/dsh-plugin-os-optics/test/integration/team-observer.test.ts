@@ -16,6 +16,13 @@
  * its starter one notice; and after an app restart the checkpoint is not repeated, a re-dispatch is refused once and
  * `send_message` resumes the same helper.
  *
+ * In Autonomous mode the runtime runs as the packaged app does: `OS_OPTICS_ROOT` names a representative POSIX bundle
+ * folder (spaces, parentheses and Unicode in its path) whose `bin/os-optics-kit` stand-in records what the host gave it
+ * and runs the shim, so the host-started review goes through the packaged Kit and never through PATH; the stubborn
+ * lead's first message carries every character a shell would read. (The Windows layout, the bundle's Python started
+ * directly, is executed in test/unit/team-observer.test.ts.) User-Directed mode and the real-Kit run keep the
+ * standalone PATH lookup.
+ *
  * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it. With
  * `OS_OPTICS_KIT_BIN_DIR` naming a folder that holds a real `os-optics-kit`, one more test runs the corrective review
  * against that Kit (prepended to PATH instead of the shim).
@@ -24,12 +31,14 @@ import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
 import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
+import { HARD_TEXT, packagedRoot } from '../support/packaged-kit.ts'
 
 type Rec = { seq: number; type: string; data?: any; [key: string]: unknown }
 interface Workspace { name: string; path: string; workspaceId: string }
@@ -66,18 +75,27 @@ async function workspace(rt: Runtime, name: string): Promise<Workspace> {
   return ws
 }
 
-async function start(rt: Runtime, ws: Workspace, script: string): Promise<string> {
+async function start(rt: Runtime, ws: Workspace, script: string, text = briefOf(script)): Promise<string> {
   const { sessionId } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: 'os-optics-lead' })
-  await prompt(rt, sessionId, script)
+  await prompt(rt, sessionId, script, text)
   return sessionId
 }
 
 const briefOf = (script: string) => `Design the optics. [os-optics-mock-team:${script}]`
+/** A user request with every character a shell or cmd.exe would read (the mock reads only the marker). */
+const hardBriefOf = (script: string) => `${HARD_TEXT} [os-optics-mock-team:${script}]`
 
-async function prompt(rt: Runtime, sessionId: string, script: string): Promise<void> {
+async function prompt(rt: Runtime, sessionId: string, script: string, text = briefOf(script)): Promise<void> {
   await rt.api('session', 'prompt', {
-    requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: briefOf(script) }],
+    requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text }],
   })
+}
+
+/** What the packaged Kit stand-in (`<OS_OPTICS_ROOT>/bin/os-optics-kit`) was given in this workspace. */
+function packagedLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<string, string> }[] {
+  const file = join(ws.path, '.oso-shim/packaged.jsonl')
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
 /** Wait until the conversation's root said `final` and every helper's turn ended. */
@@ -140,14 +158,18 @@ async function audit(rt: Runtime, sessionId: string): Promise<string[]> {
 
 describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
   let rt: Runtime
+  // The packaged app's folder: the host must start its Kit, never the one the lead's shell finds on PATH.
+  const packaged = packagedRoot(join(mkdtempSync(join(tmpdir(), 'oso-packaged-')), 'OS Optics 光学 (1)'), 'posix')
   before(async () => {
-    rt = await startWorkbenchRuntime({ label: 'team-observer', pluginTarball: tarball(), composition: true, env: { PATH } })
+    rt = await startWorkbenchRuntime({
+      label: 'team-observer', pluginTarball: tarball(), composition: true, env: { PATH, OS_OPTICS_ROOT: packaged },
+    })
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
 
   test('a lead that ignores its checkpoint gets one host-started independent review from a real fresh staff child, once', async () => {
     const ws = await workspace(rt, 'solo')
-    const id = await start(rt, ws, 'team-solo')
+    const id = await start(rt, ws, 'team-solo', hardBriefOf('team-solo'))
     const trace = await reviewed(rt, id, /it was not independently reviewed/)
     const checkpoints = notices(trace, CHECKPOINT_KIND)
     assert.equal(checkpoints.length, 1, 'exactly one checkpoint')
@@ -179,8 +201,18 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const init = lead.filter(entry => entry.argv[0] === 'team' && entry.argv[1] === 'init')
     const reviewStart = lead.filter(entry => entry.argv.slice(0, 4).join(' ') === 'team review start optical')
     assert.equal(init.length, 1, 'team init once (no record existed)')
-    assert.deepEqual(init[0]!.argv, ['team', 'init', '--text', briefOf('team-solo'), '--source', "the user's first message (recorded by the OS Optics host)"])
+    assert.deepEqual(init[0]!.argv, ['team', 'init', '--text', hardBriefOf('team-solo'), '--source', "the user's first message (recorded by the OS Optics host)"])
     assert.equal(reviewStart.length, 1, 'one review start')
+    // Both host calls went through the packaged app's own Kit (argv as given, in the workspace, as the lead); the
+    // lead's own shell calls used PATH.
+    const viaPackaged = packagedLog(ws)
+    assert.deepEqual(viaPackaged.map(entry => entry.argv), [init[0]!.argv, reviewStart[0]!.argv])
+    for (const entry of viaPackaged) {
+      assert.equal(entry.cwd, reviewStart[0]!.cwd)
+      assert.equal(entry.env.DSH_SESSION_ID, id)
+      assert.equal(entry.env.DSH_OSO_PRESET, 'os-optics-lead')
+      assert.equal(entry.env.OS_OPTICS_ROOT, packaged)
+    }
     const kitPrompt = `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${reviewStart[0]!.cwd}. [os-optics-mock-team:host-review]`
     const task = child.trace.find(r => r.type === 'user/message')
     assert.ok((task?.data?.content ?? []).some((part: any) => part?.text === kitPrompt), JSON.stringify(task?.data?.content))
