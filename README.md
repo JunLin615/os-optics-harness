@@ -28,7 +28,9 @@ it, follow [Changing the pinned runtime](dsh/README.md#changing-the-pinned-runti
 ## License
 
 MIT ([LICENSE](LICENSE)) for the code of this repository. The workbench plugin's built module bundles
-[`yaml`](https://github.com/eemeli/yaml) (ISC); the composition patches apply to the
+[`yaml`](https://github.com/eemeli/yaml) (ISC) and a prompt section adapted from DeepSeek Harness's
+`@deepseek-ai/dsh-progress-updates` (MIT, Copyright (c) 2026 DeepSeek; see
+[`packages/dsh-plugin-os-optics/NOTICE.md`](packages/dsh-plugin-os-optics/NOTICE.md)); the composition patches apply to the
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) runtime (`@deepseek-ai/dsh`, MIT), which is
 installed from npm and keeps its own license. The revision tagged `v1.0.0` is the one bundled in OS Optics 1.0
 ([os-optics-agent v1.0.0](https://github.com/JunLin615/os-optics-agent/releases/tag/v1.0.0)).

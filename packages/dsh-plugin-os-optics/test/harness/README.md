@@ -131,6 +131,10 @@ Two optional markers apply to any scenario:
 - `[os-optics-mock-delay:<ms>]` delays the final answer by up to 60 s, so tasks overlap.
 - `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text, so overlapping tasks can be told apart.
 
+Per-agent scripts: `[os-optics-mock-script:<base64url JSON>]` (build it with `scriptMarker(script)` from the mock server module) replaces the scenario with `{ steps: [[{ tool, args }, ...], ...], final }`. Step N (N = assistant tool-call messages so far) answers all its calls in one response, so one agent step can make several parallel tool calls; after the last step the model answers `final`. A step's prompt to a helper may carry the helper's own script marker, so nested delegation is scripted per agent (`test/integration/policy-runtime.test.ts`). Such requests are logged with `toolCalls` (the names of the calls answered).
+
+`GET /slow/<ms>` answers after `<ms>` (at most 60 s) and logs `{ classification: 'slow', start, end }`, so a test can see which tool calls (a `web_fetch`, a shell `curl`) were in flight together.
+
 Each request is written to the log as one JSONL line with these fields: `seq`, `time`, `method`, `path`, `classification`, `scenario`, `toolNames`, `lastRole`, `toolResult`, `authorization: "<redacted len N>"`, plus `toolCall` or `text` (and `update` when the reply carries one). Chat requests also carry `systemFacts()`: `progressCount` and `progressAt` (the progress guidance in the system text), `personaAt`, `planAt`, `systemMessages`, `workspaceInstructions` (occurrences of `WORKSPACE_MARKER`, a line a test may put in the workspace's `AGENTS.md`) and `brief` (the first user message with a scenario marker).
 
 The `classification` values are `tool-call`, `final`, `title`, `models`, `http-error` and `unexpected`. An unknown scenario name or an empty `messages` list still gets a deterministic `MOCK-UNEXPECTED: …` text answer. An unknown route gets a 404.

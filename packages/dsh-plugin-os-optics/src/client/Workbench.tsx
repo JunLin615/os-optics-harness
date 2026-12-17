@@ -173,11 +173,6 @@ export function OsOpticsBrandName({ t }: { readonly t: (key: 'product.name') => 
   return <span className="osw-brand-name" data-os-optics-sidebar-brand="">{t('product.name')}</span>
 }
 
-/** Sidebar panel icon (the sidebar owns the button and its label). */
-export function WorkbenchPanelIcon({ size }: PropsRuntime<'sidebar.panellist'>): ReactNode {
-  return <OsOpticsMark size={size} />
-}
-
 function boxOf(element: Element | null): Box | undefined {
   if (element === null) return undefined
   const r = element.getBoundingClientRect()

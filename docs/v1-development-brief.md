@@ -6,7 +6,7 @@
 > final user action before delivery" and "The run from submission to delivery must require zero human inputs" with its
 > test list and "Any blocking interaction fails acceptance". They hold for a run in the **Autonomous** design mode,
 > not for every run. The current rule: guided or interactive methods may ask the user; Autonomous runs must not block.
-> OS Optics has two design modes (`packages/dsh-plugin-os-optics/src/design-mode.ts`), chosen in the workbench header
+> OS Optics has two design modes (`packages/dsh-plugin-os-optics/src/policy.ts`), chosen in the workbench header
 > or with `os-optics-kit mode set`; `OS_OPTICS_DESIGN_MODE` in the Host environment overrides both for every session.
 >
 > - **Autonomous** (自主设计, the default): the agent leads the design and new sessions start on the `os-optics-lead`
