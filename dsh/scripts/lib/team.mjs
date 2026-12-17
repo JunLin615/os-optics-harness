@@ -80,6 +80,12 @@ const ROLES = {
   },
 }
 
+// Where a team role's project instructions start. A bound conversation works in its design's working folder
+// (<workspace>/designs/<folder>/main, the runtime's effective folder), which has no .git of its own; the workspace's
+// design store (.os-optics, made when the first design is registered) marks the workspace as the project root, so
+// the workspace's AGENTS.md still applies there. `.git` stays first: a checkout keeps its own root.
+export const PROJECT_ROOT_MARKERS = ['.git', '.os-optics']
+
 // The standard preset's top-level children that staff keep (an allowlist, so a new
 // child in a future runtime never reaches staff unreviewed). Every one must exist.
 export const STAFF_CHILDREN = [
@@ -121,6 +127,8 @@ export function teamPresets(pinned) {
     const role = ROLES[id]
     let plugins = clone(base.config.plugins)
     child(plugins, 'persona').config = { ...child(plugins, 'persona').config, prefix: role.persona }
+    const instructions = child(plugins, 'agent-instructions')
+    instructions.config = { ...instructions.config, projectRootMarkers: [...PROJECT_ROOT_MARKERS] }
     if (role.readOnly) {
       for (const kept of STAFF_CHILDREN) child(plugins, kept)
       plugins = plugins.filter((entry) => STAFF_CHILDREN.includes(entry.id))

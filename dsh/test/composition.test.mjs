@@ -222,6 +222,9 @@ for (const { profile, groups } of CASES) {
         assert.ok(ids.every((entry) => standardIds.includes(entry)), `${id} adds no child the standard preset lacks`)
         const persona = children(preset.config.plugins).find((entry) => entry.id === 'persona')
         assert.match(persona.config.prefix, /OS Optics optical design team/)
+        // A design working folder (<workspace>/designs/<folder>/main) keeps the workspace as its project root.
+        const instructions = children(preset.config.plugins).find((entry) => entry.id === 'agent-instructions')
+        assert.deepEqual(instructions.config.projectRootMarkers, ['.git', '.os-optics'], `${id} finds the workspace root from a design folder`)
         assert.ok(preset.config.name && preset.config.description, `${id} has a roster name and description`)
       }
       assert.equal(isDisabled(row(rows, 'ui-settings-web-search')), lan)

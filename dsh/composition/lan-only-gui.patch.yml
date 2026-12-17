@@ -446,6 +446,9 @@
         name: '@deepseek-ai/dsh-agent-instructions'
         config:
           maxBytes: 65536
+          projectRootMarkers:
+            - .git
+            - .os-optics
       - id: time-context
         name: '@deepseek-ai/dsh-time-context'
       - id: tool-bash
@@ -579,6 +582,9 @@
         name: '@deepseek-ai/dsh-agent-instructions'
         config:
           maxBytes: 65536
+          projectRootMarkers:
+            - .git
+            - .os-optics
       - id: time-context
         name: '@deepseek-ai/dsh-time-context'
       - id: tool-bash
@@ -643,6 +649,9 @@
         name: '@deepseek-ai/dsh-agent-instructions'
         config:
           maxBytes: 65536
+          projectRootMarkers:
+            - .git
+            - .os-optics
       - id: time-context
         name: '@deepseek-ai/dsh-time-context'
       - id: tool-bash
@@ -773,6 +782,9 @@
         name: '@deepseek-ai/dsh-agent-instructions'
         config:
           maxBytes: 65536
+          projectRootMarkers:
+            - .git
+            - .os-optics
       - id: time-context
         name: '@deepseek-ai/dsh-time-context'
       - id: tool-bash
