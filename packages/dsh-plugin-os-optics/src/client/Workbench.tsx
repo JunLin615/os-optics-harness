@@ -42,6 +42,8 @@ import {
 import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
 import type { ProductState } from './product-client.ts'
 import { aboutView, type AboutFact } from './about.ts'
+import { HIDDEN as DESIGN_STOP_HIDDEN, type DesignStopControls, type DesignStopView } from './design-stop.ts'
+import { DesignStopBar } from './DesignStopBar.tsx'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -98,6 +100,8 @@ export interface WorkbenchControls {
   readonly workspaceTitles?: Observable<WorkspaceTitles>
   /** The product identity from the plugin Host (`registerBrand`), shown in About. */
   readonly product?: Observable<ProductState>
+  /** "Stop whole design" for the focused conversation's helpers (`design-stop.ts`, `DesignStopBar.tsx`). */
+  readonly designStop?: DesignStopControls
 }
 
 /** Owner props the panel passes to its session child. */
@@ -126,6 +130,7 @@ const NO_VIEWER_SNAPSHOT: PoolSnapshot = {
   lastRead: undefined, staleReads: 0, evictions: [], boundaryBlocks: [], history: [],
 }
 const NO_VIEWER: Observable<PoolSnapshot> = { getSnapshot: () => NO_VIEWER_SNAPSHOT, subscribe: () => () => undefined }
+const NO_DESIGN_STOP: Observable<DesignStopView> = { getSnapshot: () => DESIGN_STOP_HIDDEN, subscribe: () => () => undefined }
 
 /** 16-px line icons for the header's compact controls (the text label stays the accessible name). */
 const ICON_PATHS = {
@@ -195,7 +200,9 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const start = useObservable(controls.onboarding.start)
   const showStart = startVisible(start)
   const sessionId = focus.target?.sessionId
-  const status = focus.status
+  // While the conversation's helpers still work, its run is not over, whatever the lead's own turn did (design-stop.ts).
+  const helpers = useObservable(controls.designStop?.view ?? NO_DESIGN_STOP)
+  const status: RunStatus = helpers.state === 'working' && (focus.status === 'finished' || focus.status === 'ready') ? 'running' : focus.status
 
   // ---- View (owner decision): Command Center by default, Engineering View or Chat Only by choice, per workspace ----
   // Only the user changes it (the header switch, or the same Viewer layout chosen in another window of this profile;
@@ -658,8 +665,10 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             <OsOpticsMark size={16} />
             <span className="osw-dot" />
             <span>{`${t('product.name')} · ${t(`status.${status}`)}`}</span>
+            {controls.designStop === undefined ? null : <DesignStopBar controls={controls.designStop} t={t} variant="pill" />}
             <button type="button" ref={restoreRef} data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
           </div>
+          {controls.designStop === undefined ? null : <DesignStopBar controls={controls.designStop} t={t} variant="banner" />}
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
           </div>

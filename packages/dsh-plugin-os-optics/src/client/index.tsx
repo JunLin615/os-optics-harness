@@ -54,6 +54,8 @@ import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
 import { startEn, startZh, type StartDict } from './start-locales.ts'
 import { START_CSS } from './start-styles.ts'
 import { registerBrand } from './brand.tsx'
+import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
+import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -144,6 +146,8 @@ export interface OsOpticsWorkbenchApi {
   openStartPanel(panel: StartPanel): void
   /** The in-app import's status as last read from the Host (undefined before the first read). */
   importStatus(): ImportStatusView | undefined
+  /** The "Stop whole design" bar's state for the focused conversation (`design-stop.ts`). */
+  designStop(): DesignStopView
 }
 
 declare global {
@@ -189,7 +193,7 @@ export function apply(ctx: Context): void {
   ctx.effect(() => {
     const style = document.createElement('style')
     style.dataset.plugin = '@os-optics/dsh-plugin-os-optics'
-    style.textContent = `${WORKBENCH_CSS}\n${START_CSS}`
+    style.textContent = `${WORKBENCH_CSS}\n${START_CSS}\n${DESIGN_STOP_CSS}`
     document.head.appendChild(style)
     return () => { style.remove() }
   }, 'os-optics: styles')
@@ -302,6 +306,23 @@ export function apply(ctx: Context): void {
     showWorkbench: () => { showWorkbench(ctx.layout) },
   })
 
+  // ---- "Stop whole design": the focused conversation's helpers and the stop for all of them (design-stop.ts) ----
+  const designStopView = cell<DesignStopView>(DESIGN_STOP_HIDDEN)
+  let stopDesign: () => Promise<void> = async () => undefined
+  ctx.effect(() => {
+    const bound = installDesignStopClient({
+      fetcher: (input, init) => globalThis.fetch(input, init),
+      focus,
+      sessions: ctx.sessions.list as unknown as DesignStopClientFaces['sessions'],
+      sessionStatus: ctx.uiSession.sessionStatus as unknown as DesignStopClientFaces['sessionStatus'],
+      visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+      cell,
+    })
+    const off = bound.view.subscribe(() => { designStopView.set(bound.view.getSnapshot()) })
+    stopDesign = () => bound.stop()
+    return () => { off(); bound.dispose(); designStopView.set(DESIGN_STOP_HIDDEN); stopDesign = async () => undefined }
+  }, 'os-optics: design stop')
+
   // ---- Events tail over the same Remote; read-only, never written back ----
   const tailFiles = (sessionId: SessionId): TailFiles => {
     const files = ctx.remote.workspaceFiles
@@ -390,6 +411,7 @@ export function apply(ctx: Context): void {
     onboarding,
     workspaceTitles: brand.workspaceTitles,
     product: brand.product,
+    designStop: { view: designStopView, stop: () => stopDesign() },
   }
 
   const diagnostics = (): string => {
@@ -484,6 +506,7 @@ export function apply(ctx: Context): void {
       const s = onboarding.imports.status.getSnapshot()
       return s.state === 'ready' ? s.view : undefined
     },
+    designStop: () => designStopView.getSnapshot(),
   }
   ctx.effect(() => {
     globalThis.__OS_OPTICS_WORKBENCH__ = Object.freeze(api)
