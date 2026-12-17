@@ -17,7 +17,10 @@
  * (`team-observer.ts`) gives the lead one organisation checkpoint and one delivery review check, starts one
  * independent review itself (through the Kit and the runtime's subagent service) when the lead ignores the checkpoint
  * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent. "Stop whole
- * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive. The project
+ * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive. Each
+ * conversation writes one registered optical design (`design-binding.ts`: the `design` tool, its route, and a new
+ * design registered automatically at the first design write of a conversation that has none), and every command it
+ * runs carries that binding. The project
  * Viewers route (`workspace-viewer.ts`) lists the projects workbench windows show, for the OS Optics launcher to serve.
  */
 import z from '@deepseek-ai/schemastery'
@@ -26,7 +29,8 @@ import { MODES, currentMode } from './policy.ts'
 import { installPolicy, type PolicyHostContext } from './policy-host.ts'
 import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
 import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
-import { installTeamObserver, type ObserverContext } from './team-observer.ts'
+import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, type ObserverContext } from './team-observer.ts'
+import { installDesignBinding, type DesignBindingHostContext, type KitHeadRunner } from './design-binding.ts'
 import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
 import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
 import { installImport, type ImportHostContext } from './import-routes.ts'
@@ -74,6 +78,17 @@ interface HostContext {
   effect(execute: () => () => void): unknown
 }
 
+/** `os-optics-kit node log HEAD` in a workspace, through the same Kit the team observer runs (never a shell). */
+function kitNodeLog(hostEnv: NodeJS.ProcessEnv): KitHeadRunner {
+  return async (workspace, env) => {
+    const command = await resolveKitCommand({ env: hostEnv })
+    if ('missing' in command) return { exit: 'KIT_NOT_FOUND', stdout: '' }
+    const done = await runKitProcess(command.file, [...command.args, 'node', 'log', 'HEAD', '--workspace', workspace],
+      { cwd: workspace, env: kitProcessEnv(env, command) })
+    return { exit: done.exit, stdout: done.stdout }
+  }
+}
+
 export function apply(ctx: HostContext, config: HostConfig): void {
   let provider: ProjectSkillProvider | undefined
   ctx.skills.registerProvider((control) => {
@@ -102,6 +117,9 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // "Stop whole design": stop a conversation's lead and every helper it still runs, and hold late wakes until the user
   // writes again (`isDesignStopped` is the record the team observer reads).
   installDesignStop(ctx as unknown as DesignStopHostContext)
+  // The design binding: each conversation writes one registered design (`design` tool, route, automatic registration
+  // at the first design write); its shell calls and the host's Kit calls carry it (`DSH_OSO_DESIGN_*`).
+  installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env) })
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
   const team = installTeamObserver(ctx as unknown as ObserverContext, {

@@ -14,11 +14,16 @@
  *   (`subagent`), `fork` for one that inherited its parent's context (`subagent_fork`).
  * - `DSH_OSO_REVIEW_EXPECTED`: `1` once the team observer (`team-observer.ts`) saw substantive design work in this
  *   conversation, so the delivery record asks for independent reviews.
+ * - The design binding (`design-binding.ts`, `BINDING_ENV`): `DSH_OSO_DESIGN_ID`, `_WORKSPACE`, `_VARIANT`, `_BASE`,
+ *   `_SOURCE` of the design this agent writes; none of them when the conversation has no design yet (the runtime
+ *   discards ambient `DSH_*` values, and `hostCallEnv` removes inherited ones).
  *
  * The OS Optics Kit stamps these on its team journal (`actor`), so a record shows which agent did each step and
  * whether a review came from a fresh helper. They are the host's word against honest mistakes, not a security
  * boundary: a command can still set its own variables. `resolve()` never throws; on any doubt it leaves a value out.
  */
+
+import { BINDING_ENV, type BindingEnvKey } from './design-binding-contract.ts'
 
 export const CONTRIBUTOR = 'os-optics-identity'
 export const ROOT_KEY = 'DSH_OSO_ROOT_SESSION_ID'
@@ -35,7 +40,15 @@ export const VARIABLES = {
   [NAME_KEY]: { description: 'Name of this helper in its conversation, for example commander-1 (OS Optics).' },
   [CONTEXT_KEY]: { description: 'root, fresh (a helper with its own context) or fork (inherited context) (OS Optics).' },
   [REVIEW_EXPECTED_KEY]: { description: '1 when this conversation did substantive design work that needs independent review (OS Optics).' },
+  [BINDING_ENV.design]: { description: 'Id of the design this agent works on; unset before the conversation has one (OS Optics).' },
+  [BINDING_ENV.workspace]: { description: 'Absolute workspace folder that holds the bound design (OS Optics).' },
+  [BINDING_ENV.variant]: { description: 'The working copy (a branch of the design tree) this agent writes, when it has one (OS Optics).' },
+  [BINDING_ENV.base]: { description: 'The design tree node the working copy started from (OS Optics).' },
+  [BINDING_ENV.source]: { description: 'design[@node] a derived design was made from: provenance only (OS Optics).' },
 } as const
+
+/** The binding variables, in `BINDING_ENV` order. */
+export const BINDING_KEYS: readonly BindingEnvKey[] = Object.freeze(Object.values(BINDING_ENV))
 
 export type IdentityKey = keyof typeof VARIABLES
 export type AgentContext = 'root' | 'fresh' | 'fork'
@@ -90,6 +103,11 @@ export interface IdentityFacts {
   readonly name?: string | undefined
   readonly provider?: string | undefined
   readonly reviewExpected?: boolean | undefined
+  /**
+   * The agent's design binding as variables (`DesignBindings.envOf`); `null` or `{}` = unbound. Absent in
+   * `hostCallEnv`: looked up from the binding source `installDesignBinding` registers (`useBindingSource`).
+   */
+  readonly designEnv?: Partial<Record<BindingEnvKey, string>> | null | undefined
 }
 
 /** The variables for one agent; unknown facts are left out. */
@@ -105,7 +123,31 @@ export function identityVariables(facts: IdentityFacts): Partial<Record<Identity
   const context = contextOf(facts.header, facts.provider)
   if (context !== undefined) out[CONTEXT_KEY] = context
   if (facts.reviewExpected === true) out[REVIEW_EXPECTED_KEY] = '1'
+  const design = facts.designEnv ?? undefined
+  if (design !== undefined && typeof design[BINDING_ENV.design] === 'string' && design[BINDING_ENV.design] !== '') {
+    for (const key of BINDING_KEYS) {
+      const value = design[key]
+      if (typeof value === 'string' && value !== '') out[key] = value
+    }
+  }
   return out
+}
+
+/** Where the variables of a Session's design binding come from (`design-binding.ts` registers it). */
+export type BindingSource = (sessionId: string) => Partial<Record<BindingEnvKey, string>>
+let bindingSource: BindingSource | undefined
+
+/**
+ * Use `source` for every agent's binding variables (the shell contributor and `hostCallEnv`).
+ * @returns a disposer that removes it again (only if it is still the one in use).
+ */
+export function useBindingSource(source: BindingSource): () => void {
+  bindingSource = source
+  return () => { if (bindingSource === source) bindingSource = undefined }
+}
+
+function bindingEnvOf(sessionId: string): Partial<Record<BindingEnvKey, string>> | undefined {
+  try { return bindingSource?.(sessionId) } catch { return undefined }
 }
 
 /** DSH's own variable for the calling agent's Session id. */
@@ -114,7 +156,8 @@ export const SESSION_KEY = 'DSH_SESSION_ID'
 /**
  * The environment for a command the host itself runs on an agent's behalf (the team observer's Kit calls): `base`
  * without any inherited `DSH_SESSION_ID` or `DSH_OSO_*` value, plus the agent's own Session id and identity variables,
- * exactly as a shell call of that agent would carry them.
+ * exactly as a shell call of that agent would carry them, its design binding included (`facts.designEnv`, else the
+ * agent's binding now; none when unbound).
  */
 export function hostCallEnv(base: NodeJS.ProcessEnv, facts: IdentityFacts): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
@@ -123,7 +166,8 @@ export function hostCallEnv(base: NodeJS.ProcessEnv, facts: IdentityFacts): Node
     env[key] = value
   }
   env[SESSION_KEY] = facts.header.id
-  return { ...env, ...identityVariables(facts) }
+  const designEnv = facts.designEnv !== undefined ? facts.designEnv : bindingEnvOf(facts.header.id)
+  return { ...env, ...identityVariables({ ...facts, designEnv }) }
 }
 
 // ---- runtime binding (thin; typed locally like autonomy-guard.ts) ----
@@ -173,7 +217,7 @@ export function liveFacts(ctx: { get(name: string): unknown }, agent: AgentLike,
     : undefined
   return {
     header, root, preset, name, provider: providers.get(header.id),
-    reviewExpected: attempt(() => reviewExpected?.(root)),
+    reviewExpected: attempt(() => reviewExpected?.(root)), designEnv: bindingEnvOf(agent.id) ?? null,
   }
 }
 

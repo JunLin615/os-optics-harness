@@ -28,6 +28,16 @@ export const DESIGN_FILE = 'design.json'
 export const DESIGN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}$/
 /** The model tool through which an agent proposes its design intent (the runtime validates and records it). */
 export const DESIGN_TOOL = 'design'
+/** A runtime-registered design id: `d-` and 12 lowercase hex digits (inside {@link DESIGN_ID_PATTERN}). */
+export const REGISTERED_ID_PATTERN = /^d-[0-9a-f]{12}$/
+/** A design tree node id (the Kit's grammar for `DSH_OSO_DESIGN_BASE` and the node of a source). */
+export const NODE_ID_PATTERN = /^[0-9a-f]{6,64}$/
+/** The `id` of the one `historical` row of a list (the workspace's unscoped records), and the `source` word for them. */
+export const LEGACY_DESIGN = 'legacy'
+/** Longest title the runtime keeps (an automatic title, from the first user message, is cut to this). */
+export const TITLE_MAX = 60
+/** Longest one-line spec the runtime keeps. */
+export const SPEC_MAX = 300
 
 /** The environment of a bound command (all DSH_*: the only names a DSH shell contributor may set). */
 export const BINDING_ENV = {
@@ -89,6 +99,8 @@ export interface DesignSummary {
 }
 
 export type DesignBindingAction = 'status' | 'list' | 'new' | 'continue' | 'variant' | 'derive'
+export const DESIGN_BINDING_ACTIONS: readonly DesignBindingAction[] = Object.freeze(['status', 'list', 'new', 'continue',
+  'variant', 'derive'])
 
 export interface DesignBindingRequest {
   readonly action: DesignBindingAction
@@ -101,6 +113,8 @@ export interface DesignBindingRequest {
   readonly spec?: string
   /** `variant`: the working copy's name (a branch name); the Host picks one when absent. */
   readonly variant?: string
+  /** `variant`: the node it starts from (the design's HEAD node when absent); `derive`: the source's node. */
+  readonly base?: string
 }
 
 export interface DesignBindingAnswer {
@@ -125,6 +139,53 @@ export interface DesignBindingAnswer {
 export interface DesignBindingError {
   readonly schema: typeof DESIGN_BINDING_SCHEMA
   readonly v: 1
-  readonly error: { readonly code: string; readonly message: string }
+  readonly error: { readonly code: DesignBindingErrorCode | string; readonly message: string }
   readonly candidates?: readonly DesignSummary[]
+}
+
+export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIGN_AMBIGUOUS' | 'DESIGN_INVALID'
+  | 'NOT_A_CONVERSATION' | 'UNAVAILABLE'
+
+/**
+ * The shell environment of a binding: the five {@link BINDING_ENV} names, only those with a value (a contributor leaves
+ * the others out, and the runtime discards any ambient `DSH_*` value, so an unbound call carries none of them).
+ * `source` is set for a design derived from another registered design (`<id>[@<node>]`); a design adopted from the
+ * workspace's unscoped records has no source design to name, so it carries none.
+ * @param binding - the binding, or undefined (unbound).
+ * @param source - the bound design's registration `source`, when known.
+ */
+export function bindingEnv(binding: DesignBinding | undefined, source?: DesignSource | null):
+  Partial<Record<BindingEnvKey, string>> {
+  if (binding === undefined) return {}
+  const out: Partial<Record<BindingEnvKey, string>> = {
+    [BINDING_ENV.design]: binding.design, [BINDING_ENV.workspace]: binding.workspace,
+  }
+  if (binding.variant !== undefined && binding.variant !== '') out[BINDING_ENV.variant] = binding.variant
+  if (binding.base !== undefined && binding.base !== '') out[BINDING_ENV.base] = binding.base
+  if (source !== undefined && source !== null && 'design' in source) {
+    out[BINDING_ENV.source] = source.node === undefined ? source.design : `${source.design}@${source.node}`
+  }
+  return out
+}
+
+const text = (value: unknown): value is string => typeof value === 'string'
+
+/**
+ * A route body, checked: the action, a non-empty `rootSessionId`, and only string optional fields.
+ * @returns the request, or undefined when malformed.
+ */
+export function parseDesignBindingRequest(body: unknown): DesignBindingRequest | undefined {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return undefined
+  const record = body as Record<string, unknown>
+  const action = record.action
+  if (!DESIGN_BINDING_ACTIONS.includes(action as DesignBindingAction)) return undefined
+  if (!text(record.rootSessionId) || record.rootSessionId === '' || record.rootSessionId.length > 200) return undefined
+  const out: Record<string, unknown> = { action, rootSessionId: record.rootSessionId }
+  for (const key of ['design', 'title', 'spec', 'variant', 'base'] as const) {
+    const value = record[key]
+    if (value === undefined || value === null) continue
+    if (!text(value) || value.length > 2000) return undefined
+    out[key] = value
+  }
+  return out as unknown as DesignBindingRequest
 }
