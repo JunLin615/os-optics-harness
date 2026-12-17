@@ -376,6 +376,37 @@ export const SCRIPTS = Object.freeze({
   'helper-fails': { steps: [], http: 500, final: 'unused' },
 })
 
+/** The runtime's scope denial of a bound Session's shell call names the working folder (design-binding.ts
+ *  `scopeMessage`): `Run every shell command with workdir "<folder>"`. */
+const SCOPE_FOLDER = /Run every shell command with workdir ("(?:[^"\\]|\\.)*")/
+
+/**
+ * How a team script (SCRIPTS) reacts to the design scope gate, as a model does: an assistant tool call whose result is a
+ * scope denial does not count as a step (the step is made again), and every later shell step runs in the folder the
+ * last denial named.
+ * @returns {{ done: number, folder: string|undefined }} the steps done since `from`, and the folder to run in.
+ */
+function scopedProgress(messages, from) {
+  const results = new Map()
+  for (const m of messages.slice(from)) {
+    if (m?.role === 'tool' && typeof m.tool_call_id === 'string') results.set(m.tool_call_id, contentText(m.content))
+  }
+  let done = 0
+  let folder
+  for (const m of messages.slice(from)) {
+    if (m?.role !== 'assistant' || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) continue
+    const denied = m.tool_calls.map(c => SCOPE_FOLDER.exec(results.get(c?.id) ?? '')).find(hit => hit !== null)
+    if (denied) { folder = JSON.parse(denied[1]); continue }
+    done += 1
+  }
+  return { done, folder }
+}
+
+/** A shell step run in `folder` (other tools, and every step before a denial named a folder, are unchanged). */
+function inFolder(tool, args, folder) {
+  return folder !== undefined && (tool === 'bash' || tool === 'pwsh') ? { ...args, workdir: folder } : args
+}
+
 /** The scripted answer for a request whose user messages carry a script marker, else undefined. */
 export function classifyScript(messages, lastRole, toolResult) {
   let at = -1
@@ -392,11 +423,10 @@ export function classifyScript(messages, lastRole, toolResult) {
   }
   const script = SCRIPTS[name]
   if (script.http !== undefined) return { classification: 'http-error', scenario, status: script.http, lastRole, toolResult }
-  const done = messages.slice(at + 1)
-    .filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+  const { done, folder } = scopedProgress(messages, at + 1)
   const step = script.steps[done]
   if (step === undefined) return { classification: 'final', scenario, text: script.final, lastRole, toolResult, delayMs: 0, finish: 'stop' }
-  return { classification: 'tool-call', scenario, toolName: step.tool, toolArgs: step.args, lastRole, toolResult, delayMs: step.delayMs ?? 0 }
+  return { classification: 'tool-call', scenario, toolName: step.tool, toolArgs: inFolder(step.tool, step.args, folder), lastRole, toolResult, delayMs: step.delayMs ?? 0 }
 }
 
 function contentText(c) {
