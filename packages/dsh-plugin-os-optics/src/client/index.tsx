@@ -55,7 +55,7 @@ import { startEn, startZh, type StartDict } from './start-locales.ts'
 import { START_CSS } from './start-styles.ts'
 import { registerBrand } from './brand.tsx'
 import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignActivity, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
-import { HIDDEN as DESIGN_BINDING_HIDDEN, installDesignBindingClient, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
+import { HIDDEN as DESIGN_BINDING_HIDDEN, boundDesignOf, installDesignBindingClient, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
 import { DESIGN_BINDING_CSS } from './design-binding-styles.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
@@ -366,7 +366,7 @@ export function apply(ctx: Context): void {
   }
 
   // ---- Events tail over the same Remote; read-only, never written back ----
-  const tailFiles = (sessionId: SessionId): TailFiles => {
+  const tailFiles = (sessionId: SessionId, path: string): TailFiles => {
     const files = ctx.remote.workspaceFiles
     const missing = (error: unknown): boolean => {
       const code = (error as { code?: string }).code
@@ -375,41 +375,46 @@ export function apply(ctx: Context): void {
     const fail = (error: unknown): never => { throw new Error((error as { code?: string }).code ?? 'workspace-file/error') }
     return {
       stat: async (signal) => {
-        const result = await files.stat(sessionId, EVENTS_PATH, signal)
+        const result = await files.stat(sessionId, path, signal)
         if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
         if (result.value.bytes !== undefined) return { kind: 'ok', size: result.value.bytes }
-        const probe = await files.readBytes(sessionId, EVENTS_PATH, { range: { offset: 0, length: 1 } }, signal)
+        const probe = await files.readBytes(sessionId, path, { range: { offset: 0, length: 1 } }, signal)
         if (!probe.ok) return missing(probe.error) ? { kind: 'absent' } : fail(probe.error)
         if (probe.value.bytes === undefined) throw new Error('workspace-file/size-unknown')
         return { kind: 'ok', size: probe.value.bytes }
       },
       readBytes: async (offset, length, signal) => {
-        const result = await files.readBytes(sessionId, EVENTS_PATH, { range: { offset, length } }, signal)
+        const result = await files.readBytes(sessionId, path, { range: { offset, length } }, signal)
         if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
         return { kind: 'ok', data: result.value.data, eof: result.value.eof }
       },
-      changes: (signal) => files.changes(sessionId, EVENTS_PATH, signal),
+      changes: (signal) => files.changes(sessionId, path, signal),
     }
   }
   let tail: { key: string; sessionId: string; tail: LayoutTail } | undefined
   const followTail = (): void => {
     const target = focus.getSnapshot().target
-    const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}`
+    // A conversation bound to a design reads its hints from that design's tree journal (the Kit journals a bound
+    // `node layout` there); an unbound one from the workspace journal.
+    const design = boundDesignOf(designBindingView.getSnapshot())
+    const path = design === undefined ? EVENTS_PATH : `.os-optics/designs/${design}/events.jsonl`
+    const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}\u0000${path}`
     if (tail?.key === key) return
     tail?.tail.dispose()
     tail = undefined
     follower.detach()
     if (target === undefined) return
     // Duplicate `seq`s are recognised per events file: Sessions of one workspace share it, other workspaces do not.
-    const scope = target.workspacePath ?? `session:${target.sessionId}`
-    const next = new LayoutTail(tailFiles(target.sessionId as SessionId), (lines, done) => { follower.receive(lines, done, scope) })
+    const scope = `${target.workspacePath ?? `session:${target.sessionId}`}\u0000${path}`
+    const next = new LayoutTail(tailFiles(target.sessionId as SessionId, path), (lines, done) => { follower.receive(lines, done, scope) })
     tail = { key, sessionId: target.sessionId, tail: next }
     next.start()
   }
   ctx.effect(() => {
     const off = focus.subscribe(followTail)
+    const offDesign = designBindingView.subscribe(followTail)
     followTail()
-    return () => { off(); tail?.tail.dispose(); tail = undefined }
+    return () => { off(); offDesign(); tail?.tail.dispose(); tail = undefined }
   }, 'os-optics: tail ui.layout events')
 
   const controls: WorkbenchControls = {

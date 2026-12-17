@@ -7,7 +7,7 @@
  * the design-binding route shows nothing. Titles only: design ids, branch names and paths are never shown.
  */
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
-import { otherDesigns, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
+import { TITLE_MAX, otherDesigns, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { bindingErrorKey, type DesignBindingDict } from './design-binding-locales.ts'
 
 export type DesignBindingT = (key: keyof DesignBindingDict) => string
@@ -157,7 +157,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
                   <p className="osw-binding-note">{t('binding.newHint')}</p>
                   <label>
                     <span>{t('binding.title')}</span>
-                    <input value={title} maxLength={120} required data-os-optics-design-input="title" onChange={(e) => { setTitle(e.currentTarget.value) }} />
+                    <input value={title} maxLength={TITLE_MAX} required data-os-optics-design-input="title" onChange={(e) => { setTitle(e.currentTarget.value) }} />
                   </label>
                   <label>
                     <span>{t('binding.spec')}</span>

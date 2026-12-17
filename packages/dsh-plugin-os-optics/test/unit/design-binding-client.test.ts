@@ -133,7 +133,7 @@ test('actions: continue binds, a busy conversation is refused with its code and 
   await b.bound.create('   ', 'x')
   await b.bound.create(`  ${'L'.repeat(200)} `, ' f = 50 mm ')
   const created = host.requests.find(r => r.action === 'new')
-  assert.equal(created.title.length, 120)
+  assert.equal(created.title.length, 60, 'bounded by the Host limit (TITLE_MAX)')
   assert.equal(created.spec, 'f = 50 mm')
   assert.ok(host.requests.every(r => r.rootSessionId === 'S1'))
   await b.bound.variant()

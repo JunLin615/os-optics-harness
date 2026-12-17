@@ -42,7 +42,7 @@ export const HIDDEN: DesignBindingView = { state: 'hidden' }
 /** Re-read while the page is visible and nothing else asked for a while. */
 export const BINDING_REFRESH_MS = 15_000
 /** Longest title and spec the page sends (the Host validates them again). */
-export const TITLE_MAX = 120
+export const TITLE_MAX = 60
 export const SPEC_MAX = 300
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
