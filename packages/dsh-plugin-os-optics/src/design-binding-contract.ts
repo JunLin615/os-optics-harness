@@ -39,6 +39,37 @@ export const TITLE_MAX = 60
 /** Longest one-line spec the runtime keeps. */
 export const SPEC_MAX = 300
 
+/**
+ * Working folders. Every working copy (a design's baseline, each of its variants) has its own folder in the workspace,
+ * visible to the user: `<workspace>/designs/<folder>/main` (the baseline) and `<workspace>/designs/<folder>/variants/
+ * <variant>`. `<folder>` is fixed when the design is registered (`DesignRecord.workdir`, workspace-relative) and never
+ * moves; a design registered before working folders existed gets one on its next binding.
+ */
+export const WORK_ROOT = 'designs'
+export const BASELINE_DIR = 'main'
+export const VARIANTS_DIR = 'variants'
+/** Longest slug part of a design folder name. */
+export const FOLDER_SLUG_MAX = 40
+
+/**
+ * The folder name of a design (`<slug>-<last 6 hex of the id>`; `design-<6 hex>` when the title has no ASCII letter or
+ * digit). Lowercase ASCII letters, digits and `-` only, so it is the same on every platform and in every shell.
+ */
+export function designFolderName(title: string, id: string): string {
+  const slug = title.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    .slice(0, FOLDER_SLUG_MAX).replace(/-+$/g, '')
+  const tail = id.replace(/[^0-9a-z]/g, '').slice(-6)
+  return `${slug === '' ? 'design' : slug}-${tail}`
+}
+
+/**
+ * The workspace-relative POSIX path of a working copy: `<workdir>/main`, or `<workdir>/variants/<variant>`.
+ * @param workdir - the design's `DesignRecord.workdir` (`designs/<folder>`).
+ */
+export function workingCopyRel(workdir: string, variant?: string): string {
+  return variant === undefined || variant === '' ? `${workdir}/${BASELINE_DIR}` : `${workdir}/${VARIANTS_DIR}/${variant}`
+}
+
 /** The environment of a bound command (all DSH_*: the only names a DSH shell contributor may set). */
 export const BINDING_ENV = {
   design: 'DSH_OSO_DESIGN_ID',
@@ -47,6 +78,9 @@ export const BINDING_ENV = {
   base: 'DSH_OSO_DESIGN_BASE',
   /** `<design>[@<node>]` a derived design was made from: provenance, never a write target. */
   source: 'DSH_OSO_DESIGN_SOURCE',
+  /** The absolute working folder of this binding's working copy ({@link workingCopyRel}): the default place of its
+   *  project files, runs (`results/`), pending records and deliverable (`deliverable/`). */
+  dir: 'DSH_OSO_DESIGN_DIR',
 } as const
 export type BindingEnvKey = (typeof BINDING_ENV)[keyof typeof BINDING_ENV]
 
@@ -69,6 +103,9 @@ export interface DesignRecord {
   /** The conversation (root Session) that registered it. */
   readonly created_by: { readonly root: string }
   readonly source: DesignSource | null
+  /** The design's folder, workspace-relative POSIX (`designs/<designFolderName>`); absent on a registration written
+   *  before working folders existed (the Host adds it on the next binding). */
+  readonly workdir?: string
 }
 
 /** How a binding came to be: the user in the workbench, the agent's `design` tool, or the runtime before a first
@@ -84,6 +121,9 @@ export interface DesignBinding {
   readonly base?: string
   readonly origin: BindingOrigin
   readonly bound_at: string
+  /** The absolute working folder of this working copy (`BINDING_ENV.dir`); absent only on a binding read from a file
+   *  written before working folders existed (the Host fills it before the binding is used). */
+  readonly dir?: string
 }
 
 /** Metadata the UI and the agent may see about a design (never its chats, judgments or files). */
@@ -147,6 +187,13 @@ export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIG
   | 'NOT_A_CONVERSATION' | 'UNAVAILABLE'
 
 /**
+ * Tool-gate refusals of a bound Session (`tools/pre-execute`). `DESIGN_SCOPE`: a shell command without a `workdir`
+ * inside the binding's working folder, or a file write outside it. `DESIGN_TAKEN_OVER`: another conversation bound the
+ * same working copy later (an explicit `continue`); this one writes again only after its own explicit `continue`.
+ */
+export type DesignGateCode = 'DESIGN_SCOPE' | 'DESIGN_TAKEN_OVER'
+
+/**
  * The shell environment of a binding: the five {@link BINDING_ENV} names, only those with a value (a contributor leaves
  * the others out, and the runtime discards any ambient `DSH_*` value, so an unbound call carries none of them).
  * `source` is set for a design derived from another registered design (`<id>[@<node>]`); a design adopted from the
@@ -162,6 +209,7 @@ export function bindingEnv(binding: DesignBinding | undefined, source?: DesignSo
   }
   if (binding.variant !== undefined && binding.variant !== '') out[BINDING_ENV.variant] = binding.variant
   if (binding.base !== undefined && binding.base !== '') out[BINDING_ENV.base] = binding.base
+  if (binding.dir !== undefined && binding.dir !== '') out[BINDING_ENV.dir] = binding.dir
   if (source !== undefined && source !== null && 'design' in source) {
     out[BINDING_ENV.source] = source.node === undefined ? source.design : `${source.design}@${source.node}`
   }

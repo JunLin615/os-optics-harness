@@ -97,11 +97,12 @@ test('the contributor declares DSH_ keys only, none reserved, and resolves only 
 const boundEnv = {
   [BINDING_ENV.design]: 'd-0123456789ab', [BINDING_ENV.workspace]: '/w/ws', [BINDING_ENV.variant]: 'v-wide',
   [BINDING_ENV.base]: 'abcdef12', [BINDING_ENV.source]: 'd-aaaaaaaaaaaa@abcdef12',
+  [BINDING_ENV.dir]: '/w/ws/designs/wide-456789ab/variants/v-wide',
 }
 
-test('the five binding variables are declared, and present only for a bound agent', () => {
+test('the six binding variables are declared, and present only for a bound agent', () => {
   assert.deepEqual([...BINDING_KEYS], ['DSH_OSO_DESIGN_ID', 'DSH_OSO_DESIGN_WORKSPACE', 'DSH_OSO_DESIGN_VARIANT',
-    'DSH_OSO_DESIGN_BASE', 'DSH_OSO_DESIGN_SOURCE'])
+    'DSH_OSO_DESIGN_BASE', 'DSH_OSO_DESIGN_SOURCE', 'DSH_OSO_DESIGN_DIR'])
   for (const key of BINDING_KEYS) assert.ok(Object.hasOwn(VARIABLES, key), key)
   const bound = identityVariables({ header: lead, root: 'S-lead', designEnv: boundEnv })
   for (const key of BINDING_KEYS) assert.equal(bound[key], boundEnv[key])

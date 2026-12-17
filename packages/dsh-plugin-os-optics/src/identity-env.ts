@@ -45,6 +45,7 @@ export const VARIABLES = {
   [BINDING_ENV.variant]: { description: 'The working copy (a branch of the design tree) this agent writes, when it has one (OS Optics).' },
   [BINDING_ENV.base]: { description: 'The design tree node the working copy started from (OS Optics).' },
   [BINDING_ENV.source]: { description: 'design[@node] a derived design was made from: provenance only (OS Optics).' },
+  [BINDING_ENV.dir]: { description: 'Absolute working folder of this working copy: its project files, results and deliverable (OS Optics).' },
 } as const
 
 /** The binding variables, in `BINDING_ENV` order. */
