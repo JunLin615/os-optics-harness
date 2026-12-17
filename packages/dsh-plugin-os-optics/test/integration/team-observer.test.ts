@@ -84,9 +84,15 @@ function tarball(): string {
   return path
 }
 
+/**
+ * A workspace with the stand-in scripts. Its `scripts/_common.py` marks the folder as the Agent's managed scripts, as in
+ * a real workspace, so the Host links `scripts/` into each working folder and a bound conversation runs
+ * `python3 scripts/outcome.py` there (writing the outcome into its working copy).
+ */
 async function workspace(rt: Runtime, name: string): Promise<Workspace> {
   const ws = await rt.addWorkspace({ name })
   mkdirSync(join(ws.path, 'scripts'), { recursive: true })
+  writeFileSync(join(ws.path, 'scripts/_common.py'), '# Stand-in marker of the managed workspace scripts.\n')
   copyFileSync(join(SHIM_DIR, 'outcome.py'), join(ws.path, 'scripts/outcome.py'))
   copyFileSync(join(SHIM_DIR, 'evaluate.py'), join(ws.path, 'scripts/evaluate.py'))
   return ws
@@ -176,6 +182,27 @@ function results(trace: Rec[], tool: string): { ok: boolean; code?: string; text
   }))
 }
 
+/**
+ * The calls to `tool` that ran: `results` without the ones the design scope gate denied (`DESIGN_SCOPE`: a bound
+ * conversation's shell call outside its working folder, or the first design write of an unbound one, which registers
+ * its design). The scripted model makes a denied step again in the folder the denial names, as a model does.
+ */
+function ran(trace: Rec[], tool: string): ReturnType<typeof results> {
+  return results(trace, tool).filter(r => r.code !== 'DESIGN_SCOPE')
+}
+
+/**
+ * The gate's denials among a conversation's shell calls: exactly one, its first call (the first design write registered
+ * the design and named its working folder; every later call ran there).
+ */
+function registeredOnce(trace: Rec[]): void {
+  const bash = results(trace, 'bash')
+  const denied = bash.filter(r => r.code === 'DESIGN_SCOPE')
+  assert.equal(denied.length, 1, JSON.stringify(denied))
+  assert.equal(bash[0]!.code, 'DESIGN_SCOPE', 'the first design write is the denied one')
+  assert.match(denied[0]!.text, /registered design d-[0-9a-f]{12}[^]*Run every shell command with workdir /)
+}
+
 function shimLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<string, string> }[] {
   const file = join(ws.path, '.oso-shim/kit.jsonl')
   if (!existsSync(file)) return []
@@ -211,7 +238,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const trace = await reviewed(rt, id, /it was not independently reviewed/)
     const checkpoints = notices(trace, CHECKPOINT_KIND)
     assert.equal(checkpoints.length, 1, 'exactly one checkpoint')
-    const bash = results(trace, 'bash')
+    registeredOnce(trace)
+    const bash = ran(trace, 'bash')
     assert.equal(bash.length, 11)
     assert.ok(bash.every(r => r.ok), JSON.stringify(bash))
     // Delivered right after the second branch's result, before the next call's result.
@@ -284,6 +312,15 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.match(JSON.stringify(notices(trace, REVIEW_CHECK_KIND)[0]!.data.content), /UNREVIEWED/)
     // The outcome path is the review check's: no delivery check at the answer.
     assert.equal(notices(trace, DELIVERY_KIND).length, 0)
+    // The lead's own shell calls ran in its design's working folder, and its outcome is that working copy's own
+    // (`designs/<folder>/main/deliverable/`), never the workspace's.
+    const folder = lead.find(entry => entry.argv[0] === 'node')!.cwd
+    assert.match(folder, /[/\\]designs[/\\][^/\\]+[/\\]main$/)
+    const hostCalls = new Set(viaPackaged.map(entry => entry.argv.join('\n')))
+    const leadOwn = lead.filter(entry => !hostCalls.has(entry.argv.join('\n')))
+    assert.ok(leadOwn.every(entry => entry.cwd === folder), JSON.stringify(leadOwn.map(entry => entry.cwd)))
+    assert.ok(existsSync(join(folder, 'deliverable/outcome.json')))
+    assert.equal(existsSync(join(ws.path, 'deliverable/outcome.json')), false)
     assert.ok(JSON.stringify(trace).includes('host-started review R1: initial judgement submitted'), 'the review result reached the lead')
     assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
     assert.deepEqual(await audit(rt, id), [])
@@ -378,7 +415,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const delivery = notices(trace, DELIVERY_KIND)
     assert.equal(delivery.length, 1, 'exactly one delivery check, also after the turns the reviewers woke')
     // At the answer: after the last design step's result and the lead's first final text.
-    const bash = results(trace, 'bash')
+    registeredOnce(trace)
+    const bash = ran(trace, 'bash')
     assert.equal(bash.length, 5)
     const firstFinal = trace.find(r => r.type === 'assistant/message' && JSON.stringify(r.data).includes('the delegated design is delivered'))
       ?? trace.find(r => JSON.stringify(r.data ?? '').includes('the delegated design is delivered'))
@@ -443,7 +481,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const ws = await workspace(rt, 'delegate-cancel')
     const id = await start(rt, ws, 'team-delegate-cancel')
     // The commander is done and the optimisation ran; the last step is slow: cancel then.
-    await rt.waitForTrace(id, r => results(r, 'bash').length >= 3, { timeoutMs: 120_000 })
+    await rt.waitForTrace(id, r => ran(r, 'bash').length >= 3, { timeoutMs: 120_000 })
     await rt.waitForTrace(rt.childTraces(id)[0]?.sessionId ?? id, closed, { timeoutMs: 60_000 })
     await rt.api('session', 'cancel', { sessionId: id })
     const trace = await rt.waitForTrace(id, r => r.some(x => x.type === 'turn/end' && x.data?.reason?.kind === 'aborted'), { timeoutMs: 60_000 })

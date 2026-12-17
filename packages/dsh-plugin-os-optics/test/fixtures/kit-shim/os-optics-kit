@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // PATH shim for `os-optics-kit` in the team-observer integration test (never a real Kit).
 // It appends its argv, working directory and the host-attested DSH_* identity to `.oso-shim/kit.jsonl` in the
-// working directory, keeps the few Kit team journal events the observer reads (`.os-optics/team/journal.jsonl`, or
-// `.os-optics/designs/<id>/team/journal.jsonl` in the bound design's workspace, as the Kit does under DSH_OSO_DESIGN_*),
+// workspace (a bound call's `DSH_OSO_DESIGN_WORKSPACE`, so calls made in a working folder log beside the host's own;
+// unbound: the working directory), keeps the few Kit team journal events the observer reads
+// (`.os-optics/team/journal.jsonl`, or `.os-optics/designs/<id>/team/journal.jsonl` in the bound design's workspace, as
+// the Kit does under DSH_OSO_DESIGN_*),
 // and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED. A marker file
 // `.oso-shim/refuse-review-start` in the working directory makes `team review start` refuse (stderr JSON, exit 4).
 // `team review start` records the review's basis as the Kit does (`{branch, node, project_hash}`: the bound variant,
@@ -16,8 +18,9 @@ import { join } from 'node:path'
 const argv = process.argv.slice(2)
 const cwd = process.cwd()
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('DSH_') && key !== 'DSH_HOME'))
-mkdirSync(join(cwd, '.oso-shim'), { recursive: true })
-appendFileSync(join(cwd, '.oso-shim', 'kit.jsonl'), JSON.stringify({ argv, cwd, env }) + '\n')
+const logRoot = env.DSH_OSO_DESIGN_WORKSPACE ?? cwd
+mkdirSync(join(logRoot, '.oso-shim'), { recursive: true })
+appendFileSync(join(logRoot, '.oso-shim', 'kit.jsonl'), JSON.stringify({ argv, cwd, env }) + '\n')
 
 const design = env.DSH_OSO_DESIGN_ID
 const teamRel = design === undefined ? '.os-optics/team' : `.os-optics/designs/${design}/team`
