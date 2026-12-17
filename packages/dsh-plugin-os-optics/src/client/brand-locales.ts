@@ -10,12 +10,14 @@ export const brandEn = {
   'placeholder.start': 'Describe the optical system you need, for example a 2× beam expander for a 780 nm laser. / commands, @ files',
   /** Empty composer of a Session with a design under way. */
   'placeholder.continue': 'Ask about or change the design. / commands, @ files',
-  /** Settings → General → version row. `{version}` is the OS Optics product version. */
+  /**
+   * Settings → General → version row. `{version}` is the OS Optics product version. The row names the product only;
+   * the runtime it is built on is named in About → Technical details, the desktop app's native About and the notices.
+   */
   'version.product': 'OS Optics {version}',
   'version.development': 'OS Optics (development build)',
-  /** The secondary line: the runtime the product is built on. */
-  'version.runtime': 'Built on DeepSeek Harness {version}',
-  'version.runtimeUnknown': 'Built on DeepSeek Harness',
+  /** While the Host's answer is not in (or could not be read): the product only, no version made up. */
+  'version.unknown': 'OS Optics',
   /** Display name of the OS Optics default workspace folder. */
   'workspace.default': 'OS Optics workspace',
 }
@@ -27,7 +29,6 @@ export const brandZh: BrandDict = {
   'placeholder.continue': '询问或修改当前设计。/ 调用指令，@ 引用文件',
   'version.product': 'OS Optics {version}',
   'version.development': 'OS Optics（开发版本）',
-  'version.runtime': '基于 DeepSeek Harness {version} 构建',
-  'version.runtimeUnknown': '基于 DeepSeek Harness 构建',
+  'version.unknown': 'OS Optics',
   'workspace.default': 'OS Optics 工作区',
 }

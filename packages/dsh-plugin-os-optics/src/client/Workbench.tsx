@@ -41,6 +41,7 @@ import {
 } from './viewer-layout.ts'
 import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
 import type { ProductState } from './product-client.ts'
+import { aboutView, type AboutFact } from './about.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -795,9 +796,10 @@ export function focusTarget(sessionId: string, cwd: string | undefined, workingD
 }
 
 /**
- * About the workbench: plugin version, the visible Viewer's status, instance
- * and Kit version, and a button that copies the redacted diagnostics summary.
- * Escape or Close dismisses it and returns focus to the About button.
+ * About OS Optics: the product version and the visible Viewer's status, the support controls (Copy diagnostics,
+ * Close), and "Technical details" (the runtime the product is built on, the plugin version, the Kit version and the
+ * Viewer instance), collapsed until the user opens it (a native disclosure: Enter or Space on its summary).
+ * Escape or Close dismisses the panel and returns focus to the About button.
  */
 function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClose }: {
   t: WorkbenchT
@@ -820,18 +822,24 @@ function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClo
     }
     clipboard.writeText(text).then(() => { setCopy({ state: 'copied' }) }, () => { setCopy({ state: 'failed', text }) })
   }
-  const unknown = t('about.unknown')
-  const info = product?.state === 'ready' ? product.info : undefined
-  const rows: [keyof WorkbenchDict, string, string][] = [
-    ...(product === undefined ? [] : [
-      ['about.productVersion', info === undefined ? unknown : info.version ?? t('about.developmentBuild'), 'product-version'],
-      ['about.runtimeVersion', info?.runtime.version == null ? unknown : `${info.runtime.name} ${info.runtime.version}`, 'runtime-version'],
-    ] as [keyof WorkbenchDict, string, string][]),
-    ['about.pluginVersion', version, 'plugin-version'],
-    ['about.viewerStatus', t(`viewer.state.${snapshot.state}` as keyof WorkbenchDict), 'viewer-status'],
-    ['about.viewerInstance', visible?.endpoint.instanceId ?? unknown, 'viewer-instance'],
-    ['about.kitVersion', visible?.endpoint.kitVersion ?? unknown, 'kit-version'],
-  ]
+  const view = aboutView({
+    product,
+    pluginVersion: version,
+    viewerState: snapshot.state,
+    refusal: snapshot.refusal?.reason,
+    viewerInstance: visible?.endpoint.instanceId,
+    kitVersion: visible?.endpoint.kitVersion,
+  }, t)
+  const facts = (list: readonly AboutFact[], className: string): ReactNode => (
+    <dl className={`osw-about-facts ${className}`}>
+      {list.map(({ key, label, value }) => (
+        <div key={key}>
+          <dt>{t(label)}</dt>
+          <dd data-os-optics-about-fact={key}>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
   return (
     <section
       className="osw-about"
@@ -846,18 +854,25 @@ function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClo
         }
       }}
     >
-      <h2 className="osw-about-title" id="os-optics-about-title">{t('about.title')}</h2>
-      <dl className="osw-about-facts">
-        {rows.map(([label, value, key]) => (
-          <div key={key}>
-            <dt>{t(label)}</dt>
-            <dd data-os-optics-about-fact={key}>{value}</dd>
-          </div>
-        ))}
-      </dl>
-      <p className="osw-about-hint">{t('about.copyHint')}</p>
+      <h2 className="osw-about-title" id="os-optics-about-title" data-os-optics-about-product="">
+        <OsOpticsMark size={20} />
+        <span>{t('product.name')}</span>
+      </h2>
+      <p className="osw-about-subtitle">{t('product.workbench')}</p>
+      {facts(view.main, 'osw-about-main')}
+      {view.viewerNote === undefined ? null : <p className="osw-about-note" data-os-optics-about-viewer-note="">{t(view.viewerNote)}</p>}
+      <p className="osw-about-hint" id="os-optics-about-copy-hint">{t('about.copyHint')}</p>
       <div className="osw-about-actions">
-        <button type="button" className="osw-reset" ref={copyRef} data-os-optics-copy-diagnostics="" onClick={onCopy}>{t('about.copy')}</button>
+        <button
+          type="button"
+          className="osw-reset"
+          ref={copyRef}
+          data-os-optics-copy-diagnostics=""
+          aria-describedby="os-optics-about-copy-hint"
+          onClick={onCopy}
+        >
+          {t('about.copy')}
+        </button>
         <button type="button" className="osw-reset" data-os-optics-about-close="" onClick={onClose}>{t('about.close')}</button>
       </div>
       <p className="osw-about-status" role="status" aria-live="polite" data-os-optics-copy-state={copy.state}>
@@ -866,6 +881,10 @@ function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClo
       {copy.state === 'failed'
         ? <textarea className="osw-about-text" readOnly value={copy.text} aria-label={t('about.copy')} onFocus={e => { e.currentTarget.select() }} />
         : null}
+      <details className="osw-about-details" data-os-optics-about-details="">
+        <summary data-os-optics-about-details-toggle="">{t('about.details')}</summary>
+        {facts(view.technical, 'osw-about-technical')}
+      </details>
     </section>
   )
 }

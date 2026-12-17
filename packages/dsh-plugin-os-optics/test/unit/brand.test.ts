@@ -177,7 +177,14 @@ test('brand and header strings: en and zh carry the same keys, none empty, and n
     }
     assert.notEqual(dict['placeholder.start'], dict['placeholder.continue'])
     assert.match(dict['version.product'], /\{version\}/)
-    assert.match(dict['version.runtime'], /\{version\}/)
+  }
+  // Settings → General → Current version names OS Optics only: no "Built on DeepSeek Harness" line (#35); the runtime
+  // is attributed in About → Technical details, the desktop app's native About and the notices.
+  for (const dict of [brandEn, brandZh]) {
+    for (const [key, text] of Object.entries(dict)) {
+      assert.doesNotMatch(text, /DeepSeek|Harness|Built on|构建/, `${key} does not promote the runtime`)
+    }
+    assert.ok(!('version.runtime' in dict) && !('version.runtimeUnknown' in dict))
   }
   assert.deepEqual(new Set(Object.values(DEFAULT_WORKSPACE_TITLES)), new Set([brandEn['workspace.default'], brandZh['workspace.default']]))
 })

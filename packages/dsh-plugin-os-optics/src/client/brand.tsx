@@ -4,8 +4,9 @@
  * - the composer's empty-editor text, through the `conversation.input.placeholder` chain (the runtime's supported
  *   seam; its dictionaries cannot be overridden). Plan mode keeps the runtime's own plan text;
  * - Settings → General → "Current version" (`current-version`), shadowed at priority -1: "OS Optics <version>" from the
- *   launcher's `OS_OPTICS_VERSION` (read through the plugin Host route `os-optics.product`), with the runtime it is
- *   built on as the secondary line. The runtime's row showed only its own version (0.3.0-rc.2);
+ *   launcher's `OS_OPTICS_VERSION` (read through the plugin Host route `os-optics.product`), and nothing else: the
+ *   runtime it is built on is named in the workbench's About → Technical details, not promoted here. The runtime's
+ *   row showed only its own version (0.3.0-rc.2);
  * - the default workspace's display name: only the record whose folder is the OS Optics default workspace and whose
  *   title is a known default is renamed (through the runtime's `workspace/rename`) to the active locale's name, at
  *   most once per page start, runtime-named record or language switch of this client (`DefaultTitleKeeper`), so
@@ -80,16 +81,18 @@ export function OpticsPlaceholder({ useSession, useProjection, t, planText }: Pl
   return <span data-os-optics-placeholder={kind}>{text}</span>
 }
 
-/** Settings → General → Updates: the product version, with the runtime as secondary text. */
+/**
+ * Settings → General → Updates: the OS Optics product version; a development build when the Host was not started by
+ * the launcher; the name alone while the Host's answer is not in or could not be read (no version is made up).
+ */
 export function ProductVersionRow({ product, t }: { readonly product: Observable<ProductState>; readonly t: BrandT }): ReactNode {
   const state = useObservable(product)
   const info = state.state === 'ready' ? state.info : undefined
-  const primary = info?.version != null ? t('version.product', { version: info.version }) : t('version.development')
-  const runtime = info?.runtime.version != null ? t('version.runtime', { version: info.runtime.version }) : t('version.runtimeUnknown')
+  const primary = info === undefined ? t('version.unknown')
+    : info.version !== null ? t('version.product', { version: info.version }) : t('version.development')
   return (
     <div className="osw-version-row" data-os-optics-version-row={state.state}>
       <span className="osw-version-primary" data-os-optics-product-version={info?.version ?? ''}>{primary}</span>
-      <span className="osw-version-secondary" data-os-optics-runtime-version={info?.runtime.version ?? ''}>{runtime}</span>
     </div>
   )
 }

@@ -282,13 +282,25 @@ export const WORKBENCH_CSS = `
   border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label);
   box-shadow: 0 12px 32px rgba(0,0,0,.18); font-size: 12px;
 }
-.osw-about-title { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
-.osw-about-facts { margin: 0; display: grid; gap: 4px; }
-.osw-about-facts > div { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; }
+.osw-about-title { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 15px; line-height: 22px; font-weight: 600; }
+.osw-about-title > svg { flex: none; }
+.osw-about-subtitle { margin: 2px 0 10px; color: var(--osw-label-2); }
+/* One grid per list, so the values line up whatever the label's length (5em at least, the longest label at most). */
+.osw-about-facts { margin: 0; display: grid; grid-template-columns: minmax(5em, max-content) minmax(0, 1fr); gap: 4px 8px; }
+.osw-about-facts > div { display: contents; }
 .osw-about-facts dt { color: var(--osw-label-3); }
-.osw-about-facts dd { margin: 0; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.osw-about-facts dd { margin: 0; overflow-wrap: anywhere; }
+/* The version and the technical facts are identifiers: monospace, so 1.1.0-rc.1 or an instance id reads exactly. */
+.osw-about-main [data-os-optics-about-fact="product-version"], .osw-about-technical dd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.osw-about-note { margin: 6px 0 0; color: var(--osw-label-2); }
+.osw-about-details { margin-top: 10px; border-top: 1px solid var(--osw-border); padding-top: 8px; }
+.osw-about-details > summary { cursor: pointer; color: var(--osw-label-2); width: fit-content; min-height: 24px; display: list-item; line-height: 24px; border-radius: 4px; }
+.osw-about-details > summary:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: 2px; }
+.osw-about-details[open] > summary { margin-bottom: 6px; }
 .osw-about-hint { margin: 10px 0 0; color: var(--osw-label-2); }
-.osw-about-actions { display: flex; gap: 8px; margin-top: 10px; }
+.osw-about-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.osw-about-actions .osw-reset { min-height: 28px; }
+.osw-about .osw-reset:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: 1px; }
 .osw-about-status { margin: 8px 0 0; min-height: 1em; color: var(--osw-label-2); }
 .osw-about-status:empty { display: none; }
 .osw-about-text { width: 100%; height: 120px; margin-top: 6px; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -369,9 +381,8 @@ export const WORKBENCH_CSS = `
 .osw-card-test > .osw-test-result { align-self: stretch; }
 .osw-card-test .osw-reset { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; }
 /* Settings -> General -> version row (the runtime's row metrics: 16px block padding, 14px/22px). */
-.osw-version-row { display: flex; flex-direction: column; gap: 2px; padding: 16px 0; overflow-wrap: anywhere; }
+.osw-version-row { display: flex; flex-direction: column; padding: 16px 0; overflow-wrap: anywhere; }
 .osw-version-primary { color: var(--dsw-alias-label-primary, #0f1115); font-size: 14px; line-height: 22px; }
-.osw-version-secondary { color: var(--dsw-alias-label-tertiary, #81858c); font-size: 12px; line-height: 18px; }
 /* A mode change the agent asked for fades in; with reduced motion it simply happens. */
 @keyframes osw-layout-in { from { opacity: .4; } to { opacity: 1; } }
 @media (prefers-reduced-motion: no-preference) {

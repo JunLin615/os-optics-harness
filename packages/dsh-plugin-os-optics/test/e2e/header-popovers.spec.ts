@@ -96,7 +96,9 @@ test.describe('header popovers over the Start view', () => {
       await page.locator('[data-os-optics-about]').click()
       const about = page.locator('[data-os-optics-about-panel]')
       await expect(about).toBeVisible()
-      await expect(about.locator('.osw-about-title')).toHaveText(dict['about.title'])
+      // Its heading is the product (#35); the About button keeps its descriptive tooltip.
+      await expect(about.locator('.osw-about-title')).toHaveText(dict['product.name'])
+      await expect(page.locator('[data-os-optics-about]')).toHaveAttribute('title', dict['about.title'])
       const aboutHits = await topmostInside(about, '[data-os-optics-about-panel]')
       expect(aboutHits, 'About is on top of the Start view').toEqual(Object.fromEntries(Object.keys(aboutHits).map(k => [k, true])))
       await page.screenshot({ path: shotPath(`popover-about-over-start-${tag}`, info.outputDir) })

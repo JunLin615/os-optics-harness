@@ -7,13 +7,17 @@
  * - the view switch: Command Center (the Viewer's `presentation` layout, contract C4) by default, Engineering View
  *   (`workspace`) by choice, kept per workspace across a reload; the layout is sent only to a Viewer that announced
  *   `layout`;
- * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics and the runtime it
- *   is built on, and the default workspace is named in the user's language while a title the user chose stays.
+ * - About (#35): OS Optics, its version (pre-release suffix included) and the Viewer's status by default; the runtime it
+ *   is built on, the plugin and Kit versions and the Viewer instance under "Technical details", collapsed until opened
+ *   (keyboard too), in English and Chinese, light and dark, at a compact width; Copy diagnostics keeps its line keys;
+ * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics only (no "Built on
+ *   DeepSeek Harness" line, #35), and the default workspace is named in the user's language while a title the user
+ *   chose stays.
  *
  * Full-window screenshots go to OS_OPTICS_HO_EVIDENCE when set, else to the test's output folder.
  */
 import { test, expect, type Browser, type Page } from '@playwright/test'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { openWorkbench, startRuntime, submitBrief, viewerDocument, type Runtime } from './support.ts'
 import { brandEn, brandZh } from '../../src/client/brand-locales.ts'
@@ -23,6 +27,12 @@ import { DEFAULT_WORKSPACE_TITLES } from '../../src/client/brand-logic.ts'
 import { DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY } from '../../src/client/viewer-layout.ts'
 
 const PRODUCT_VERSION = '1.1.0-rc.1'
+/** The plugin's manifest: its version and the runtime it is pinned to (`engines.dsh`), as About's details name them. */
+const MANIFEST = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string; engines: { dsh: string } }
+/** The Settings secondary line #35 removed, in both languages: it must not come back (negative regression). */
+const REMOVED_RUNTIME_PROMOTION = [/Built on DeepSeek Harness/i, /基于 DeepSeek Harness/]
+/** The diagnostics line keys the Agent's GUI check parses (os-optics-agent `tools/oso_gui_check.py`). */
+const DIAGNOSTICS_KEYS = ['OS Optics workbench plugin', 'Host locale', 'Theme', 'Viewer state', 'Viewer instance', 'Kit version', 'Viewer page', 'Workspace']
 
 function shotPath(name: string, fallback: string): string {
   const dir = process.env.OS_OPTICS_HO_EVIDENCE ?? fallback
@@ -41,11 +51,12 @@ const SIZES: readonly Size[] = [
   { width: 960, height: 540, scale: 2 },
 ]
 
-async function newPage(browser: Browser, options: { locale?: string; colorScheme?: 'light' | 'dark'; size?: Size } = {}): Promise<Page> {
+async function newPage(browser: Browser, options: { locale?: string; colorScheme?: 'light' | 'dark'; size?: Size; clipboard?: boolean } = {}): Promise<Page> {
   const size = options.size ?? SIZES[0]!
   const context = await browser.newContext({
     locale: options.locale ?? 'en-US', colorScheme: options.colorScheme ?? 'light',
     viewport: { width: size.width, height: size.height }, deviceScaleFactor: size.scale,
+    ...(options.clipboard === true ? { permissions: ['clipboard-read', 'clipboard-write'] } : {}),
   })
   return await context.newPage()
 }
@@ -139,6 +150,29 @@ async function headerRows(page: Page): Promise<number> {
   })
 }
 
+
+/** The About panel lies inside the window horizontally, below the header, and nothing in it is cut or overflows. */
+async function assertPanelFits(page: Page, size: Size, tag: string): Promise<void> {
+  const panel = page.locator('[data-os-optics-about-panel]')
+  const [box, header] = await Promise.all([panel.boundingBox(), page.locator('[data-os-optics-header]').boundingBox()])
+  expect(box!.y, `${tag} below the header`).toBeGreaterThanOrEqual(header!.y + header!.height - 1)
+  expect(box!.x, `${tag} left edge`).toBeGreaterThanOrEqual(0)
+  expect(box!.x + box!.width, `${tag} right edge`).toBeLessThanOrEqual(size.width)
+  const problems = await panel.evaluate((root) => {
+    const out: string[] = []
+    const r = root.getBoundingClientRect()
+    for (const el of [root, ...root.querySelectorAll<HTMLElement>('*')]) {
+      if (!(el instanceof HTMLElement) || el.offsetParent === null && el !== root) continue
+      const b = el.getBoundingClientRect()
+      if (b.width === 0 || b.height === 0) continue
+      if (b.left < r.left - 0.5 || b.right > r.right + 0.5) out.push(`outside the panel: ${el.tagName} ${el.textContent?.slice(0, 30)}`)
+      if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== 'visible') out.push(`clipped: ${el.tagName} ${el.textContent?.slice(0, 30)}`)
+      if (el.matches('button, summary') && (b.height < 24 || b.width < 24)) out.push(`control under 24px: ${el.textContent}`)
+    }
+    return out
+  })
+  expect(problems, tag).toEqual([])
+}
 
 /** The agent's longest kind of reason (just under the follower's cap, so it is shown whole), per UI language. */
 const LONG_REASON: Readonly<Record<'en-US' | 'zh-CN', string>> = {
@@ -234,6 +268,112 @@ test.describe('header and Viewer layout', () => {
       await page.context().close()
     }
   })
+
+  /** A laptop window and a narrow 480 px window (the narrowest at which the header still shows About; the panel is 360 px wide). */
+  const ABOUT_SIZES: readonly Size[] = [SIZES[2]!, { width: 480, height: 760, scale: 1 }]
+  for (const [locale, colorScheme] of [['en-US', 'light'], ['zh-CN', 'light'], ['en-US', 'dark'], ['zh-CN', 'dark']] as const) {
+    test(`About: OS Optics by default, technical details on demand, by keyboard (${locale}, ${colorScheme})`, async ({ browser }, info) => {
+      test.setTimeout(240_000)
+      const words = locale === 'zh-CN' ? wbZh : wbEn
+      for (const size of ABOUT_SIZES) {
+        const tag = `about-${locale}-${colorScheme}-${size.width}x${size.height}`
+        const page = await newPage(browser, { locale, colorScheme, size, clipboard: true })
+        await openWorkbench(page, rt)
+        await page.evaluate(() => document.fonts.ready)
+
+        // The About button opens the panel from the keyboard; Copy diagnostics takes the focus.
+        const aboutButton = page.locator('[data-os-optics-about]')
+        await expect(aboutButton, `${tag} About is reachable in the window`).toBeInViewport({ ratio: 1 })
+        await aboutButton.focus()
+        await page.keyboard.press('Enter')
+        const panel = page.locator('[data-os-optics-about-panel]')
+        await expect(panel).toBeVisible()
+        await expect(aboutButton).toHaveAttribute('aria-expanded', 'true')
+        const copy = panel.locator('[data-os-optics-copy-diagnostics]')
+        await expect(copy).toBeFocused()
+        await expect(copy).toHaveAccessibleName(words['about.copy'])
+        await expect(copy).toHaveAccessibleDescription(words['about.copyHint'])
+
+        // By default: OS Optics, its version as the launcher gave it, the Viewer's status, and the support controls.
+        await expect(panel).toHaveAccessibleName(words['product.name'])
+        await expect(panel.locator('[data-os-optics-about-product]')).toHaveText(words['product.name'])
+        await expect(panel.locator('[data-os-optics-about-fact="product-version"]')).toHaveText(PRODUCT_VERSION)
+        await expect(panel.locator('[data-os-optics-about-fact="viewer-status"]')).toHaveText(words['viewer.state.connected'])
+        await expect(panel.locator('[data-os-optics-about-close]')).toBeVisible()
+        const details = panel.locator('[data-os-optics-about-details]')
+        const toggle = details.locator('[data-os-optics-about-details-toggle]')
+        await expect(toggle).toHaveText(words['about.details'])
+        await expect(details).not.toHaveAttribute('open', /.*/)
+        for (const key of ['runtime-version', 'plugin-version', 'kit-version', 'viewer-instance']) {
+          await expect(panel.locator(`[data-os-optics-about-fact="${key}"]`), `${tag} ${key} collapsed`).toBeHidden()
+        }
+        // What a user reads before opening the details names no runtime product.
+        expect(await panel.innerText(), tag).not.toMatch(/DeepSeek|Harness/)
+        await assertPanelFits(page, size, tag)
+        await page.screenshot({ path: shotPath(`${tag}-default`, info.outputDir) })
+
+        // Tab: Copy diagnostics, Close, then the details toggle; Enter opens it.
+        await page.keyboard.press('Tab')
+        await expect(panel.locator('[data-os-optics-about-close]')).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(toggle).toBeFocused()
+        await page.keyboard.press('Enter')
+        await expect(details).toHaveAttribute('open', '')
+        const runtimeFact = panel.locator('[data-os-optics-about-fact="runtime-version"]')
+        await expect(runtimeFact).toBeVisible()
+        // The runtime is still attributed, truthfully: its name and the version the plugin is pinned to (and runs on).
+        await expect(runtimeFact).toHaveText(`DeepSeek Harness ${MANIFEST.engines.dsh}`)
+        await expect(panel.locator('[data-os-optics-about-fact="plugin-version"]')).toHaveText(MANIFEST.version)
+        await expect(panel.locator('[data-os-optics-about-fact="kit-version"]')).toHaveText('fixture')
+        await expect(panel.locator('[data-os-optics-about-fact="viewer-instance"]')).toHaveText(rt.viewer.instanceId)
+        for (const label of ['about.runtimeVersion', 'about.pluginVersion', 'about.kitVersion', 'about.viewerInstance'] as const) {
+          await expect(details.locator('dt', { hasText: words[label] }), `${tag} ${label}`).toBeVisible()
+        }
+        await assertPanelFits(page, size, tag)
+        await page.screenshot({ path: shotPath(`${tag}-details`, info.outputDir) })
+        // Space closes and opens it again; the focus stays on the toggle.
+        await page.keyboard.press('Space')
+        await expect(details).not.toHaveAttribute('open', /.*/)
+        await expect(runtimeFact).toBeHidden()
+        await page.keyboard.press('Space')
+        await expect(details).toHaveAttribute('open', '')
+        await expect(toggle).toBeFocused()
+
+        // Copy diagnostics (by keyboard): the same redacted text as the diagnostics() hook, with the same line keys.
+        await copy.focus()
+        await page.keyboard.press('Enter')
+        await expect(panel.locator('[data-os-optics-copy-state]')).toHaveAttribute('data-os-optics-copy-state', 'copied')
+        await expect(panel.locator('[data-os-optics-copy-state]')).toHaveText(words['about.copied'])
+        const copied = await page.evaluate(() => navigator.clipboard.readText())
+        const hook = await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.diagnostics())
+        const keys = (text: string) => text.trim().split('\n').map(line => line.slice(0, line.indexOf(':')))
+        expect(keys(copied), tag).toEqual(keys(hook))
+        for (const key of DIAGNOSTICS_KEYS) expect(keys(copied), `${tag} ${key}`).toContain(key)
+        // Line for line the hook's text (only the time it was generated differs).
+        const timeless = (text: string) => text.split('\n').filter(line => !line.startsWith('Generated: '))
+        expect(timeless(copied), tag).toEqual(timeless(hook))
+        expect(copied).toMatch(/^Kit version: fixture$/m)
+        expect(copied).toMatch(new RegExp(`^Host locale: ${locale.slice(0, 2)}`, 'm'))
+        expect(copied).toMatch(new RegExp(`^Theme: ${colorScheme}$`, 'm'))
+        // Still redacted: neither the launch token nor the Viewer's secret.
+        const token = new URL(rt.url).searchParams.get('token')
+        if (token !== null && token !== '') expect(copied).not.toContain(token)
+        const secret = (rt.viewer as unknown as { secret?: string }).secret
+        if (secret !== undefined) expect(copied).not.toContain(secret)
+
+        // Escape from inside the panel closes it and gives the focus back to About.
+        await toggle.focus()
+        await page.keyboard.press('Escape')
+        await expect(panel).toHaveCount(0)
+        await expect(aboutButton).toBeFocused()
+        await expect(aboutButton).toHaveAttribute('aria-expanded', 'false')
+        // Opened again, the details start collapsed.
+        await page.keyboard.press('Enter')
+        await expect(panel.locator('[data-os-optics-about-details]')).not.toHaveAttribute('open', /.*/)
+        await page.context().close()
+      }
+    })
+  }
 
   test('the Viewer opens as Command Center; Engineering View is the user\'s choice, kept across a reload', async ({ browser }, info) => {
     const layoutsSent = () => rt.viewer.reports()
@@ -385,7 +525,7 @@ test.describe('header and Viewer layout', () => {
     await page.context().close()
   })
 
-  test('Settings names the product version and the runtime it is built on', async ({ browser }, info) => {
+  test('Settings names the product version only: no "Built on DeepSeek Harness" line', async ({ browser }, info) => {
     for (const [locale, dict] of [['en-US', brandEn], ['zh-CN', brandZh]] as const) {
       for (const colorScheme of ['light', 'dark'] as const) {
         const page = await newPage(browser, { locale, colorScheme })
@@ -396,9 +536,11 @@ test.describe('header and Viewer layout', () => {
         const row = page.locator('[data-os-optics-version-row]')
         await expect(row).toHaveAttribute('data-os-optics-version-row', 'ready')
         await expect(row.locator('[data-os-optics-product-version]')).toHaveText(dict['version.product'].replace('{version}', PRODUCT_VERSION))
-        const runtime = await row.locator('[data-os-optics-runtime-version]').getAttribute('data-os-optics-runtime-version')
-        expect(runtime).toMatch(/^\d+\.\d+\.\d+/)
-        await expect(row.locator('[data-os-optics-runtime-version]')).toHaveText(dict['version.runtime'].replace('{version}', runtime!))
+        // The whole row is the product version: the runtime is not promoted here (it is in About's technical details).
+        await expect(row).toHaveText(dict['version.product'].replace('{version}', PRODUCT_VERSION))
+        await expect(row.locator('[data-os-optics-runtime-version], .osw-version-secondary')).toHaveCount(0)
+        const dialogText = await page.locator('[role="dialog"]').last().innerText()
+        for (const removed of REMOVED_RUNTIME_PROMOTION) expect(dialogText, `${locale} ${colorScheme}`).not.toMatch(removed)
         // One version row: the runtime's own is shadowed, not shown beside it.
         await expect(row).toHaveCount(1)
         expect(await row.evaluate(el => el.parentElement?.parentElement?.querySelectorAll('[data-os-optics-version-row]').length)).toBe(1)
