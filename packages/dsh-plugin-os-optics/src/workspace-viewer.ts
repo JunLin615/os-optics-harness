@@ -14,7 +14,7 @@
  *   says `service: 'none'`.
  * - A plugin refresh keeps the list: the next Host adopts it, and leases that are not renewed end as usual.
  */
-import { readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import {
   HOLDER, LEASE_TTL_MS, VIEWER_REQUEST_MAX, VIEWER_REQUESTS_REL, VIEWER_REQUESTS_SCHEMA, VIEWER_STATUS_REL, VIEWER_STATUS_SCHEMA,
@@ -156,8 +156,10 @@ export class ProjectLeases {
     const dataDir = this.deps.dataDir
     if (dataDir === undefined) return
     const text = this.serialize()
-    if (text === this.written) return
     const file = join(dataDir, VIEWER_REQUESTS_REL)
+    // Unchanged list: nothing to write, unless the launcher removed the file meanwhile (a start clears an earlier
+    // start's list, which this Host may have adopted), so a listed project is always on file.
+    if (text === this.written && (this.leased.size === 0 || existsSync(file))) return
     if (this.leased.size === 0) {
       try { unlinkSync(file) } catch { /* nothing listed */ }
     } else {
@@ -246,6 +248,8 @@ export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace
     return json(404, { error: 'unknown-workspace' })
   }
   const path = resolve(workspace.path)
+  // The OS Optics workspace has the launcher's own Viewer: it never takes one of the project slots.
+  if (body.want && leases.answer(path).state === 'startup') return json(200, leases.answer(path))
   if (body.want) leases.want(workspace.id, path, body.holder)
   else leases.release(path, body.holder)
   return json(200, leases.answer(path))

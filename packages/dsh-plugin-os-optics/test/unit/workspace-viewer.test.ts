@@ -97,6 +97,35 @@ test('a refreshed Host adopts the list, and its adopted leases end unless renewe
   } finally { f.done() }
 })
 
+test('a Host that adopted an earlier start\'s list writes it again once the new launcher cleared it', () => {
+  const f = fixture()
+  try {
+    f.leases.want('w1', '/p/one', 'holderAAAA') // the earlier start's list, left by a launcher that was killed
+    const next = new ProjectLeases({ dataDir: f.dataDir, now: () => 3_000_000, windows: false })
+    next.adopt()
+    rmSync(join(f.dataDir, VIEWER_REQUESTS_REL)) // the new launcher clears it (ProjectViewers) after the Host started
+    next.want('w1', '/p/one', 'holderBBBB') // the window leases the same project: same list text
+    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+    next.release('/p/one', 'holderBBBB')
+    next.release('/p/one', 'adopted')
+    assert.equal(f.requests(), undefined)
+  } finally { f.done() }
+})
+
+test('the OS Optics workspace never takes a project slot: it keeps the launcher\'s own Viewer', async () => {
+  const f = fixture()
+  try {
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: '/data/workspace', workspaces: [] })
+    const registry = { get: () => undefined, resolveByPath: async (path: string) => ({ id: path === '/data/workspace' ? 'w0' : 'w1', path }) }
+    const post = (path: string) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: JSON.stringify({ workspace_path: path, holder: 'holderAAAA', want: true }) })
+    const response = await leaseRequest(f.leases, registry, post('/data/workspace'))
+    assert.deepEqual(await response.json(), { service: 'running', state: 'startup' })
+    assert.equal(f.requests(), undefined)
+    await leaseRequest(f.leases, registry, post('/p/one'))
+    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+  } finally { f.done() }
+})
+
 test('Windows folders compare in any letter case and with either separator', () => {
   assert.equal(samePlace('C:\\Users\\me\\Proj', 'c:/users/me/proj/', true), true)
   assert.equal(samePlace('/home/me/Proj', '/home/me/proj', false), false)
