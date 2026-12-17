@@ -1,0 +1,137 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ProjectLeases, leaseRequest } from '../../src/workspace-viewer.ts'
+import {
+  LEASE_TTL_MS, VIEWER_REQUEST_MAX, VIEWER_REQUESTS_REL, VIEWER_REQUESTS_SCHEMA, VIEWER_STATUS_REL, VIEWER_STATUS_SCHEMA, samePlace,
+} from '../../src/workspace-viewer-contract.ts'
+
+function fixture() {
+  const dataDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'oso-wv-'))
+  let now = 1_000_000
+  const registered = new Set<string>(['w1', 'w2', 'w3', 'w4'])
+  const leases = new ProjectLeases({ dataDir, now: () => now, windows: false, alive: pid => pid === 4242, registered: id => registered.has(id) })
+  const requests = () => {
+    const file = join(dataDir, VIEWER_REQUESTS_REL)
+    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as { schema: string; v: number; workspaces: Array<{ path: string; workspace_id: string }> } : undefined
+  }
+  const status = (doc: unknown) => {
+    mkdirSync(join(dataDir, 'oso', 'run'), { recursive: true })
+    writeFileSync(join(dataDir, VIEWER_STATUS_REL), JSON.stringify(doc))
+  }
+  return { dataDir, leases, requests, status, registered, advance: (ms: number) => { now += ms }, done: () => { rmSync(dataDir, { recursive: true, force: true }) } }
+}
+
+test('a lease lists its project for the launcher, newest first, and the last release takes it off', () => {
+  const f = fixture()
+  try {
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    f.advance(10)
+    f.leases.want('w2', '/p/two', 'holderAAAA')
+    assert.deepEqual(f.requests(), { schema: VIEWER_REQUESTS_SCHEMA, v: 1, workspaces: [{ path: '/p/two', workspace_id: 'w2' }, { path: '/p/one', workspace_id: 'w1' }] })
+    f.leases.want('w1', '/p/one', 'holderBBBB') // a second window shows it too
+    f.leases.release('/p/one', 'holderAAAA')
+    assert.equal(f.leases.listed('/p/one'), true) // the other window still holds it
+    f.leases.release('/p/one', 'holderBBBB')
+    f.leases.release('/p/two', 'holderAAAA')
+    assert.equal(f.requests(), undefined) // nothing listed: no file
+  } finally { f.done() }
+})
+
+test('a lease nobody renews ends, and so does one whose workspace left the list', () => {
+  const f = fixture()
+  try {
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    f.leases.want('w2', '/p/two', 'holderAAAA')
+    f.advance(LEASE_TTL_MS - 1)
+    f.leases.want('w2', '/p/two', 'holderAAAA') // renewed
+    f.advance(1)
+    f.leases.sweep()
+    assert.deepEqual(f.leases.list(), ['/p/two'])
+    f.registered.delete('w2')
+    f.leases.sweep()
+    assert.deepEqual(f.leases.list(), [])
+  } finally { f.done() }
+})
+
+test('at most VIEWER_REQUEST_MAX projects are listed: the least recently renewed one leaves', () => {
+  const f = fixture()
+  try {
+    for (let i = 1; i <= VIEWER_REQUEST_MAX + 1; i++) { f.leases.want(`w${i}`, `/p/${i}`, 'holderAAAA'); f.advance(10) }
+    assert.equal(f.requests()!.workspaces.length, VIEWER_REQUEST_MAX)
+    assert.equal(f.leases.listed('/p/1'), false)
+  } finally { f.done() }
+})
+
+test('the answer says what the running launcher reports, and "none" without one', () => {
+  const f = fixture()
+  try {
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'none' })
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: '/data/workspace', workspaces: [] })
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'running', state: 'requested' })
+    assert.deepEqual(f.leases.answer('/data/workspace'), { service: 'running', state: 'startup' })
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, workspaces: [{ path: '/p/one', state: 'off', code: 'EMBED_ENDPOINT_UNPROTECTED', reason: 'the parent folder /p belongs to another user' }] })
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'running', state: 'off', code: 'EMBED_ENDPOINT_UNPROTECTED', reason: 'the parent folder /p belongs to another user' })
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 99, workspaces: [{ path: '/p/one', state: 'running' }] }) // a launcher that is gone
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'none' })
+    f.status({ schema: 'other', v: 1, pid: 4242, workspaces: [] })
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'none' })
+  } finally { f.done() }
+})
+
+test('a refreshed Host adopts the list, and its adopted leases end unless renewed', () => {
+  const f = fixture()
+  try {
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    let now = 2_000_000
+    const next = new ProjectLeases({ dataDir: f.dataDir, now: () => now, windows: false })
+    next.adopt()
+    assert.deepEqual(next.list(), ['/p/one'])
+    now += LEASE_TTL_MS
+    next.sweep()
+    assert.deepEqual(next.list(), [])
+    assert.equal(f.requests(), undefined)
+  } finally { f.done() }
+})
+
+test('Windows folders compare in any letter case and with either separator', () => {
+  assert.equal(samePlace('C:\\Users\\me\\Proj', 'c:/users/me/proj/', true), true)
+  assert.equal(samePlace('/home/me/Proj', '/home/me/proj', false), false)
+  const leases = new ProjectLeases({ dataDir: undefined, windows: true })
+  leases.want('w1', 'C:\\Users\\me\\Proj', 'holderAAAA')
+  assert.equal(leases.listed('c:\\users\\ME\\proj'), true)
+})
+
+test('the route lists only a folder of the runtime\'s workspace list, by that record\'s own folder and id', async () => {
+  const f = fixture()
+  try {
+    const registry = {
+      get: () => undefined,
+      resolveByPath: async (path: string) => {
+        if (path === '/p/missing') throw new Error('ENOENT')
+        return path === '/p/one/' || path === '/p/one' ? { id: 'w1', path: '/p/one' } : undefined
+      },
+    }
+    const post = (body: unknown) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })
+    let response = await leaseRequest(f.leases, registry, post({ workspace_path: '/p/one/', holder: 'holderAAAA', want: true, workspace_id: 'other' }))
+    assert.equal(response.status, 200)
+    assert.deepEqual((await response.json() as { service: string }).service, 'none')
+    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }]) // the record's spelling and id
+    for (const unknown of ['/etc', '/p/missing']) {
+      response = await leaseRequest(f.leases, registry, post({ workspace_path: unknown, holder: 'holderAAAA', want: true }))
+      assert.equal(response.status, 404)
+    }
+    for (const bad of ['not json', { workspace_path: '/p/one', holder: 'x', want: true }, { workspace_path: '/p/one', holder: 'holderAAAA' },
+      { workspace_path: 1, holder: 'holderAAAA', want: true }, { workspace_path: 'p/one', holder: 'holderAAAA', want: true }]) {
+      assert.equal((await leaseRequest(f.leases, registry, post(bad))).status, 400)
+    }
+    assert.equal((await leaseRequest(f.leases, undefined, post({ workspace_path: '/p/one', holder: 'holderAAAA', want: true }))).status, 409)
+    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+    response = await leaseRequest(f.leases, registry, post({ workspace_path: '/p/one', holder: 'holderAAAA', want: false }))
+    assert.equal(response.status, 200)
+    assert.equal(f.requests(), undefined)
+  } finally { f.done() }
+})

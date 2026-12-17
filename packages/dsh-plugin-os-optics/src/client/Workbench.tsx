@@ -42,6 +42,8 @@ import {
 import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
 import type { ProductState } from './product-client.ts'
 import { aboutView, type AboutFact } from './about.ts'
+import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
+import { projectViewerPane } from './project-viewer-pane.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -87,6 +89,9 @@ export interface WorkbenchControls {
   openWorkspace: WorkspaceSelectedHandler
   createPool(): ViewerPool
   publishPool(pool: ViewerPool | undefined): void
+  /** A lease on the focused project's own Viewer, served by the OS Optics launcher (contract C10); one per pool. */
+  createViewerLease?(): WorkspaceViewerLease
+  publishViewerLease?(lease: WorkspaceViewerLease | undefined): void
   readonly t: WorkbenchT
   /** Plugin package version. */
   readonly version: string
@@ -126,6 +131,7 @@ const NO_VIEWER_SNAPSHOT: PoolSnapshot = {
   lastRead: undefined, staleReads: 0, evictions: [], boundaryBlocks: [], history: [],
 }
 const NO_VIEWER: Observable<PoolSnapshot> = { getSnapshot: () => NO_VIEWER_SNAPSHOT, subscribe: () => () => undefined }
+const NO_PROJECT_VIEWER: Observable<ProjectViewerStatus | undefined> = { getSnapshot: () => undefined, subscribe: () => () => undefined }
 
 /** 16-px line icons for the header's compact controls (the text label stays the accessible name). */
 const ICON_PATHS = {
@@ -249,6 +255,15 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   }, [controls, pool])
   useEffect(() => { pool?.focus(focus.target) }, [pool, focus.target])
   const viewer = useObservable(pool?.snapshot ?? NO_VIEWER)
+  // ---- Project Viewer lease (C10): held with the pool, so Chat Only gives it back at once ----
+  const lease = useMemo(() => (pool === undefined ? undefined : controls.createViewerLease?.()), [controls, pool])
+  useEffect(() => {
+    if (lease === undefined) return undefined
+    controls.publishViewerLease?.(lease)
+    return () => { lease.dispose(); controls.publishViewerLease?.(undefined) }
+  }, [controls, lease])
+  useEffect(() => { lease?.focus(focus.target) }, [lease, focus.target])
+  const projectViewer = useObservable(lease?.status ?? NO_PROJECT_VIEWER)
   const visible = viewer.entries.find(e => e.url === viewer.visibleUrl)
 
   // ---- About / diagnostics panel ----
@@ -708,6 +723,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 viewerRef={viewerRef}
                 home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
                 onboarding={controls.onboarding}
+                project={projectViewer}
               />
             </>
           )}
@@ -897,7 +913,7 @@ const SAVE_NOTICE_MS = 6000
  * Entries render in insertion order and are only hidden, never moved, so a
  * cached Viewer keeps its document when it becomes visible again.
  */
-function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding }: {
+function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project }: {
   pool: ViewerPool
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
@@ -906,6 +922,8 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   /** The OS Optics workspace folder (product info), when known. */
   home: string | undefined
   onboarding: OnboardingControls
+  /** What the OS Optics launcher says about the focused project's own Viewer (C10), when known. */
+  project?: ProjectViewerStatus | undefined
 }): ReactNode {
   const { state } = snapshot
   const workspaces = useSyncExternalStore(onboarding.workspaces.subscribe, onboarding.workspaces.getSnapshot)
@@ -942,7 +960,16 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   const track = trackRefusal(previous, state, state === 'refused' ? snapshot.refusal?.reason : undefined)
   if (place !== undefined) tracks.current.set(place, track)
   // A refusal reads as a plain sentence; its raw code stays available for support, folded away.
-  const pane = viewerPane(state, snapshot.refusal?.reason, track, restarting, elsewhere, isHome)
+  const poolPane = viewerPane(state, snapshot.refusal?.reason, track, restarting, elsewhere, isHome)
+  // A project (not the OS Optics workspace) the launcher reports on (C10). When it serves project Viewers, the project
+  // gets its own Viewer, or the reason why not, in that project: never the way back to the OS Optics workspace. With
+  // `none` (no launcher serves projects here) the pane keeps its plain sentences and the way back home.
+  const aboutProject = project !== undefined && project.workspacePath === snapshot.focus?.workspacePath && project.state !== 'startup'
+  const ownViewer = aboutProject && project.service === 'running'
+  const projectPane = projectViewerPane(state, project, snapshot.focus?.workspacePath)
+  const pane = projectPane?.text !== undefined
+    ? { text: projectPane.text, offerHome: false, ...(projectPane.code === undefined ? {} : { code: projectPane.code }) }
+    : ownViewer ? { ...poolPane, offerHome: false, hint: undefined } : poolPane
   const overlay = pane.text === undefined ? undefined : t(pane.text)
   const refusal = pane.code
   const offerHome = pane.offerHome
@@ -965,6 +992,7 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
       data-os-optics-viewer-origin={visible?.origin ?? ''}
       data-os-optics-frame-key={visible?.frameKey ?? 0}
       data-os-optics-pool-size={snapshot.entries.length}
+      data-os-optics-project-viewer={aboutProject ? `${project.service}:${project.state ?? ''}` : ''}
     >
       {snapshot.entries.map(entry => (
         <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
@@ -992,6 +1020,7 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
             <details className="osw-overlay-details">
               <summary>{t('viewer.details')}</summary>
               <code className="osw-overlay-code" data-os-optics-refusal-code={refusal}>{`${t('viewer.refusalCode')}: ${refusal}`}</code>
+              {projectPane?.reason !== undefined ? <code className="osw-overlay-code" data-os-optics-project-reason="">{`${t('project.reason')}: ${projectPane.reason}`}</code> : null}
             </details>
           )
           : null}
