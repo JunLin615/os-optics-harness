@@ -30,7 +30,8 @@ import { installPolicy, type PolicyHostContext } from './policy-host.ts'
 import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
 import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
 import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, type ObserverContext } from './team-observer.ts'
-import { installDesignBinding, type DesignBindingHostContext, type KitHeadRunner } from './design-binding.ts'
+import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner } from './design-binding.ts'
+import { installRunPublish, type RunPublishContext } from './run-publish.ts'
 import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
 import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
 import { installImport, type ImportHostContext } from './import-routes.ts'
@@ -123,8 +124,11 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
   const team = installTeamObserver(ctx as unknown as ObserverContext, {
-    modeInForce: () => currentMode(process.env), isStopped: isDesignStopped,
+    modeInForce: () => currentMode(process.env), isStopped: isDesignStopped, bindings: designBindings,
   })
+  // An ordinary successful Engine run (`os-optics project run --out-dir D`) is shown in the conversation's Viewer:
+  // the Kit publishes it once, bound to the conversation's design (`python -m os_optics_kit.live.adopt`).
+  installRunPublish(ctx as unknown as RunPublishContext, { bindings: designBindings })
   installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
   ctx.on('fs/observed', (target, _observation, actor) => {
     const tool = actor !== undefined && 'name' in actor ? actor.name : undefined

@@ -433,7 +433,10 @@ test('the workbench reads the Host, stops on request and shows the outcome until
     const stopping = bound.stop()
     assert.equal((view.getSnapshot() as { busy: boolean }).busy, true)
     await stopping
-    assert.deepEqual(view.getSnapshot(), { state: 'stopped', rootSessionId: 'lead', stoppedHelpers: 1 })
+    // The Host's durable record says since when (an additive field the view carries for the run status).
+    const { stoppedAt, ...rest } = view.getSnapshot() as { stoppedAt?: string }
+    assert.deepEqual(rest, { state: 'stopped', rootSessionId: 'lead', stoppedHelpers: 1 })
+    assert.match(String(stoppedAt), /^\d{4}-\d\d-\d\dT/)
     assert.ok(bodies.some(b => (b as { action: string }).action === 'stop'))
     // The user writes to the lead: the stop is over and the bar goes away.
     h.listeners.get('agent/inbox/inserted')!({ agent: h.rt.agents.get('lead'), message: { id: 'u', source: { kind: 'user' } } })
