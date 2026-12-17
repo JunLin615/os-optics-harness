@@ -86,11 +86,12 @@ const HUMAN_SOURCE_KINDS: ReadonlySet<string> = new Set([
 
 /**
  * Notices the OS Optics plugin itself writes (`team-observer.ts`: organisation checkpoint, delivery review check,
- * failed-helper notice, and the notice of the host-started review or of why it could not start). They are automated,
- * never a person acting, so they are never human input here.
+ * failed-helper notice, the notice of the host-started review or of why it could not start, and the delivery check
+ * at the lead's answer). They are automated, never a person acting, so they are never human input here.
  */
 export const PLUGIN_NOTICE_KINDS: ReadonlySet<string> = new Set([
   'os-optics-team-checkpoint', 'os-optics-review-check', 'os-optics-team-child-failed', 'os-optics-team-corrective',
+  'os-optics-delivery-review',
 ])
 for (const kind of PLUGIN_NOTICE_KINDS) {
   if (HUMAN_SOURCE_KINDS.has(kind) || kind === 'user') throw new Error(`unattended audit: plugin notice ${kind} counted as human input`)

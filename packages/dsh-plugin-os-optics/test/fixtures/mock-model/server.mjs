@@ -243,6 +243,61 @@ export const SCRIPTS = Object.freeze({
     ],
     final: 'MOCK-FINAL: the lead delegated after its checkpoint.',
   },
+  // A lead that delegates a design branch at its checkpoint (so no host review is due then), keeps doing consequential
+  // work (a criterion, an unmet optimisation, a final simulation) and answers without writing an outcome.
+  'team-delegate-final': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team ledger add criterion "RMS spot radius below 5 um"'),
+      sh('os-optics-kit optimize spec.json'),
+      sh('os-optics-kit case run final.json'),
+    ],
+    final: 'MOCK-FINAL: the delegated design is delivered.',
+  },
+  // The delegating lead with no Kit design commands (the real-Kit variant): stand-in evaluate.py branches only.
+  'team-delegate-final-evaluate': {
+    steps: [
+      sh('python3 scripts/evaluate.py --branch a'),
+      sh('python3 scripts/evaluate.py --branch b'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('python3 scripts/evaluate.py --branch c'),
+      sh('python3 scripts/evaluate.py --branch d'),
+    ],
+    final: 'MOCK-FINAL: the delegated evaluated design is delivered.',
+  },
+  // The same lead after its own recorded decision to go on without reviews (`team ledger add strategy`).
+  'team-delegate-final-opt-out': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team ledger add strategy "one commander owns the relay; no reviews"'),
+      sh('os-optics-kit optimize spec.json'),
+    ],
+    final: 'MOCK-FINAL: the delegated design is delivered alone, as recorded.',
+  },
+  // The same lead, but the user stops the turn while its last step is slow.
+  'team-delegate-cancel': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit optimize spec.json'),
+      { ...sh('os-optics-kit case run final.json'), delayMs: 30_000 },
+    ],
+    final: 'MOCK-FINAL: the cancelled design is delivered.',
+  },
+  // Host-started reviewers of a workspace's second and third Kit review (the Kit shim names the script by review id).
+  'host-review-r2': {
+    steps: [sh('os-optics-kit team review submit R2 initial --file judgement.md')],
+    final: 'MOCK-FINAL: host-started review R2: initial judgement submitted.',
+  },
+  'host-review-r3': {
+    steps: [sh('os-optics-kit team review submit R3 initial --file judgement.md')],
+    final: 'MOCK-FINAL: host-started review R3: initial judgement submitted.',
+  },
   'team-simple': {
     steps: [sh('os-optics-kit case run lens.json'), sh('python3 scripts/outcome.py write --review NOT_REQUIRED')],
     final: 'MOCK-FINAL: the simple design is delivered.',
@@ -298,6 +353,8 @@ export const SCRIPTS = Object.freeze({
       helper('commander-again', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
       { tool: 'send_message', args: { agent: 'commander', message: 'Continue the relay task after the restart.' } },
       sh('os-optics-kit tolerance run.json'),
+      // It delivers through the outcome (the review check's path), so its answer needs no delivery check.
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
     ],
     final: 'MOCK-FINAL: resumed the commander after the restart.',
   },

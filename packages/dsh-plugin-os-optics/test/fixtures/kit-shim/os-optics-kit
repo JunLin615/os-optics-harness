@@ -36,10 +36,16 @@ if (group === 'optimize') {
   process.stderr.write(JSON.stringify({ error: { code: 'FIXTURE_REVIEW_REFUSED', message: 'the fixture refuses to open a review' } }) + '\n')
   process.exitCode = 4
 } else if (group === 'team' && action === 'review' && rest[0] === 'start') {
-  append({ type: 'review', action: 'start', id: 'R1', kind: rest[1] ?? 'optical', dir: '.os-optics/team/reviews/R1' })
-  // The prompt carries the mock's script marker, so a reviewer started with it verbatim runs `host-review`.
-  say({ status: 'COMPLETED', id: 'R1', path: '.os-optics/team/reviews/R1/brief-initial.md',
-        prompt: `Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:host-review]` })
+  // Reviews are numbered in the workspace as the Kit numbers them: R1, R2, ...
+  const n = (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [])
+    .filter(event => event.type === 'review' && event.action === 'start').length + 1
+  const id = `R${n}`
+  append({ type: 'review', action: 'start', id, kind: rest[1] ?? 'optical', dir: `.os-optics/team/reviews/${id}` })
+  // The prompt carries the mock's script marker, so a reviewer started with it verbatim runs `host-review` (R1) or
+  // `host-review-rN`.
+  const script = n === 1 ? 'host-review' : `host-review-r${n}`
+  say({ status: 'COMPLETED', id, path: `.os-optics/team/reviews/${id}/brief-initial.md`,
+        prompt: `Read .os-optics/team/reviews/${id}/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:${script}]` })
 } else if (group === 'team' && action === 'review' && rest[0] === 'submit') {
   append({ type: 'review', action: 'submit', id: rest[1], stage: rest[2] })
   say({ status: 'COMPLETED', id: rest[1], stage: rest[2] })

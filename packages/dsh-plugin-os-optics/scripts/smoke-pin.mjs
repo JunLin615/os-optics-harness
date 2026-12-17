@@ -17,6 +17,8 @@
 //   (f) progress updates (src/progress-updates.ts): the pinned runtime still lacks upstream progress-updates (else FAIL:
 //       drop the backport), its order 100 sits right after the persona prefix, a reply without a tool call still
 //       ends the turn, and the preset registry and prompt assembly still expose what the section text reads
+//   (g) team observer delivery check (src/team-observer.ts, promise 5): the agent loop still awaits the serial
+//       `agent/turn-stopping` hook before a turn closes, and an Agent can still be steered (`steer`)
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -411,6 +413,24 @@ await guarded('f', 'progress updates', async () => {
   const assembled = agentPkg.assembleContextFor?.(probe)
   record('f', 'prompt assembly for an agent carries the agent (assembleContextFor)', assembled?.agent === probe,
     `assembleContextFor(agent) keys: ${assembled === undefined ? '(missing)' : Object.keys(assembled).join(', ')}`)
+})
+
+// ---------- (g) the delivery check's stop boundary ----------
+await guarded('g', 'turn-stopping hook', async () => {
+  const loop = join(pkgDir('@deepseek-ai/dsh-agent-loop'), 'src/agent.ts')
+  const sf = ts.createSourceFile(loop, readFileSync(loop, 'utf8'), ts.ScriptTarget.ES2022, true)
+  let serial = false
+  let steer = false
+  const walk = (n) => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'serial'
+      && n.arguments[0] !== undefined && ts.isStringLiteralLike(n.arguments[0]) && n.arguments[0].text === 'agent/turn-stopping') serial = true
+    if (ts.isMethodDeclaration(n) && n.name !== undefined && ts.isIdentifier(n.name) && n.name.text === 'steer') steer = true
+    ts.forEachChild(n, walk)
+  }
+  walk(sf)
+  const at = loop.slice(loop.indexOf('@deepseek-ai/'))
+  record('g', 'the agent loop awaits agent/turn-stopping (serial) before a turn closes', serial, `${at}: dispatch.serial('agent/turn-stopping', ...)`)
+  record('g', 'an Agent can be steered into its running turn (steer)', steer, `${at}: Agent.steer(message)`)
 })
 
 // ---------- report ----------
