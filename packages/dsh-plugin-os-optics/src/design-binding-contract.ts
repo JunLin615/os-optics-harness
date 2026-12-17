@@ -1,0 +1,130 @@
+/**
+ * The design binding shared by the plugin Host (`design-binding.ts`, the team observer, the run publisher) and the
+ * workbench (`client/`). Browser-safe: no Node or DOM API here.
+ *
+ * A design is the user's optical design: a stable id the runtime registers, a title and a short spec, its own design
+ * tree and team store in the workspace (`<workspace>/.os-optics/designs/<id>/`, the Kit's `design_scope.py`), and
+ * optionally the design it was derived from. A conversation is an entry point: the runtime binds each conversation's
+ * lead (its root Session) to at most one design, and every helper of that lead writes the same design (or a variant,
+ * a working copy on its own branch of the design's tree, that the lead or the user assigned). Browsing, comparing and
+ * previewing never change a binding.
+ *
+ * The binding reaches every command an agent runs through the shell environment (`BINDING_ENV`, read by the Kit, the
+ * workspace scripts and the Engine-run publisher) and every host-run Kit call through `hostCallEnv`.
+ *
+ * Route: one exact path on the runtime's authenticated `/api` channel, POST only, JSON body `DesignBindingRequest`.
+ */
+
+export const DESIGN_BINDING_PATH = '/api/os-optics.design-binding'
+/** Browser-relative form of {@link DESIGN_BINDING_PATH}. */
+export const DESIGN_BINDING_ROUTE = DESIGN_BINDING_PATH.slice(1)
+export const DESIGN_BINDING_SCHEMA = 'os-optics.design-binding'
+/** The registration file of a design: `<workspace>/.os-optics/designs/<id>/design.json`. */
+export const DESIGN_SCHEMA = 'os-optics.design'
+export const DESIGN_STORE_DIR = '.os-optics'
+export const DESIGNS_DIR = 'designs'
+export const DESIGN_FILE = 'design.json'
+/** A design id and a variant name: the Kit tree's branch grammar. */
+export const DESIGN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}$/
+/** The model tool through which an agent proposes its design intent (the runtime validates and records it). */
+export const DESIGN_TOOL = 'design'
+
+/** The environment of a bound command (all DSH_*: the only names a DSH shell contributor may set). */
+export const BINDING_ENV = {
+  design: 'DSH_OSO_DESIGN_ID',
+  workspace: 'DSH_OSO_DESIGN_WORKSPACE',
+  variant: 'DSH_OSO_DESIGN_VARIANT',
+  base: 'DSH_OSO_DESIGN_BASE',
+  /** `<design>[@<node>]` a derived design was made from: provenance, never a write target. */
+  source: 'DSH_OSO_DESIGN_SOURCE',
+} as const
+export type BindingEnvKey = (typeof BINDING_ENV)[keyof typeof BINDING_ENV]
+
+/** Where a design came from. `legacy` = adopted or copied from the workspace's unscoped (pre-binding) records. */
+export type DesignSource =
+  | { readonly design: string; readonly node?: string }
+  | { readonly legacy: true; readonly node?: string }
+
+/** `design.json`, written by the Host only (atomically); everything else reads it. */
+export interface DesignRecord {
+  readonly schema: typeof DESIGN_SCHEMA
+  readonly v: 1
+  readonly id: string
+  /** What the user calls it ("50 mm F1.4 portrait lens"); shown in the UI. */
+  readonly title: string
+  /** One line of the authorized requirements ("f = 50 mm, F/1.4, full frame"); may be empty. */
+  readonly spec: string
+  readonly created_at: string
+  readonly updated_at: string
+  /** The conversation (root Session) that registered it. */
+  readonly created_by: { readonly root: string }
+  readonly source: DesignSource | null
+}
+
+/** How a binding came to be: the user in the workbench, the agent's `design` tool, or the runtime before a first
+ *  design write of an unbound conversation (`auto`, always a new design). */
+export type BindingOrigin = 'user' | 'agent' | 'auto' | 'inherited'
+
+/** One Session's binding (a lead's own, or a helper's variant assignment). */
+export interface DesignBinding {
+  readonly workspace: string
+  readonly design: string
+  readonly variant?: string
+  /** The node a variant started from. */
+  readonly base?: string
+  readonly origin: BindingOrigin
+  readonly bound_at: string
+}
+
+/** Metadata the UI and the agent may see about a design (never its chats, judgments or files). */
+export interface DesignSummary {
+  readonly id: string
+  readonly title: string
+  readonly spec: string
+  /** `active` = some conversation is bound to it now and running; `idle` otherwise; `delivered` when its own
+   *  outcome says DELIVERED; `historical` = the workspace's unscoped (legacy) records, read-only. */
+  readonly status: 'active' | 'idle' | 'delivered' | 'historical'
+  readonly updated_at: string
+  readonly source: DesignSource | null
+}
+
+export type DesignBindingAction = 'status' | 'list' | 'new' | 'continue' | 'variant' | 'derive'
+
+export interface DesignBindingRequest {
+  readonly action: DesignBindingAction
+  /** The conversation (its lead's Session id). */
+  readonly rootSessionId: string
+  /** `continue` / `derive` (source) / `variant` (of the bound design when absent). */
+  readonly design?: string
+  /** `new` / `derive`. */
+  readonly title?: string
+  readonly spec?: string
+  /** `variant`: the working copy's name (a branch name); the Host picks one when absent. */
+  readonly variant?: string
+}
+
+export interface DesignBindingAnswer {
+  readonly schema: typeof DESIGN_BINDING_SCHEMA
+  readonly v: 1
+  readonly kind: DesignBindingAction
+  readonly rootSessionId: string
+  /** The conversation's binding after the action; absent = unbound. */
+  readonly binding?: DesignBinding
+  /** The bound design's summary. */
+  readonly design?: DesignSummary
+  /** `list`: every design of the conversation's workspace, most recently changed first (plus one `historical` row
+   *  when the workspace has unscoped records). */
+  readonly designs?: readonly DesignSummary[]
+}
+
+/**
+ * A refusal. `DESIGN_BUSY`: the conversation is inside a turn (a binding never changes under running work);
+ * `DESIGN_NOT_FOUND`; `DESIGN_AMBIGUOUS` (`candidates` lists recognizable titles); `DESIGN_INVALID` (bad id, title or
+ * workspace); `NOT_A_CONVERSATION` (not a lead Session); `UNAVAILABLE`.
+ */
+export interface DesignBindingError {
+  readonly schema: typeof DESIGN_BINDING_SCHEMA
+  readonly v: 1
+  readonly error: { readonly code: string; readonly message: string }
+  readonly candidates?: readonly DesignSummary[]
+}
