@@ -15,23 +15,42 @@
  *   command that changes something, or a file tool writing inside the workspace), the runtime registers a NEW design
  *   (title from the conversation's first user message) and binds the conversation to it, so the write lands in it.
  *   A question that is only answered never creates a design.
+ * - **Working folders**: every working copy (a design's baseline, each variant) has its own user-visible folder,
+ *   `<workspace>/designs/<folder>/main` and `<workspace>/designs/<folder>/variants/<variant>` (`DesignRecord.workdir`
+ *   fixed at registration, `-2`, `-3`, ... when the folder is the user's own). The binding's `dir` is that folder
+ *   (`DSH_OSO_DESIGN_DIR`). The Host creates it on the first binding to that working copy and seeds it once (a variant
+ *   from its base node, a derived design from its source node, through the Kit's `os_optics_kit.design_seed`), and
+ *   links the workspace's `scripts/` and `schemas/` into it. The session cwd (the sandbox root) stays the workspace:
+ *   the folder is enforced by the gate below, not by moving the cwd.
+ * - **The scope gate** (bound Sessions): every shell call runs with `workdir` inside the binding's folder, and every
+ *   file write lands inside it (symlinks of the existing part resolved), else `DESIGN_SCOPE`; a conversation whose
+ *   working copy another conversation took over later by an explicit `continue`/`variant` may read but not write
+ *   (`DESIGN_TAKEN_OVER`, derived from the bindings file) until its own explicit `continue`/`variant` takes it back.
  * - **The model tool `design`**: current, list, new, continue, variant, derive, show (`designTool`).
  * - **The route** `DESIGN_BINDING_PATH` for the workbench: status, list, new, continue, variant, derive.
  *
  * A binding never changes under running work: rebinding a conversation whose lead or helpers are inside a turn (other
  * than the caller's own step) is refused `DESIGN_BUSY`. Browsing, listing and `show` never change a binding.
  */
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { copyFileSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
-import { writeJsonAtomic } from './import-files.ts'
-import { hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
-import { currentMode, type DesignMode } from './policy.ts'
 import {
-  DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA, DESIGN_STORE_DIR,
-  DESIGN_TOOL, DESIGNS_DIR, LEGACY_DESIGN, NODE_ID_PATTERN, SPEC_MAX, TITLE_MAX, bindingEnv, parseDesignBindingRequest,
+  copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
+  statSync, symlinkSync,
+} from 'node:fs'
+import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
+import { writeJsonAtomic } from './import-files.ts'
+import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
+import { currentMode, type DesignMode } from './policy.ts'
+import { resolveKitPython } from './run-publish.ts'
+import { kitAnswer, kitProcessEnv, type KitRunner } from './team-observer.ts'
+import {
+  BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
+  DESIGN_STORE_DIR, DESIGN_TOOL, DESIGNS_DIR, LEGACY_DESIGN, NODE_ID_PATTERN, SPEC_MAX, TITLE_MAX, VARIANTS_DIR,
+  WORK_ROOT, bindingEnv, designFolderName, parseDesignBindingRequest, workingCopyRel,
   type BindingEnvKey, type BindingOrigin, type DesignBinding, type DesignBindingAnswer, type DesignBindingError,
-  type DesignBindingErrorCode, type DesignBindingRequest, type DesignRecord, type DesignSource, type DesignSummary,
+  type DesignBindingErrorCode, type DesignBindingRequest, type DesignGateCode, type DesignRecord, type DesignSource,
+  type DesignSummary,
 } from './design-binding-contract.ts'
 
 export const BINDINGS_SCHEMA = 'os-optics.design-bindings'
@@ -85,6 +104,7 @@ export function readDesign(workspace: string, id: string): DesignRecord | undefi
     created_at: doc.created_at, updated_at: typeof doc.updated_at === 'string' ? doc.updated_at : doc.created_at,
     created_by: { root: typeof doc.created_by?.root === 'string' ? doc.created_by.root : '' },
     source: isSource(doc.source) ? doc.source : null,
+    ...(validWorkdir(doc.workdir) ? { workdir: doc.workdir } : {}),
   }
 }
 
@@ -167,6 +187,417 @@ export function matchDesigns(records: readonly DesignRecord[], query: string): D
   })
 }
 
+// ------------------------------------------------------------------------------------------------ working folders
+
+/** A design's folder, workspace-relative POSIX: `designs/<lowercase ASCII, digits, ->` (never `..`, never nested). */
+const WORKDIR_PATTERN = new RegExp(`^${WORK_ROOT}/[a-z0-9][a-z0-9-]{0,80}$`)
+
+function validWorkdir(value: unknown): value is string {
+  return typeof value === 'string' && WORKDIR_PATTERN.test(value)
+}
+
+/** Whether anything (a file, a folder, a link, even a dangling one) is at `path`. */
+function occupied(path: string): boolean {
+  try { lstatSync(path); return true } catch { return false }
+}
+
+const isFile = (path: string): boolean => { try { return statSync(path).isFile() } catch { return false } }
+const isDir = (path: string): boolean => { try { return statSync(path).isDirectory() } catch { return false } }
+
+/**
+ * The folder a new registration gets: `designs/<designFolderName(title, id)>`, else the first of `-2`, `-3`, ... that
+ * is neither on disk (the user's own folder) nor claimed by another registered design.
+ */
+export function freeWorkdir(workspace: string, title: string, id: string,
+                            records: readonly DesignRecord[] = listDesigns(workspace)): string {
+  const base = `${WORK_ROOT}/${designFolderName(title, id)}`
+  const claimed = new Set(records.filter(r => r.id !== id && r.workdir !== undefined).map(r => r.workdir))
+  for (let n = 1; n < 1000; n++) {
+    const candidate = n === 1 ? base : `${base}-${n}`
+    if (!claimed.has(candidate) && !occupied(join(workspace, ...candidate.split('/')))) return candidate
+  }
+  throw new Error(`no free folder for ${base} in ${workspace}`)
+}
+
+/**
+ * A registered design's folder (`DesignRecord.workdir`). A registration without one (written before working folders
+ * existed) gets one now: `design.json` is rewritten atomically with every other field kept.
+ * @returns the workdir, or undefined when the design is not registered.
+ */
+export function ensureWorkdir(workspace: string, id: string): string | undefined {
+  const record = readDesign(workspace, id)
+  if (record === undefined) return undefined
+  if (record.workdir !== undefined) return record.workdir
+  const file = join(designDir(workspace, id), DESIGN_FILE)
+  const raw = readJson(file) as Record<string, unknown>
+  const workdir = freeWorkdir(workspace, record.title, id)
+  writeJsonAtomic(file, { ...raw, workdir })
+  return workdir
+}
+
+/** The absolute folder of a working copy: `<workspace>/<workdir>/main` or `<workspace>/<workdir>/variants/<variant>`. */
+export function workingCopyDir(workspace: string, workdir: string, variant?: string): string {
+  return join(workspace, ...workingCopyRel(workdir, variant).split('/'))
+}
+
+/** The link type of a managed workspace link: a junction on Windows (no privilege needed), a directory symlink elsewhere. */
+export function linkType(platform: NodeJS.Platform): 'dir' | 'junction' {
+  return platform === 'win32' ? 'junction' : 'dir'
+}
+
+/** Creates a link (`fs.symlinkSync`'s signature; injectable in tests). */
+export type LinkMaker = (target: string, path: string, type: 'dir' | 'junction') => void
+
+/**
+ * Link the workspace's managed `scripts/` (when `scripts/_common.py` exists) and `schemas/` (a folder) into a working
+ * folder, where nothing has that name yet. Never copied, never replaced. A link that cannot be made is reported to
+ * `warn` and skipped (the folder works without it).
+ * @returns the links made.
+ */
+export function ensureLinks(workspace: string, dir: string, platform: NodeJS.Platform = process.platform,
+                            link: LinkMaker = (target, path, type) => { symlinkSync(target, path, type) },
+                            warn?: (message: string) => void): string[] {
+  const made: string[] = []
+  const wanted: [string, boolean][] = [
+    ['scripts', isFile(join(workspace, 'scripts', '_common.py'))],
+    ['schemas', isDir(join(workspace, 'schemas'))],
+  ]
+  for (const [name, present] of wanted) {
+    const path = join(dir, name)
+    if (!present || occupied(path)) continue
+    try {
+      link(join(workspace, name), path, linkType(platform))
+      made.push(path)
+    } catch (error) {
+      warn?.(`could not link ${path} to ${join(workspace, name)}: ${errorText(error)}`)
+    }
+  }
+  return made
+}
+
+/** Top-level entries of a working folder never copied into another one (outputs, deliverables, a stray store). */
+const NOT_COPIED: ReadonlySet<string> = new Set(['results', 'deliverable', DESIGN_STORE_DIR])
+
+/**
+ * Copy a working folder's own files into `to` (an existing folder): everything except `results/`, `deliverable/`,
+ * links (the managed `scripts`/`schemas` links included) and run directories (a folder holding `manifest.json`).
+ */
+export function copyWorkingFiles(from: string, to: string): void {
+  cpSync(from, to, {
+    recursive: true, force: false, errorOnExist: false,
+    filter: (source) => {
+      const rel = relative(from, source)
+      if (rel === '') return true
+      let entry
+      try { entry = lstatSync(source) } catch { return false }
+      if (entry.isSymbolicLink()) return false
+      if (!rel.includes('/') && !rel.includes('\\') && NOT_COPIED.has(rel)) return false
+      return !(entry.isDirectory() && isFile(join(source, 'manifest.json')))
+    },
+  })
+}
+
+/** One seeding request: write `node` of `design`'s tree (its Project and resources) into `outDir`. */
+export interface SeedRequest { readonly workspace: string; readonly design: string; readonly node: string; readonly outDir: string }
+export type SeedResult = { readonly ok: true; readonly files: readonly string[] } | { readonly ok: false; readonly message: string }
+/** How the Host seeds a working copy from a tree node (the Kit's `design_seed` module by default; a fake in tests). */
+export type DesignSeeder = (request: SeedRequest) => Promise<SeedResult>
+
+/** The Kit's internal seeding module (`python -m os_optics_kit.design_seed`). */
+export const SEED_MODULE = 'os_optics_kit.design_seed'
+export const SEED_TIMEOUT_MS = 120_000
+
+function boundedRun(timeoutMs: number): KitRunner {
+  return (bin, args, options) => new Promise((done) => {
+    execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true,
+                               shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
+      const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
+      const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
+        : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
+      done({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
+    })
+  })
+}
+
+/**
+ * The Kit seeder: `<Kit Python> -m os_optics_kit.design_seed --workspace WS --design ID --node NODE --out-dir DIR`, run
+ * with the Kit's own Python (`resolveKitPython`), without any binding or Session variable (it reads the design store
+ * `--design` names). Its answer: one JSON object, `{"status":"COMPLETED","files":[...]}` or `{"status":"FAILED",
+ * "error":{"code","message"}}` with exit 1.
+ */
+export function kitSeeder(env: NodeJS.ProcessEnv, options: { platform?: NodeJS.Platform; run?: KitRunner; timeoutMs?: number } = {}): DesignSeeder {
+  const platform = options.platform ?? process.platform
+  return async (request) => {
+    const python = await resolveKitPython({ env, platform })
+    if (python === undefined) return { ok: false, message: 'the OS Optics Kit is not available (no Kit Python)' }
+    const base: NodeJS.ProcessEnv = {}
+    for (const [name, value] of Object.entries(env)) if (name !== SESSION_KEY && !name.startsWith('DSH_OSO_')) base[name] = value
+    const childEnv = kitProcessEnv(base, { ...python, via: 'path' }, platform)
+    const args = [...python.args, '-m', SEED_MODULE, '--workspace', request.workspace, '--design', request.design,
+      '--node', request.node, '--out-dir', request.outDir]
+    const done = await (options.run ?? boundedRun(options.timeoutMs ?? SEED_TIMEOUT_MS))(python.file, args, { cwd: request.workspace, env: childEnv })
+    const answer = kitAnswer(done.stdout)
+    if (done.exit === 0 && answer?.status === 'COMPLETED') {
+      const files = Array.isArray(answer.files) ? answer.files.filter((f): f is string => typeof f === 'string') : []
+      return { ok: true, files }
+    }
+    const error = answer?.error as { code?: unknown; message?: unknown } | undefined
+    const why = typeof error?.message === 'string' ? `${typeof error.code === 'string' ? `${error.code}: ` : ''}${error.message}`
+      : `exit ${String(done.exit)}: ${done.stderr.trim().split('\n').at(-1)?.slice(0, 300) ?? ''}`
+    return { ok: false, message: why.slice(0, 500) }
+  }
+}
+
+/** Where a new working folder's first contents come from. */
+export type SeedPlan =
+  | { readonly kind: 'empty' }
+  /** A tree node through the seeder; `required`: a failure refuses the binding (else the folder starts empty). */
+  | { readonly kind: 'node'; readonly design: string; readonly node: string; readonly required: boolean }
+  | { readonly kind: 'copy'; readonly from: string }
+
+/**
+ * The first contents of a working copy that has no folder yet. A variant: its base node (else the design's HEAD
+ * node), or a copy of the baseline folder when the tree has no node. A derived design: the source node (else the
+ * source's HEAD node), or a copy of the source's baseline folder. A design adopted from the unscoped records, or a new
+ * one: empty. A baseline registered before working folders existed whose tree has nodes: its HEAD node, best effort.
+ */
+export function seedPlan(binding: DesignBinding, record: DesignRecord): SeedPlan {
+  const workspace = binding.workspace
+  if (binding.variant !== undefined && binding.variant !== '') {
+    const node = binding.base ?? headOf(workspace, binding.design)?.node
+    if (node !== undefined && NODE_ID_PATTERN.test(node)) return { kind: 'node', design: binding.design, node, required: true }
+    const baseline = record.workdir === undefined ? undefined : workingCopyDir(workspace, record.workdir)
+    return baseline !== undefined && isDir(baseline) ? { kind: 'copy', from: baseline } : { kind: 'empty' }
+  }
+  const source = record.source
+  if (source !== null && 'design' in source) {
+    const node = source.node ?? headOf(workspace, source.design)?.node
+    if (node !== undefined && NODE_ID_PATTERN.test(node)) return { kind: 'node', design: source.design, node, required: true }
+    const from = readDesign(workspace, source.design)?.workdir
+    const baseline = from === undefined ? undefined : workingCopyDir(workspace, from)
+    return baseline !== undefined && isDir(baseline) ? { kind: 'copy', from: baseline } : { kind: 'empty' }
+  }
+  if (source !== null) return { kind: 'empty' }
+  const head = headOf(workspace, record.id)?.node
+  return head === undefined ? { kind: 'empty' } : { kind: 'node', design: record.id, node: head, required: false }
+}
+
+/** What preparing a working folder did. */
+export interface Prepared {
+  /** The folder was created now (and seeded per `plan`). */
+  readonly created: boolean
+  readonly plan?: SeedPlan
+  /** A best-effort seeding that failed: the folder started empty. */
+  readonly warning?: string
+}
+
+export class SeedError extends Error {}
+
+export interface PrepareOptions {
+  readonly seed?: DesignSeeder | undefined
+  readonly platform?: NodeJS.Platform | undefined
+  readonly link?: LinkMaker | undefined
+  /** A required seeding that fails throws (`SeedError`) instead of starting empty. */
+  readonly strict?: boolean
+  readonly warn?: ((message: string) => void) | undefined
+}
+
+/**
+ * Make sure a binding's working folder exists: created once and seeded once ({@link seedPlan}), never re-seeded or
+ * overwritten (a folder that exists is used as it is); a seeding that fails leaves no folder behind when `strict`, else
+ * an empty one. The managed links are added when missing.
+ */
+export async function prepareWorkingCopy(binding: DesignBinding, record: DesignRecord, options: PrepareOptions = {}): Promise<Prepared> {
+  const dir = binding.dir
+  if (dir === undefined || dir === '') return { created: false }
+  const platform = options.platform ?? process.platform
+  const links = (): void => { ensureLinks(binding.workspace, dir, platform, options.link, options.warn) }
+  if (occupied(dir)) {
+    links()
+    return { created: false }
+  }
+  const plan = seedPlan(binding, record)
+  const parent = dirname(dir)
+  const madeParent = !occupied(parent)
+  mkdirSync(parent, { recursive: true })
+  try {
+    mkdirSync(dir)
+  } catch (error) {
+    // Made meanwhile by someone else: theirs stands.
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') { links(); return { created: false } }
+    throw error
+  }
+  let warning: string | undefined
+  try {
+    if (plan.kind === 'node') {
+      let result: SeedResult
+      try {
+        result = options.seed === undefined ? { ok: false, message: 'no seeder (the OS Optics Kit) is available' }
+          : await options.seed({ workspace: binding.workspace, design: plan.design, node: plan.node, outDir: dir })
+      } catch (error) {
+        result = { ok: false, message: errorText(error) }
+      }
+      if (!result.ok) {
+        const why = `could not start this working copy from node ${plan.node} of ${plan.design}: ${result.message}`
+        if (plan.required && options.strict === true) throw new SeedError(why)
+        warning = why
+        rmSync(dir, { recursive: true, force: true })
+        mkdirSync(dir)
+      }
+    } else if (plan.kind === 'copy') {
+      copyWorkingFiles(plan.from, dir)
+    }
+  } catch (error) {
+    // Nothing half-made stays (no link is made before this point).
+    rmSync(dir, { recursive: true, force: true })
+    if (madeParent) { try { rmdirSync(parent) } catch { /* not empty */ } }
+    throw error
+  }
+  links()
+  return { created: true, plan, ...(warning === undefined ? {} : { warning }) }
+}
+
+// ------------------------------------------------------------------------------------------------ the scope gate
+
+/** The shell tools of the product composition (`tool-bash`, `tool-pwsh`); background calls are the same tools. */
+export const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
+
+const pathApi = (platform: NodeJS.Platform): typeof posix => (platform === 'win32' ? win32 : posix)
+
+/**
+ * Whether `target` is `folder` or below it (both absolute, already resolved). Case-insensitive on Windows.
+ */
+export function insideFolder(folder: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
+  const api = pathApi(platform)
+  let f = api.resolve(folder)
+  let t = api.resolve(target)
+  if (platform === 'win32') { f = f.toLowerCase(); t = t.toLowerCase() }
+  const rel = api.relative(f, t)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${api.sep}`) && !api.isAbsolute(rel))
+}
+
+/**
+ * `path` with the symlinks (junctions) of its existing part resolved; the part that does not exist yet kept as is. A
+ * dangling link on the way is followed to where it points (a write through it lands there).
+ */
+export function realExisting(path: string, platform: NodeJS.Platform = process.platform,
+                             realpath: (path: string) => string = realpathSync.native): string {
+  const api = pathApi(platform)
+  const tail: string[] = []
+  let current = api.resolve(path)
+  for (let depth = 0; depth < 4096; depth++) {
+    try {
+      const real = realpath(current)
+      return tail.length === 0 ? real : api.join(real, ...[...tail].reverse())
+    } catch {
+      let link: string | undefined
+      try { link = lstatSync(current).isSymbolicLink() ? readlinkSync(current) : undefined } catch { link = undefined }
+      if (link !== undefined) {
+        current = api.resolve(api.dirname(current), link)
+        continue
+      }
+      const parent = api.dirname(current)
+      if (parent === current) break
+      tail.push(api.basename(current))
+      current = parent
+    }
+  }
+  return api.resolve(path)
+}
+
+/**
+ * The paths an `apply_patch` input writes: its `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move
+ * to:` headers (the runtime's patch grammar: headers trimmed, a `Move to` only right after an `Update File`).
+ */
+export function patchPaths(input: string): string[] {
+  const out: string[] = []
+  let mode: 'none' | 'add' | 'update' | 'update-body' = 'none'
+  for (const raw of input.split(/\r?\n/u)) {
+    const line = mode === 'update' || mode === 'update-body' ? raw.trimEnd() : raw.trim()
+    const header = /^\*\*\* (Add File|Update File|Delete File): (.+)$/u.exec(line)
+    if (header !== null) {
+      out.push(header[2]!.trim())
+      mode = header[1] === 'Add File' ? 'add' : header[1] === 'Update File' ? 'update' : 'none'
+      continue
+    }
+    if (mode === 'update') {
+      const move = /^\*\*\* Move to: (.+)$/u.exec(line)
+      if (move !== null) { out.push(move[1]!.trim()); mode = 'update-body'; continue }
+      if (line !== '') mode = 'update-body'
+    }
+  }
+  return out
+}
+
+/** What one tool call of a bound Session touches: a shell call's `workdir`, or the files a file tool writes. */
+export interface ScopeInput {
+  readonly tool: string
+  readonly args: unknown
+  /** The binding's working folder. */
+  readonly dir: string
+  /** The Session's cwd (relative paths and workdirs resolve against it). */
+  readonly cwd: string
+  readonly platform?: NodeJS.Platform
+  readonly realpath?: (path: string) => string
+}
+
+/** Whether a call is a shell call (`SHELL_TOOLS`, or any other tool with a string `command` that is not a file tool). */
+export function isShellCall(tool: string, args: unknown): boolean {
+  if (SHELL_TOOLS.has(tool)) return true
+  return !FILE_WRITE_TOOLS.has(tool) && typeof (args as { command?: unknown } | null)?.command === 'string'
+}
+
+/**
+ * Why a bound Session's call leaves its working folder, or undefined when it stays inside (or reads only).
+ * @returns a short reason naming the offending workdir or path.
+ */
+export function scopeViolation(input: ScopeInput): string | undefined {
+  const platform = input.platform ?? process.platform
+  const api = pathApi(platform)
+  const real = (path: string): string => realExisting(path, platform, input.realpath)
+  const folder = real(input.dir)
+  if (isShellCall(input.tool, input.args)) {
+    const workdir = (input.args as { workdir?: unknown } | null)?.workdir
+    if (typeof workdir !== 'string' || workdir.trim() === '') return 'the command has no workdir'
+    const target = api.resolve(input.cwd, workdir)
+    return insideFolder(folder, real(target), platform) ? undefined : `workdir ${JSON.stringify(workdir)} is outside it`
+  }
+  if (!FILE_WRITE_TOOLS.has(input.tool)) return undefined
+  for (const path of writtenPaths(input.tool, input.args)) {
+    const target = api.resolve(input.cwd, path)
+    if (insideFolder(folder, real(target), platform)) continue
+    const through = insideFolder(input.dir, target, platform) ? ' (through a link out of it)' : ''
+    return `${JSON.stringify(path)} is outside it${through}`
+  }
+  return undefined
+}
+
+/** The denial text of a call outside the working folder. */
+export function scopeMessage(binding: DesignBinding, title: string | undefined, why: string, registered = false): string {
+  const copy = binding.variant === undefined ? 'its baseline' : `its working copy ${binding.variant}`
+  const lead = registered
+    ? `This conversation had no design yet, so the runtime registered design ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`} for this write and bound the conversation to it; this call did not run. `
+    : `This conversation works on design ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`}, ${copy}. `
+  return `${lead}Its working folder is ${binding.dir}: ${why}. Run every shell command with workdir ${JSON.stringify(binding.dir)} `
+    + '(or a folder below it) and write files only inside that folder (relative paths resolve against the workspace, '
+    + 'not the folder). Reading anything stays allowed.'
+}
+
+/** The denial text of a conversation whose working copy another conversation took over. */
+export function takenOverMessage(binding: DesignBinding, by: TakeOver): string {
+  const copy = binding.variant === undefined ? `the baseline of design ${binding.design}` : `working copy ${binding.variant} of design ${binding.design}`
+  const back = binding.variant === undefined ? `\`${DESIGN_TOOL}\` continue (design ${binding.design})` : `\`${DESIGN_TOOL}\` variant (name ${binding.variant})`
+  return `Another conversation (${by.root}) took over ${copy} (${binding.dir ?? 'its working folder'}) at ${by.bound_at}, after this `
+    + `conversation bound it. This conversation may still read it, but runs no command and writes no file there. ${back} takes it `
+    + `back; \`${DESIGN_TOOL}\` variant with a new name makes this conversation its own copy.`
+}
+
+/** The conversation that took a working copy over, and when. */
+export interface TakeOver { readonly root: string; readonly session: string; readonly bound_at: string }
+
+const sameCopy = (a: DesignBinding, b: DesignBinding): boolean =>
+  a.workspace === b.workspace && a.design === b.design && (a.variant ?? '') === (b.variant ?? '')
+
 // ------------------------------------------------------------------------------------------------ the store
 
 interface StoreOptions {
@@ -192,6 +623,14 @@ function isBinding(value: unknown): value is DesignBinding {
   return typeof b.workspace === 'string' && isAbsolute(b.workspace) && typeof b.design === 'string'
     && DESIGN_ID_PATTERN.test(b.design) && (b.variant === undefined || (typeof b.variant === 'string' && DESIGN_ID_PATTERN.test(b.variant)))
     && (b.base === undefined || typeof b.base === 'string') && typeof b.origin === 'string' && typeof b.bound_at === 'string'
+    && (b.dir === undefined || (typeof b.dir === 'string' && isAbsolute(b.dir)))
+}
+
+/** How the store makes working folders (set by `installDesignBinding`; unit tests pass their own). */
+export interface WorkingCopyOptions {
+  readonly seed?: DesignSeeder | undefined
+  readonly platform?: NodeJS.Platform | undefined
+  readonly link?: LinkMaker | undefined
 }
 
 /** The Host's design bindings, by Session id. */
@@ -202,11 +641,22 @@ export class DesignBindings {
   private readonly sources = new Map<string, DesignSource | null>()
   private options: StoreOptions = {}
   private file: string | undefined
+  private copies: WorkingCopyOptions = {}
+  /** Bindings whose folder was checked against their registration (by Session id). */
+  private readonly checked = new Map<string, DesignBinding>()
+  private readonly preparing = new Map<string, Promise<Prepared>>()
+
+  /** How working folders are seeded and linked. */
+  useWorkingCopies(options: WorkingCopyOptions): this { this.copies = options; return this }
+
+  /** The seeder in use (the actions use it unless they bring their own). */
+  get seeder(): DesignSeeder | undefined { return this.copies.seed }
 
   /** Point the store at its file (loaded now) and at the runtime's Session headers. */
   configure(options: StoreOptions): this {
     this.options = options
     this.own.clear()
+    this.checked.clear()
     this.parents.clear()
     this.resolved.clear()
     this.sources.clear()
@@ -228,7 +678,10 @@ export class DesignBindings {
       return
     }
     for (const [id, binding] of Object.entries(sessions.sessions as Record<string, unknown>)) {
-      if (isBinding(binding)) this.own.set(id, binding)
+      if (!isBinding(binding)) continue
+      // A folder outside its workspace is never used: it is computed again from the registration.
+      const { dir, ...rest } = binding
+      this.own.set(id, dir === undefined || inside(binding.workspace, dir) ? binding : rest)
     }
   }
 
@@ -267,9 +720,79 @@ export class DesignBindings {
       const own = this.own.get(id)
       if (own === undefined) continue
       if (root !== undefined && own !== root && !sameDesign(own, root)) continue
-      return own
+      return this.withDir(id, own)
     }
     return undefined
+  }
+
+  /**
+   * A binding with its working folder, checked once against its design's registration: a binding written before
+   * working folders existed gets one, a stored folder that is not its working copy's is replaced (both persisted).
+   */
+  private withDir(id: string, binding: DesignBinding): DesignBinding {
+    if (this.checked.get(id) === binding) return binding
+    let workdir: string | undefined
+    try {
+      workdir = ensureWorkdir(binding.workspace, binding.design)
+    } catch (error) {
+      this.options.warn?.(`os-optics design binding: no working folder for ${binding.design}: ${errorText(error)}`)
+      return binding
+    }
+    if (workdir === undefined) return binding
+    const dir = workingCopyDir(binding.workspace, workdir, binding.variant)
+    const filled: DesignBinding = binding.dir === dir ? binding : { ...binding, dir }
+    if (filled !== binding && this.own.get(id) === binding) {
+      this.own.set(id, filled)
+      this.save()
+    }
+    this.checked.set(id, filled)
+    return filled
+  }
+
+  /**
+   * Make sure a binding's working folder exists (created and seeded once; concurrent calls share one attempt).
+   * @param strict - a required seeding that fails throws instead of starting the folder empty.
+   */
+  async prepare(binding: DesignBinding, options: { strict?: boolean; record?: DesignRecord; seed?: DesignSeeder | undefined } = {}): Promise<Prepared> {
+    const dir = binding.dir
+    if (dir === undefined || dir === '') return { created: false }
+    const pending = this.preparing.get(dir)
+    if (pending !== undefined) return pending
+    const record = options.record ?? readDesign(binding.workspace, binding.design)
+    if (record === undefined) return { created: false }
+    const attempt = prepareWorkingCopy(binding, record, {
+      seed: options.seed ?? this.copies.seed, platform: this.copies.platform, link: this.copies.link, strict: options.strict === true,
+      warn: message => this.options.warn?.(`os-optics design binding: ${message}`),
+    }).then((done) => {
+      if (done.warning !== undefined) this.options.warn?.(`os-optics design binding: ${dir}: ${done.warning}`)
+      return done
+    }).finally(() => this.preparing.delete(dir))
+    this.preparing.set(dir, attempt)
+    return attempt
+  }
+
+  /**
+   * Whether another conversation took the Session's working copy over: it bound the same working copy (design and
+   * variant) later, explicitly (`continue`/`variant` of the user or an agent; never an inherited copy), and still holds
+   * it. Same-conversation helpers never take over their lead. Derived from the stored bindings only.
+   */
+  async takenOver(sessionId: string): Promise<TakeOver | undefined> {
+    const mine = this.bindingFor(sessionId)
+    if (mine === undefined) return undefined
+    const candidates = [...this.own].filter(([id, other]) => id !== sessionId && (other.origin === 'user' || other.origin === 'agent')
+      && sameCopy(other, mine) && other.bound_at > mine.bound_at)
+    if (candidates.length === 0) return undefined
+    const root = this.rootOf(sessionId)
+    let latest: TakeOver | undefined
+    for (const [id, other] of candidates) {
+      await this.resolve(id, undefined, 0)
+      const effective = this.bindingFor(id)
+      if (effective === undefined || effective.bound_at !== other.bound_at || !sameCopy(effective, other)) continue
+      const otherRoot = this.rootOf(id)
+      if (otherRoot === root) continue
+      if (latest === undefined || other.bound_at > latest.bound_at) latest = { root: otherRoot, session: id, bound_at: other.bound_at }
+    }
+    return latest
   }
 
   /** The Session's own binding (not inherited from a parent). */
@@ -304,7 +827,15 @@ export class DesignBindings {
    */
   async ensureBinding(agent: AgentRef): Promise<DesignBinding | undefined> {
     await this.resolve(agent.id, agent.session.header, 0)
-    return this.bindingFor(agent.id)
+    const binding = this.bindingFor(agent.id)
+    if (binding?.dir !== undefined) {
+      try {
+        await this.prepare(binding)
+      } catch (error) {
+        this.options.warn?.(`os-optics design binding: working folder ${binding.dir}: ${errorText(error)}`)
+      }
+    }
+    return binding
   }
 
   private async headerOf(id: string): Promise<HeaderLike | undefined> {
@@ -457,9 +988,7 @@ export function writtenPaths(tool: string, args: unknown): string[] {
   if (tool === 'str_replace_editor') {
     return typeof record.path === 'string' && record.command !== 'view' ? [record.path] : []
   }
-  if (tool === 'apply_patch' && typeof record.input === 'string') {
-    return [...record.input.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)].map(m => (m[1] ?? '').trim())
-  }
+  if (tool === 'apply_patch' && typeof record.input === 'string') return patchPaths(record.input)
   return []
 }
 
@@ -550,6 +1079,8 @@ export interface ActionDeps {
    * binding: the workspace's unscoped tree); undefined when unavailable.
    */
   kitHead?(workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | undefined>
+  /** Seeds a new working folder from a tree node (default: the store's seeder). */
+  readonly seed?: DesignSeeder | undefined
 }
 
 type Fail = Extract<ActionResult, { ok: false }>
@@ -560,12 +1091,29 @@ const fail = (action: ToolAction, code: DesignBindingErrorCode, message: string,
 export function summaryOf(workspace: string, record: DesignRecord, deps: Pick<ActionDeps, 'store' | 'running'>): DesignSummary {
   const active = deps.running().some(id => deps.store.bindingFor(id)?.design === record.id
     && deps.store.bindingFor(id)?.workspace === workspace)
-  const outcome = readJson(join(workspace, 'deliverable', 'outcome.json')) as { design?: unknown; status?: unknown } | undefined
-  const delivered = outcome?.design === record.id && outcome.status === 'DELIVERED'
+  const delivered = deliverableFolders(workspace, record).some((folder) => {
+    const outcome = readJson(join(folder, 'outcome.json')) as { design?: unknown; status?: unknown } | undefined
+    return outcome?.design === record.id && outcome.status === 'DELIVERED'
+  })
   return {
     id: record.id, title: record.title, spec: record.spec,
     status: active ? 'active' : delivered ? 'delivered' : 'idle', updated_at: updatedAt(workspace, record), source: record.source,
   }
+}
+
+/** Where a design's delivery records are: each working copy's `deliverable/` (and the workspace's, written before
+ *  working folders existed). */
+function deliverableFolders(workspace: string, record: DesignRecord): string[] {
+  const folders = [join(workspace, 'deliverable')]
+  if (record.workdir === undefined) return folders
+  folders.push(join(workingCopyDir(workspace, record.workdir), 'deliverable'))
+  const variants = join(workspace, ...record.workdir.split('/'), VARIANTS_DIR)
+  try {
+    for (const name of readdirSync(variants).filter(n => DESIGN_ID_PATTERN.test(n)).slice(0, MAX_ROWS)) {
+      folders.push(join(variants, name, 'deliverable'))
+    }
+  } catch { /* no variants */ }
+  return folders
 }
 
 /** The one `historical` row: the workspace's unscoped records. */
@@ -586,16 +1134,20 @@ export function summaries(workspace: string, deps: Pick<ActionDeps, 'store' | 'r
 
 /** Register a new design in `workspace` (its `design.json`, atomically). */
 export function createDesign(deps: Pick<ActionDeps, 'now' | 'newId'>, workspace: string,
-                             fields: { title: string; spec: string; root: string; source: DesignSource | null }): DesignRecord {
+                             fields: { title: string; spec: string; root: string; source: DesignSource | null }, write = true): DesignRecord {
   let id = deps.newId()
   for (let attempt = 0; readDesign(workspace, id) !== undefined && attempt < 8; attempt++) id = deps.newId()
   const at = deps.now().toISOString()
   const record: DesignRecord = {
     schema: DESIGN_SCHEMA, v: 1, id, title: fields.title, spec: fields.spec, created_at: at, updated_at: at,
-    created_by: { root: fields.root }, source: fields.source,
+    created_by: { root: fields.root }, source: fields.source, workdir: freeWorkdir(workspace, fields.title, id),
   }
-  writeJsonAtomic(join(designDir(workspace, id), DESIGN_FILE), record)
+  if (write) writeRecord(workspace, record)
   return record
+}
+
+function writeRecord(workspace: string, record: DesignRecord): void {
+  writeJsonAtomic(join(designDir(workspace, record.id), DESIGN_FILE), record)
 }
 
 /**
@@ -610,14 +1162,30 @@ function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'):
   return others.length > 0 ? `${others.length} helper(s) of this agent are still working; wait for them before changing the design` : undefined
 }
 
-function bindTo(deps: ActionDeps, sessionId: string, workspace: string, design: string, origin: BindingOrigin,
-                extra: { variant?: string; base?: string } = {}): DesignBinding {
+/**
+ * Bind a Session to a working copy: its folder made (and seeded once) first, then the binding recorded.
+ * @param design - the design id, or its registration (`write`: not on disk yet; written once the folder is ready).
+ * @param options - `strict`: a working copy that must start from a node is refused when seeding fails.
+ */
+async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, design: string | DesignRecord, origin: BindingOrigin,
+                      extra: { variant?: string; base?: string } = {}, options: { strict?: boolean; write?: boolean } = {}): Promise<DesignBinding> {
+  const record = typeof design === 'string' ? undefined : design
+  const id = record?.id ?? (design as string)
+  const workdir = record?.workdir ?? ensureWorkdir(workspace, id)
   const binding: DesignBinding = {
-    workspace, design, ...(extra.variant === undefined ? {} : { variant: extra.variant }),
+    workspace, design: id, ...(extra.variant === undefined ? {} : { variant: extra.variant }),
     ...(extra.base === undefined ? {} : { base: extra.base }), origin, bound_at: deps.now().toISOString(),
+    ...(workdir === undefined ? {} : { dir: workingCopyDir(workspace, workdir, extra.variant) }),
   }
+  await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }), seed: deps.seed })
+  if (record !== undefined && options.write === true) writeRecord(workspace, record)
   deps.store.bind(sessionId, binding)
   return binding
+}
+
+/** A working folder that could not be made: the action is refused and nothing was bound. */
+function unavailable(action: ToolAction, error: unknown): Fail {
+  return fail(action, 'UNAVAILABLE', `${errorText(error)}; nothing changed`)
 }
 
 const NEW_CHOICE = 'new'
@@ -672,8 +1240,12 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     if (name === baseline) return fail(action, 'DESIGN_INVALID', `${name} is the design's baseline branch; a variant needs its own name`)
     const base = request.base?.trim() || headNow?.node
     if (base !== undefined && !NODE_ID_PATTERN.test(base)) return fail(action, 'DESIGN_INVALID', `${JSON.stringify(base)} is not a node id`)
-    const binding = bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: name, ...(base === undefined ? {} : { base }) })
-    return done(binding)
+    try {
+      return done(await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: name, ...(base === undefined ? {} : { base }) },
+        { strict: true }))
+    } catch (error) {
+      return unavailable(action, error)
+    }
   }
 
   // new, continue, derive: they change the conversation's design.
@@ -688,13 +1260,17 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     // The same request again before anything was written: the same design (a retried call, not a second design).
     const same = records.filter(r => r.created_by.root === caller.root && key(r.title) === key(title) && key(r.spec) === key(spec)
       && !hasWrites(workspace, r.id)).at(-1)
-    if (same !== undefined) {
-      const binding = current?.design === same.id && current.workspace === workspace && current.variant === undefined
-        ? current : bindTo(deps, caller.id, workspace, same.id, origin)
-      return done(binding, { reused: true })
+    try {
+      if (same !== undefined) {
+        const binding = current?.design === same.id && current.workspace === workspace && current.variant === undefined
+          ? current : await bindTo(deps, caller.id, workspace, same, origin)
+        return done(binding, { reused: true })
+      }
+      const record = createDesign(deps, workspace, { title, spec, root: caller.root, source: null })
+      return done(await bindTo(deps, caller.id, workspace, record, origin))
+    } catch (error) {
+      return unavailable(action, error)
     }
-    const record = createDesign(deps, workspace, { title, spec, root: caller.root, source: null })
-    return done(bindTo(deps, caller.id, workspace, record.id, origin))
   }
 
   if (action === 'derive') {
@@ -715,8 +1291,13 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     const title = clip(request.title, TITLE_MAX)
     if (title === '') return fail(action, 'DESIGN_INVALID', 'a derived design needs a title')
     const spec = clip(request.spec ?? sourceRecord?.spec, SPEC_MAX)
-    const record = createDesign(deps, workspace, { title, spec, root: caller.root, source })
-    return done(bindTo(deps, caller.id, workspace, record.id, origin))
+    // Registered only once its folder holds the source version: a failed seeding leaves no half-made design.
+    const record = createDesign(deps, workspace, { title, spec, root: caller.root, source }, false)
+    try {
+      return done(await bindTo(deps, caller.id, workspace, record, origin, {}, { strict: true, write: true }))
+    } catch (error) {
+      return unavailable(action, error)
+    }
   }
 
   // continue
@@ -738,9 +1319,15 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   if (matches.length === 1) {
     const only = matches[0]!
     const own = deps.store.ownBinding(caller.id)
-    const binding = own !== undefined && own.design === only.id && own.workspace === workspace && own.variant === undefined
-      ? own : bindTo(deps, caller.id, workspace, only.id, origin)
-    return done(binding)
+    // Continuing what this conversation already holds keeps it, unless another conversation took it over since: then
+    // this explicit continue takes it back (a new binding time).
+    const keep = own !== undefined && own.design === only.id && own.workspace === workspace && own.variant === undefined
+      && await deps.store.takenOver(caller.id) === undefined
+    try {
+      return done(keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, workspace, only, origin))
+    } catch (error) {
+      return unavailable(action, error)
+    }
   }
   const candidates = matches.map(r => summaryOf(workspace, r, deps)).slice(0, MAX_ROWS)
   const ask = interactive ?? (await deps.mode()) === 'user-directed'
@@ -751,10 +1338,14 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   // Autonomous: nobody answers now. A new design keeps every original untouched; the matches are suggestions.
   const title = clip(request.title ?? query ?? wanted, TITLE_MAX)
   const record = createDesign(deps, workspace, { title, spec: clip(request.spec, SPEC_MAX), root: caller.root, source: null })
-  return done(bindTo(deps, caller.id, workspace, record.id, origin), {
-    suggestions: candidates,
-    note: 'several designs matched and nobody can be asked now, so this conversation works on a new design; the matching designs are untouched (derive from one later to build on it)',
-  })
+  try {
+    return done(await bindTo(deps, caller.id, workspace, record, origin), {
+      suggestions: candidates,
+      note: 'several designs matched and nobody can be asked now, so this conversation works on a new design; the matching designs are untouched (derive from one later to build on it)',
+    })
+  } catch (error) {
+    return unavailable(action, error)
+  }
 }
 
 async function head(deps: ActionDeps, workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | null> {
@@ -786,7 +1377,7 @@ export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessag
   if (caller.workspace === undefined || !isAbsolute(caller.workspace)) return undefined
   const fields = autoFields(await firstMessage(), deps.now())
   const record = createDesign(deps, caller.workspace, { ...fields, root: caller.root, source: null })
-  return bindTo(deps, caller.root, caller.workspace, record.id, 'auto')
+  return bindTo(deps, caller.root, caller.workspace, record, 'auto')
 }
 
 // ------------------------------------------------------------------------------------------------ the model tool
@@ -809,7 +1400,9 @@ export const TOOL_PARAMETERS = {
 
 export const TOOL_DESCRIPTION = 'The optical design this conversation works on. Every Kit, Engine and workspace-script '
   + 'command you run already reads and writes the bound design (the runtime sets DSH_OSO_DESIGN_*; never set them '
-  + 'yourself). Answering a question needs no design; the first design write of an unbound conversation registers a '
+  + 'yourself). A bound conversation works in its working folder (binding.dir, also DSH_OSO_DESIGN_DIR; scripts/ is '
+  + 'linked there): run every shell command with that folder as workdir and write files only inside it. Answering a '
+  + 'question needs no design; the first design write of an unbound conversation registers a '
   + 'new one automatically. Actions: current; list (designs of this workspace: title, spec, status); new {title, spec} '
   + '(always a new design, even for a familiar spec); continue {design | query} (an existing design the user means; '
   + 'when several match you get candidates: in User-Directed mode ask the user one short question, in Autonomous mode '
@@ -875,6 +1468,12 @@ export interface DesignBindingOptions {
   readonly store?: DesignBindings
   now?(): Date
   newId?(): string
+  /** Seeds new working folders (default: the Kit's `design_seed` module, `kitSeeder`). */
+  readonly seed?: DesignSeeder
+  /** The platform whose path rules the gate and the links follow (default: this process's). */
+  readonly platform?: NodeJS.Platform
+  /** Makes the managed links (default: `fs.symlinkSync`). */
+  readonly link?: LinkMaker
 }
 
 interface SessionEventLike { readonly type: string; readonly data?: unknown }
@@ -921,6 +1520,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     stat: async id => (await service<{ stat(id: string): Promise<{ header?: HeaderLike } | undefined> }>('sessionPersistence')?.stat(id))?.header,
     warn: message => ctx.logger?.warn(message),
   })
+  const platform = options.platform ?? process.platform
+  const seed = options.seed ?? kitSeeder(env, { platform })
+  store.useWorkingCopies({ seed, platform, link: options.link })
   // Every shell call of an agent and every host-run Kit call carries its binding (identity-env.ts).
   useBindingSource(id => store.envOf(store.bindingFor(id)))
   const agents = (): { get(id: string): LiveAgent | undefined; list(): readonly LiveAgent[] } | undefined => service('agents')
@@ -929,6 +1531,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     mode: options.mode ?? (() => currentMode(env)),
     now: options.now ?? (() => new Date()),
     newId: options.newId ?? (() => newDesignId()),
+    seed,
     running: () => {
       try { return (agents()?.list() ?? []).filter(a => a.status === 'running').map(a => a.id) } catch { return [] }
     },
@@ -989,27 +1592,51 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   }
   store.useRegistrar(async agent => register(callerOf(agent as LiveAgent)))
 
-  // The gate: no command sets the binding itself; the first design write of an unbound conversation registers one.
+  const deny = (code: DesignGateCode | 'DESIGN_ENV_RESERVED', reason: string): PreDecision =>
+    ({ kind: 'deny', reason, info: { name: DENIAL_INFO_NAME, code } })
+  const titleOf = (binding: DesignBinding): string | undefined => readDesign(binding.workspace, binding.design)?.title
+  /** A bound call outside its working folder, as a denial (undefined: inside, a read, or no folder known). */
+  const outOfScope = (exec: ExecutionLike, agent: LiveAgent, binding: DesignBinding, registered: boolean): PreDecision | undefined => {
+    if (binding.dir === undefined || binding.dir === '') return undefined
+    const cwd = workingDirectory(agent, agent.session.header) ?? binding.workspace
+    const why = scopeViolation({ tool: exec.name, args: exec.arguments, dir: binding.dir, cwd, platform })
+    return why === undefined ? undefined : deny('DESIGN_SCOPE', scopeMessage(binding, titleOf(binding), why, registered))
+  }
+
+  // The gate: no command sets the binding itself; the first design write of an unbound conversation registers one; a
+  // bound Session runs and writes inside its working folder only, and not at all in a working copy taken over.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
-    if (typeof command === 'string' && overridesBindingEnv(command)) {
-      return { kind: 'deny', reason: ENV_DENIAL, info: { name: DENIAL_INFO_NAME, code: 'DESIGN_ENV_RESERVED' } }
-    }
+    if (typeof command === 'string' && overridesBindingEnv(command)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
     const agent = exec.agent
     if (agent === undefined) return next()
     try { await store.ensureBinding(agent) } catch (error) { ctx.logger?.warn(`os-optics design binding: lineage of ${agent.id}: ${errorText(error)}`) }
-    const candidate = FILE_WRITE_TOOLS.has(exec.name) || (typeof command === 'string' && designCommand(command))
-    if (!candidate || store.bindingFor(agent.id) !== undefined) return next()
+    const writes = FILE_WRITE_TOOLS.has(exec.name)
+    const shell = isShellCall(exec.name, exec.arguments)
+    const bound = store.bindingFor(agent.id)
+    if (bound !== undefined) {
+      if (!shell && !writes) return next()
+      if (shell || writtenPaths(exec.name, exec.arguments).length > 0) {
+        const by = await store.takenOver(agent.id)
+        if (by !== undefined) return deny('DESIGN_TAKEN_OVER', takenOverMessage(bound, by))
+      }
+      return outOfScope(exec, agent, bound, false) ?? next()
+    }
+    const candidate = writes || (typeof command === 'string' && designCommand(command))
+    if (!candidate) return next()
     const decision = await next()
     if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
+    let registered: DesignBinding | undefined
     try {
       const caller = callerOf(agent)
       if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
-      await register(caller)
+      registered = await register(caller)
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
     }
-    return decision
+    // The same call is checked against the new folder: a call outside it is denied once, naming the folder.
+    const now = registered === undefined ? undefined : store.bindingFor(agent.id)
+    return (now === undefined ? undefined : outOfScope(exec, agent, now, true)) ?? decision
   })
 
   ctx.inject(['tools'], (child) => {
