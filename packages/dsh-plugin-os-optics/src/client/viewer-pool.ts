@@ -72,9 +72,9 @@ import type { ViewerLayout } from './viewer-layout.ts'
 import { boundarySource, PROBE_TIMEOUT_MS, type ProbeResult, type ViewerFrameHandle } from './viewer-frame.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
-  acceptViewerMessage, selectMessage,
+  acceptViewerMessage, DESIGN_SCOPE_CAPABILITY, selectMessage,
   type SelectionDetail, type ViewerContextMessage, type ViewerDownload, type ViewerExample, type ViewerInbound, type ViewerMessageLike,
-  type ViewerOutbound, type ViewerRejection,
+  type ViewerOutbound, type ViewerRejection, type ViewerScope,
 } from './viewer-protocol.ts'
 
 /** Connection state shown for the focused Session. */
@@ -136,6 +136,10 @@ export interface FocusTarget {
    * is scoped to that conversation's design. Absent when the Session is its own conversation.
    */
   readonly conversationId?: string | undefined
+  /** The conversation's bound design (round 8), sent to a Viewer that announced `design-scope`. */
+  readonly design?: string | undefined
+  /** The user's Viewer scope choice (`workspace`: browse every design); absent = the default for `design`. */
+  readonly scope?: ViewerScope | undefined
 }
 
 /** Why the descriptor an entry was loaded for could not be verified. */
@@ -616,9 +620,12 @@ export class ViewerPool {
     if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
       const contextAware = entry.contextAware || message.capabilities.includes('context')
+      // A select sent before this document announced `design-scope` lacked `design` and `scope`: send it again.
+      const rescope = message.capabilities.includes(DESIGN_SCOPE_CAPABILITY)
+        && !(entry.announced && entry.capabilities.includes(DESIGN_SCOPE_CAPABILITY))
       this.updateEntry(entry.url, {
         page: message.page, contextAware, capabilities: message.capabilities, announced: true, layout: message.layout,
-        announceSeq: entry.announceSeq + 1, example: message.example,
+        announceSeq: entry.announceSeq + 1, example: message.example, ...(rescope ? { selectContextId: undefined } : {}),
       })
       this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
       if (entry.url === this.cell.getSnapshot().visibleUrl) this.sendContext()
@@ -828,6 +835,7 @@ export class ViewerPool {
     if (entry.selectContextId !== s.contextId) {
       const select = selectMessage(undefined, {
         branch: f.branch, context: f.workingDirectory ?? f.workspacePath, session: f.conversationId ?? f.sessionId, lineage: f.lineage,
+        designScope: entry.capabilities.includes(DESIGN_SCOPE_CAPABILITY), design: f.design, scope: f.scope,
       })
       if (select === undefined || this.post(select)) this.updateEntry(entry.url, { selectContextId: s.contextId })
     }
@@ -1487,5 +1495,5 @@ function sameFocus(a: FocusTarget | undefined, b: FocusTarget | undefined): bool
   return a.sessionId === b.sessionId && a.workspaceId === b.workspaceId && a.workspacePath === b.workspacePath
     && a.workspaceName === b.workspaceName && a.workingDirectory === b.workingDirectory && a.branch === b.branch
     && (a.lineage ?? []).join('\n') === (b.lineage ?? []).join('\n')
-    && a.conversationId === b.conversationId
+    && a.conversationId === b.conversationId && a.design === b.design && a.scope === b.scope
 }

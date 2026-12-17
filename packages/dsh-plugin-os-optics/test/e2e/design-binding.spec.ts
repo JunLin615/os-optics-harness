@@ -1,0 +1,228 @@
+/**
+ * The conversation's design in the workbench (round 8), as the user sees it:
+ *
+ * - the header names the focused conversation's design by its title, and its menu continues another design, starts a
+ *   new one, copies the current one as a variant and browses every design in the Viewer; a refusal (the conversation
+ *   is working) reads as a sentence; ids, branches and paths are never shown; an unbound conversation shows a quiet
+ *   "No design yet", and a runtime without the route shows nothing at all;
+ * - a Viewer that announces `design-scope` gets the bound design and the scope in `os-optics.select` (`workspace`
+ *   while browsing); an earlier Viewer gets the earlier select only;
+ * - the Command Center shows the lead's activity before the first scene, from the Host's status answer, and Chat Only
+ *   shows nothing (it has no Viewer pool).
+ *
+ * The Host's design-binding route belongs to another lane: it is answered here by a page route (`page.route`) that
+ * speaks the contract (`src/design-binding-contract.ts`), so only the workbench is under test.
+ */
+import { test, expect, type Page, type Route } from '@playwright/test'
+import { openWorkbench, startRuntime, submitBrief, type Runtime } from './support.ts'
+// @ts-expect-error -- plain ESM fixture without declarations
+import { scriptMarker } from '../fixtures/mock-model/server.mjs'
+import { designBindingEn, designBindingZh } from '../../src/client/design-binding-locales.ts'
+
+test.describe.configure({ mode: 'serial' })
+test.setTimeout(180_000)
+
+const D1 = 'd-0123456789ab'
+const D2 = 'd-ba9876543210'
+const D3 = 'd-00000000c0de'
+const SCHEMA = { schema: 'os-optics.design-binding', v: 1 }
+
+interface Design { id: string; title: string; spec: string; status: string }
+
+/** A contract-speaking stand-in for the Host route: one conversation state per root, every request recorded. */
+function fakeHost(initial: { design?: Design; variant?: string } = {}) {
+  const designs: Design[] = [
+    { id: D1, title: '50 mm portrait lens', spec: 'f = 50 mm, F/1.4', status: 'idle' },
+    { id: D2, title: 'Relay for the bench', spec: '', status: 'idle' },
+  ]
+  let bound: Design | undefined = initial.design
+  let variant: string | undefined = initial.variant
+  let busy = false
+  const requests: Record<string, unknown>[] = []
+  const summary = (d: Design) => ({ ...d, updated_at: '2026-12-17T10:00:00Z', source: null })
+  const state = (kind: string, root: string) => ({
+    ...SCHEMA, kind, rootSessionId: root,
+    ...(bound === undefined ? {} : {
+      binding: { workspace: '/w', design: bound.id, origin: 'user', bound_at: '2026-12-17T10:00:00Z', ...(variant === undefined ? {} : { variant }) },
+      design: summary(bound),
+    }),
+  })
+  const handler = async (route: Route) => {
+    const request = route.request().postDataJSON() as Record<string, unknown>
+    requests.push(request)
+    const root = String(request.rootSessionId)
+    const json = (status: number, body: unknown) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+    if (busy && request.action !== 'status' && request.action !== 'list') {
+      return json(409, { ...SCHEMA, error: { code: 'DESIGN_BUSY', message: 'busy' } })
+    }
+    switch (request.action) {
+      case 'status': return json(200, state('status', root))
+      case 'list': return json(200, { ...state('list', root), designs: designs.map(summary) })
+      case 'continue': {
+        bound = designs.find(d => d.id === request.design)
+        variant = undefined
+        return bound === undefined ? json(404, { ...SCHEMA, error: { code: 'DESIGN_NOT_FOUND', message: 'x' } }) : json(200, state('continue', root))
+      }
+      case 'new': {
+        bound = { id: D3, title: String(request.title), spec: String(request.spec ?? ''), status: 'active' }
+        designs.push(bound)
+        variant = undefined
+        return json(200, state('new', root))
+      }
+      case 'variant': variant = 'variant-1'; return json(200, state('variant', root))
+      default: return json(400, { ...SCHEMA, error: { code: 'DESIGN_INVALID', message: 'x' } })
+    }
+  }
+  return {
+    handler, requests,
+    setBusy: (on: boolean) => { busy = on },
+    actions: () => requests.filter(r => r.action !== 'status'),
+  }
+}
+
+let rt: Runtime
+
+test.beforeAll(async () => {
+  rt = await startRuntime('design-binding')
+  await rt.restartViewer({ capabilities: ['scope', 'design-scope', 'layout'], page: 'live' })
+  rt.writeViewerEndpoint()
+})
+test.afterAll(async () => { await rt?.stop() })
+
+const control = (page: Page) => page.locator('[data-os-optics-header] [data-os-optics-design-binding]')
+const selects = () => rt.viewer.reports()
+  .filter(r => r.kind === 'received' && (r.message as { type?: string }).type === 'os-optics.select')
+  .map(r => r.message as { session?: string; design?: string | null; scope?: string })
+
+test('no route (an earlier Host): nothing in the header', async ({ page }) => {
+  await openWorkbench(page, rt)
+  // The runtime under test has no design-binding route yet: the control stays away, and so does any error.
+  await page.waitForTimeout(2500)
+  await expect(control(page)).toHaveCount(0)
+  expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.designBinding().state)).toBe('hidden')
+})
+
+test('bound: the title in the header, the menu\'s choices reach the Host, a refusal reads as a sentence, no id is shown', async ({ page }) => {
+  const host = fakeHost({ design: { id: D1, title: '50 mm portrait lens', spec: 'f = 50 mm, F/1.4', status: 'idle' } })
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const session = await openWorkbench(page, rt)
+  await expect(control(page)).toHaveAttribute('data-os-optics-design-binding', 'bound')
+  await expect(control(page)).toHaveText('50 mm portrait lens')
+  expect(host.requests[0]).toEqual({ action: 'status', rootSessionId: session })
+
+  // The Viewer (design-scope) is told the design and the default scope.
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D1, scope: 'design' })
+
+  // Continue another design: the list offers the other design by title.
+  await control(page).click()
+  const menu = page.locator('[data-os-optics-design-menu]')
+  await expect(menu).toBeVisible()
+  await expect(page.locator('[data-os-optics-header]')).toHaveAttribute('data-os-optics-popover', 'open')
+  await menu.locator('[data-os-optics-design-action="continue"]').click()
+  await expect(menu.locator('[data-os-optics-design-option]')).toHaveCount(1)
+  await expect(menu.locator('[data-os-optics-design-option]')).toContainText('Relay for the bench')
+  // A conversation that is working is refused: the binding stays, and the sentence says why.
+  host.setBusy(true)
+  await menu.locator('[data-os-optics-design-option="0"]').click()
+  await expect(menu.locator('[data-os-optics-design-error]')).toHaveText(designBindingEn['binding.error.DESIGN_BUSY'])
+  await expect(control(page)).toHaveText('50 mm portrait lens')
+  host.setBusy(false)
+  await menu.locator('[data-os-optics-design-option="0"]').click()
+  await expect(menu).toHaveCount(0)
+  await expect(control(page)).toHaveText('Relay for the bench')
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D2, scope: 'design' })
+
+  // Browse all designs: a Viewer choice only (no binding change), then back.
+  await control(page).click()
+  await menu.locator('[data-os-optics-design-action="browse"]').click()
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D2, scope: 'workspace' })
+  await expect(control(page)).toHaveAttribute('data-os-optics-design-browsing', 'true')
+  await control(page).click()
+  await menu.locator('[data-os-optics-design-action="back"]').click()
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D2, scope: 'design' })
+
+  // New design (keyboard): a name and the requirements.
+  await control(page).click()
+  await menu.locator('[data-os-optics-design-action="new"]').click()
+  await page.keyboard.type('Wide-field eyepiece')
+  await menu.locator('[data-os-optics-design-input="spec"]').fill('60° apparent field')
+  await page.keyboard.press('Enter')
+  await expect(control(page)).toHaveText('Wide-field eyepiece')
+  // Copy as variant: the header marks the working copy.
+  await control(page).click()
+  await menu.locator('[data-os-optics-design-action="variant"]').click()
+  await expect(control(page)).toContainText(designBindingEn['binding.variant'])
+  // Escape closes the menu and returns to the control.
+  await control(page).click()
+  await page.keyboard.press('Escape')
+  await expect(menu).toHaveCount(0)
+  await expect(control(page)).toBeFocused()
+
+  expect(host.actions().map(r => r.action)).toEqual(['list', 'continue', 'continue', 'new', 'variant'])
+  expect(host.actions().every(r => r.rootSessionId === session)).toBe(true)
+  expect(host.actions().find(r => r.action === 'new')).toEqual({ action: 'new', title: 'Wide-field eyepiece', spec: '60° apparent field', rootSessionId: session })
+  // Ids, branch names and paths are data only: never on screen.
+  const header = await page.locator('[data-os-optics-header]').innerText()
+  for (const hidden of [D1, D2, D3, 'variant-1', '/w']) expect(header).not.toContain(hidden)
+})
+
+test('unbound, in Chinese: a quiet "no design yet", and the Viewer is told there is none', async ({ browser }) => {
+  const context = await browser.newContext({ locale: 'zh-CN' })
+  const page = await context.newPage()
+  const host = fakeHost()
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const session = await openWorkbench(page, rt)
+  await expect(control(page)).toHaveAttribute('data-os-optics-design-binding', 'unbound')
+  await expect(control(page)).toHaveText(designBindingZh['binding.none'])
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: null, scope: 'conversation' })
+  await control(page).click()
+  const menu = page.locator('[data-os-optics-design-menu]')
+  // No copy of a design that does not exist; continue, new and browse are there.
+  await expect(menu.locator('[data-os-optics-design-action]')).toHaveCount(3)
+  await expect(menu.locator('[data-os-optics-design-action="variant"]')).toHaveCount(0)
+  await expect(menu.locator('[data-os-optics-design-action="new"]')).toContainText(designBindingZh['binding.new'])
+  await context.close()
+})
+
+test('an earlier Viewer (no design-scope) gets the earlier select, without design or scope', async ({ page }) => {
+  await rt.restartViewer({ capabilities: ['scope', 'layout'], page: 'live' })
+  rt.writeViewerEndpoint()
+  // The report file outlives a Viewer restart: only the selects from here on are the earlier Viewer's.
+  const before = selects().length
+  const host = fakeHost({ design: { id: D1, title: '50 mm portrait lens', spec: '', status: 'idle' } })
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const session = await openWorkbench(page, rt)
+  await expect(control(page)).toHaveText('50 mm portrait lens')
+  await expect.poll(() => selects().some(s => s.session === session)).toBe(true)
+  await page.waitForTimeout(1500)
+  expect(selects().length).toBeGreaterThan(before)
+  for (const s of selects().slice(before)) {
+    expect(s).not.toHaveProperty('design')
+    expect(s).not.toHaveProperty('scope')
+  }
+  // Browsing all designs needs a Viewer that can show them: not offered.
+  await control(page).click()
+  await expect(page.locator('[data-os-optics-design-action="browse"]')).toHaveCount(0)
+})
+
+test('Command Center: the lead\'s activity before the first scene, from the Host; Chat Only shows none', async ({ page }) => {
+  const session = await openWorkbench(page, rt)
+  await page.locator('[data-os-optics-view-button="presentation"]').click()
+  const activity = page.locator('[data-os-optics-activity]')
+  await expect(activity).toHaveCount(0)
+  const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
+  await submitBrief(page, `Design a singlet. ${scriptMarker({ steps: [[sh('sleep 12')]], final: 'SINGLET DONE.' })}`)
+  await expect(activity).toHaveText('The lead is working', { timeout: 30_000 })
+  // Separate from the Viewer's own state (its badge and pane keep their words).
+  await expect(page.locator('[data-os-optics-viewer-badge]')).toHaveCount(1)
+  expect(await page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.designActivity())).toMatchObject({ rootSessionId: session, rootRunning: true, activeCount: 0 })
+  // Chat Only: no Viewer pool, so no activity line either.
+  await page.locator('[data-os-optics-view-button="chat"]').click()
+  await expect(activity).toHaveCount(0)
+  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
+  await page.locator('[data-os-optics-view-button="presentation"]').click()
+  await expect(activity).toBeVisible()
+  // When the run ends, the line goes: no made-up activity.
+  await expect(page.locator('[data-os-optics-chat]').getByText('SINGLET DONE.')).toBeVisible({ timeout: 60_000 })
+  await expect(activity).toHaveCount(0, { timeout: 15_000 })
+})

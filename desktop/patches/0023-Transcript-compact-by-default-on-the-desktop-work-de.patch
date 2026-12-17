@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 17 Dec 2026 20:00:00 +0300
+Subject: [PATCH 23/24] Transcript compact by default on the desktop: work
+ details fold, replies stay visible, a saved choice still wins
+
+---
+ packages/client/ui-chat/src/client/apply.ts              | 3 ++-
+ packages/client/ui-chat/tests/chat-apply.client.spec.tsx | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/packages/client/ui-chat/src/client/apply.ts b/packages/client/ui-chat/src/client/apply.ts
+index be6b076bff910224a30eb887cb1504462c3830d9..560c8f23818373cdd8052aec66202a5520d2ea98 100644
+--- a/packages/client/ui-chat/src/client/apply.ts
++++ b/packages/client/ui-chat/src/client/apply.ts
+@@ -188,7 +188,8 @@ export function apply(ctx: Context): void {
+       }),
+     }, LinkOpeningRow))
+   })
+-  const transcriptView = new TranscriptViewPolicy(chatSettings, 'dshDesktop' in globalThis ? 'standard' : DEFAULT_TRANSCRIPT_VIEW_MODE)
++  // OS Optics: the desktop app starts compact (replies stay visible, tool detail folds); a saved choice still wins.
++  const transcriptView = new TranscriptViewPolicy(chatSettings, 'dshDesktop' in globalThis ? 'compact' : DEFAULT_TRANSCRIPT_VIEW_MODE)
+   const presentation = derivePresentationPolicy(transcriptView.mode, transcriptView.collapseTiming, transcriptView.foldedReplies)
+   const performancePolicy = new PerformanceUsagePolicy(chatSettings)
+   ctx.effect(() => () => { transcriptView.dispose(); performancePolicy.dispose() })
+diff --git a/packages/client/ui-chat/tests/chat-apply.client.spec.tsx b/packages/client/ui-chat/tests/chat-apply.client.spec.tsx
+index d4d3eceaf16df6fb734bd6062fac4ee8f9ca944b..2375900a4038676b29fa920e59cfa57a90d4a5ac 100644
+--- a/packages/client/ui-chat/tests/chat-apply.client.spec.tsx
++++ b/packages/client/ui-chat/tests/chat-apply.client.spec.tsx
+@@ -225,7 +225,7 @@ describe('Chat apply wiring', () => {
+ 
+   it.each([
+     { desktop: false, initial: 'detailed', choice: 'standard' },
+-    { desktop: true, initial: 'standard', choice: 'detailed' },
++    { desktop: true, initial: 'compact', choice: 'detailed' },
+   ] as const)('mirrors the Host transcript preference into its Settings row (desktop: $desktop)', async ({ desktop, initial, choice }) => {
+     if (desktop) {
+       vi.stubGlobal('dshDesktop', {})
