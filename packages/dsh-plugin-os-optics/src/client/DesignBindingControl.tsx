@@ -126,8 +126,10 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
     setPanel('list')
     void controls.list()
   }, [listRequest, controls])
+  // Focus goes into the panel, to a control that can take it (the list's rows are disabled while it loads), so the
+  // keyboard reaches the panel however it was opened: from the header, or from the line over the chat ("More").
   useEffect(() => {
-    if (open) panelRef.current?.querySelector<HTMLElement>('button, input')?.focus()
+    if (open) panelRef.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)')?.focus()
   }, [open, panel])
   if (view.state === 'hidden') return null
   const bound = view.binding

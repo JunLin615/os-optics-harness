@@ -316,7 +316,10 @@ test('a pending choice is offered to the person in the line over the chat: a req
   const menu = page.locator('[data-os-optics-design-menu]')
   await expect(menu).toHaveAttribute('data-os-optics-design-menu', 'list')
   await expect(menu.locator('[data-os-optics-design-option]')).toHaveCount(5)
+  // The keyboard is in the menu although it was opened from the line: Escape goes back to the menu, then closes it.
+  await expect.poll(() => page.evaluate(() => document.activeElement?.closest('[data-os-optics-design-menu]') !== null)).toBe(true)
   await page.keyboard.press('Escape')
+  await expect(menu).toHaveAttribute('data-os-optics-design-menu', 'menu')
   await page.keyboard.press('Escape')
   await expect(menu).toHaveCount(0)
   // One click on a name continues that requirement: the header names it, the line is gone.
