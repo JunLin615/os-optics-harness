@@ -251,7 +251,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     // Delivered right after the second branch's result, before the next call's result.
     assert.ok(checkpoints[0]!.seq > bash[1]!.seq && checkpoints[0]!.seq < bash[2]!.seq, 'checkpoint after --branch b')
     const text = JSON.stringify(checkpoints[0]!.data.content)
-    assert.match(text, /second design branch \(b\)/)
+    assert.match(text, /a second solution \(b\)/)
     assert.match(text, /os-optics-staff/)
     // The lead ignored it (no helper, no review, no strategy) and ran an unmet optimisation: the host acted, once.
     const corrective = notices(trace, CORRECTIVE_KIND)

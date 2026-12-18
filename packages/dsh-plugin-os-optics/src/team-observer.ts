@@ -6,7 +6,7 @@
  * without step, time or agent-count thresholds:
  *
  * 1. **One organisation checkpoint per conversation.** Successful shell calls are classified into design signals
- *    (`classify`): a second design branch or a Kit route, an evaluation criterion or an optimisation/study run, an
+ *    (`classify`): a second solution or a Kit route, an evaluation criterion or an optimisation/study run, an
  *    optimisation whose requirement is still unmet, manufacturing work (tolerance, sensitivity, DFX, CAD export,
  *    catalog candidates, lens search), and the terminal `outcome.py write`. At the root lead's first non-terminal
  *    signal, in Autonomous mode, the lead gets ONE notice (source kind `os-optics-team-checkpoint`) naming the signal
@@ -118,8 +118,10 @@ export interface Signal { readonly kind: SignalKind; readonly detail: string }
 export interface ShellCall { readonly command: string; readonly ok: boolean; readonly output: string }
 
 const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
-const BRANCH = String.raw`[^;&|\n]*?--branch(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
+/** The solution a command names: `--branch B`, or the Kit's newer spelling `--solution B`. */
+const BRANCH = String.raw`[^;&|\n]*?--(?:branch|solution)(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
 const COMMIT_BRANCH = new RegExp(`${KIT}node\\s+commit\\b${BRANCH}`, 'g')
+const NODE_COMMIT = new RegExp(`${KIT}node\\s+commit\\b`)
 const EVALUATE_BRANCH = new RegExp(String.raw`\bevaluate\.py\b${BRANCH}`, 'g')
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
 const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
@@ -177,7 +179,7 @@ function contentText(content: unknown): string {
     .join('\n')
 }
 
-/** Design branches a command names (`node commit --branch B`, `evaluate.py --branch B`). */
+/** The solutions a command names (`node commit --branch B` or `--solution B`, `evaluate.py --branch B`). */
 export function branchesOf(command: string): string[] {
   const out: string[] = []
   for (const pattern of [COMMIT_BRANCH, EVALUATE_BRANCH]) {
@@ -186,13 +188,19 @@ export function branchesOf(command: string): string[] {
   return out
 }
 
+/** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
+export function commitsBoundSolution(command: string): boolean {
+  return NODE_COMMIT.test(command) && branchesOf(command).length === 0
+}
+
 /**
- * The design signal of one successful shell call, given the branches seen before in this conversation. Failed calls
- * give none. Returns the branches the call named, so the caller can remember them.
+ * The design signal of one successful shell call, given the solutions seen before in this conversation. Failed calls
+ * give none. Returns the solutions the call wrote (those it names, and `bound`), so the caller can remember them.
+ * @param bound - the solution the call wrote without naming it (a commit of an agent bound to it), if any.
  */
-export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>): { signal?: Signal; branches: string[] } {
+export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bound: readonly string[] = []): { signal?: Signal; branches: string[] } {
   if (!call.ok) return { branches: [] }
-  const branches = branchesOf(call.command)
+  const branches = [...branchesOf(call.command), ...bound]
   const signal = classifyCommand(call, branches, branchesSeen)
   return signal === undefined ? { branches } : { signal, branches }
 }
@@ -208,7 +216,7 @@ function classifyCommand(call: ShellCall, branches: readonly string[], seen: Rea
   for (const branch of branches) {
     if (!all.has(branch)) {
       all.add(branch)
-      if (all.size >= 2) return { kind: 'routes', detail: `a second design branch (${branch})` }
+      if (all.size >= 2) return { kind: 'routes', detail: `a second solution (${branch})` }
     }
   }
   if (ROUTE_OPEN.test(command)) return { kind: 'routes', detail: 'a design route was opened' }
@@ -1092,8 +1100,11 @@ interface RootState {
   reviewsAtWork: ReadonlySet<string>
   /** A delivery check is being made now. */
   delivering: boolean
-  /** What the delivery step already marked in this conversation (a node id, or `commit:<Project path>`). */
+  /** What the delivery step already handled in this conversation (`node:<id>`, `project:<hash>`, `commit:<path>`). */
   readonly deliveryMarks: Set<string>
+  /** The solutions the lead committed to without naming them (its bound solution at the time), and their requirement. */
+  readonly boundSolutions: Set<string>
+  boundDesign?: string
 }
 
 interface SubagentsLike {
@@ -1199,7 +1210,7 @@ export class TeamObserver {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
       work: 0, workDetail: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
-      deliveryMarks: new Set(),
+      deliveryMarks: new Set(), boundSolutions: new Set(),
     }
     const own = await this.ownEvents(root)
     for (const [index, event] of own.entries()) {
@@ -1430,7 +1441,26 @@ export class TeamObserver {
     if (call === undefined) return
     const root = this.rootOf(agent)
     const state = await this.state(root)
-    const { signal, branches } = classify(call, state.branches)
+    // The lead's commit that names no solution writes the one it is bound to: a second solution started with the
+    // `requirement` tool is a second line of work exactly as `--branch B` was.
+    let bound: string[] = []
+    if (call.ok && !isSubagent(agent.session.header) && commitsBoundSolution(call.command)) {
+      try {
+        const binding = await this.designOf(agent)
+        if (binding !== undefined) {
+          // A solution of another requirement is no second line of this one: what was counted for the requirement the
+          // conversation left is forgotten.
+          if (state.boundDesign !== binding.design) {
+            for (const name of state.boundSolutions) state.branches.delete(name)
+            state.boundSolutions.clear()
+            state.boundDesign = binding.design
+          }
+          bound = [solutionOf(binding)]
+          state.boundSolutions.add(bound[0]!)
+        }
+      } catch { bound = [] }
+    }
+    const { signal, branches } = classify(call, state.branches, bound)
     for (const branch of branches) state.branches.add(branch)
     // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
     if (!isSubagent(agent.session.header) && this.delivered.has(root) && isStrategyDecision(call)) state.decided = true

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
-  PACKAGED_KIT_PREFIX, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  PACKAGED_KIT_PREFIX, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
@@ -60,7 +60,51 @@ test('a failed call gives no signal; a branch seen before gives no new routes si
   assert.equal(classify(ok('os-optics-kit node commit --branch b'), new Set(['a'])).signal?.kind, 'routes')
 })
 
-const routes: Signal = { kind: 'routes', detail: 'a second design branch (b)' }
+test('words-and-client-7: a second solution is the signal, however it is named: --branch, --solution, or the solution the lead is bound to', async () => {
+  // The words people and the model read say Solution.
+  assert.deepEqual(classify(ok('os-optics-kit node commit p.json --branch b'), new Set(['a'])).signal, { kind: 'routes', detail: 'a second solution (b)' })
+  // The Kit's newer spelling of the option.
+  for (const command of ['os-optics-kit node commit p.json --solution b -m x', 'os-optics-kit node commit --solution=b p.json', 'python scripts/evaluate.py --solution "b" cases/x']) {
+    assert.deepEqual(branchesOf(command), ['b'], command)
+    assert.equal(classify(ok(command), new Set(['a'])).signal?.kind, 'routes', command)
+  }
+  // A commit that names no solution writes the bound one.
+  assert.equal(commitsBoundSolution('os-optics-kit node commit project.json -m "first"'), true)
+  assert.equal(commitsBoundSolution('os-optics-kit node commit project.json --solution b'), false)
+  assert.equal(commitsBoundSolution('os-optics-kit node log'), false)
+  assert.equal(commitsBoundSolution('os-optics project run p.json --out-dir r'), false)
+  assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), none, ['s1']), { branches: ['s1'] })
+  assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), new Set(['s1']), ['b2']), { signal: { kind: 'routes', detail: 'a second solution (b2)' }, branches: ['b2'] })
+  assert.equal(classify(ok('os-optics-kit node commit project.json'), new Set(['s1']), ['s1']).signal, undefined)
+  // At run time: the lead starts a second solution with the `requirement` tool (no --branch anywhere) and commits there.
+  let solution = 'old-line'
+  let design = 'd-000000000001'
+  const f = fakeRuntime('autonomous', [], { options: { bindings: { bindingFor: (id: string) => (id === 'S-lead'
+    ? { workspace: '/w', design, variant: solution, origin: 'agent', bound_at: 'x' } satisfies DesignBinding : undefined) } } })
+  await call(f, 'S-lead', 'os-optics-kit node commit project.json -m other-requirement')
+  // The conversation moves to another requirement: its solution there is no second line of work.
+  design = 'd-0123456789ab'
+  solution = 's1'
+  await call(f, 'S-lead', 'os-optics-kit node commit project.json -m baseline')
+  await call(f, 'S-lead', 'os-optics-kit node commit project.json -m again')
+  assert.deepEqual(await step(f, 'S-lead'), [], 'one solution is no checkpoint')
+  solution = 'b2'
+  // A helper's commit on its own solution is not the lead's second line of work.
+  f.agents.set('S-c', { id: 'S-c', status: 'running', session: { header: { id: 'S-c', origin: 'subagent', parentSession: 'S-lead' } }, ctx: {} })
+  await call(f, 'S-c', 'os-optics-kit node commit project.json -m helper')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  await call(f, 'S-lead', 'os-optics-kit node commit project.json -m asphere')
+  const said = await step(f, 'S-lead') as unknown as { source: { kind: string; summary: string }; content: { text: string }[] }[]
+  assert.deepEqual(said.map(m => [m.source.kind, m.source.summary]), [[CHECKPOINT_KIND, 'Team checkpoint: a second solution (b2)']])
+  assert.match(said[0]!.content[0]!.text, /^OS Optics team checkpoint \(once per conversation\): a second solution \(b2\)\./)
+  // An unbound conversation (the workspace-wide records): a plain commit is no signal, as before.
+  const unbound = fakeRuntime()
+  await call(unbound, 'S-lead', 'os-optics-kit node commit project.json -m one')
+  await call(unbound, 'S-lead', 'os-optics-kit node commit project.json -m two')
+  assert.deepEqual(await step(unbound, 'S-lead'), [])
+})
+
+const routes: Signal = { kind: 'routes', detail: 'a second solution (b)' }
 
 test('the checkpoint goes only to the root lead, in Autonomous mode, once, for a non-terminal signal', () => {
   const base = { mode: 'autonomous' as const, preset: 'os-optics-lead', isRoot: true, alreadyNotified: false, signal: routes }
@@ -76,7 +120,7 @@ test('the checkpoint goes only to the root lead, in Autonomous mode, once, for a
 
 test('the checkpoint names the signal, offers the three choices with exact commands, and leaves the user in charge', () => {
   const text = checkpointText(routes, { helpers: 0, reviews: 0, team: false })
-  for (const words of ['a second design branch (b)', 'Decide now', 'team task open', 'team brief tactical-commander',
+  for (const words of ['a second solution (b)', 'Decide now', 'team task open', 'team brief tactical-commander',
     'agent_preset: "os-optics-commander"', 'team review start optical', `agent_preset: "${STAFF_PRESET}"`,
     'subagent_fork', 'team ledger add strategy', 'team init', 'decision from the user', 'will not be repeated']) {
     assert.ok(text.includes(words), words)
@@ -913,7 +957,7 @@ test('delivery notices: what was started, what was not and why; the unreviewed s
   const nothing = startedText('x', [], [{ kind: 'optical', reason: 'r' }, { kind: 'mission', reason: 'r' }])
   assert.match(nothing, /Nothing was started, and OS Optics will not try again/)
   assert.match(nothing, /state the unreviewed scope apart from the physical results/)
-  const surfaced = surfaceText('a second design branch (b)', ['optical', 'mission'], 'decided', false)
+  const surfaced = surfaceText('a second solution (b)', ['optical', 'mission'], 'decided', false)
   assert.match(surfaced, /Unreviewed: no optical review; no mission review\. You recorded your decision/)
   assert.match(surfaced, /team review start optical` and `os-optics-kit team review start mission`/)
   const stale = surfaceText('x', ['optical'], 'own-reviews', true)
