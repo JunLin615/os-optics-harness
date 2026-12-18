@@ -1,12 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
-  PACKAGED_KIT_PREFIX, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  PACKAGED_KIT_PREFIX, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
@@ -1484,23 +1485,51 @@ test('runtime: a lead bound to variant aspheric of a design whose baseline was r
 
 // ---- P4.4: delivery marks the delivered node
 
-test('delivery target (pure): the last committed node the outcome lists for this solution, else the solution\'s newest node, else the Project to commit', () => {
+const hex = (digit: string): string => digit.repeat(64)
+
+test('delivery target (pure): the node the outcome lists, else the node that holds the delivered Project, else the Project to commit', () => {
   const outcome = (extra: Record<string, unknown>): unknown => ({ schema_version: 2, status: 'DELIVERED', ...extra })
   // Not delivered: nothing to mark.
   for (const doc of [null, 'x', {}, { status: 'PARTIAL' }, { status: 'FAILED', nodes: [{ id: 'abcdef12', branch: 'b', status: 'COMMITTED' }] }]) {
-    assert.equal(deliveryTarget(doc, 'b', 'abcdef12'), undefined, JSON.stringify(doc))
+    assert.equal(deliveryTarget(doc, 'b', { head: 'abcdef12' }), undefined, JSON.stringify(doc))
   }
-  // The solution's newest node (every finished run is one).
-  assert.deepEqual(deliveryTarget(outcome({}), 'b', 'abcdef12'), { node: 'abcdef12' })
-  // A node the outcome itself names for this solution wins; other solutions' nodes and pending ones do not count.
+  // An outcome that names no Project: the solution's newest node (nothing says it holds another one).
+  assert.deepEqual(deliveryTarget(outcome({}), 'b', { head: 'abcdef12' }), { node: 'abcdef12' })
+  // A node the outcome itself names for this solution wins; pending and malformed ones do not count.
   const nodes = [{ id: '111111aa', branch: 'b', status: 'COMMITTED' }, { id: '222222bb', branch: null, status: 'COMMITTED' },
     { id: '333333cc', branch: 'other', status: 'COMMITTED' }, { id: null, branch: 'b', status: 'PENDING_KIT_NODE' }, { id: 'not a node', branch: 'b' }]
-  assert.deepEqual(deliveryTarget(outcome({ nodes }), 'b', 'abcdef12'), { node: '222222bb' })
-  assert.deepEqual(deliveryTarget(outcome({ nodes: nodes.slice(2) }), 'b', 'abcdef12'), { node: 'abcdef12' })
+  assert.deepEqual(deliveryTarget(outcome({ nodes }), 'b', { head: 'abcdef12' }), { node: '222222bb' })
+  // windows-and-kit-2: a node the outcome lists on another solution (committed with a one-off --branch) is the
+  // delivered node; it is not discarded for the bound solution's newest node, or for a new commit.
+  assert.deepEqual(deliveryTarget(outcome({ nodes: nodes.slice(2) }), 'b', { head: 'abcdef12' }), { node: '333333cc' })
+  assert.deepEqual(deliveryTarget(outcome({ nodes: nodes.slice(2), project: { path: 'deliverable/project.json' } }), 'main', {}), { node: '333333cc' })
+  // windows-and-kit-3: without a listed node the mark goes to the node that holds the delivered Project: the newest
+  // node, an ancestor (one more change was tried after the delivered run), or another solution's newest node.
+  const tree = { head: hex('1'), nodes: [{ id: hex('1'), hash: hex('a'), sha256: hex('5') }, { id: hex('2'), hash: hex('b'), sha256: hex('6') }, { id: hex('3'), hash: hex('c') }] }
+  const delivered = (hash?: string, path: string | null = 'deliverable/project.json'): unknown =>
+    outcome({ project: { ...(path === null ? {} : { path }), ...(hash === undefined ? {} : { hash }) } })
+  assert.deepEqual(deliveryTarget(delivered(hex('a')), 'b', tree), { node: hex('1') })
+  assert.deepEqual(deliveryTarget(delivered(`osc1:${hex('b').toUpperCase()}`), 'b', tree), { node: hex('2') }, 'a scheme prefix and case do not matter')
+  assert.deepEqual(deliveryTarget(delivered(hex('c'), null), 'b', tree), { node: hex('3') })
+  // No node holds it: the Project is committed with the mark; never the newest node, which holds another Project.
+  assert.deepEqual(deliveryTarget(delivered(hex('d')), 'b', tree), { project: 'deliverable/project.json' })
+  assert.equal(deliveryTarget(delivered(hex('d'), null), 'b', tree), undefined, 'nothing to commit, and the newest node is known to hold another Project')
+  // The same bytes as a node's stored Project: that node, whatever the outcome says about hashes.
+  assert.deepEqual(deliveryTarget(delivered(), 'b', { ...tree, sha256: hex('6') }), { node: hex('2') })
+  assert.deepEqual(deliveryTarget(delivered('not a hash'), 'b', { ...tree, sha256: hex('6') }), { node: hex('2') })
+  assert.deepEqual(deliveryTarget(delivered(), 'b', { ...tree, sha256: hex('7') }), { project: 'deliverable/project.json' })
+  // Nothing can be compared (no hash, no readable file, or no node read): the Project is committed (the Kit answers
+  // the newest node when it already records this state); with no Project named at all, the newest node.
+  assert.deepEqual(deliveryTarget(delivered(), 'b', tree), { project: 'deliverable/project.json' })
+  assert.deepEqual(deliveryTarget(delivered(hex('a')), 'b', { head: hex('1') }), { project: 'deliverable/project.json' })
+  assert.deepEqual(deliveryTarget(delivered(hex('a'), null), 'b', { head: hex('1') }), { node: hex('1') })
+  assert.deepEqual(deliveredProject(delivered(`OSC1:${hex('A')}`)), { path: 'deliverable/project.json', hash: hex('a') })
+  assert.deepEqual(deliveredProject({ project: { path: '', hash: 'x' } }), {})
   // A deliverable that has no node: its Project is committed with the mark.
-  assert.deepEqual(deliveryTarget(outcome({ project: { path: 'deliverable/project.json', hash: 'osc1:x' } }), 'b', undefined), { project: 'deliverable/project.json' })
-  assert.deepEqual(deliveryTarget(outcome({ project: { path: 'deliverable/project.json' } }), 'b', 'garbage'), { project: 'deliverable/project.json' })
-  assert.equal(deliveryTarget(outcome({}), 'b', undefined), undefined)
+  assert.deepEqual(deliveryTarget(outcome({ project: { path: 'deliverable/project.json', hash: 'osc1:x' } }), 'b', {}), { project: 'deliverable/project.json' })
+  assert.deepEqual(deliveryTarget(outcome({ project: { path: 'deliverable/project.json' } }), 'b', { head: 'garbage' }), { project: 'deliverable/project.json' })
+  assert.equal(deliveryTarget(outcome({}), 'b', {}), undefined)
+  assert.equal(deliveryTarget(outcome({}), 'b'), undefined)
   // An earlier Kit says so through its parser; any other refusal is a refusal.
   assert.equal(kitLacksCommand({ code: 'ValueError', message: "argument {commit,log}: invalid choice: 'mark' (choose from commit, log)" }), true)
   assert.equal(kitLacksCommand({ code: 'ValueError', message: 'unrecognized arguments: --mark delivery' }), true)
@@ -1508,14 +1537,17 @@ test('delivery target (pure): the last committed node the outcome lists for this
   assert.equal(kitLacksCommand({ code: 'ValueError', message: 'invalid duration' }), false)
 })
 
-/** A lead bound to solution `solution` of a requirement whose tree has `head` on that solution (and its working folder). */
-function boundDelivery(opts: { solution?: string; head?: string; mode?: 'autonomous' | 'user-directed'; kit?: (args: readonly string[]) => KitRun } = {}) {
-  const solution = opts.solution ?? 'b2'
+/**
+ * A lead bound to solution `solution` of a requirement whose tree has `head` on that solution (and its working folder).
+ * `legacy`: a binding stored before solutions (no solution named: the solution `main`, in `<folder>/main`).
+ */
+function boundDelivery(opts: { solution?: string; head?: string; legacy?: boolean; mode?: 'autonomous' | 'user-directed'; kit?: (args: readonly string[]) => KitRun } = {}) {
+  const solution = opts.legacy === true ? 'main' : opts.solution ?? 'b2'
   let ws = ''
   const f = correctiveRuntime({
     mode: opts.mode ?? 'autonomous', kit: opts.kit ?? (() => ({ exit: 0, stdout: '{"status":"COMPLETED","marked":true}\n', stderr: '' })),
     options: { platform: 'linux', bindings: { bindingFor: (id: string) => (id === 'S-lead' ? {
-      workspace: ws, design: DESIGN, variant: solution, origin: 'agent', bound_at: 'x', dir: join(ws, 'designs/lens-0123ab', solution),
+      workspace: ws, design: DESIGN, ...(opts.legacy === true ? {} : { variant: solution }), origin: 'agent', bound_at: 'x', dir: join(ws, 'designs/lens-0123ab', solution),
     } satisfies DesignBinding : undefined) } },
   })
   ws = f.workspace
@@ -1530,8 +1562,126 @@ function boundDelivery(opts: { solution?: string; head?: string; mode?: 'autonom
     await call(f, 'S-lead', 'python scripts/outcome.py write --status DELIVERED', '{"status":"WRITTEN"}')
   }
   const marks = (): typeof f.kitCalls => f.kitCalls.filter(c => c.args[0] === 'node')
-  return { f, dir, write, marks }
+  const tree = join(ws, '.os-optics/designs', DESIGN)
+  /** A node file as the Kit writes it (the members the delivery step reads). */
+  const node = (id: string, project: { hash: string; sha256?: string }, parents: string[] = []): void => {
+    mkdirSync(join(tree, 'nodes'), { recursive: true })
+    writeFileSync(join(tree, 'nodes', `${id}.json`), JSON.stringify({ node_id: id, identity: { parents, project: { size: 1, sha256: hex('0'), ...project } } }))
+  }
+  /** Point a solution's branch at a node. */
+  const ref = (name: string, id: string): void => {
+    mkdirSync(join(tree, 'refs/heads'), { recursive: true })
+    writeFileSync(join(tree, 'refs/heads', name), `${id}\n`)
+  }
+  return { f, dir, write, marks, node, ref, tree }
 }
+
+const DELIVERED = { status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } }
+const COMMIT = ['node', 'commit', 'deliverable/project.json', '--mark', 'delivery', '-m', 'Delivered']
+
+test('windows-and-kit-3: the delivery mark goes to the node that holds the delivered Project, not to whatever node is newest', async () => {
+  const b = boundDelivery()
+  // The delivered state, then one more change the lead tried and rejected: the newest node is not what was delivered.
+  b.node(hex('1'), { hash: hex('a') })
+  b.node(hex('2'), { hash: hex('b') }, [hex('1')])
+  b.ref('b2', hex('2'))
+  writeFileSync(join(b.dir, 'deliverable/project.json'), '{"delivered":"a"}\n')
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: `osc1:${hex('a')}` } })
+  assert.deepEqual(b.marks().map(c => [c.args, c.cwd]), [[['node', 'mark', hex('1'), 'delivery'], b.f.workspace]])
+  // The same outcome again: not marked twice.
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: `osc1:${hex('a')}` }, summary: 'again' })
+  assert.equal(b.marks().length, 1)
+  // The lead revises the deliverable after a review and writes the outcome again: no node holds the revised Project,
+  // so it is committed with the mark (before: `node mark` of the old node again, a no-op, and nothing recorded).
+  writeFileSync(join(b.dir, 'deliverable/project.json'), '{"delivered":"c"}\n')
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: `osc1:${hex('c')}` } })
+  assert.deepEqual(b.marks().slice(1).map(c => [c.args, c.cwd]), [[COMMIT, b.dir]])
+  assert.equal(b.marks()[1]!.env.DSH_OSO_DESIGN_VARIANT, 'b2', 'the commit lands on the bound solution')
+  // The Kit made that node; the outcome written once more is the same delivery.
+  b.node(hex('3'), { hash: hex('c') }, [hex('2')])
+  b.ref('b2', hex('3'))
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: `osc1:${hex('c')}` }, summary: 'again' })
+  assert.equal(b.marks().length, 2)
+  // An outcome without a hash: the delivered file's own bytes find the node that stores them.
+  const bytes = '{"delivered":"d"}\n'
+  writeFileSync(join(b.dir, 'deliverable/project.json'), bytes)
+  b.node(hex('4'), { hash: hex('d'), sha256: createHash('sha256').update(bytes).digest('hex') }, [hex('3')])
+  b.node(hex('5'), { hash: hex('e') }, [hex('4')])
+  b.ref('b2', hex('5'))
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json' } })
+  assert.deepEqual(b.marks().at(-1)!.args, ['node', 'mark', hex('4'), 'delivery'])
+})
+
+test('windows-and-kit-3: an assistant that never commits: each delivered Project is committed once, a revised one again', async () => {
+  const b = boundDelivery()
+  writeFileSync(join(b.dir, 'deliverable/project.json'), '{"v":1}\n')
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('a') } })
+  // The Kit's commit made the solution's first node.
+  b.node(hex('1'), { hash: hex('a') })
+  b.ref('b2', hex('1'))
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('a') }, summary: 'again' })
+  assert.deepEqual(b.marks().map(c => c.args), [COMMIT])
+  writeFileSync(join(b.dir, 'deliverable/project.json'), '{"v":2}\n')
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('b') } })
+  assert.deepEqual(b.marks().map(c => c.args), [COMMIT, COMMIT], 'the revised deliverable is recorded, not skipped as already marked')
+})
+
+test('windows-and-kit-2: a binding stored before solutions: the node on the assistant\'s own branch is marked; no solution main with a duplicate node is made', async () => {
+  // The tree an earlier Kit left: the assistant committed with --branch custom-asphere; HEAD names main, which has no node.
+  const tree = (b: ReturnType<typeof boundDelivery>): void => {
+    b.node(hex('1'), { hash: hex('a') })
+    b.ref('custom-asphere', hex('1'))
+    writeFileSync(join(b.tree, 'refs/HEAD'), 'ref: refs/heads/main\n')
+    writeFileSync(join(b.dir, 'deliverable/project.json'), '{"delivered":"a"}\n')
+  }
+  // The outcome lists the node with its branch (`--node ID@custom-asphere`).
+  const listed = boundDelivery({ legacy: true })
+  tree(listed)
+  await listed.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('a') }, nodes: [{ id: hex('1'), branch: 'custom-asphere', status: 'COMMITTED' }] })
+  assert.deepEqual(listed.marks().map(c => c.args), [['node', 'mark', hex('1'), 'delivery']])
+  // The outcome lists no node: the node of the other branch that holds the delivered Project is found.
+  const found = boundDelivery({ legacy: true })
+  tree(found)
+  await found.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('a') } })
+  assert.deepEqual(found.marks().map(c => c.args), [['node', 'mark', hex('1'), 'delivery']])
+  assert.equal(existsSync(join(found.tree, 'refs/heads/main')), false)
+  // Every Kit call of that conversation names the solution the Host shows.
+  assert.deepEqual([found.marks()[0]!.env.DSH_OSO_DESIGN_ID, found.marks()[0]!.env.DSH_OSO_DESIGN_VARIANT], [DESIGN, 'main'])
+  // A new binding whose assistant committed with a one-off --branch: the same (no "Delivered" child on its own solution).
+  const oneOff = boundDelivery({ solution: 's1' })
+  tree(oneOff)
+  await oneOff.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('a') } })
+  assert.deepEqual(oneOff.marks().map(c => c.args), [['node', 'mark', hex('1'), 'delivery']])
+  // A deliverable no node holds is committed to the bound solution, which is `main` for this binding.
+  const fresh = boundDelivery({ legacy: true })
+  tree(fresh)
+  await fresh.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('f') } })
+  assert.deepEqual(fresh.marks().map(c => [c.args, c.cwd, c.env.DSH_OSO_DESIGN_VARIANT]), [[COMMIT, fresh.dir, 'main']])
+})
+
+test('windows-and-kit-2/3: a failure of the delivery step never holds or repeats the delivery; a damaged tree is read as far as it goes', async () => {
+  const warnings: string[] = []
+  let fail = true
+  const b = boundDelivery({ kit: () => (fail ? { exit: 4, stdout: '', stderr: '{"error": {"code": "LOCK_TIMEOUT", "message": "the tree is locked"}}\n' }
+    : { exit: 0, stdout: '{"status":"COMPLETED"}\n', stderr: '' }) })
+  ;(b.f.ctx as { logger?: unknown }).logger = { warn: (m: string) => warnings.push(m), info: () => {} }
+  // Damaged files on the way: a node that is not JSON, a ref that is not a node id, a folder where the Project should be.
+  b.node(hex('2'), { hash: hex('b') }, [hex('1')])
+  mkdirSync(join(b.tree, 'nodes'), { recursive: true })
+  writeFileSync(join(b.tree, 'nodes', `${hex('1')}.json`), '{not json')
+  b.ref('b2', hex('2'))
+  b.ref('other', 'not a node')
+  mkdirSync(join(b.dir, 'deliverable/project.json'))
+  // The outcome call returns although the Kit refused; the failure is logged once.
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('b') } })
+  assert.deepEqual(b.marks().map(c => c.args), [['node', 'mark', hex('2'), 'delivery']])
+  assert.equal(warnings.filter(m => /could not mark the delivery/.test(m)).length, 1)
+  // The review check of the same outcome is not disturbed, and the next outcome tries the mark once more.
+  fail = false
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('b') }, summary: 'again' })
+  await b.write({ ...DELIVERED, project: { path: 'deliverable/project.json', hash: hex('b') }, summary: 'and again' })
+  assert.equal(b.marks().length, 2, 'tried again once, then done')
+})
 
 test('P4.4 runtime: a DELIVERED outcome of a bound solution marks its newest node as the delivery, once, as the lead would', async () => {
   const b = boundDelivery({ head: 'abcdef12' })
