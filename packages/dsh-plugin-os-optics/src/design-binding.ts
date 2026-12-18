@@ -18,11 +18,18 @@
  *   read-only lookup, `readOnlyCommand`, or a file tool writing inside the workspace):
  *   - in a workspace without requirements the runtime registers a NEW requirement (fallback name and statement from the
  *     conversation's first user message) and binds the conversation to it, so the same call runs in its working folder;
- *   - in a workspace that already has requirements the write is refused ONCE (`REQUIREMENT_CHOICE`) with the list and
- *     the two exact answers (continue one, or a new one with a name and a statement). The next write of a conversation
- *     that still chose nothing is not refused again: the runtime starts a new requirement for it (fallback fields), as
- *     in an empty workspace, and says so in the chat. A new requirement never changes an existing one, so the escape is
- *     safe when nobody answers, and a weaker model cannot loop on the refusal.
+ *   - in a workspace that already has requirements the choice is the lead's (which requirement a conversation serves is
+ *     a strategic decision, made from the user's words and the record; a task outlives the conversation that started
+ *     it, so taking an existing requirement up again is the normal case). Writes are refused (`REQUIREMENT_CHOICE`)
+ *     until the lead has chosen: the lead with the list, the two exact answers (continue one, or a new one with a name
+ *     and a statement), what it may read first and how to decide in the design mode in force (ask the user and end
+ *     the turn in User-Directed mode; decide from the user's words in Autonomous mode); a helper with the instruction
+ *     to tell its lead and stop writing, while the lead is sent the choice as a notice (once). The route tells the
+ *     workbench that a choice is pending (`DesignBindingAnswer.choice`), so the person can settle it there. The last
+ *     resort: a lead that was refused in `CHOICE_REFUSALS_AUTONOMOUS` (3) or `CHOICE_REFUSALS_USER_DIRECTED` (6)
+ *     separate model steps and writes again gets a new requirement started by the runtime (fallback fields), which
+ *     never changes an existing one, and the lead and the person are told. The count is kept in memory: a restart
+ *     starts it again.
  *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
  *   `KIT_TREE_COMMANDS`), never creates a requirement. A registration or working folder
  *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
@@ -75,13 +82,14 @@ import { currentMode, type DesignMode } from './policy.ts'
 import { resolveKitPython } from './run-publish.ts'
 import { kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
 import {
+  CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED,
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
   DESIGN_STORE_DIR, DESIGN_TOOL, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
   REQUIREMENT_TOOL, RESERVED_SOLUTIONS, REVISIONS_MAX, SPEC_MAX, STATEMENT_MAX, VARIANTS_DIR, WORK_ROOT, bindingEnv,
   designFolderName, parseDesignBindingRequest, solutionOf, solutionRel, workingCopyRel,
   type BindingEnvKey, type BindingOrigin, type DesignBinding, type DesignBindingAnswer, type DesignBindingError,
   type DesignBindingErrorCode, type DesignBindingRequest, type DesignGateCode, type DesignRecord, type DesignSource,
-  type DesignSummary, type RequirementRevision,
+  type DesignSummary, type RequirementChoice, type RequirementRevision,
 } from './design-binding-contract.ts'
 
 export const BINDINGS_SCHEMA = 'os-optics.design-bindings'
@@ -1555,6 +1563,9 @@ export interface ActionRequest {
   /** Earlier name of `from` (a node id); derive: the source's node. */
   readonly base?: string | undefined
   readonly source?: string | undefined
+  /** new, without a name: take the name and the statement from the conversation's first message (the person answered
+   *  a pending choice with "Start a new requirement"; the lead corrects them). */
+  readonly fallbackName?: boolean | undefined
 }
 
 /** One head node as `show` reports it. */
@@ -1771,7 +1782,8 @@ export function renameDesign(deps: Pick<ActionDeps, 'now'>, workspace: string, i
 
 /**
  * Whether the caller may change its binding now: a helper never rebinds its conversation (only starts a solution for
- * itself), and nobody rebinds while one of its own helpers runs.
+ * itself), and nobody rebinds while one of its own helpers runs (a conversation that has no requirement yet has
+ * nothing to rebind: its lead may choose at any time).
  */
 function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'): string | undefined {
   if (scope === 'conversation' && caller.id !== caller.root) {
@@ -1780,6 +1792,9 @@ function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'):
     return 'a helper cannot change the requirement of the conversation it works in; the lead decides (a helper may start a solution for itself: '
       + `\`${REQUIREMENT_TOOL}\` {"action":"solution","solution":"<name>","from":"current"})`
   }
+  // The first requirement of a conversation that has none changes nothing under running work: its helpers were
+  // refused every write until now, and they inherit what the lead chooses.
+  if (scope === 'conversation' && deps.store.bindingFor(caller.id) === undefined) return undefined
   const others = deps.running().filter(id => id !== caller.id && deps.store.descendsFrom(id, caller.id))
   return others.length > 0 ? `${others.length} helper(s) of this agent are still working; wait for them before changing the requirement or solution` : undefined
 }
@@ -2146,9 +2161,16 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   }
 
   if (action === 'new') {
-    const name = clip(givenName, NAME_MAX)
-    if (name === '') return fail(action, 'DESIGN_INVALID', `a new requirement needs a name: ${NEW_CALL}`)
+    let name = clip(givenName, NAME_MAX)
     let statement = statementText(givenStatement)
+    if (name === '' && request.fallbackName === true) {
+      let first: string | undefined
+      try { first = await deps.firstMessage?.(caller.root) } catch { first = undefined }
+      const fields = autoFields(first, deps.now())
+      name = fields.name
+      if (statement === '') statement = fields.statement
+    }
+    if (name === '') return fail(action, 'DESIGN_INVALID', `a new requirement needs a name: ${NEW_CALL}`)
     // The statement is the assistant's to write; the conversation's first message is only the fallback.
     if (statement === '' && origin === 'agent') {
       try { statement = statementText(await deps.firstMessage?.(caller.root)) } catch { statement = '' }
@@ -2338,44 +2360,81 @@ function choiceRow(row: DesignSummary, index: number, detail: boolean): string {
   return `${index + 1}. ${row.id} ${JSON.stringify(row.title)}${statement === '' ? '' : `: ${statement}`}${tail}`
 }
 
+/** The refused steps of a lead after which the runtime starts a new requirement itself (`CHOICE_REFUSALS_*`). */
+export function choiceLimit(mode: DesignMode | undefined): number {
+  return mode === 'autonomous' ? CHOICE_REFUSALS_AUTONOMOUS : CHOICE_REFUSALS_USER_DIRECTED
+}
+
+const requirementCount = (rows: readonly DesignSummary[]): string => {
+  const own = rows.filter(row => row.status !== 'historical').length
+  return own === 1 ? 'one' : String(own)
+}
+
 /**
- * The refusal of the first write of an unbound conversation in a workspace that already has requirements
- * (`REQUIREMENT_CHOICE`): the list (name, statement summary, status, last activity), the two exact answers, and what
- * happens when the conversation writes again without choosing.
- * @param rows - the workspace's requirements, most recently changed first (the historical row included, if any).
- * @param options - `helper`: the caller is a helper (only its lead can choose); `mode`: the design mode in force.
+ * What a lead needs to choose: the list (name, statement summary, status, last activity), the two exact answers, what
+ * it may read first, and how to decide in the design mode in force.
  */
-export function choiceMessage(rows: readonly DesignSummary[], options: { helper?: boolean; mode?: DesignMode } = {}): string {
+function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined): string[] {
   const own = rows.filter(row => row.status !== 'historical')
   const shown = own.slice(0, CHOICE_ROWS)
-  const helper = options.helper === true
-  const lines = [
-    `This conversation has not chosen a requirement yet, and this workspace already has ${own.length === 1 ? 'one' : String(own.length)}. `
-      + `Nothing ran and no file was changed. ${helper ? 'Its lead must choose before anything is written:' : 'Choose before writing:'}`,
-    ...shown.map((row, index) => choiceRow(row, index, true)),
-  ]
+  const lines = shown.map((row, index) => choiceRow(row, index, true))
   if (own.length > shown.length) lines.push(`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`)
   if (rows.some(row => row.status === 'historical')) {
     lines.push(`(The workspace also has History, read-only records made before requirements; \`${REQUIREMENT_TOOL}\` {"action":"derive","source":"${LEGACY_DESIGN}","name":"<short name>"} adopts it as a new requirement.)`)
   }
-  if (helper) {
-    // A helper can make neither answer: it is given no call it would be refused, only what to tell its lead.
-    lines.push('You are a helper: only the lead of this conversation can make this choice, and the `' + REQUIREMENT_TOOL + '` tool refuses it '
-      + 'for a helper. Report this list to your lead and wait for its choice.')
-  } else {
-    lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
-    lines.push('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.')
-    lines.push(`To start a new requirement, call ${NEW_CALL}`)
-    const unclear = options.mode === 'user-directed'
-      ? 'if the user\'s message does not say which, ask the user one short question first'
-      : options.mode === 'autonomous'
-        ? 'if the user\'s message does not say which, start a new requirement (nobody can be asked now)'
-        : 'if the user\'s message does not say which, ask the user (User-Directed mode) or start a new requirement (Autonomous mode)'
-    lines.push(`Then run this call again. Continue only the requirement the user means; ${unclear}.`)
-  }
-  lines.push(`This choice is asked once. If this conversation writes again without ${helper ? 'its lead ' : ''}choosing, the runtime starts a new requirement for it, `
-    + 'named from the user\'s first message; the existing requirements stay untouched.')
-  return lines.join('\n')
+  lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
+  lines.push('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.')
+  lines.push(`To start a new requirement, call ${NEW_CALL}`)
+  lines.push(`You may read before you choose (reads are never refused): \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
+    + 'solutions and newest node; for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.')
+  const decide = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
+  lines.push(mode === 'user-directed'
+    ? `${decide} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
+    : mode === 'autonomous'
+      ? `${decide} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
+      : `${decide} If the user's message does not settle which one: in User-Directed mode ask the user one short question and end your turn with it; in Autonomous mode continue the requirement the user means, otherwise start a new one.`)
+  return lines
+}
+
+/**
+ * The refusal of a write of a conversation's lead that has not chosen a requirement, in a workspace that already has
+ * requirements (`REQUIREMENT_CHOICE`). The same text at every refusal, until the lead chooses.
+ * @param rows - the workspace's requirements, most recently changed first (the historical row included, if any).
+ * @param options - `mode`: the design mode in force.
+ */
+export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined } = {}): string {
+  return [
+    `This conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed. `
+      + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
+    ...choiceBody(rows, options.mode),
+    'Then run this call again. Writes are refused until this conversation has a requirement.',
+  ].join('\n')
+}
+
+/**
+ * The refusal of a helper's write in a conversation whose lead has not chosen a requirement (`REQUIREMENT_CHOICE`). A
+ * helper can make neither answer, so the text holds no call: only what to tell its lead, and to stop writing.
+ */
+export function helperChoiceMessage(rows: readonly DesignSummary[]): string {
+  return [
+    `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed.`,
+    `You are a helper: you cannot make this choice, and the \`${REQUIREMENT_TOOL}\` tool refuses it for a helper. Tell your lead that it must choose a requirement before `
+      + 'anything can be written, and stop writing until it has; reads are never refused. The runtime has given your lead the list.',
+  ].join('\n')
+}
+
+/**
+ * The notice a lead gets, once, when a helper of its conversation was refused a write because the conversation has no
+ * requirement: the choice is the lead's, so the list and the answers go to it.
+ */
+export function choiceNotice(rows: readonly DesignSummary[], mode: DesignMode | undefined, locale: MarkerLocale): unknown {
+  const text = [
+    `OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing ran. This workspace already has ${requirementCount(rows)}. `
+      + 'Only you, its lead, can choose; your helpers cannot write until you have:',
+    ...choiceBody(rows, mode),
+    'Then tell your helpers to go on. Writes of this conversation, your helpers\' included, are refused until it has a requirement.',
+  ].join('\n')
+  return noticeOf(text, SWITCH_SUMMARY[locale].choice)
 }
 
 // ------------------------------------------------------------------------------------------------ the session context and the switch marker
@@ -2419,7 +2478,7 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
       ...(own.length > shown.length ? [`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`] : []),
       `Before the first command or file write of design work, bind this conversation: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
         + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
-        + `A first write without a choice is refused once with this list. ${folder}`,
+        + `Until you have chosen, writes of this conversation are refused with this list; reads are not. ${folder}`,
     ].join('\n')
   } catch {
     return ''
@@ -2431,7 +2490,8 @@ export const SWITCH_KIND = 'os-optics-requirement-switch'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    /** The conversation moved to another requirement or solution (or the runtime started a requirement for it). */
+    /** The conversation moved to another requirement or solution, the runtime started a requirement for it, or its
+     *  lead must choose one (a helper was refused a write). */
     'os-optics-requirement-switch': { kind: 'os-optics-requirement-switch'; form: 'notice'; summary: string }
   }
 }
@@ -2443,18 +2503,27 @@ export type MarkerLocale = 'en' | 'zh'
  * The marker's one line, as the chat shows it. The only Host strings a person reads; `test/unit/vocabulary.test.ts`
  * checks them with the client's dictionaries.
  */
-export const SWITCH_SUMMARY: Readonly<Record<MarkerLocale, Readonly<Record<'requirement' | 'solution' | 'unanswered', string>>>> = Object.freeze({
+export const SWITCH_SUMMARY: Readonly<Record<MarkerLocale, Readonly<Record<'requirement' | 'solution' | 'unanswered' | 'choice', string>>>> = Object.freeze({
   en: Object.freeze({
     requirement: 'Now working on requirement "{name}", solution {solution}',
     solution: 'Switched to solution {solution} of requirement "{name}"',
     unanswered: 'No requirement was chosen: started the new requirement "{name}", solution {solution}',
+    choice: 'A requirement must be chosen before this conversation can write',
   }),
   zh: Object.freeze({
     requirement: '现在处理需求「{name}」，方案 {solution}',
     solution: '已切换到需求「{name}」的方案 {solution}',
     unanswered: '未选择需求：已新建需求「{name}」，方案 {solution}',
+    choice: '此对话需要先选定需求才能写入',
   }),
 })
+
+/** A notice message of the lead (the chat shows `summary` as one line). */
+function noticeOf(text: string, summary: string): unknown {
+  const message = { role: 'user', id: randomUUID(), content: [Object.freeze({ type: 'text', text })], source: Object.freeze({ kind: SWITCH_KIND, form: 'notice', summary }) }
+  Object.freeze(message.content)
+  return Object.freeze(message)
+}
 
 /** What a binding change is to the chat: nothing, another solution of the same requirement, or another requirement. */
 export function switchKind(change: Pick<BindingChange, 'before' | 'after' | 'unanswered'>): 'requirement' | 'solution' | 'unanswered' | undefined {
@@ -2466,12 +2535,16 @@ export function switchKind(change: Pick<BindingChange, 'before' | 'after' | 'una
 }
 
 /**
- * The switch marker of a binding change, or undefined when it is none (a first binding the assistant or the user
- * made, or the same solution bound again).
+ * The switch marker of a binding change, or undefined when it is none (a first binding the assistant made itself, or
+ * the same solution bound again).
  * @param names - the names of the requirements before and after (their ids when unknown).
+ * @param options - `answered`: the person chose in the workbench for a conversation that was asked to choose and had
+ *   no requirement: the lead is told, although a first binding is otherwise no switch.
  */
-export function switchNotice(change: BindingChange, names: { before?: string | undefined; after?: string | undefined }, locale: MarkerLocale): unknown {
-  const kind = switchKind(change)
+export function switchNotice(change: BindingChange, names: { before?: string | undefined; after?: string | undefined }, locale: MarkerLocale,
+                             options: { answered?: boolean } = {}): unknown {
+  const answered = options.answered === true && change.before === undefined && change.origin === 'user'
+  const kind = switchKind(change) ?? (answered ? 'requirement' : undefined)
   if (kind === undefined) return undefined
   const { before, after } = change
   const name = names.after ?? after.design
@@ -2481,17 +2554,18 @@ export function switchNotice(change: BindingChange, names: { before?: string | u
   const folder = after.dir === undefined ? '' : ` Its working folder is ${after.dir}: shell commands without a workdir and relative file paths run there.`
   const who = change.origin === 'user' ? ' The user chose this in the workbench.' : ''
   let text: string
+  const rename = `\`${REQUIREMENT_TOOL}\` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}`
   if (kind === 'unanswered') {
-    text = `OS Optics requirement: no requirement was chosen for this conversation after the runtime asked, so it started a new one: ${now}, `
-      + `named from the user's first message. The existing requirements are untouched.${folder} To give it a proper name and statement: `
-      + `\`${REQUIREMENT_TOOL}\` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}. To work on an existing requirement instead: ${CONTINUE_CALL}.`
+    text = `OS Optics requirement: this conversation kept writing without choosing a requirement, so as the last resort the runtime started a new one: ${now}, `
+      + `named from the user's first message. Nobody chose it, so it may be the wrong one; the existing requirements are untouched.${folder} `
+      + `If the user's request belongs to an existing requirement, continue that one now: ${CONTINUE_CALL} (${LIST_CALL} shows them). `
+      + `If it is new, give it a proper name and statement: ${rename}.`
   } else {
     const was = before === undefined ? '' : ` Before, it worked on requirement ${before.design}${names.before === undefined ? '' : ` (${JSON.stringify(names.before)})`}, solution ${solutionOf(before)}, which stays as it is.`
-    text = `OS Optics requirement switch: this conversation now works on ${now}.${who}${folder} Every command and file write from here on belongs to it.${was}`
+    const correct = answered ? ` If its name or statement does not say what is to be designed, correct them: ${rename}.` : ''
+    text = `OS Optics requirement switch: this conversation now works on ${now}.${who}${folder} Every command and file write from here on belongs to it.${was}${correct}`
   }
-  const message = { role: 'user', id: randomUUID(), content: [Object.freeze({ type: 'text', text })], source: Object.freeze({ kind: SWITCH_KIND, form: 'notice', summary }) }
-  Object.freeze(message.content)
-  return Object.freeze(message)
+  return noticeOf(text, summary)
 }
 
 // ------------------------------------------------------------------------------------------------ the model tool
@@ -2520,9 +2594,10 @@ export const TOOL_DESCRIPTION = 'The requirement this conversation works on, and
   + 'also DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that '
   + 'folder. Reading the tree, name your solution (`os-optics-kit node log <solution>`, `node show <solution>`): a bare '
   + '`node log`, `HEAD` and `HEAD~n` follow the tree\'s HEAD, which may be another solution. '
-  + 'Bind before the first write: in a workspace that already has requirements the first write of an unbound '
-  + 'conversation is refused once with the list; in an empty workspace it registers a requirement named from the '
-  + 'user\'s first message. Answering a question needs no requirement. Actions: current; list (the workspace\'s '
+  + 'Bind before the first write: in a workspace that already has requirements the writes of an unbound '
+  + 'conversation are refused with the list until its lead has chosen (reads are not); in an empty workspace the first '
+  + 'write registers a requirement named from the user\'s first message. Answering a question needs no requirement. '
+  + 'Actions: current; list (the workspace\'s '
   + 'requirements: name, statement, status); new {name, statement, solution?} (always a new requirement, even for a '
   + 'familiar statement; you name it and record the statement in full); continue {requirement | query, solution?} (an '
   + 'existing requirement the user means; without "solution" you get the solution you last worked on there, else the '
@@ -2776,22 +2851,46 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   const notices = new Map<string, unknown[]>()
   /** A lead's change of requirement or solution becomes one notice of its next step (the chat's marker). */
   const onSwitch = (change: BindingChange): void => {
+    // The choice is made (by the lead, by the person, or by the last resort): nothing of it stays pending.
+    const asked = choices.get(change.sessionId)
     choices.delete(change.sessionId)
-    if (store.rootOf(change.sessionId) !== change.sessionId || switchKind(change) === undefined) return
+    if (asked?.notice !== undefined) {
+      const left = (notices.get(change.sessionId) ?? []).filter(notice => notice !== asked.notice)
+      if (left.length > 0) notices.set(change.sessionId, left)
+      else notices.delete(change.sessionId)
+    }
+    // The person answered a pending choice in the workbench: the lead is told, although a first binding is no switch.
+    const answered = asked !== undefined && change.before === undefined && change.origin === 'user'
+    if (store.rootOf(change.sessionId) !== change.sessionId || (switchKind(change) === undefined && !answered)) return
     const nameIn = (binding: DesignBinding | undefined): string | undefined => {
       if (binding === undefined) return undefined
       const record = readDesign(binding.workspace, binding.design)
       return record === undefined ? undefined : nameOf(record)
     }
     const after = nameIn(change.after)
-    const locale = markerLocale ?? (/[\u3400-\u9fff]/.test(after ?? '') ? 'zh' : 'en')
-    const notice = switchNotice(change, { before: nameIn(change.before), after }, locale)
+    const notice = switchNotice(change, { before: nameIn(change.before), after }, localeFor(after), { answered })
     if (notice === undefined) return
     notices.set(change.sessionId, [...(notices.get(change.sessionId) ?? []), notice].slice(-MAX_PENDING_MARKERS))
   }
-  /** Conversations asked to choose a requirement (once each): who was refused, and in which step of that agent. */
-  const choices = new Map<string, { agent: string; step: number | undefined }>()
+  /** The language of a marker: the workbench's, else that of the name it shows. */
+  const localeFor = (name: string | undefined): MarkerLocale => markerLocale ?? (/[\u3400-\u9fff]/.test(name ?? '') ? 'zh' : 'en')
+  /**
+   * Conversations (by their lead's Session id) that have no requirement and were refused a write until the lead
+   * chooses: `refusals` counts the separate steps of the lead that were refused, `step` is the last of them (every
+   * write of that step gets the same refusal), `notice` is the choice sent to the lead when a helper was refused
+   * (once). Removed when the conversation is bound. In memory only: after a restart the count starts again, so the
+   * last resort comes that much later; nothing else is lost.
+   */
+  const choices = new Map<string, { refusals: number; step: number | undefined; notice?: unknown }>()
   const steps = new Map<string, number>()
+  /** The pending choice of a conversation without a requirement, as the route tells the workbench. */
+  const pendingChoice = async (root: string): Promise<RequirementChoice | undefined> => {
+    const asked = choices.get(root)
+    if (asked === undefined || store.bindingFor(root) !== undefined) return undefined
+    let mode: DesignMode | undefined
+    try { mode = await deps.mode() } catch { mode = undefined }
+    return { refusals: asked.refusals, limit: choiceLimit(mode) }
+  }
   const workingDirectory = (agent: LiveAgent | undefined, header: HeaderLike & { cwd?: unknown }): string | undefined => {
     let dir: unknown
     if (agent !== undefined) {
@@ -2922,7 +3021,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   })
 
   // The gate: no command sets the binding itself; the first write of an unbound conversation registers a requirement
-  // before it runs (in a workspace that already has requirements it is refused once with the choice instead); a bound
+  // before it runs (in a workspace that already has requirements it is refused until the lead has chosen); a bound
   // Session runs and writes inside its working folder only, and not at all in a solution taken over. A folder that
   // cannot be registered or made refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
@@ -2959,24 +3058,44 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       return decision
     }
     if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
+    let mode: DesignMode | undefined
+    try { mode = await deps.mode() } catch { mode = undefined }
     // Bound meanwhile (another call of this conversation registered or chose while this one waited): as a bound call.
     const late = store.bindingFor(agent.id)
     if (late !== undefined) return await ready(late) ?? outOfScope(exec, agent, late, false) ?? decision
-    // The choice before the first write: a workspace that already has requirements is asked about once. The calls of
-    // the same step of the same agent (a model that wrote several calls at once) get the same refusal; the next write
-    // of the conversation, in a later step or by another of its agents, is not refused again: nobody chose, so the
-    // runtime starts a new requirement, which changes no existing one (and a model cannot loop on the refusal).
+    // The choice of a requirement, in a workspace that already has some: it is the lead's, made from the user's words
+    // and the record, so writes are refused until the lead has chosen.
+    // - A helper cannot choose: its write is refused, it is told to tell its lead and to stop writing, and the first
+    //   time the lead is sent the choice as a notice of its next step. A helper's refusals count for nothing.
+    // - The lead gets the list and the exact answers at every refusal. Every write of one model step gets the same
+    //   refusal (a model that wrote several calls at once); each further step that writes without choosing is one
+    //   more refusal.
+    // - The last resort: the lead was refused in `choiceLimit` separate steps and writes again without choosing. The
+    //   runtime then starts a new requirement, which changes no existing one, and says so to the lead and the person.
     let unanswered = false
     if (caller.workspace !== undefined && registering.get(caller.root) === undefined && listDesigns(caller.workspace).length > 0) {
-      const asked = choices.get(caller.root)
-      const step = steps.get(agent.id)
-      if (asked === undefined || (asked.agent === agent.id && step !== undefined && asked.step === step)) {
-        if (asked === undefined) choices.set(caller.root, { agent: agent.id, step })
-        let mode: DesignMode | undefined
-        try { mode = await deps.mode() } catch { mode = undefined }
-        ctx.logger?.info?.(`os-optics design binding: conversation ${caller.root} is asked to choose a requirement before its first write`)
-        return deny('REQUIREMENT_CHOICE', choiceMessage(summaries(caller.workspace, deps), { helper: caller.id !== caller.root, ...(mode === undefined ? {} : { mode }) }))
+      const asked = choices.get(caller.root) ?? { refusals: 0, step: undefined }
+      choices.set(caller.root, asked)
+      const rows = summaries(caller.workspace, deps)
+      if (caller.id !== caller.root) {
+        if (asked.notice === undefined) {
+          asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title))
+          notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
+          ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
+        }
+        return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows))
       }
+      const step = steps.get(agent.id)
+      const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
+      if (sameStep || asked.refusals < choiceLimit(mode)) {
+        if (!sameStep) {
+          asked.refusals++
+          asked.step = step
+          ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
+        }
+        return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode }))
+      }
+      ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} wrote again after ${asked.refusals} refusals without choosing; a new requirement is started for it`)
       unanswered = true
     }
     let registered: DesignBinding | undefined
@@ -3099,9 +3218,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       if (isSubagent(header)) return refuse(400, 'NOT_A_CONVERSATION', 'this Session is a helper of a conversation')
       await store.ensureBinding({ id, session: { header } })
       const caller: Caller = { id, header, root: id, workspace: workingDirectory(live, header) }
-      // A new name or statement changes no binding: it is taken while the conversation works too.
+      // A new name or statement changes no binding: it is taken while the conversation works too. So is the first
+      // requirement of a conversation that has none: nothing changes under running work, and a person who answers
+      // the pending choice must not have to wait for the turn to end.
       const mutating = request.action !== 'status' && request.action !== 'list' && request.action !== 'rename'
-      if (mutating && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
+      const unbound = store.bindingFor(id) === undefined
+      if (mutating && !unbound && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
         return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns')
       }
       const name = request.name ?? request.title
@@ -3111,7 +3233,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
           : request.action === 'solution' ? { action: 'solution', solution: request.solution ?? request.variant, from: request.from ?? request.base }
             : request.action === 'derive' ? { action: 'derive', source: request.design, name, statement, base: request.base, solution: request.solution }
               : request.action === 'rename' ? { action: 'rename', requirement: request.design, name, statement }
-                : { action: request.action, requirement: request.design, name, statement, solution: request.solution }
+                : { action: request.action, requirement: request.design, name, statement, solution: request.solution,
+                    // "Start a new requirement" as the person's answer to a pending choice: named from the first message.
+                    ...(request.action === 'new' && name === undefined && unbound && choices.has(id) ? { fallbackName: true } : {}) }
       const result = await runAction(deps, caller, action, 'user', true)
       if (!result.ok) {
         const status = result.error.code === 'DESIGN_NOT_FOUND' ? 404 : result.error.code === 'DESIGN_BUSY' || result.error.code === 'DESIGN_AMBIGUOUS' ? 409 : 400
@@ -3126,7 +3250,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
         ...(binding === undefined ? {} : { binding }), ...(design === undefined ? {} : { design }),
         ...(request.action === 'list' ? { designs: result.designs ?? [] } : {}),
       }
-      return json(200, answer)
+      const choice = await pendingChoice(id)
+      return json(200, choice === undefined ? answer : { ...answer, choice })
     }
   })
   return store

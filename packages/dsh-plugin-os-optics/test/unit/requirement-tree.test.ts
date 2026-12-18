@@ -19,13 +19,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, choiceMessage, defaultSolution, designCommand, designDir, folderContextText,
-  installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, readDesign, readOnlyCommand, renameDesign,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, choiceLimit, choiceMessage, defaultSolution, designCommand, designDir, folderContextText,
+  helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, readDesign, readOnlyCommand, renameDesign,
   solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
   type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
 import {
-  BINDING_ENV, DESIGN_BINDING_ACTIONS, parseDesignBindingRequest, solutionOf, type DesignBinding, type DesignSummary,
+  BINDING_ENV, CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, DESIGN_BINDING_ACTIONS, parseDesignBindingRequest, solutionOf,
+  type DesignBinding, type DesignSummary,
 } from '../../src/design-binding-contract.ts'
 import type { HeaderLike } from '../../src/identity-env.ts'
 import type { DesignMode } from '../../src/policy.ts'
@@ -307,17 +308,34 @@ test('P1.2: what the model reads of an answer names Requirement, Solution and No
 
 // ------------------------------------------------------------------------------------------------ P2.1: the choice
 
-const EXPECTED_CHOICE = (rows: string[], tail: string): string => [
-  `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. Choose before writing:`,
-  ...rows,
+const DECIDE = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
+const DECIDE_AUTONOMOUS = `${DECIDE} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
+const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
+/** What a lead reads to choose, after the list: the two exact answers, what it may read first, how to decide. */
+const CHOICE_BODY = (decide: string): string[] => [
   'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}',
   'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.',
   'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}',
-  tail,
-  'This choice is asked once. If this conversation writes again without choosing, the runtime starts a new requirement for it, named from the user\'s first message; the existing requirements stay untouched.',
+  'You may read before you choose (reads are never refused): `requirement` {"action":"show","requirement":"<id from the list>"} gives a requirement\'s statement, solutions and newest node; '
+    + 'for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.',
+  decide,
+]
+const EXPECTED_CHOICE = (rows: string[], decide: string): string => [
+  `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. `
+    + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
+  ...rows,
+  ...CHOICE_BODY(decide),
+  'Then run this call again. Writes are refused until this conversation has a requirement.',
 ].join('\n')
+const EXPECTED_HELPER = (count: string): string => [
+  `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${count}. Nothing ran and no file was changed.`,
+  'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
+    + 'and stop writing until it has; reads are never refused. The runtime has given your lead the list.',
+].join('\n')
+const rowOf = (id: string, name: string, statement: string, updated: string, status = 'idle'): string =>
+  `1. ${id} ${JSON.stringify(name)}: ${statement} [${status}; last activity ${updated.slice(0, 16).replace('T', ' ')} UTC]`
 
-test('P2.1: in a workspace with a requirement the first write of an unbound conversation is refused once, with the list and the two exact answers', async () => {
+test('P2.1 (points 2 and 6): the lead of a conversation without a requirement is refused every write until it chooses, with the list, the two exact answers and what it may read; reads are free', async () => {
   const ws = tmp()
   const data = tmp()
   const h = host({ data })
@@ -325,25 +343,37 @@ test('P2.1: in a workspace with a requirement the first write of an unbound conv
   const made = (await h.tool(first, { action: 'new', name: '780 nm 2x beam expander', statement: 'Galilean, 3 mm input,\nshortest length' })).value
   const id: string = made.binding.design
   const second = h.addAgent('S-second', ws)
-  // Answer-only work and lookups are never refused.
-  for (const [name, args] of [['bash', { command: 'ls' }], ['bash', { command: 'os-optics-kit node log' }], ['read', { file_path: join(ws, 'p.json') }]] as const) {
-    allowed(await h.call(second, name, args))
-  }
-  // Another listener's denial stands, and does not use up the one question.
+  // Answer-only work and lookups are never refused, the ones the refusal names included.
+  const lookups = [['bash', { command: 'ls' }], ['bash', { command: 'os-optics-kit node log' }], ['read', { file_path: join(ws, 'p.json') }],
+    ['bash', { command: `os-optics-kit node status --requirement ${id}` }], ['bash', { command: 'os-optics-kit requirement list' }]] as const
+  for (const [name, args] of lookups) allowed(await h.call(second, name, args))
+  // Another listener's denial stands, and is no refusal of the choice.
   assert.equal((await h.call(second, 'bash', WRITE, { kind: 'deny', reason: 'other' })).reason, 'other')
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, undefined, 'nothing is pending before a write')
+  await h.step(second)
   const reason = denied(await h.call(second, 'bash', WRITE), 'REQUIREMENT_CHOICE')
   const updated = (await h.tool(first, { action: 'list' })).value.designs[0].updated_at as string
-  assert.equal(reason, EXPECTED_CHOICE(
-    [`1. ${id} "780 nm 2x beam expander": Galilean, 3 mm input, shortest length [idle; last activity ${updated.slice(0, 16).replace('T', ' ')} UTC]`],
-    'Then run this call again. Continue only the requirement the user means; if the user\'s message does not say which, start a new requirement (nobody can be asked now).'))
+  const expected = EXPECTED_CHOICE([rowOf(id, '780 nm 2x beam expander', 'Galilean, 3 mm input, shortest length', updated)], DECIDE_AUTONOMOUS)
+  assert.equal(reason, expected)
   assert.equal(h.store.bindingFor('S-second'), undefined)
   assert.equal(listDesigns(ws).length, 1, 'nothing was registered')
   assert.deepEqual(readdirSync(join(ws, 'designs')).length, 1, 'no folder was made')
-  // The answer "continue": bound to the same requirement and tree; the write runs.
+  // The read the refusal names works without a requirement and changes nothing; reads stay free after a refusal.
+  const shown = (await h.tool(second, { action: 'show', requirement: id })).read
+  assert.deepEqual([shown.ok, shown.binding, shown.requirement.name, shown.requirement.statement], [true, null, '780 nm 2x beam expander', 'Galilean, 3 mm input,\nshortest length'])
+  for (const [name, args] of lookups) allowed(await h.call(second, name, args))
+  // Not once: the next step that writes without choosing is refused again, with the same text. The route says a
+  // choice is pending, and how far the last resort is.
+  await h.step(second)
+  assert.equal(denied(await h.call(second, 'write', { file_path: 'project.json', content: '{}' }), 'REQUIREMENT_CHOICE'), expected)
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, { refusals: 2, limit: CHOICE_REFUSALS_AUTONOMOUS })
+  assert.equal(listDesigns(ws).length, 1)
+  // The answer "continue": bound to the same requirement and tree; the write runs; nothing is pending any more.
   const chosen = (await h.tool(second, { action: 'continue', requirement: id })).value
   assert.deepEqual([chosen.binding.design, chosen.binding.variant], [id, 's1'])
   allowed(await h.call(second, 'bash', WRITE))
   assert.equal(listDesigns(ws).length, 1)
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, undefined)
   // The answer "new": a requirement the assistant named.
   const third = h.addAgent('S-third', ws)
   denied(await h.call(third, 'write', { file_path: 'project.json', content: '{}' }), 'REQUIREMENT_CHOICE')
@@ -352,24 +382,52 @@ test('P2.1: in a workspace with a requirement the first write of an unbound conv
   assert.deepEqual(listDesigns(ws).map(r => r.name), ['780 nm 2x beam expander', '1064 nm isolator'])
   assert.notEqual(fresh.binding.design, id)
   assert.deepEqual(await h.step(third), [], 'a first binding the assistant made is no switch: no marker')
+  // An empty workspace never asks: its first write registers its first requirement, as before. So does a workspace
+  // that only has History.
+  const empty = tmp()
+  const solo = h.addAgent('S-solo', empty)
+  allowed(await h.call(solo, 'bash', WRITE))
+  assert.equal(h.store.ownBinding('S-solo')?.origin, 'auto')
+  assert.deepEqual(await h.step(solo), [], 'the first requirement of an empty workspace needs no marker')
+  const old = tmp()
+  nodeTree(join(old, '.os-optics'), 'abcdef12')
+  allowed(await h.call(h.addAgent('S-veteran', old), 'bash', WRITE))
+  assert.equal(listDesigns(old).length, 1)
+  // A helper's first write in an empty workspace still registers the conversation's first requirement (no choice exists).
+  const bare = tmp()
+  h.addAgent('S-bare', bare)
+  allowed(await h.call(h.addAgent('S-bare-helper', bare, 'S-bare'), 'bash', WRITE))
+  assert.equal(h.store.ownBinding('S-bare')?.origin, 'auto')
 })
 
-test('P2.1 escape: a second refused write does not repeat; the conversation gets a new requirement and is told so', async () => {
+test('P2.1 (points 4 and 5, Autonomous): every write of one step gets the same refusal; after three refused steps a further write starts a new requirement, and the lead is told how to correct it', async () => {
+  assert.deepEqual([CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, choiceLimit('autonomous'), choiceLimit('user-directed'), choiceLimit(undefined)], [3, 6, 3, 6, 6])
   const ws = tmp()
   const h = host({ firstMessage: 'Now a telescope objective, 200 mm F/8' })
   const first = h.addAgent('S-first', ws)
   const id: string = (await h.tool(first, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   const before = readFileSync(join(designDir(ws, id), 'design.json'), 'utf8')
   const lead = h.addAgent('S-lead', ws)
-  // One step of the model with three write calls at once: each of them is refused with the same text (the question
-  // is asked within that step), so no call of the batch slips through before the model could answer.
+  const pending = async (): Promise<unknown> => (await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice
+  // One step of the model with three write calls at once: each of them is refused with the same text, and the step
+  // counts once.
   assert.deepEqual(await h.step(lead), [])
   const batch = await Promise.all([h.call(lead, 'bash', WRITE), h.call(lead, 'write', { file_path: 'a.json', content: '{}' }), h.call(lead, 'bash', { command: 'mkdir runs' })])
   const reasons = batch.map(decision => denied(decision, 'REQUIREMENT_CHOICE'))
   assert.equal(new Set(reasons).size, 1)
-  assert.equal(listDesigns(ws).length, 1)
-  // The next step writes again without choosing: not refused a second time. A new requirement (fallback name and
-  // statement from the first user message) on its first solution; the existing requirement is byte-identical.
+  assert.match(reasons[0]!, /Nobody can be asked now: continue the requirement the user means, otherwise start a new one\.$/m)
+  assert.deepEqual(await pending(), { refusals: 1, limit: 3 })
+  // Two more steps write without choosing: refused, the same text; reads in between cost nothing.
+  for (const refusals of [2, 3]) {
+    assert.deepEqual(await h.step(lead), [])
+    allowed(await h.call(lead, 'bash', { command: 'os-optics-kit requirement list' }))
+    assert.equal(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE'), reasons[0])
+    assert.equal(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE'), reasons[0], 'the same step again: not counted twice')
+    assert.deepEqual(await pending(), { refusals, limit: 3 })
+  }
+  assert.equal(listDesigns(ws).length, 1, 'nothing was started while the refusals were under the limit')
+  // The last resort: the fourth step writes again. A new requirement (fallback name and statement from the first
+  // user message) on its first solution; the existing requirement is byte-identical.
   assert.deepEqual(await h.step(lead), [])
   allowed(await h.call(lead, 'bash', WRITE))
   const bound = h.store.bindingFor('S-lead')!
@@ -380,59 +438,147 @@ test('P2.1 escape: a second refused write does not repeat; the conversation gets
   assert.equal(readFileSync(join(designDir(ws, id), 'design.json'), 'utf8'), before)
   allowed(await h.call(lead, 'bash', WRITE))
   assert.equal(listDesigns(ws).length, 2)
-  // It is told in the chat (one notice at its next step): what happened and the two ways to correct it.
+  assert.equal(await pending(), undefined)
+  // The lead is told (one notice at its next step): what happened, that nobody chose it, and the two calls that correct it.
   const said = await h.step(lead)
   assert.equal(said.length, 1)
   assert.deepEqual([said[0].role, said[0].source.kind, said[0].source.form], ['user', SWITCH_KIND, 'notice'])
   assert.equal(said[0].source.summary, 'No requirement was chosen: started the new requirement "Now a telescope objective, 200 mm F/8", solution s1')
-  const text: string = said[0].content[0].text
-  assert.match(text, /no requirement was chosen for this conversation after the runtime asked, so it started a new one/)
-  assert.ok(text.includes(`requirement ${bound.design} ("Now a telescope objective, 200 mm F/8"), solution s1`) && text.includes(bound.dir!), text)
-  assert.match(text, /`requirement` \{"action":"rename","name":"<short name>","statement":"<what is to be designed>"\}/)
-  assert.match(text, /`requirement` \{"action":"continue","requirement":"<id from the list>"\}/)
+  assert.equal(said[0].content[0].text, 'OS Optics requirement: this conversation kept writing without choosing a requirement, so as the last resort the runtime started a new one: '
+    + `requirement ${bound.design} ("Now a telescope objective, 200 mm F/8"), solution s1, named from the user's first message. Nobody chose it, so it may be the wrong one; `
+    + `the existing requirements are untouched. Its working folder is ${bound.dir}: shell commands without a workdir and relative file paths run there. `
+    + 'If the user\'s request belongs to an existing requirement, continue that one now: `requirement` {"action":"continue","requirement":"<id from the list>"} (`requirement` {"action":"list"} shows them). '
+    + 'If it is new, give it a proper name and statement: `requirement` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}.')
   assert.deepEqual(await h.step(lead), [], 'told once')
+  // The person sees it too: the status answer names the binding as the runtime's own (`auto`).
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.binding.origin, 'auto')
 })
 
-test('P2.1 escape without step information and for a helper; an empty workspace and one with only History never ask', async () => {
+test('P2.1 (points 3 and 5, User-Directed): the lead is told to ask the user and end its turn; six refused steps before the last resort; without step information every refused call is a step', async () => {
   const ws = tmp()
-  const data = tmp()
-  const h = host({ data, mode: 'user-directed' })
-  const first = h.addAgent('S-first', ws)
-  await h.tool(first, { action: 'new', name: 'Expander', statement: '2x' })
-  // No `agent/pre-step` seen for this agent (a runtime without it): the second write is the escape at once.
+  const h = host({ mode: 'user-directed' })
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
   const lead = h.addAgent('S-lead', ws)
-  const reason = denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
-  assert.match(reason, /if the user's message does not say which, ask the user one short question first\.$/m)
+  const expected = EXPECTED_CHOICE([rowOf(id, 'Expander', '2x', updated)], DECIDE_USER_DIRECTED)
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) {
+    await h.step(lead)
+    assert.equal(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE'), expected, `refusal ${refusal}`)
+    assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: refusal, limit: 6 })
+  }
+  assert.equal(listDesigns(ws).length, 1, 'six refused steps start nothing')
+  await h.step(lead)
   allowed(await h.call(lead, 'bash', WRITE))
-  assert.equal(listDesigns(ws).length, 2)
-  // A helper is the first writer of an unbound conversation: it is told that only its lead can choose; its (or the
-  // lead's) next write is the escape, bound to the conversation's lead.
-  const lead2 = h.addAgent('S-lead2', ws)
-  const helper = h.addAgent('S-helper', ws, 'S-lead2')
-  await h.step(helper)
-  const told = denied(await h.call(helper, 'bash', WRITE), 'REQUIREMENT_CHOICE')
-  assert.match(told, /Nothing ran and no file was changed\. Its lead must choose before anything is written:\n1\. d-/)
-  assert.match(told, /You are a helper: only the lead of this conversation can make this choice, and the `requirement` tool refuses it for a helper\. Report this list to your lead and wait for its choice\./)
-  assert.match(told, /If this conversation writes again without its lead choosing, the runtime starts a new requirement for it/)
-  // words-and-client-3: the helper's text holds no call the tool would refuse it, and no instruction to ask the user.
-  assert.doesNotMatch(told, /"action":"continue"|"action":"new"|Then run this call again|ask the user/)
-  denied(await h.call(helper, 'bash', WRITE), 'REQUIREMENT_CHOICE')
-  allowed(await h.call(lead2, 'bash', WRITE))
-  assert.equal(h.store.ownBinding('S-lead2')?.origin, 'auto')
-  assert.equal(h.store.bindingFor('S-helper')?.design, h.store.ownBinding('S-lead2')?.design)
-  assert.equal(listDesigns(ws).length, 3)
-  // A conversation that was asked and then answered is never asked again; an empty workspace never asks.
-  const empty = tmp()
-  const solo = h.addAgent('S-solo', empty)
-  allowed(await h.call(solo, 'bash', WRITE))
-  assert.equal(h.store.ownBinding('S-solo')?.origin, 'auto')
-  assert.deepEqual(await h.step(solo), [], 'the first requirement of an empty workspace needs no marker')
-  // Only History in the workspace (no requirement): nothing changes either.
-  const old = tmp()
-  nodeTree(join(old, '.os-optics'), 'abcdef12')
-  const veteran = h.addAgent('S-veteran', old)
-  allowed(await h.call(veteran, 'bash', WRITE))
-  assert.equal(listDesigns(old).length, 1)
+  assert.deepEqual([listDesigns(ws).length, h.store.ownBinding('S-lead')?.origin], [2, 'auto'])
+  // A runtime that reports no steps: each refused call is one refusal, so the last resort still comes.
+  const blind = h.addAgent('S-blind', ws)
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) denied(await h.call(blind, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  allowed(await h.call(blind, 'bash', WRITE))
+  assert.equal(h.store.ownBinding('S-blind')?.origin, 'auto')
+  // A mode that cannot be read: both ways are named, and the longer limit holds.
+  assert.match(choiceMessage([{ id, title: 'Expander', spec: '2x', status: 'idle', updated_at: updated, source: null }]),
+    /If the user's message does not settle which one: in User-Directed mode ask the user one short question and end your turn with it; in Autonomous mode continue the requirement the user means, otherwise start a new one\.$/m)
+})
+
+test('P2.1 (point 1): a helper cannot choose: its write is refused without counting or starting anything, and the lead is sent the choice once', async () => {
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
+  const lead = h.addAgent('S-lead', ws, undefined, 'running')
+  const one = h.addAgent('S-helper-1', ws, 'S-lead', 'running')
+  const two = h.addAgent('S-helper-2', ws, 'S-lead', 'running')
+  // Both helpers write, again and again, in many steps: every write is refused with the helper's text; no requirement
+  // is started (the reviewers' case: the second helper's write was the escape), and none of it counts for the lead.
+  const texts = new Set<string>()
+  for (let round = 0; round < 8; round++) {
+    for (const helper of [one, two]) {
+      await h.step(helper)
+      texts.add(denied(await h.call(helper, 'bash', WRITE), 'REQUIREMENT_CHOICE'))
+      allowed(await h.call(helper, 'bash', { command: 'os-optics-kit node log' }))
+    }
+  }
+  assert.deepEqual([...texts], [EXPECTED_HELPER('one')])
+  // The helper's text names no call (it could make none of them) and does not tell it to ask the user.
+  assert.doesNotMatch([...texts][0]!, /\{"action"|run this call again|ask the user/)
+  assert.deepEqual([listDesigns(ws).length, h.store.bindingFor('S-lead'), h.store.bindingFor('S-helper-1')], [1, undefined, undefined])
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 0, limit: 3 }, 'pending, and the lead has used none of its refusals')
+  // The lead is sent the choice, once, at its next step: the list, the exact calls, how to decide.
+  const said = await h.step(lead)
+  assert.equal(said.length, 1)
+  assert.deepEqual([said[0].role, said[0].source.kind, said[0].source.form, said[0].source.summary], ['user', SWITCH_KIND, 'notice', 'A requirement must be chosen before this conversation can write'])
+  assert.equal(said[0].content[0].text, [
+    'OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing ran. This workspace already has one. '
+      + 'Only you, its lead, can choose; your helpers cannot write until you have:',
+    rowOf(id, 'Expander', '2x', updated),
+    ...CHOICE_BODY(DECIDE_AUTONOMOUS),
+    'Then tell your helpers to go on. Writes of this conversation, your helpers\' included, are refused until it has a requirement.',
+  ].join('\n'))
+  denied(await h.call(one, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  assert.deepEqual(await h.step(lead), [], 'once')
+  // The lead's own writes then count from one, as if no helper had written.
+  denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: 3 })
+  // The lead chooses while its helpers are still running (nothing is rebound under them: they had no requirement):
+  // the helpers write the lead's requirement from then on.
+  const chosen = (await h.tool(lead, { action: 'continue', requirement: id })).value
+  assert.equal(chosen.ok, true, JSON.stringify(chosen))
+  allowed(await h.call(one, 'bash', WRITE))
+  allowed(await h.call(two, 'bash', WRITE))
+  assert.deepEqual([h.store.bindingFor('S-helper-1')?.design, listDesigns(ws).length], [id, 1])
+  // A lead that chooses before it read the notice is not told to choose afterwards; the Chinese workbench reads Chinese.
+  const ws2 = tmp()
+  const zh = host()
+  const other: string = (await zh.tool(zh.addAgent('S-first', ws2), { action: 'new', name: '扩束镜', statement: '2 倍' })).value.binding.design
+  const lead2 = zh.addAgent('S-lead', ws2)
+  const helper2 = zh.addAgent('S-helper', ws2, 'S-lead')
+  denied(await zh.call(helper2, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  await zh.tool(lead2, { action: 'continue', requirement: other })
+  assert.deepEqual(await zh.step(lead2), [])
+  const lead3 = zh.addAgent('S-lead-3', ws2)
+  denied(await zh.call(zh.addAgent('S-helper-3', ws2, 'S-lead-3'), 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  assert.equal((await zh.step(lead3))[0].source.summary, '此对话需要先选定需求才能写入')
+})
+
+test('P2.1 (point 3): the person settles a pending choice in the workbench: one click binds, also while the assistant is inside its turn, and the lead is told', async () => {
+  const ws = tmp()
+  const h = host({ mode: 'user-directed', firstMessage: 'Continue the beam expander with an asphere' })
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws, undefined, 'running')
+  await h.step(lead)
+  denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  const status = (await h.post({ action: 'status', rootSessionId: 'S-lead', locale: 'en' })).body
+  assert.deepEqual([status.binding, status.choice], [undefined, { refusals: 1, limit: 6 }])
+  // "Continue" in the line over the chat: the existing route, although the conversation is working (it has no
+  // requirement that could change under running work).
+  const picked = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
+  assert.deepEqual([picked.status, picked.body.binding.design, picked.body.binding.origin, picked.body.choice], [200, id, 'user', undefined], JSON.stringify(picked.body))
+  // The lead is told at its next step (a first binding is otherwise no switch), and its write runs.
+  const said = await h.step(lead)
+  assert.equal(said.length, 1)
+  assert.equal(said[0].source.summary, 'Now working on requirement "Expander", solution s1')
+  assert.equal(said[0].content[0].text, `OS Optics requirement switch: this conversation now works on requirement ${id} ("Expander"), solution s1. The user chose this in the workbench. `
+    + `Its working folder is ${picked.body.binding.dir}: shell commands without a workdir and relative file paths run there. Every command and file write from here on belongs to it. `
+    + 'If its name or statement does not say what is to be designed, correct them: `requirement` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}.')
+  allowed(await h.call(lead, 'bash', WRITE))
+  // Bound now: the route's rule for a working conversation is the old one.
+  assert.equal((await h.post({ action: 'new', rootSessionId: 'S-lead', name: 'Other' })).status, 409)
+  // "Start a new requirement" in the line: one click, named from the user's first message for the lead to correct.
+  const lead2 = h.addAgent('S-lead-2', ws, undefined, 'running')
+  denied(await h.call(lead2, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  const started = await h.post({ action: 'new', rootSessionId: 'S-lead-2', locale: 'en' })
+  assert.deepEqual([started.status, started.body.binding.origin, started.body.design.title, started.body.design.statement],
+    [200, 'user', 'Continue the beam expander with an asphere', 'Continue the beam expander with an asphere'], JSON.stringify(started.body))
+  assert.notEqual(started.body.binding.design, id)
+  const told = await h.step(lead2)
+  assert.match(told[0].content[0].text, /The user chose this in the workbench\..*If its name or statement does not say what is to be designed, correct them: `requirement` \{"action":"rename"/)
+  // Without a pending choice a new requirement still needs its name; and a first binding the person makes before the
+  // assistant was ever refused is no switch (nobody was waiting for it).
+  const idle = h.addAgent('S-idle', ws)
+  const nameless = await h.post({ action: 'new', rootSessionId: 'S-idle' })
+  assert.deepEqual([nameless.status, nameless.body.error.code], [400, 'DESIGN_INVALID'])
+  assert.equal((await h.post({ action: 'continue', rootSessionId: 'S-idle', design: id })).status, 200)
+  assert.deepEqual(await h.step(idle), [])
 })
 
 test('P2.1: the list names every requirement with status and last activity, newest first, at most twelve, and History apart', () => {
@@ -451,8 +597,8 @@ test('P2.1: the list names every requirement with status and last activity, newe
   assert.equal(lines[13], '(3 more: `requirement` {"action":"list"} shows all.)')
   assert.match(lines[14]!, /^\(The workspace also has History, read-only records made before requirements; `requirement` \{"action":"derive","source":"legacy","name":"<short name>"\} adopts it as a new requirement\.\)$/)
   assert.ok(!text.includes('legacy "History'), 'History is not one of the requirements to continue')
-  // Without a known mode both ways are named.
-  assert.match(choiceMessage([row(1)]), /ask the user \(User-Directed mode\) or start a new requirement \(Autonomous mode\)\./)
+  // The helper's text counts the same requirements and lists none of them.
+  assert.equal(helperChoiceMessage(rows), EXPECTED_HELPER('15'))
 })
 
 // ------------------------------------------------------------------------------------------------ P2.2: the session context
@@ -478,7 +624,7 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
     'Before the first command or file write of design work, bind this conversation: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
       + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"} for a new one. '
       + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
-      + 'A first write without a choice is refused once with this list. '
+      + 'Until you have chosen, writes of this conversation are refused with this list; reads are not. '
       + 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.',
   ].join('\n'))
   assert.equal(h2.contextText(reader), text, 'no status and no time: the text only changes when the list does')

@@ -55,6 +55,16 @@ export const STATEMENT_MAX = 4000
 export const REVISIONS_MAX = 20
 /** The first solution of a new requirement when nobody names it. */
 export const FIRST_SOLUTION = 's1'
+/**
+ * The choice of a requirement is the lead's: in a workspace that has requirements, the writes of a conversation that
+ * has not chosen are refused until its lead chooses. The last resort, when the lead itself was refused in this many
+ * separate model steps and writes again without choosing: the runtime starts a new requirement for the conversation
+ * (never touching an existing one) and says so. Fewer steps when nobody can be asked (Autonomous mode), more while a
+ * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted in memory per
+ * conversation: an app restart starts the count again.
+ */
+export const CHOICE_REFUSALS_AUTONOMOUS = 3
+export const CHOICE_REFUSALS_USER_DIRECTED = 6
 
 /**
  * Working folders. Every solution of a requirement has its own folder in the workspace, visible to the user:
@@ -206,7 +216,9 @@ export interface DesignBindingRequest {
   readonly rootSessionId: string
   /** `continue` / `rename` (the bound requirement when absent) / `derive` (source): a requirement id. */
   readonly design?: string
-  /** `new` / `derive` / `rename`: the requirement's name (`title` is its earlier spelling). */
+  /** `new` / `derive` / `rename`: the requirement's name (`title` is its earlier spelling). `new` without a name is
+   *  taken only from the person answering a pending choice ("Start a new requirement"): the name and the statement
+   *  then come from the conversation's first message, for the lead to correct. */
   readonly name?: string
   readonly title?: string
   /** `new` / `derive` / `rename`: the statement (`spec` is its earlier spelling). */
@@ -236,6 +248,17 @@ export interface DesignBindingAnswer {
   /** `list`: every requirement of the conversation's workspace, most recently changed first (plus one `historical`
    *  row when the workspace has unscoped records). */
   readonly designs?: readonly DesignSummary[]
+  /** The conversation has no requirement and its agents were refused a write until its lead chooses one
+   *  ({@link RequirementChoice}); absent otherwise. The workbench then offers the choice to the person. */
+  readonly choice?: RequirementChoice
+}
+
+/** A choice of requirement that is pending for a conversation. */
+export interface RequirementChoice {
+  /** The separate steps of the lead that were refused so far (0: only a helper was refused). */
+  readonly refusals: number
+  /** The refusals after which the runtime starts a new requirement itself (`CHOICE_REFUSALS_*`). */
+  readonly limit: number
 }
 
 /**
@@ -260,8 +283,9 @@ export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIG
  * the folder). `DESIGN_TAKEN_OVER`: another conversation bound the same solution later (an explicit `continue` or
  * `solution`); this one writes again only after its own explicit `continue` or `solution`. `DESIGN_UNAVAILABLE`: the
  * working folder a write needs could not be registered, made or prepared (a file in the way, an unwritable store);
- * nothing ran. `REQUIREMENT_CHOICE`: the first write of an unbound conversation in a workspace that already has
- * requirements, refused once with the list and the two answers (continue one, or a new one).
+ * nothing ran. `REQUIREMENT_CHOICE`: a write of an unbound conversation in a workspace that already has requirements,
+ * refused until the conversation's lead chooses: the lead with the list and the two answers (continue one, or a new
+ * one), a helper with the instruction to tell its lead.
  */
 export type DesignGateCode = 'DESIGN_SCOPE' | 'DESIGN_TAKEN_OVER' | 'DESIGN_UNAVAILABLE' | 'REQUIREMENT_CHOICE'
 

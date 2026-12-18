@@ -59,7 +59,7 @@ export function scriptMarker(script) {
  * (`Requirement: d-... ("name"), solution ...`) and its switch marker (`OS Optics requirement switch: ...`). A
  * requirement named from a first message may quote that message's marker.
  */
-const HOST_LINE = /^(?:\d+\. d-[0-9a-f]{12} "|Requirement: d-[0-9a-f]{12} |OS Optics requirement(?: switch)?: ).*$/gm
+const HOST_LINE = /^(?:\d+\. d-[0-9a-f]{12} "|Requirement: d-[0-9a-f]{12} |OS Optics requirement(?: switch| choice)?: ).*$/gm
 
 /** The text of a message in which markers are looked for: its content without the Host's own lines. */
 const promptText = m => contentText(m?.content).replace(HOST_LINE, '')
