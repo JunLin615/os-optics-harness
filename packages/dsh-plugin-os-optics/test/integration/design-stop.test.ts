@@ -59,7 +59,7 @@ function tarball(): string {
 /**
  * A new conversation of the lead preset.
  * @param own - in a workspace of its own. The conversations of this file would else share one workspace, and the first
- *   write of every conversation after the first would be refused once with the choice of a requirement, which is not
+ *   writes of every conversation after the first would be refused until it chose a requirement, which is not
  *   what these tests are about.
  */
 async function create(rt: Runtime, own?: string): Promise<string> {

@@ -45,8 +45,8 @@ export const MAX_DELAY_MS = 60_000
 const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/
 
 /**
- * The marker for a scripted agent.
- * @param {{ steps: { tool: string, args: unknown }[][], final?: string }} script
+ * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string }} script
  * @returns {string}
  */
 export function scriptMarker(script) {
@@ -446,8 +446,10 @@ export function classify(body) {
     const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
     const calls = script.steps[step]
     if (Array.isArray(calls) && calls.length > 0) {
+      // A step whose first call carries `delayMs` is answered that much later (the model "thinks" meanwhile).
+      const delayMs = Math.min(MAX_DELAY_MS, Number(calls[0].delayMs) > 0 ? Number(calls[0].delayMs) : 0)
       return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
-               calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult }
+               calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult, delayMs }
     }
     return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop' }
   }

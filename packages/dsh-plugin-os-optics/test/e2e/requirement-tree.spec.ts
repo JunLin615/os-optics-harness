@@ -7,7 +7,7 @@
  * |---|---|
  * | 1. One conversation, one requirement | nothing to choose in an empty workspace; after the first change the header names the requirement the assistant named, on solution s1, and the Viewer is told it |
  * | 4. One conversation, several requirements | the assistant starts another requirement: the chat shows one marker line, the header follows, the Viewer's select names the new requirement |
- * | 2. Several conversations, one requirement | a second conversation's first write is refused once; it continues the requirement on its own solution: the header shows the same requirement and that solution |
+ * | 2. Several conversations, one requirement | a second conversation's first write is refused with the choice; it continues the requirement on its own solution: the header shows the same requirement and that solution |
  * | 3. Several conversations, several requirements | an unbound conversation shows "Choose requirement"; the user starts a new one there, and the assistant's first write lands in it without a refusal |
  *
  * The scripted assistant is the mock model's per-conversation script (`scriptMarker`). Files are read from the

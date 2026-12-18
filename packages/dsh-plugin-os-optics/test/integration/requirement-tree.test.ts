@@ -7,8 +7,9 @@
  * | Scenario | What is checked |
  * |---|---|
  * | 1. One conversation, one requirement | the first write creates the requirement; the assistant names it and records the statement |
- * | 2. Several conversations, one requirement | the second conversation's first write is refused once with the list; it continues the requirement on its own solution; both write the same tree at once |
+ * | 2. Several conversations, one requirement | the second conversation's first write is refused with the list; it continues the requirement on its own solution; both write the same tree at once |
  * | 3. Several conversations, several requirements | the refused conversation starts a new requirement with a name and a statement |
+ * | The choice is the lead's | a lead that writes on without choosing is refused in three steps (Autonomous) before the runtime starts a requirement as the last resort; a helper's write is refused without starting anything, and its lead is sent the choice |
  * | 4. One conversation, several requirements | the assistant switches (new, then back); the chat gets a marker each time and the route answers the new binding (what the Viewer's select follows) |
  *
  * The stand-in `bin/os-optics-kit` records the binding every command carries (`DSH_OSO_DESIGN_ID`,
@@ -180,7 +181,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       [record.id, 's1', '780 nm 2x beam expander', '2x beam expander for 780 nm.\n3 mm input beam.\nShortest overall length.'])
   })
 
-  test('scenarios 2 and 3: a new conversation in a workspace with requirements is refused once with the list; it continues one on its own solution, or starts a new one', async () => {
+  test('scenarios 2 and 3: a new conversation in a workspace with requirements is refused with the list until it chooses; it continues one on its own solution, or starts a new one', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-2' })
     const kit = kitShim(ws)
     const a = await converse(ws, 'Design a 50 mm F/1.4 portrait lens.', [
@@ -203,7 +204,10 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.ok(refusal.includes('This conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), refusal)
     assert.ok(refusal.includes(`1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4, full frame [`), refusal)
     assert.ok(refusal.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}') && refusal.includes('`requirement` {"action":"new","name":"<short name, at most 60 characters>"'), refusal)
-    assert.ok(refusal.includes('This choice is asked once.'), refusal)
+    assert.ok(refusal.includes('Which requirement this conversation serves is your decision as its lead; choose before writing:'), refusal)
+    assert.ok(refusal.includes('You may read before you choose (reads are never refused): `requirement` {"action":"show","requirement":"<id from the list>"}'), refusal)
+    assert.ok(refusal.includes('Nobody can be asked now: continue the requirement the user means, otherwise start a new one.'), refusal)
+    assert.ok(refusal.endsWith('Then run this call again. Writes are refused until this conversation has a requirement.'), refusal)
     assert.equal(kit.calls().some(c => c.args.includes('b-refused')), false, 'the refused command did not run')
     assert.equal(contextAtStart(fromB), 'list:1', 'the session context had listed the requirement before the write')
     const [continued, started] = answersOf(b.trace)
@@ -236,25 +240,36 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.equal(existsSync(join(ws.path, 'project.json')), false)
     assert.deepEqual(markers(c.trace), [])
 
-    // ---- the escape: a model that ignores the refusal is not refused twice ----
+    // ---- the last resort: a lead that writes on without choosing is refused in three steps (nobody can be asked in
+    // Autonomous mode), each time with the same text and with reads free in between; only then does the runtime start
+    // a requirement for it, and say so ----
     const d = await converse(ws, 'Sketch a relay lens for the bench.', [
       [sh(`"${kit.bin}" node commit project.json -m d-first`)],
-      [sh(`"${kit.bin}" node commit project.json -m d-second`)],
+      [sh(`"${kit.bin}" requirement list`)],
+      [sh(`"${kit.bin}" node commit project.json -m d-second`), sh(`"${kit.bin}" node commit project.json -m d-second-b`)],
       [sh(`"${kit.bin}" node commit project.json -m d-third`)],
+      [sh(`"${kit.bin}" node commit project.json -m d-fourth`)],
+      [sh(`"${kit.bin}" node commit project.json -m d-fifth`)],
     ], 'D DONE.')
     const ran = results(d.trace, 'bash')
-    assert.equal(ran.length, 3)
-    assert.ok(ran[0]!.includes('has not chosen a requirement yet') && !ran[1]!.includes('has not chosen') && !ran[2]!.includes('has not chosen'), JSON.stringify(ran))
+    assert.equal(ran.length, 7)
+    const refusedD = ran.filter(text => text.includes('has not chosen a requirement yet'))
+    assert.equal(refusedD.length, 4, 'three steps were refused (one of them with two calls)')
+    assert.equal(new Set(refusedD).size, 1, 'the same text every time')
+    assert.ok(ran[1]!.includes('COMPLETED') && !ran[5]!.includes('has not chosen') && !ran[6]!.includes('has not chosen'), JSON.stringify(ran))
     const three = requirementsOf(ws)
     assert.equal(three.length, 3)
     const escaped = three[2]
     assert.ok(escaped.name.startsWith('Sketch a relay lens for the bench.'), escaped.name)
+    assert.equal(kit.calls().some(c2 => /d-first|d-second|d-third/.test(c2.args)), false, 'no refused command ran')
     assert.deepEqual(kit.calls().slice(-2).map(c2 => [c2.id, c2.solution, c2.args]),
-      [[escaped.id, 's1', 'node commit project.json -m d-second'], [escaped.id, 's1', 'node commit project.json -m d-third']])
+      [[escaped.id, 's1', 'node commit project.json -m d-fourth'], [escaped.id, 's1', 'node commit project.json -m d-fifth']])
     const told = markers(d.trace)
     assert.equal(told.length, 1)
     assert.ok(told[0]!.summary.startsWith('No requirement was chosen: started the new requirement "Sketch a relay lens for the bench.'), told[0]!.summary)
+    assert.ok(told[0]!.text.includes('this conversation kept writing without choosing a requirement, so as the last resort the runtime started a new one'), told[0]!.text)
     assert.ok(told[0]!.text.includes(`requirement ${escaped.id}`) && told[0]!.text.includes('{"action":"rename"') && told[0]!.text.includes('{"action":"continue"'), told[0]!.text)
+    assert.equal((await status(d.id)).binding.origin, 'auto')
     // The existing requirements are byte-identical.
     assert.deepEqual(three.slice(0, 2), two)
   })
@@ -316,6 +331,73 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.ok(ranA.every(text => !/took over|did not run|nothing ran/i.test(text)), JSON.stringify(ranA))
     assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's1', workspace: ws.path, cwd: join(folder, 's1'), args: 'node commit project.json -m a-second' })
     assert.deepEqual(markers(done), [])
+    assert.equal(requirementsOf(ws).length, 1)
+  })
+
+  test('the choice is the lead\'s: a helper\'s write in a conversation without a requirement is refused and starts nothing; the lead is sent the choice, chooses, and its helpers write there', async () => {
+    const ws = await rt.addWorkspace({ name: 'scenario-helpers' })
+    const kit = kitShim(ws)
+    await converse(ws, 'Design a 50 mm F/1.4 portrait lens.', [
+      [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4' })],
+      [sh(`"${kit.bin}" node commit project.json -m first`)],
+    ], 'FIRST DONE.')
+    const [first] = requirementsOf(ws)
+    const folder = join(ws.path, ...first.workdir.split('/'))
+    // A new conversation whose lead delegates before it wrote or chose anything (the reviewers' probe H6). The first
+    // helper writes, tries to choose, and writes again; the second helper works after the lead has chosen. A helper
+    // runs beside its lead, so the lead looks at the list meanwhile (its answer comes a few seconds later: the first
+    // helper has stopped by then) and chooses in the step after, the one that brings it the Host's notice.
+    const stopped = scriptMarker({ steps: [
+      [sh(`"${kit.bin}" node status`)],
+      [sh(`"${kit.bin}" node commit project.json -m helper-first`)],
+      [requirement({ action: 'continue', requirement: first.id })],
+      [sh(`"${kit.bin}" node commit project.json -m helper-second`), { tool: 'write', args: { file_path: 'notes.md', content: 'x' } }],
+    ], final: 'HELPER STOPPED: the lead must choose a requirement.' })
+    const working = scriptMarker({ steps: [[sh(`"${kit.bin}" node commit project.json -m helper-after`)]], final: 'HELPER WORKED.' })
+    const helper = (name: string, script: string) => ({ tool: 'subagent', args: { description: `Team helper ${name}`, name, agent_preset: 'os-optics-commander', prompt: `Work on the portrait lens. ${script}` } })
+    const lead = await converse(ws, 'Continue the portrait lens: try an aspheric front element.', [
+      [helper('asphere', stopped)],
+      [{ ...requirement({ action: 'list' }), delayMs: 6000 }],
+      [requirement({ action: 'continue', requirement: first.id })],
+      [helper('asphere-2', working)],
+      [requirement({ action: 'current' })],
+    ], 'LEAD WITH HELPERS DONE.')
+    const children = rt.childTraces(lead.id)
+    assert.equal(children.length, 2, JSON.stringify(children.map(c => c.sessionId)))
+    const one = children.find(c => JSON.stringify(c.trace).includes('HELPER STOPPED'))!
+    const two = children.find(c => JSON.stringify(c.trace).includes('HELPER WORKED'))!
+    // The first helper: its lookup ran; each of its writes was refused with the helper's text, which holds no call.
+    const helperRan = results(one.trace, 'bash')
+    assert.equal(helperRan.length, 3)
+    assert.ok(helperRan[0]!.includes('COMPLETED'), helperRan[0])
+    for (const text of [helperRan[1]!, helperRan[2]!, results(one.trace, 'write')[0] ?? '']) {
+      assert.ok(text.includes('The lead of this conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), text)
+      assert.ok(text.includes('You are a helper: you cannot make this choice') && text.includes('Tell your lead that it must choose a requirement before anything can be written, and stop writing until it has'), text)
+      assert.ok(!text.includes('{"action"'), text)
+    }
+    assert.equal(kit.calls().some(c => /helper-first|helper-second/.test(c.args)), false, 'no refused command ran')
+    assert.equal(existsSync(join(ws.path, 'notes.md')), false)
+    // The tool refuses a helper the choice too, without sending it to another call.
+    const [refusedTool] = answersOf(one.trace)
+    assert.deepEqual([refusedTool.ok, refusedTool.error.code], [false, 'DESIGN_BUSY'])
+    assert.ok(refusedTool.error.message.includes('only its lead can bind one') && !refusedTool.error.message.includes('{"action"'), refusedTool.error.message)
+    // Nothing was started for the conversation: still the one requirement, although the helper wrote three times.
+    assert.equal(requirementsOf(ws).length, 1, 'a helper\'s refusals never start a requirement')
+    // The lead was sent the choice once, before its next step: the list and the exact calls.
+    const sent = markers(lead.trace)
+    assert.deepEqual(sent.map(m => m.summary), ['A requirement must be chosen before this conversation can write'])
+    assert.ok(sent[0]!.text.startsWith('OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing ran.'), sent[0]!.text)
+    assert.ok(sent[0]!.text.includes(`1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4 [`) && sent[0]!.text.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}'), sent[0]!.text)
+    const order = lead.trace.filter(r => (r.type === 'tool/call' && (r.data?.name === 'requirement' || r.data?.name === 'subagent')) || (r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND))
+      .map(r => (r.type === 'tool/call' ? r.data.name : 'notice'))
+    assert.deepEqual(order, ['subagent', 'requirement', 'notice', 'requirement', 'subagent', 'requirement'])
+    // The lead chose; its second helper wrote the lead's requirement and solution, at once.
+    const [listed, continued, current] = answersOf(lead.trace)
+    assert.deepEqual([listed.ok, listed.binding, listed.requirements.length], [true, null, 1])
+    assert.deepEqual([continued.ok, continued.binding.requirement, continued.binding.solution, continued.binding.bound_by], [true, first.id, 's1', 'agent'])
+    assert.deepEqual([current.binding.requirement, current.binding.solution], [first.id, 's1'])
+    assert.ok(results(two.trace, 'bash').every(text => !/has not chosen|did not run|nothing ran/i.test(text)), JSON.stringify(results(two.trace, 'bash')))
+    assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's1', workspace: ws.path, cwd: join(folder, 's1'), args: 'node commit project.json -m helper-after' })
     assert.equal(requirementsOf(ws).length, 1)
   })
 

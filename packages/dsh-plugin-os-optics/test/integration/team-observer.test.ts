@@ -103,8 +103,8 @@ async function workspace(rt: Runtime, name: string): Promise<Workspace> {
 
 /**
  * @param own - give the conversation a requirement of its own first, as "New requirement" in the workbench does (for a
- *   conversation in a workspace that already has requirements: its first write would else be refused once with the
- *   choice of a requirement).
+ *   conversation in a workspace that already has requirements: its writes would else be refused until it chose a
+ *   requirement).
  */
 async function start(rt: Runtime, ws: Workspace, script: string, text = briefOf(script), own = false): Promise<string> {
   const { sessionId } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: 'os-optics-lead' })
