@@ -9,7 +9,7 @@ import { createHash, createHmac } from 'node:crypto'
 import { DESIGN_BINDING_ROUTE } from '../../src/design-binding-contract.ts'
 import { DESIGN_STOP_ROUTE } from '../../src/design-stop-contract.ts'
 import {
-  bindDesignBinding, boundDesignOf, boundSolutionOf, HIDDEN, otherDesigns, parseBindingReply, teamActivityText, viewerScopeOf, type DesignBindingView,
+  bindDesignBinding, boundDesignOf, boundSolutionOf, CHOICE_OFFERED, HIDDEN, otherDesigns, parseBindingReply, teamActivityText, viewerScopeOf, type DesignBindingView,
 } from '../../src/client/design-binding.ts'
 import { bindDesignStop, designActivity, designStopView, HIDDEN as STOP_HIDDEN, type DesignActivity, type DesignStopView } from '../../src/client/design-stop.ts'
 import { bindingErrorKey, designBindingEn, designBindingZh } from '../../src/client/design-binding-locales.ts'
@@ -450,4 +450,68 @@ test('words-and-client-4 and -5: the solution tag never gives way to the name, a
   assert.ok(DESIGN_BINDING_CSS.includes('[data-presentation="minimized"] .osw-chat > .osw-switch { display: none; }'))
   assert.ok(DESIGN_BINDING_CSS.includes('[data-os-optics-view="chat"] .osw-chat > .osw-switch { display: flex; }'))
   assert.ok(DESIGN_BINDING_CSS.indexOf('[data-presentation="minimized"] .osw-chat > .osw-switch') > DESIGN_BINDING_CSS.indexOf('.osw-switch {'), 'after the base rule, so it wins')
+})
+
+test('P2.1 (points 3 and 5): a pending choice reaches the view, and the line\'s answers go through the route: continue one, or start a new one', async () => {
+  let bound: { design: string; origin: string } | undefined
+  let choice: { refusals: number; limit: number } | undefined = { refusals: 1, limit: 6 }
+  const designs = [summary(D1, '780 nm 2x beam expander'), summary(D2, 'Relay for the bench')]
+  const host = route((request) => {
+    if (request.action === 'continue') { bound = { design: request.design, origin: 'user' }; choice = undefined }
+    if (request.action === 'new') { bound = { design: 'd-00000000c0de', origin: 'user' }; choice = undefined }
+    return { body: answer(request.action, request.rootSessionId, {
+      ...(bound === undefined ? {} : { binding: { ...bindingOf(bound.design, 's1'), origin: bound.origin }, design: summary(bound.design, bound.design === D2 ? 'Relay for the bench' : 'Named from the first message') }),
+      ...(request.action === 'list' ? { designs } : {}),
+      ...(bound === undefined && choice !== undefined ? { choice } : {}),
+    }) }
+  })
+  const b = bench(host.fetcher)
+  await settle()
+  // The assistant is refused until a requirement is chosen: the view says so, with the requirements to offer.
+  assert.deepEqual([b.ready().binding, b.ready().choice, otherDesigns(b.ready().designs, undefined).map(d => d.title)],
+    [undefined, { refusals: 1, limit: 6 }, ['780 nm 2x beam expander', 'Relay for the bench']])
+  assert.equal(CHOICE_OFFERED, 3)
+  // The person clicks a requirement: the existing `continue`; the choice is settled.
+  await b.bound.continueWith(D2)
+  assert.deepEqual(host.requests.find(r => r.action === 'continue'), { action: 'continue', design: D2, rootSessionId: 'S1' })
+  assert.deepEqual([boundDesignOf(b.view.getSnapshot()), b.ready().choice, b.ready().switched], [D2, undefined, undefined])
+  // Bound: "Start a new requirement" of the line does nothing (it is the answer to a pending choice only).
+  await b.bound.startNew()
+  assert.equal(host.requests.some(r => r.action === 'new'), false)
+  // Another conversation, the other answer: one request, without a name (the Host names it from the first message).
+  bound = undefined
+  choice = { refusals: 0, limit: 3 }
+  const other = bench(host.fetcher, 'S2')
+  await settle()
+  assert.deepEqual(other.ready().choice, { refusals: 0, limit: 3 }, 'pending also when only a helper was refused')
+  await other.bound.startNew()
+  assert.deepEqual(host.requests.find(r => r.action === 'new'), { action: 'new', rootSessionId: 'S2' })
+  assert.deepEqual([boundDesignOf(other.view.getSnapshot()), other.ready().design?.title, other.ready().choice], ['d-00000000c0de', 'Named from the first message', undefined])
+  // No choice pending: nothing is sent.
+  bound = undefined
+  choice = undefined
+  const quiet = bench(host.fetcher, 'S3')
+  await settle()
+  assert.equal(quiet.ready().choice, undefined)
+  const sent = host.requests.length
+  await quiet.bound.startNew()
+  assert.equal(host.requests.length, sent)
+  // The answer is checked: a choice belongs to a conversation without a requirement, and its numbers are numbers.
+  const parsed = (extra: Record<string, unknown>): unknown => {
+    const reply = parseBindingReply(answer('status', 'S1', extra))
+    return reply?.kind === 'answer' ? reply.choice : 'not an answer'
+  }
+  assert.deepEqual(parsed({ choice: { refusals: 2, limit: 6 } }), { refusals: 2, limit: 6 })
+  assert.equal(parsed({ choice: { refusals: 2, limit: 6 }, binding: bindingOf(D1, 's1'), design: summary(D1, 'X') }), undefined)
+  for (const bad of [{ refusals: '2', limit: 6 }, { refusals: -1, limit: 6 }, { limit: 6 }, 'yes', null]) assert.equal(parsed({ choice: bad }), undefined, JSON.stringify(bad))
+  // The line's words, in both languages, in the round's vocabulary.
+  for (const key of ['binding.choice.ask', 'binding.choice.continue', 'binding.choice.more', 'binding.choice.new', 'binding.switched.belongs'] as const) {
+    assert.ok(designBindingEn[key] !== '' && designBindingZh[key] !== '' && designBindingEn[key] !== designBindingZh[key], key)
+    assert.equal(designBindingEn[key].includes('{name}'), designBindingZh[key].includes('{name}'), key)
+  }
+  assert.deepEqual([designBindingEn['binding.choice.new'], designBindingZh['binding.choice.new']], ['Start a new requirement', '开始新需求'])
+  assert.equal(designBindingEn['binding.switched.belongs'], 'This belongs to "{name}" instead')
+  // The line may hold several buttons: it wraps, and a long name is cut inside its button.
+  assert.ok(DESIGN_BINDING_CSS.includes('.osw-switch { flex-wrap: wrap; }'))
+  assert.match(/\.osw-switch \.osw-switch-option \{([^}]*)\}/.exec(DESIGN_BINDING_CSS)?.[1] ?? '', /max-width: 32ch; overflow: hidden; text-overflow: ellipsis;/)
 })

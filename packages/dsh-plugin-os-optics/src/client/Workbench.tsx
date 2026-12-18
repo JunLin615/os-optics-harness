@@ -221,6 +221,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   // ---- The conversation's design (header control) and what the Viewer is asked to show ----
   const binding = useObservable(controls.designBinding?.view ?? NO_BINDING)
   const [bindingOpen, setBindingOpen] = useState(false)
+  const [bindingList, setBindingList] = useState(0)
   const boundDesign = boundDesignOf(binding)
   const viewerScope = viewerScopeOf(binding)
   const viewerTarget = useMemo(() => (focus.target === undefined || (boundDesign === undefined && viewerScope === undefined)
@@ -523,6 +524,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 t={t}
                 open={bindingOpen}
                 setOpen={(open) => { setBindingOpen(open); if (open) { setAboutOpen(false); setReasonOpen(false) } }}
+                listRequest={bindingList}
                 canBrowse={!chatOnly && connected === true && visible?.capabilities.includes(DESIGN_SCOPE_CAPABILITY) === true}
               />
             )}
@@ -720,7 +722,15 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             <button type="button" ref={restoreRef} data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
           </div>
           {controls.designStop === undefined ? null : <DesignStopBar controls={controls.designStop} t={t} variant="banner" />}
-          {controls.designBinding === undefined ? null : <RequirementSwitchLine controls={controls.designBinding} t={t} />}
+          {controls.designBinding === undefined
+            ? null
+            : (
+              <RequirementSwitchLine
+                controls={controls.designBinding}
+                t={t}
+                onMore={() => { setBindingOpen(true); setAboutOpen(false); setReasonOpen(false); setBindingList(n => n + 1) }}
+              />
+            )}
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
           </div>

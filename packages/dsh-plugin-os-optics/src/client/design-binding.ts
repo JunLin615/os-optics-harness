@@ -15,7 +15,7 @@
  */
 import {
   DESIGN_BINDING_ACTIONS, DESIGN_BINDING_ROUTE, DESIGN_BINDING_SCHEMA, DESIGN_ID_PATTERN, solutionOf, type BindingOrigin,
-  type DesignBinding, type DesignBindingAction, type DesignSource, type DesignSummary,
+  type DesignBinding, type DesignBindingAction, type DesignSource, type DesignSummary, type RequirementChoice,
 } from '../design-binding-contract.ts'
 import { treeActivity, type DesignStopClientFaces } from './design-stop.ts'
 import type { Cell, Observable } from './observable.ts'
@@ -43,6 +43,11 @@ export type DesignBindingView =
      * the user's own): shown as one line over the chat until the user closes it or opens another conversation.
      */
     readonly switched?: BindingSwitch | undefined
+    /**
+     * The conversation has no requirement and the assistant is refused every write until one is chosen (the Host's
+     * `choice`): the line over the chat offers the choice to the person.
+     */
+    readonly choice?: RequirementChoice | undefined
   }
 
 /**
@@ -65,6 +70,8 @@ export const RUNNING_REFRESH_MS = 4000
 /** Longest name and statement the page sends (the Host validates them again). */
 export const TITLE_MAX = 60
 export const STATEMENT_MAX = 4000
+/** Most requirements the line over the chat offers by name (the most recently changed ones; "more" opens the menu). */
+export const CHOICE_OFFERED = 3
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -122,6 +129,7 @@ export type BindingReply =
     readonly binding: DesignBinding | undefined
     readonly design: DesignSummary | undefined
     readonly designs: readonly DesignSummary[] | undefined
+    readonly choice: RequirementChoice | undefined
   }
   | { readonly kind: 'error'; readonly code: string; readonly candidates: readonly DesignSummary[] }
   /** The route does not exist here (an earlier Host). */
@@ -147,7 +155,11 @@ export function parseBindingReply(body: unknown): Extract<BindingReply, { kind: 
   if (body.binding !== undefined && body.binding !== null && binding === undefined) return undefined
   const design = binding === undefined ? undefined : parseSummary(body.design)
   const designs = Array.isArray(body.designs) ? body.designs.map(parseSummary).filter((d): d is DesignSummary => d !== undefined) : undefined
-  return { kind: 'answer', action: body.kind as DesignBindingAction, rootSessionId: body.rootSessionId, binding, design, designs }
+  const count = (value: unknown): number | undefined => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined)
+  const asked = isObject(body.choice) ? { refusals: count(body.choice.refusals), limit: count(body.choice.limit) } : undefined
+  // A pending choice belongs to a conversation without a requirement only.
+  const choice = binding === undefined && asked?.refusals !== undefined && asked.limit !== undefined ? { refusals: asked.refusals, limit: asked.limit } : undefined
+  return { kind: 'answer', action: body.kind as DesignBindingAction, rootSessionId: body.rootSessionId, binding, design, designs, choice }
 }
 
 async function call(fetcher: typeof fetch, request: Record<string, unknown>): Promise<BindingReply> {
@@ -191,6 +203,11 @@ export interface DesignBindingControls {
   continueWith(design: string): Promise<void>
   /** Bind the conversation to a new requirement. */
   create(name: string, statement: string): Promise<void>
+  /**
+   * The person's answer "Start a new requirement" to a pending choice: a new requirement named from the conversation's
+   * first message (the Host names it; the assistant corrects the name and statement).
+   */
+  startNew(): Promise<void>
   /** Start another solution of the bound requirement from the current one's newest state and bind the conversation to it. */
   solution(): Promise<void>
   /**
@@ -249,6 +266,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       // Browsing ends when the conversation's requirement or solution changes.
       browsing: sameDesign ? current?.browsing ?? false : false,
       ...(switched === undefined ? {} : { switched }),
+      ...(reply.choice === undefined ? {} : { choice: reply.choice }),
     }
   }
   const refresh = async (): Promise<void> => {
@@ -331,6 +349,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       const given = fields(name, statement)
       return given === undefined ? Promise.resolve() : act({ action: 'new', ...given })
     },
+    startNew: () => (current === undefined || current.binding !== undefined || current.choice === undefined ? Promise.resolve() : act({ action: 'new' })),
     solution: () => (current?.binding === undefined ? Promise.resolve() : act({ action: 'solution', from: 'current' })),
     rename: (name, statement, design) => {
       const given = fields(name, statement)
@@ -391,6 +410,7 @@ export function installDesignBindingClient(faces: DesignStopClientFaces & { read
     list: () => bound.list(),
     continueWith: (design) => bound.continueWith(design),
     create: (name, statement) => bound.create(name, statement),
+    startNew: () => bound.startNew(),
     solution: () => bound.solution(),
     rename: (name, statement, design) => bound.rename(name, statement, design),
     browse: (on) => { bound.browse(on) },

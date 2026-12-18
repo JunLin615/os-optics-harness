@@ -43,8 +43,13 @@ button.osw-binding-item:focus-visible { outline: 2px solid var(--osw-accent); ou
   border-radius: 8px; border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label-2);
   font-size: 12px; line-height: 18px;
 }
+.osw-switch { flex-wrap: wrap; }
 .osw-switch-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .osw-switch .osw-reset { flex: none; }
+/* The answers a person can give in the line: requirements by name (a long name is cut, its tooltip is whole), more, new. */
+.osw-switch-actions { flex: 0 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.osw-switch .osw-switch-option { flex: 0 1 auto; min-width: 0; max-width: 32ch; overflow: hidden; text-overflow: ellipsis; }
+.osw-switch-error { flex: 1 0 100%; margin: 0; }
 /* Not in the minimized chat (a one-row pill over the Viewer); it is there again when the chat is opened. */
 [data-presentation="minimized"] .osw-chat > .osw-switch { display: none; }
 [data-os-optics-view="chat"] .osw-chat > .osw-switch { display: flex; }

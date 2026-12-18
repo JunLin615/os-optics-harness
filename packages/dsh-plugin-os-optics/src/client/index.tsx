@@ -360,6 +360,7 @@ export function apply(ctx: Context): void {
     list: () => binding?.list() ?? Promise.resolve(),
     continueWith: (design) => binding?.continueWith(design) ?? Promise.resolve(),
     create: (name, statement) => binding?.create(name, statement) ?? Promise.resolve(),
+    startNew: () => binding?.startNew() ?? Promise.resolve(),
     solution: () => binding?.solution() ?? Promise.resolve(),
     rename: (name, statement, design) => binding?.rename(name, statement, design) ?? Promise.resolve(),
     browse: (on) => { binding?.browse(on) },
