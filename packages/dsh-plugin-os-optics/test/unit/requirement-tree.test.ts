@@ -652,7 +652,8 @@ test('P3.2: a Kit without `node solution start` (the installed one) falls back t
   const before = h.store.bindingFor('S-lead')
   const refused = (await h.tool(lead, { action: 'solution', solution: 'other', from: 'fedcba98' })).value
   assert.equal(refused.error.code, 'DESIGN_INVALID')
-  assert.equal(refused.error.message, 'the Kit refused to start solution other: NODE_NOT_FOUND: no node fedcba98 in this tree; nothing changed')
+  assert.equal(refused.error.message, 'the Kit refused to start solution other: NODE_NOT_FOUND: no node fedcba98 in this tree; nothing changed. Start it from another point or under another name: '
+    + '`requirement` {"action":"solution","from":"current"} (from where this conversation is), or `requirement` {"action":"solution","from":"requirement"} (from nothing)')
   assert.deepEqual(h.store.bindingFor('S-lead'), before)
   assert.equal(existsSync(join(folder, 'other')), false)
   // The answer reader on its own.
@@ -1281,5 +1282,5 @@ test('windows-and-kit-4: a solution the Kit registered whose folder cannot be ma
   const solo = bare.addAgent('S-solo', ws2)
   const id2: string = (await bare.tool(solo, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   nodeTree(designDir(ws2, id2), 'aaaa1111', { project: {} }, 's1')
-  assert.match((await bare.tool(solo, { action: 'solution', solution: 'b2', from: 'current' })).value.error.message, /no Kit; nothing changed$/)
+  assert.match((await bare.tool(solo, { action: 'solution', solution: 'b2', from: 'current' })).value.error.message, /no Kit; nothing changed\. The same call would fail the same way: tell the user what could not be made, or choose another start point or name$/)
 })

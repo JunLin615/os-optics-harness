@@ -1827,9 +1827,12 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
   return binding
 }
 
-/** A working folder that could not be made: the action is refused and nothing was bound. */
+/**
+ * A working folder or a registration that could not be made: the action is refused and nothing was bound. The cause is
+ * in the workspace, not in the call, so the text says not to repeat the call as it is.
+ */
 function unavailable(action: ToolAction, error: unknown): Fail {
-  return fail(action, 'UNAVAILABLE', `${errorText(error)}; nothing changed`)
+  return fail(action, 'UNAVAILABLE', `${errorText(error)}; nothing changed. The same call would fail the same way: tell the user what could not be made, or choose another start point or name`)
 }
 
 const NEW_CHOICE = 'new'
@@ -1949,10 +1952,10 @@ async function ownSolution(deps: ActionDeps, caller: Caller, action: ToolAction,
   // The Kit is asked under the requirement and the held solution (the tree the new solution belongs to).
   const context: DesignBinding = { workspace, design: record.id, variant: held, origin, bound_at: deps.now().toISOString() }
   const started = await startSolution(deps, caller, context, requested, base, taken)
-  const busyText = `olution ${held} of requirement ${record.id} is being worked on by another conversation (${holder}) right now`
+  const inUse = `olution ${held} of requirement ${record.id} is being worked on by another conversation (${holder}) right now`
+  const instead = `Start a new requirement instead: ${NEW_CALL}; or, only when the user asks to take solution ${held} from the other conversation: ${takeOver}`
   if ('refused' in started) {
-    return fail(action, 'DESIGN_INVALID', `s${busyText}, and a solution of this conversation's own could not be started (${started.refused}); nothing changed. `
-      + `Start a new requirement instead: ${NEW_CALL}; or, only when the user asks to take solution ${held} from the other conversation: ${takeOver}`, { solutions: rows })
+    return fail(action, 'DESIGN_INVALID', `s${inUse}, and a solution of this conversation's own could not be started (${started.refused}); nothing changed. ${instead}`, { solutions: rows })
   }
   try {
     const binding = await bindTo(deps, caller.id, workspace, record, origin, { variant: started.name, ...(base === undefined ? {} : { base }) },
@@ -1961,13 +1964,15 @@ async function ownSolution(deps: ActionDeps, caller: Caller, action: ToolAction,
       : plan?.kind === 'copy' ? `a copy of the files of solution ${held} (it has no node yet)` : `nothing (solution ${held} has no node and no files yet)`
     return done(binding, {
       solution: { name: started.name, started: true, via: started.via }, solutions: listSolutions(workspace, record),
-      note: `S${busyText}, so it is left to that conversation: one solution has one writer at a time. This conversation now works on `
+      note: `S${inUse}, so it is left to that conversation: one solution has one writer at a time. This conversation now works on `
         + `its own new solution ${started.name} of the same requirement, started from ${from}, in ${binding.dir ?? 'its working folder'}. Solution ${held} was not changed. `
         + `(Only when the user asks to take solution ${held} itself from the other conversation: ${takeOver}.)`,
     })
   } catch (error) {
-    if (started.via !== 'kit') return unavailable(action, error)
-    return fail(action, 'UNAVAILABLE', `s${busyText}; solution ${started.name} was registered for this conversation, but its working folder could not be made: ${errorText(error)}. `
+    if (started.via !== 'kit') {
+      return fail(action, 'UNAVAILABLE', `s${inUse}, and the working folder of a solution of this conversation's own could not be made: ${errorText(error)}; nothing changed. ${instead}`, { solutions: rows })
+    }
+    return fail(action, 'UNAVAILABLE', `s${inUse}; solution ${started.name} was registered for this conversation, but its working folder could not be made: ${errorText(error)}. `
       + `To enter solution ${started.name} without registering another name: \`${REQUIREMENT_TOOL}\` {"action":"continue","requirement":${JSON.stringify(record.id)},"solution":${JSON.stringify(started.name)}}`,
     { solutions: listSolutions(workspace, record) })
   } finally {
@@ -2102,7 +2107,10 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     }
     const requested = asked ?? nextSolutionName(taken)
     const started = await startSolution(deps, caller, current, requested, base, taken)
-    if ('refused' in started) return fail(action, 'DESIGN_INVALID', `${started.refused}; nothing changed`, { solutions: rows })
+    if ('refused' in started) {
+      return fail(action, 'DESIGN_INVALID', `${started.refused}; nothing changed. Start it from another point or under another name: `
+        + `\`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} (from where this conversation is), or \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"requirement"} (from nothing)`, { solutions: rows })
+    }
     try {
       const binding = await bindTo(deps, caller.id, current.workspace, current.design, origin,
         { variant: started.name, ...(base === undefined ? {} : { base }) }, { strict: true, ...(plan === undefined ? {} : { plan }) })
