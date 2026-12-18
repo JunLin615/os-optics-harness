@@ -39,13 +39,14 @@ function fakeHost(initial: { design?: Design; variant?: string; designs?: Design
   ]
   let bound: Design | undefined = initial.design
   let variant: string | undefined = initial.variant
+  let origin = 'user'
   let busy = false
   const requests: Record<string, unknown>[] = []
   const summary = (d: Design) => ({ ...d, updated_at: '2026-12-17T10:00:00Z', source: null })
   const state = (kind: string, root: string) => ({
     ...SCHEMA, kind, rootSessionId: root,
     ...(bound === undefined ? {} : {
-      binding: { workspace: '/w', design: bound.id, origin: 'user', bound_at: '2026-12-17T10:00:00Z', ...(variant === undefined ? {} : { variant }) },
+      binding: { workspace: '/w', design: bound.id, origin, bound_at: '2026-12-17T10:00:00Z', ...(variant === undefined ? {} : { variant }) },
       design: summary(bound),
     }),
   })
@@ -73,18 +74,27 @@ function fakeHost(initial: { design?: Design; variant?: string; designs?: Design
       }
       case 'solution': variant = 'variant-1'; return json(200, state('solution', root))
       case 'rename': {
-        if (bound === undefined) return json(404, { ...SCHEMA, error: { code: 'DESIGN_NOT_FOUND', message: 'x' } })
-        bound.title = String(request.name)
-        bound.spec = String(request.statement ?? '')
+        // As the Host: the requirement the request names (the bound one when it names none).
+        const target = request.design === undefined ? bound : designs.find(d => d.id === request.design)
+        if (target === undefined) return json(404, { ...SCHEMA, error: { code: 'DESIGN_NOT_FOUND', message: 'x' } })
+        target.title = String(request.name)
+        target.spec = String(request.statement ?? '')
         return json(200, state('rename', root))
       }
       default: return json(400, { ...SCHEMA, error: { code: 'DESIGN_INVALID', message: 'x' } })
     }
   }
   return {
-    handler, requests,
+    handler, requests, designs,
     setBusy: (on: boolean) => { busy = on },
     actions: () => requests.filter(r => r.action !== 'status'),
+    /** The conversation's binding changes outside the page: the assistant's own switch, or the runtime's registration. */
+    bind: (design: Design, solution: string, by: 'agent' | 'auto' | 'user') => {
+      if (!designs.includes(design)) designs.push(design)
+      bound = design
+      variant = solution
+      origin = by
+    },
   }
 }
 
@@ -209,6 +219,57 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   expect(words).toContain('requirement')
   expect(words).not.toMatch(/design|variant|working copy/i)
   await page.keyboard.press('Escape')
+})
+
+test('a requirement the runtime started is said over the chat (not in the minimized pill); the solution stays readable beside a long name; the name form saves into the requirement it was opened for', async ({ page }) => {
+  const host = fakeHost()
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const session = await openWorkbench(page, rt)
+  await expect(control(page)).toHaveAttribute('data-os-optics-design-binding', 'unbound')
+  // The assistant wrote again without choosing: the runtime registered a requirement named from the user's message
+  // (the longest name there is) and bound the conversation to it. The page re-reads the binding by itself.
+  const auto: Design = { id: D3, title: 'Continue the beam expander with an aspheric lens and keep i…', spec: 'Continue the beam expander with an aspheric lens and keep it short', status: 'active' }
+  host.bind(auto, 's1', 'auto')
+  const line = page.locator('[data-os-optics-requirement-switch]')
+  await expect(line).toHaveAttribute('data-os-optics-requirement-switch', 'unanswered', { timeout: 40_000 })
+  await expect(line.locator('.osw-switch-text')).toHaveText(designBindingEn['binding.switched.unanswered'].replace('{name}', auto.title).replace('{solution}', 's1'))
+  // The header: the name is what gives way; the solution tag is whole, and the tooltip names the solution too.
+  const tag = control(page).locator('[data-os-optics-design-solution]')
+  await expect(tag).toHaveText(`${designBindingEn['binding.solution']} s1`)
+  const fit = await control(page).evaluate((button) => {
+    const cut = (el: Element | null): boolean => el !== null && el.scrollWidth > el.clientWidth + 1
+    return { tag: cut(button.querySelector('[data-os-optics-design-solution]')), name: cut(button.querySelector('[data-os-optics-design-title]')) }
+  })
+  expect(fit).toEqual({ tag: false, name: true })
+  await expect(control(page)).toHaveAttribute('title', `${designBindingEn['binding.currentHint']}: ${auto.title} · ${designBindingEn['binding.solution']} s1 · ${auto.spec}`)
+  // Minimized: the pill stays one row; the line is not in it, and is there again when the chat is opened.
+  await page.locator('[data-os-optics-mode-button="minimized"]').click()
+  await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-presentation', 'minimized')
+  await expect(line).toBeHidden()
+  const pill = await page.locator('[data-os-optics-chat]').boundingBox()
+  expect(pill!.height).toBeLessThan(60)
+  await page.locator('[data-os-optics-mode-button="docked"]').click()
+  await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-presentation', 'docked')
+  await expect(line).toBeVisible()
+  await line.locator('[data-os-optics-requirement-switch-close]').click()
+  await expect(line).toHaveCount(0)
+
+  // The user opens the name and statement form on this requirement; meanwhile the assistant moves the conversation to
+  // another one. Save changes the requirement the form was opened for, not the one the conversation is on now.
+  await control(page).click()
+  const menu = page.locator('[data-os-optics-design-menu]')
+  await menu.locator('[data-os-optics-design-action="rename"]').click()
+  await expect(menu.locator('[data-os-optics-design-input="title"]')).toHaveValue(auto.title)
+  host.bind(host.designs.find(d => d.id === D1)!, 'main', 'agent')
+  await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('50 mm portrait lens', { timeout: 40_000 })
+  await expect(menu.locator('[data-os-optics-design-form="rename"]')).toBeVisible()
+  await menu.locator('[data-os-optics-design-input="title"]').fill('Aspheric beam expander')
+  await menu.locator('[data-os-optics-design-create]').click()
+  await expect(menu).toHaveCount(0)
+  expect(host.actions().filter(r => r.action === 'rename')).toEqual([
+    { action: 'rename', design: D3, name: 'Aspheric beam expander', statement: auto.spec, rootSessionId: session, locale: 'en' }])
+  expect(host.designs.map(d => [d.id, d.title])).toEqual([[D1, '50 mm portrait lens'], [D2, 'Relay for the bench'], [D3, 'Aspheric beam expander']])
+  await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('50 mm portrait lens')
 })
 
 test('unbound, in Chinese, with requirements to continue: a quiet "选择需求", and the Viewer is told there is none', async ({ browser }) => {

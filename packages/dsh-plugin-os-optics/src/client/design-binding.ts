@@ -45,9 +45,12 @@ export type DesignBindingView =
     readonly switched?: BindingSwitch | undefined
   }
 
-/** A switch of the focused conversation: to another requirement, or to another solution of the same one. */
+/**
+ * A switch of the focused conversation: to another requirement, to another solution of the same one, or (`unanswered`)
+ * to a new requirement the runtime started itself because the conversation was asked to choose one and chose none.
+ */
 export interface BindingSwitch {
-  readonly kind: 'requirement' | 'solution'
+  readonly kind: 'requirement' | 'solution' | 'unanswered'
   /** The requirement's name after the switch. */
   readonly name: string
   readonly solution: string
@@ -190,8 +193,12 @@ export interface DesignBindingControls {
   create(name: string, statement: string): Promise<void>
   /** Start another solution of the bound requirement from the current one's newest state and bind the conversation to it. */
   solution(): Promise<void>
-  /** Change the bound requirement's name and statement. */
-  rename(name: string, statement: string): Promise<void>
+  /**
+   * Change a requirement's name and statement.
+   * @param design - the requirement the form was opened for (default: the one bound now). The conversation may have
+   *   moved to another requirement since: the edit still belongs to the one it was made for.
+   */
+  rename(name: string, statement: string, design?: string): Promise<void>
   /** Browse every requirement of the workspace in the Viewer (read-only), or stop browsing. */
   browse(on: boolean): void
   /** Forget the last refusal. */
@@ -228,8 +235,14 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       && (was === undefined ? undefined : solutionOf(was)) === (reply.binding === undefined ? undefined : solutionOf(reply.binding))
     // A switch: bound before and bound now, to another requirement or another solution (a first binding is none).
     const name = reply.design?.title ?? ''
-    const switched: BindingSwitch | undefined = was === undefined || reply.binding === undefined || sameDesign || name === '' ? current?.switched
-      : { kind: before === reply.binding.design ? 'solution' : 'requirement', name, solution: solutionOf(reply.binding) }
+    // The runtime started a requirement itself: the page had read this conversation as unbound in a workspace that
+    // has requirements, and it is now bound by the runtime (`auto`). Nobody chose it, so it is said too.
+    const unanswered = current !== undefined && was === undefined && reply.binding?.origin === 'auto'
+      && otherDesigns(current.designs, reply.binding.design).length > 0
+    const switched: BindingSwitch | undefined = reply.binding === undefined || name === '' ? current?.switched
+      : unanswered ? { kind: 'unanswered', name, solution: solutionOf(reply.binding) }
+        : was === undefined || sameDesign ? current?.switched
+          : { kind: before === reply.binding.design ? 'solution' : 'requirement', name, solution: solutionOf(reply.binding) }
     current = {
       state: 'ready', rootSessionId: reply.rootSessionId, binding: reply.binding, design: reply.design,
       designs: reply.designs ?? current?.designs, busy: current?.busy ?? false, error: current?.error,
@@ -319,9 +332,10 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       return given === undefined ? Promise.resolve() : act({ action: 'new', ...given })
     },
     solution: () => (current?.binding === undefined ? Promise.resolve() : act({ action: 'solution', from: 'current' })),
-    rename: (name, statement) => {
+    rename: (name, statement, design) => {
       const given = fields(name, statement)
-      return given === undefined || current?.binding === undefined ? Promise.resolve() : act({ action: 'rename', design: current.binding.design, ...given })
+      const target = design ?? current?.binding?.design
+      return given === undefined || target === undefined ? Promise.resolve() : act({ action: 'rename', design: target, ...given })
     },
     browse: (on) => {
       if (current === undefined || current.browsing === on) return
@@ -378,7 +392,7 @@ export function installDesignBindingClient(faces: DesignStopClientFaces & { read
     continueWith: (design) => bound.continueWith(design),
     create: (name, statement) => bound.create(name, statement),
     solution: () => bound.solution(),
-    rename: (name, statement) => bound.rename(name, statement),
+    rename: (name, statement, design) => bound.rename(name, statement, design),
     browse: (on) => { bound.browse(on) },
     dismiss: () => { bound.dismiss() },
     acknowledge: () => { bound.acknowledge() },

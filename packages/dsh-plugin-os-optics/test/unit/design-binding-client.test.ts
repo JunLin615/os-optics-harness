@@ -13,6 +13,7 @@ import {
 } from '../../src/client/design-binding.ts'
 import { bindDesignStop, designActivity, designStopView, HIDDEN as STOP_HIDDEN, type DesignActivity, type DesignStopView } from '../../src/client/design-stop.ts'
 import { bindingErrorKey, designBindingEn, designBindingZh } from '../../src/client/design-binding-locales.ts'
+import { DESIGN_BINDING_CSS } from '../../src/client/design-binding-styles.ts'
 import { en, zh } from '../../src/client/locales.ts'
 import { cell } from '../../src/client/observable.ts'
 import { ViewerPool } from '../../src/client/viewer-pool.ts'
@@ -367,4 +368,86 @@ test('requirement tree: every request carries the workbench language; a working 
   for (const kind of ['solution', 'rename', 'variant']) assert.equal(parseBindingReply(answer(kind, 'S1'))?.kind, 'answer', kind)
   assert.equal(parseBindingReply(answer('drop', 'S1')), undefined)
   bound.dispose()
+})
+
+test('gate-and-binding-7: the name and statement form saves into the requirement it was opened for, also after the conversation moved on', async () => {
+  let design = D1
+  const host = route(request => ({ body: answer(request.action, request.rootSessionId, { binding: bindingOf(design, 's1'), design: summary(design, design === D1 ? 'X expander' : 'Y telescope') }) }))
+  const b = bench(host.fetcher)
+  await settle()
+  assert.equal(b.ready().design?.title, 'X expander')
+  // The user opens the form on X (the control keeps X's id with the form); the assistant then switches to Y.
+  const opened = b.ready().binding!.design
+  design = D2
+  await b.bound.refresh()
+  assert.equal(boundDesignOf(b.view.getSnapshot()), D2)
+  await b.bound.rename('X expander, corrected', 'X: 2x beam expander for 780 nm', opened)
+  assert.deepEqual(host.requests.at(-2), { action: 'rename', design: D1, name: 'X expander, corrected', statement: 'X: 2x beam expander for 780 nm', rootSessionId: 'S1' },
+    'the edit goes to X, never to the requirement the conversation happens to be on at Save')
+  // Without an id (no form): the bound requirement, as before. Unbound and no id: nothing is sent.
+  await b.bound.rename('Y telescope, corrected', '')
+  assert.deepEqual(host.requests.at(-2), { action: 'rename', design: D2, name: 'Y telescope, corrected', statement: '', rootSessionId: 'S1' })
+  const unbound = bench(route(request => ({ body: answer(request.action, request.rootSessionId, request.action === 'list' ? { designs: [summary(D1, 'X expander')] } : {}) })).fetcher)
+  await settle()
+  await unbound.bound.rename('Name', 'x')
+  assert.equal(unbound.ready().binding, undefined)
+})
+
+test('words-and-client-6: a requirement the runtime started because nobody chose is said in the line over the chat', async () => {
+  let bound: { design: string; origin: string } | undefined
+  const host = route(request => ({ body: answer(request.action, request.rootSessionId, {
+    ...(bound === undefined ? {} : { binding: { ...bindingOf(bound.design, 's1'), origin: bound.origin }, design: summary(bound.design, 'continue the beam expander') }),
+    ...(request.action === 'list' ? { designs: [summary(D1, '780 nm 2x beam expander')] } : {}),
+  }) }))
+  const b = bench(host.fetcher)
+  await settle()
+  assert.deepEqual([b.ready().binding, b.ready().switched, otherDesigns(b.ready().designs, undefined).length], [undefined, undefined, 1])
+  // The assistant wrote again without choosing: the runtime registered a new requirement, named from the message.
+  bound = { design: D2, origin: 'auto' }
+  await b.bound.refresh()
+  assert.deepEqual(b.ready().switched, { kind: 'unanswered', name: 'continue the beam expander', solution: 's1' })
+  // It stays until closed, like any switch.
+  await b.bound.refresh()
+  assert.equal(b.ready().switched?.kind, 'unanswered')
+  b.bound.acknowledge()
+  assert.equal(b.ready().switched, undefined)
+  // The words exist in both languages, with the same placeholders, and are the Host marker's own.
+  for (const dict of [designBindingEn, designBindingZh]) {
+    assert.ok(dict['binding.switched.unanswered'].includes('{name}') && dict['binding.switched.unanswered'].includes('{solution}'))
+  }
+  assert.equal(designBindingEn['binding.switched.unanswered'], 'No requirement was chosen: started the new requirement "{name}", solution {solution}')
+  assert.equal(designBindingZh['binding.switched.unanswered'], '未选择需求：已新建需求「{name}」，方案 {solution}')
+  // No line when somebody chose: the assistant's own `new` or `continue`, or the user's.
+  for (const origin of ['agent', 'user']) {
+    bound = undefined
+    const chosen = bench(host.fetcher, `S-${origin}`)
+    await settle()
+    bound = { design: D2, origin }
+    await chosen.bound.refresh()
+    assert.equal(chosen.ready().switched, undefined, origin)
+  }
+  // Nor in a workspace that had nothing to choose from (the first requirement of an empty workspace).
+  bound = undefined
+  const empty = route(request => ({ body: answer(request.action, request.rootSessionId, {
+    ...(bound === undefined ? {} : { binding: { ...bindingOf(bound.design, 's1'), origin: bound.origin }, design: summary(bound.design, 'First') }),
+    ...(request.action === 'list' ? { designs: [] } : {}),
+  }) }))
+  const first = bench(empty.fetcher)
+  await settle()
+  bound = { design: D2, origin: 'auto' }
+  await first.bound.refresh()
+  assert.deepEqual([boundDesignOf(first.view.getSnapshot()), first.ready().switched], [D2, undefined])
+})
+
+test('words-and-client-4 and -5: the solution tag never gives way to the name, and the switch line is not in the minimized chat', () => {
+  // The tag is not a flex item that shrinks: only the requirement's name is cut, the solution stays readable.
+  const tag = /\.osw-binding-tag \{([^}]*)\}/.exec(DESIGN_BINDING_CSS)?.[1] ?? ''
+  assert.match(tag, /flex: none;/)
+  assert.match(tag, /max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/)
+  assert.doesNotMatch(tag, /flex: 0 1 auto|min-width: 0/)
+  assert.match(/\.osw-binding-name \{([^}]*)\}/.exec(DESIGN_BINDING_CSS)?.[1] ?? '', /min-width: 0; overflow: hidden; text-overflow: ellipsis/)
+  // The line over the chat follows the stop bar's rule: hidden in the minimized pill, shown in the chat view.
+  assert.ok(DESIGN_BINDING_CSS.includes('[data-presentation="minimized"] .osw-chat > .osw-switch { display: none; }'))
+  assert.ok(DESIGN_BINDING_CSS.includes('[data-os-optics-view="chat"] .osw-chat > .osw-switch { display: flex; }'))
+  assert.ok(DESIGN_BINDING_CSS.indexOf('[data-presentation="minimized"] .osw-chat > .osw-switch') > DESIGN_BINDING_CSS.indexOf('.osw-switch {'), 'after the base rule, so it wins')
 })

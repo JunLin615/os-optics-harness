@@ -361,7 +361,7 @@ export function apply(ctx: Context): void {
     continueWith: (design) => binding?.continueWith(design) ?? Promise.resolve(),
     create: (name, statement) => binding?.create(name, statement) ?? Promise.resolve(),
     solution: () => binding?.solution() ?? Promise.resolve(),
-    rename: (name, statement) => binding?.rename(name, statement) ?? Promise.resolve(),
+    rename: (name, statement, design) => binding?.rename(name, statement, design) ?? Promise.resolve(),
     browse: (on) => { binding?.browse(on) },
     dismiss: () => { binding?.dismiss() },
     acknowledge: () => { binding?.acknowledge() },

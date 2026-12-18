@@ -29,7 +29,7 @@ export function RequirementSwitchLine({ controls, t }: { readonly controls: Desi
   const view = useView(controls)
   if (view.state !== 'ready' || view.switched === undefined) return null
   const { kind, name, solution } = view.switched
-  const text = t(kind === 'solution' ? 'binding.switched.solution' : 'binding.switched.requirement')
+  const text = t(kind === 'solution' ? 'binding.switched.solution' : kind === 'unanswered' ? 'binding.switched.unanswered' : 'binding.switched.requirement')
     .replace('{solution}', () => solution).replace('{name}', () => name)
   return (
     <div className="osw-switch" role="status" aria-live="polite" data-os-optics-requirement-switch={kind}>
@@ -53,6 +53,8 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
   const [panel, setPanel] = useState<Panel>('menu')
   const [title, setTitle] = useState('')
   const [spec, setSpec] = useState('')
+  /** The requirement the name and statement form was opened for (the conversation may move on while it is open). */
+  const [renaming, setRenaming] = useState<string | undefined>(undefined)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
@@ -80,7 +82,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
   const onCreate = (event: FormEvent): void => {
     event.preventDefault()
     if (title.trim() === '') return
-    void done(panel === 'rename' ? controls.rename(title, spec) : controls.create(title, spec)).then(() => { setTitle(''); setSpec('') })
+    void done(panel === 'rename' ? controls.rename(title, spec, renaming) : controls.create(title, spec)).then(() => { setTitle(''); setSpec('') })
   }
   const others = otherDesigns(view.designs, bound?.design)
   const item = (key: string, text: string, hint: string, onClick: () => void, disabled = false): ReactNode => (
@@ -101,7 +103,8 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
         aria-expanded={open}
         aria-controls={open ? 'os-optics-design-menu' : undefined}
         aria-label={`${t('binding.menu')}: ${label}${solutionLabel === undefined ? '' : ` (${solutionLabel})`}`}
-        title={bound === undefined ? t('binding.noneHint') : `${t('binding.currentHint')}: ${label}${view.design?.spec ? ` · ${view.design.spec}` : ''}`}
+        title={bound === undefined ? t('binding.noneHint')
+          : `${t('binding.currentHint')}: ${label}${solutionLabel === undefined ? '' : ` · ${solutionLabel}`}${view.design?.spec ? ` · ${view.design.spec}` : ''}`}
         onClick={() => { setOpen(!open) }}
       >
         <span className="osw-binding-name" data-os-optics-design-title="">{label}</span>
@@ -144,7 +147,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
                   {bound === undefined ? null : item('solution', t('binding.copy'), t('binding.copyHint'), () => { void done(controls.solution()) })}
                   {bound === undefined || view.design === undefined
                     ? null
-                    : item('rename', t('binding.rename'), t('binding.renameHint'), () => { setTitle(view.design?.title ?? ''); setSpec(statement); setPanel('rename') })}
+                    : item('rename', t('binding.rename'), t('binding.renameHint'), () => { setTitle(view.design?.title ?? ''); setSpec(statement); setRenaming(bound.design); setPanel('rename') })}
                   {canBrowse && !view.browsing ? item('browse', t('binding.browse'), t('binding.browseHint'), () => { controls.browse(true); close() }) : null}
                 </>
               )

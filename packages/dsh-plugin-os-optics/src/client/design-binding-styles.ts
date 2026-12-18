@@ -4,8 +4,9 @@ export const DESIGN_BINDING_CSS = `
 .osw-binding-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .osw-binding[data-os-optics-design-binding="unbound"] { color: var(--osw-label-3); }
 .osw-binding[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); }
+/* The tag never gives way to the name: only a long solution name is cut, at its own end. */
 .osw-binding-tag {
-  flex: 0 1 auto; min-width: 0; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--osw-label-2);
+  flex: none; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--osw-label-2);
   box-shadow: inset 0 0 0 0.5px var(--osw-rule);
 }
 .osw-binding-panel {
@@ -44,6 +45,9 @@ button.osw-binding-item:focus-visible { outline: 2px solid var(--osw-accent); ou
 }
 .osw-switch-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .osw-switch .osw-reset { flex: none; }
+/* Not in the minimized chat (a one-row pill over the Viewer); it is there again when the chat is opened. */
+[data-presentation="minimized"] .osw-chat > .osw-switch { display: none; }
+[data-os-optics-view="chat"] .osw-chat > .osw-switch { display: flex; }
 /* The team's activity: over the Command Center's stage, separate from the Viewer's own state and counters. */
 .osw-activity {
   position: absolute; top: 12px; left: 12px; z-index: 2; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px;
