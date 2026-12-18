@@ -1,18 +1,20 @@
 /**
- * The header's design control (state: `design-binding.ts`): the focused conversation's design by its title, and a
- * small menu with the user's own choices: continue another design of the workspace, start a new design, copy the
- * current design as a variant (a working copy), and browse every design in the Viewer (read-only).
+ * The header's requirement control (state: `design-binding.ts`): the focused conversation's requirement by its name,
+ * the solution it works on, and a small menu with the user's own choices: continue another requirement of the
+ * workspace, start a new requirement, start another solution from the current one, correct the name and statement, and
+ * browse every requirement in the Viewer (read-only).
  *
- * Unbound conversations show a quiet "No design yet" button and nothing else (no setup per turn); a runtime without
- * the design-binding route shows nothing. Titles only: design ids, branch names and paths are never shown.
+ * Unbound conversations show a quiet "Choose requirement" button and nothing else (no setup per turn); a runtime
+ * without the binding route shows nothing. Names only: requirement ids and paths are never shown. (The `data-*` hooks
+ * keep the earlier word "design": they are identifiers, not text.)
  */
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
-import { TITLE_MAX, otherDesigns, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
+import { STATEMENT_MAX, TITLE_MAX, boundSolutionOf, otherDesigns, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { bindingErrorKey, type DesignBindingDict } from './design-binding-locales.ts'
 
 export type DesignBindingT = (key: keyof DesignBindingDict) => string
 
-type Panel = 'menu' | 'list' | 'new'
+type Panel = 'menu' | 'list' | 'new' | 'rename'
 
 function useView(controls: DesignBindingControls): DesignBindingView {
   return useSyncExternalStore(controls.view.subscribe, controls.view.getSnapshot, controls.view.getSnapshot)
@@ -23,7 +25,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
   readonly t: DesignBindingT
   readonly open: boolean
   readonly setOpen: (open: boolean) => void
-  /** The visible Viewer scopes by design (`design-scope`): "Browse all designs" is offered. */
+  /** The visible Viewer scopes by requirement (`design-scope`): "Browse all requirements" is offered. */
   readonly canBrowse: boolean
 }): ReactNode {
   const view = useView(controls)
@@ -40,12 +42,14 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
   }, [open, panel])
   if (view.state === 'hidden') return null
   const bound = view.binding
-  // An unbound conversation gets the control only when the workspace has a design it could continue: no setup step,
-  // and nothing in the header of a first conversation (the assistant registers its design at its first change).
+  // An unbound conversation gets the control only when the workspace has a requirement it could continue: no setup
+  // step, and nothing in the header of a first conversation (its first change registers its requirement).
   if (bound === undefined && otherDesigns(view.designs, undefined).length === 0) return null
   const name = view.design?.title ?? (bound === undefined ? undefined : t('binding.menu'))
   const label = name ?? t('binding.none')
-  const variant = bound?.variant !== undefined
+  const solution = boundSolutionOf(view)
+  const solutionLabel = solution === undefined ? undefined : `${t('binding.solution')} ${solution}`
+  const statement = view.design?.statement ?? view.design?.spec ?? ''
   const close = (): void => { setOpen(false); buttonRef.current?.focus() }
   const done = async (action: Promise<void>): Promise<void> => {
     await action
@@ -55,7 +59,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
   const onCreate = (event: FormEvent): void => {
     event.preventDefault()
     if (title.trim() === '') return
-    void done(controls.create(title, spec)).then(() => { setTitle(''); setSpec('') })
+    void done(panel === 'rename' ? controls.rename(title, spec) : controls.create(title, spec)).then(() => { setTitle(''); setSpec('') })
   }
   const others = otherDesigns(view.designs, bound?.design)
   const item = (key: string, text: string, hint: string, onClick: () => void, disabled = false): ReactNode => (
@@ -75,12 +79,12 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
         aria-haspopup="true"
         aria-expanded={open}
         aria-controls={open ? 'os-optics-design-menu' : undefined}
-        aria-label={`${t('binding.menu')}: ${label}${variant ? ` (${t('binding.variant')})` : ''}`}
+        aria-label={`${t('binding.menu')}: ${label}${solutionLabel === undefined ? '' : ` (${solutionLabel})`}`}
         title={bound === undefined ? t('binding.noneHint') : `${t('binding.currentHint')}: ${label}${view.design?.spec ? ` · ${view.design.spec}` : ''}`}
         onClick={() => { setOpen(!open) }}
       >
         <span className="osw-binding-name" data-os-optics-design-title="">{label}</span>
-        {variant ? <span className="osw-binding-tag">{t('binding.variant')}</span> : null}
+        {solutionLabel === undefined ? null : <span className="osw-binding-tag" data-os-optics-design-solution={solution}>{solutionLabel}</span>}
         {view.browsing ? <span className="osw-binding-tag" data-os-optics-design-browse-tag="">{t('binding.browse')}</span> : null}
       </button>
       {open
@@ -115,8 +119,11 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
                     )
                     : null}
                   {item('continue', t('binding.continue'), t('binding.continueHint'), () => { setPanel('list'); void controls.list() })}
-                  {item('new', t('binding.new'), t('binding.newHint'), () => { setPanel('new') })}
-                  {bound === undefined ? null : item('variant', t('binding.copy'), t('binding.copyHint'), () => { void done(controls.variant()) })}
+                  {item('new', t('binding.new'), t('binding.newHint'), () => { setTitle(''); setSpec(''); setPanel('new') })}
+                  {bound === undefined ? null : item('solution', t('binding.copy'), t('binding.copyHint'), () => { void done(controls.solution()) })}
+                  {bound === undefined || view.design === undefined
+                    ? null
+                    : item('rename', t('binding.rename'), t('binding.renameHint'), () => { setTitle(view.design?.title ?? ''); setSpec(statement); setPanel('rename') })}
                   {canBrowse && !view.browsing ? item('browse', t('binding.browse'), t('binding.browseHint'), () => { controls.browse(true); close() }) : null}
                 </>
               )
@@ -154,20 +161,22 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: 
                 </>
               )
               : null}
-            {panel === 'new'
+            {panel === 'new' || panel === 'rename'
               ? (
-                <form className="osw-binding-form" data-os-optics-design-form="" onSubmit={onCreate}>
-                  <p className="osw-binding-note">{t('binding.newHint')}</p>
+                <form className="osw-binding-form" data-os-optics-design-form={panel} onSubmit={onCreate}>
+                  <p className="osw-binding-note">{t(panel === 'rename' ? 'binding.renameHint' : 'binding.newHint')}</p>
                   <label>
                     <span>{t('binding.title')}</span>
                     <input value={title} maxLength={TITLE_MAX} required data-os-optics-design-input="title" onChange={(e) => { setTitle(e.currentTarget.value) }} />
                   </label>
                   <label>
                     <span>{t('binding.spec')}</span>
-                    <input value={spec} maxLength={300} data-os-optics-design-input="spec" onChange={(e) => { setSpec(e.currentTarget.value) }} />
+                    <textarea value={spec} maxLength={STATEMENT_MAX} rows={panel === 'rename' ? 5 : 3} data-os-optics-design-input="spec" onChange={(e) => { setSpec(e.currentTarget.value) }} />
                   </label>
                   <div className="osw-binding-actions">
-                    <button type="submit" className="osw-reset" data-os-optics-design-create="" disabled={view.busy || title.trim() === ''}>{t('binding.create')}</button>
+                    <button type="submit" className="osw-reset" data-os-optics-design-create="" disabled={view.busy || title.trim() === ''}>
+                      {t(panel === 'rename' ? 'binding.save' : 'binding.create')}
+                    </button>
                     <button type="button" className="osw-reset" data-os-optics-design-cancel="" onClick={() => { setPanel('menu') }}>{t('binding.cancel')}</button>
                   </div>
                 </form>

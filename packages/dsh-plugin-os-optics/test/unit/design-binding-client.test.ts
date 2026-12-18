@@ -9,7 +9,7 @@ import { createHash, createHmac } from 'node:crypto'
 import { DESIGN_BINDING_ROUTE } from '../../src/design-binding-contract.ts'
 import { DESIGN_STOP_ROUTE } from '../../src/design-stop-contract.ts'
 import {
-  bindDesignBinding, boundDesignOf, HIDDEN, otherDesigns, parseBindingReply, teamActivityText, viewerScopeOf, type DesignBindingView,
+  bindDesignBinding, boundDesignOf, boundSolutionOf, HIDDEN, otherDesigns, parseBindingReply, teamActivityText, viewerScopeOf, type DesignBindingView,
 } from '../../src/client/design-binding.ts'
 import { bindDesignStop, designActivity, designStopView, HIDDEN as STOP_HIDDEN, type DesignActivity, type DesignStopView } from '../../src/client/design-stop.ts'
 import { bindingErrorKey, designBindingEn, designBindingZh } from '../../src/client/design-binding-locales.ts'
@@ -102,12 +102,15 @@ test('status: a bound conversation shows its design; an unbound one shows the qu
 
 test('actions: continue binds, a busy conversation is refused with its code and keeps its design, browsing ends with the design', async () => {
   let design = D1
+  let solution: string | undefined
   const host = route((request) => {
-    if (request.action === 'status') return { body: answer('status', request.rootSessionId, { binding: bindingOf(design), design: summary(design, design === D1 ? 'Doublet' : 'Triplet') }) }
+    if (request.action === 'solution') solution = 'v1'
+    if (request.action === 'status') return { body: answer('status', request.rootSessionId, { binding: bindingOf(design, solution), design: summary(design, design === D1 ? 'Doublet' : 'Triplet') }) }
     if (request.action === 'list') return { body: answer('list', request.rootSessionId, { designs: [summary(D1, 'Doublet'), summary(D2, 'Triplet')] }) }
     if (request.action === 'continue' && request.design === 'busy') return { status: 409, body: refusal('DESIGN_BUSY') }
     if (request.action === 'continue') { design = request.design; return { body: answer('continue', request.rootSessionId, { binding: bindingOf(design), design: summary(design, 'Triplet') }) } }
-    if (request.action === 'variant') return { body: answer('variant', request.rootSessionId, { binding: bindingOf(design, 'v1'), design: summary(design, 'Doublet') }) }
+    if (request.action === 'solution') return { body: answer('solution', request.rootSessionId, { binding: bindingOf(design, 'v1'), design: summary(design, 'Doublet') }) }
+    if (request.action === 'rename') return { body: answer('rename', request.rootSessionId, { binding: bindingOf(design, 'v1'), design: summary(design, request.name) }) }
     return { status: 400, body: refusal('DESIGN_INVALID') }
   })
   const b = bench(host.fetcher)
@@ -129,15 +132,26 @@ test('actions: continue binds, a busy conversation is refused with its code and 
   assert.equal(b.ready().design?.title, 'Triplet')
   assert.equal(viewerScopeOf(b.view.getSnapshot()), undefined, 'browsing ends when the design changes')
   assert.equal(b.ready().busy, false)
-  // Every request named the focused conversation; titles and specs are trimmed and bounded.
+  // Every request named the focused conversation; names and statements are trimmed and bounded.
   await b.bound.create('   ', 'x')
-  await b.bound.create(`  ${'L'.repeat(200)} `, ' f = 50 mm ')
+  await b.bound.create(`  ${'L'.repeat(200)} `, ` f = 50 mm ${'x'.repeat(5000)}`)
   const created = host.requests.find(r => r.action === 'new')
-  assert.equal(created.title.length, 60, 'bounded by the Host limit (TITLE_MAX)')
-  assert.equal(created.spec, 'f = 50 mm')
+  assert.equal(created.name.length, 60, 'bounded by the Host limit (NAME_MAX)')
+  assert.equal(created.statement.length, 4000, 'bounded by the Host limit (STATEMENT_MAX)')
+  assert.ok(created.statement.startsWith('f = 50 mm '))
+  assert.deepEqual([created.title, created.spec], [undefined, undefined], 'the earlier field names are not sent')
   assert.ok(host.requests.every(r => r.rootSessionId === 'S1'))
-  await b.bound.variant()
-  assert.deepEqual(host.requests.find(r => r.action === 'variant'), { action: 'variant', design: D2, rootSessionId: 'S1' })
+  // A new solution from the current one, and a new name and statement for the bound requirement.
+  await b.bound.solution()
+  await settle()
+  assert.deepEqual(host.requests.find(r => r.action === 'solution'), { action: 'solution', from: 'current', rootSessionId: 'S1' })
+  assert.equal(boundSolutionOf(b.view.getSnapshot()), 'v1')
+  await b.bound.rename('  ', 'ignored')
+  assert.equal(host.requests.some(r => r.action === 'rename'), false, 'a rename needs a name')
+  await b.bound.rename(' Apochromat ', ' f = 80 mm, three wavelengths ')
+  await settle()
+  assert.deepEqual(host.requests.find(r => r.action === 'rename'),
+    { action: 'rename', design: D2, name: 'Apochromat', statement: 'f = 80 mm, three wavelengths', rootSessionId: 'S1' })
   b.bound.dispose()
 })
 
@@ -292,4 +306,51 @@ test('pool: an earlier Viewer (no design-scope) gets exactly the earlier select,
   assert.ok(b.selects().length >= 1)
   for (const s of b.selects()) assert.deepEqual(s, { type: 'os-optics.select', v: 1, context: '/w', session: 'S1' })
   b.pool.dispose()
+})
+
+test('requirement tree: every request carries the workbench language; a working conversation is re-read sooner, so the Viewer follows a switch', async () => {
+  let solution = 's1'
+  let design = D1
+  const host = route(request => ({ body: answer(request.action, request.rootSessionId, {
+    binding: bindingOf(design, solution), design: { ...summary(design, 'Expander'), statement: 'A 2x expander.\nShortest length.' },
+    ...(request.action === 'list' ? { designs: [summary(D1, 'Expander'), summary(D2, 'Telescope')] } : {}),
+  }) }))
+  const rootCell = cell<string | undefined>('S1')
+  const activity = cell({ key: 'S1|', running: false })
+  const view = cell<DesignBindingView>(HIDDEN)
+  let language = 'zh-CN'
+  const bound = bindDesignBinding({ fetcher: host.fetcher, root: rootCell, activity, refreshMs: 10_000, runningRefreshMs: 15, locale: () => language }, view)
+  benches.push(bound)
+  await settle()
+  assert.deepEqual(host.requests[0], { action: 'status', rootSessionId: 'S1', locale: 'zh-CN' })
+  const ready = (): Extract<DesignBindingView, { state: 'ready' }> => view.getSnapshot() as Extract<DesignBindingView, { state: 'ready' }>
+  assert.equal(ready().design?.statement, 'A 2x expander.\nShortest length.', 'the full statement of the bound requirement')
+  assert.equal(boundSolutionOf(view.getSnapshot()), 's1')
+  language = 'en'
+  await bound.list()
+  assert.equal(host.requests.at(-1).locale, 'en')
+  // Idle: nothing is asked for a long while.
+  const idle = host.requests.length
+  await new Promise(r => { setTimeout(r, 60) })
+  assert.equal(host.requests.length, idle)
+  // The conversation works: the binding is re-read at the short interval, and a switch the assistant made shows.
+  bound.browse(true)
+  activity.set({ key: 'S1|S1', running: true })
+  await settle()
+  solution = 'achromat'
+  await new Promise(r => { setTimeout(r, 80) })
+  assert.ok(host.requests.length >= idle + 3, `${host.requests.length - idle} re-reads while working`)
+  assert.equal(boundSolutionOf(view.getSnapshot()), 'achromat')
+  assert.equal(viewerScopeOf(view.getSnapshot()), undefined, 'browsing ends when the solution changes')
+  design = D2
+  await new Promise(r => { setTimeout(r, 60) })
+  assert.equal(boundDesignOf(view.getSnapshot()), D2, 'the Viewer\'s select follows the new requirement')
+  // A binding made before solutions reads as the solution main; an unbound view has none.
+  assert.equal(boundSolutionOf({ state: 'ready', rootSessionId: 'S1', binding: bindingOf(D1) as never, busy: false, browsing: false }), 'main')
+  assert.equal(boundSolutionOf({ state: 'ready', rootSessionId: 'S1', busy: false, browsing: false }), undefined)
+  assert.equal(boundSolutionOf(HIDDEN), undefined)
+  // The new answer kinds are read; an unknown one is not.
+  for (const kind of ['solution', 'rename', 'variant']) assert.equal(parseBindingReply(answer(kind, 'S1'))?.kind, 'answer', kind)
+  assert.equal(parseBindingReply(answer('drop', 'S1')), undefined)
+  bound.dispose()
 })

@@ -109,7 +109,7 @@ export interface WorkbenchControls {
   readonly product?: Observable<ProductState>
   /** "Stop whole design" for the focused conversation's helpers (`design-stop.ts`, `DesignStopBar.tsx`). */
   readonly designStop?: DesignStopControls
-  /** The focused conversation's design in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
+  /** The focused conversation's requirement in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
   readonly designBinding?: DesignBindingControls
 }
 

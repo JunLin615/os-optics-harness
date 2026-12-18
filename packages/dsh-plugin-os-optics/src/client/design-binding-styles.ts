@@ -1,11 +1,11 @@
-/** Styles of the header's design control, the Command Center's team activity line and the stopped run status. */
+/** Styles of the header's requirement control, the Command Center's team activity line and the stopped run status. */
 export const DESIGN_BINDING_CSS = `
 .osw-header .osw-binding { flex: 0 1 auto; min-width: 0; max-width: 32ch; gap: 6px; }
 .osw-binding-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .osw-binding[data-os-optics-design-binding="unbound"] { color: var(--osw-label-3); }
 .osw-binding[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); }
 .osw-binding-tag {
-  flex: none; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--osw-label-2);
+  flex: 0 1 auto; min-width: 0; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 16px; color: var(--osw-label-2);
   box-shadow: inset 0 0 0 0.5px var(--osw-rule);
 }
 .osw-binding-panel {
@@ -29,10 +29,11 @@ button.osw-binding-item:focus-visible { outline: 2px solid var(--osw-accent); ou
 .osw-binding-error { margin: 2px 8px; color: var(--dsw-alias-state-error-primary, #c03636); overflow-wrap: anywhere; }
 .osw-binding-form { display: flex; flex-direction: column; gap: 6px; padding: 2px 8px 4px; }
 .osw-binding-form label { display: flex; flex-direction: column; gap: 2px; color: var(--osw-label-2); }
-.osw-binding-form input {
+.osw-binding-form input, .osw-binding-form textarea {
   font: inherit; font-size: 12px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--osw-border);
   background: var(--osw-base); color: var(--osw-label);
 }
+.osw-binding-form textarea { resize: vertical; min-height: 54px; max-height: 40vh; line-height: 18px; }
 .osw-binding-actions { display: flex; gap: 8px; }
 .osw-binding-panel > .osw-reset { align-self: flex-start; margin: 2px 8px; }
 /* The team's activity: over the Command Center's stage, separate from the Viewer's own state and counters. */

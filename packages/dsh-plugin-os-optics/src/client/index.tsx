@@ -350,7 +350,7 @@ export function apply(ctx: Context): void {
   const designBindingView = cell<DesignBindingView>(DESIGN_BINDING_HIDDEN)
   let binding: DesignBindingControls | undefined
   ctx.effect(() => {
-    const bound = installDesignBindingClient(teamFaces())
+    const bound = installDesignBindingClient({ ...teamFaces(), locale: () => locale.getSnapshot() })
     binding = bound
     const off = bound.view.subscribe(() => { designBindingView.set(bound.view.getSnapshot()) })
     return () => { off(); bound.dispose(); binding = undefined; designBindingView.set(DESIGN_BINDING_HIDDEN) }
@@ -359,8 +359,9 @@ export function apply(ctx: Context): void {
     view: designBindingView,
     list: () => binding?.list() ?? Promise.resolve(),
     continueWith: (design) => binding?.continueWith(design) ?? Promise.resolve(),
-    create: (title, spec) => binding?.create(title, spec) ?? Promise.resolve(),
-    variant: () => binding?.variant() ?? Promise.resolve(),
+    create: (name, statement) => binding?.create(name, statement) ?? Promise.resolve(),
+    solution: () => binding?.solution() ?? Promise.resolve(),
+    rename: (name, statement) => binding?.rename(name, statement) ?? Promise.resolve(),
     browse: (on) => { binding?.browse(on) },
     dismiss: () => { binding?.dismiss() },
   }
