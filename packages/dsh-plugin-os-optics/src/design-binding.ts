@@ -23,7 +23,8 @@
  *     that still chose nothing is not refused again: the runtime starts a new requirement for it (fallback fields), as
  *     in an empty workspace, and says so in the chat. A new requirement never changes an existing one, so the escape is
  *     safe when nobody answers, and a weaker model cannot loop on the refusal.
- *   A question that is only answered, or only looked up, never creates a requirement. A registration or working folder
+ *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
+ *   `KIT_TREE_COMMANDS`), never creates a requirement. A registration or working folder
  *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
  * - **Working folders**: every solution has its own user-visible folder, `<workspace>/designs/<folder>/<solution>`
  *   (`DesignRecord.workdir` fixed at registration, `-2`, `-3`, ... when the folder is the user's own). Folders made
@@ -46,6 +47,11 @@
  * - **The model tool `requirement`** (alias `design`): current, list, new, continue, solution (alias variant), derive,
  *   show, rename (`runAction`). `solution` starts a solution through the Kit (`os-optics-kit node solution start`, a
  *   host call) and binds to the name the Kit returned; a Kit without that command gets the Host's own fallback.
+ *   `continue` without a solution lands on the solution the conversation last worked on in that requirement, else the
+ *   chosen one, else the most recently changed one that is not abandoned (`defaultSolution`; the Kit's marks give the
+ *   statuses), and never takes a solution from a conversation that is working on it right now: the caller then gets a
+ *   solution of its own, started from that solution's newest node (`ownSolution`). Every solution name follows the
+ *   Kit's branch grammar (`solutionNameProblem`), wherever it enters.
  * - **The session context** (`systemPrompt.context`): a bound agent is told its requirement, solution and working
  *   folder; an unbound one the workspace's requirements and the rule to bind first (and to ask when unsure).
  * - **Switch markers**: a change of requirement or solution inside a conversation is told to its lead as a notice
@@ -88,6 +94,10 @@ export const MAX_PENDING_MARKERS = 5
 export const CONTEXT_ROWS_TTL_MS = 3000
 /** Most rows a list or a refusal names. */
 export const MAX_ROWS = 50
+/** Most requirements the store remembers a conversation's last solution of. */
+export const MAX_LAST_SOLUTIONS = 32
+/** Largest `marks.jsonl` the Host reads for solution statuses (a larger one reads as no marks, as in the Kit). */
+export const MAX_MARKS_BYTES = 16 * 1024 * 1024
 
 // ------------------------------------------------------------------------------------------------ text
 
@@ -226,6 +236,10 @@ export function solutionHead(workspace: string, id: string, solution: string): s
   return NODE_ID_PATTERN.test(node) ? node : undefined
 }
 
+/** A solution's status, as the Kit's marks give it (`marks.jsonl`, `solution.status`); none recorded: `active`. */
+export type SolutionStatus = 'active' | 'abandoned' | 'chosen'
+const SOLUTION_STATUSES: readonly SolutionStatus[] = ['active', 'abandoned', 'chosen']
+
 /** One solution of a requirement, as the Host sees it without the Kit: its files only. */
 export interface SolutionRow {
   readonly name: string
@@ -235,12 +249,58 @@ export interface SolutionRow {
   readonly dir?: string
   /** When it last changed (its ref, else its record, else its folder). */
   readonly updated_at?: string
+  /** `active`, `abandoned` or `chosen` ({@link solutionStatuses}). */
+  readonly status: SolutionStatus
+  /** It has a solution record (`solutions/<name>.json`). */
+  readonly registered?: true
+}
+
+/**
+ * The status of every solution a requirement's marks name (`<design dir>/marks.jsonl`), folded as the Kit folds them
+ * (`tree/solutions.py`): the newest `solution.status` record of a solution wins, and at most one solution is `chosen`
+ * (the newest `chosen` record; an earlier chosen solution reads `active` again). A solution without a record is not in
+ * the map (it is `active`). A missing, unreadable, oversized or damaged file, and any line that is not a usable
+ * record, read as nothing.
+ */
+export function solutionStatuses(workspace: string, id: string): Map<string, SolutionStatus> {
+  const out = new Map<string, SolutionStatus>()
+  let text: string
+  try {
+    const file = join(designDir(workspace, id), 'marks.jsonl')
+    if (statSync(file).size > MAX_MARKS_BYTES) return out
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return out
+  }
+  let chosen: string | undefined
+  // The part after the last newline is an unfinished line.
+  for (const line of text.split('\n').slice(0, -1)) {
+    let mark: Record<string, unknown> | null
+    try { mark = JSON.parse(line) as Record<string, unknown> | null } catch { continue }
+    if (mark === null || typeof mark !== 'object' || mark.v !== 1 || mark.kind !== 'solution.status' || typeof mark.at !== 'string') continue
+    const { solution, status } = mark
+    if (typeof solution !== 'string' || !DESIGN_ID_PATTERN.test(solution) || !SOLUTION_STATUSES.includes(status as SolutionStatus)) continue
+    out.set(solution, status as SolutionStatus)
+    if (status === 'chosen') chosen = solution
+    else if (chosen === solution) chosen = undefined
+  }
+  for (const [name, status] of out) if (status === 'chosen' && name !== chosen) out.set(name, 'active')
+  return out
+}
+
+/** The node a registered solution starts from (`solutions/<name>.json`, `from.node`), or undefined (the requirement). */
+export function solutionStart(workspace: string, id: string, solution: string): string | undefined {
+  if (!DESIGN_ID_PATTERN.test(solution)) return undefined
+  const doc = readJson(join(designDir(workspace, id), 'solutions', `${solution}.json`)) as { from?: { node?: unknown } | null } | undefined
+  const node = doc !== null && typeof doc === 'object' ? doc.from?.node : undefined
+  return typeof node === 'string' && NODE_ID_PATTERN.test(node) ? node : undefined
 }
 
 /**
  * The solutions of a requirement, by name: every branch of its tree (`refs/heads`), every solution record
- * (`solutions/<name>.json`) and every working folder (`<workdir>/<name>`, and the earlier `<workdir>/variants/<name>`).
- * Read-only and never throwing; at most `MAX_ROWS`.
+ * (`solutions/<name>.json`) and every working folder (`<workdir>/<name>`, and the earlier `<workdir>/variants/<name>`),
+ * each with its status. Only names a solution may have (`solutionNameProblem`). Read-only and never throwing; at most
+ * `MAX_ROWS`.
  */
 export function listSolutions(workspace: string, record: DesignRecord): SolutionRow[] {
   const root = designDir(workspace, record.id)
@@ -249,44 +309,61 @@ export function listSolutions(workspace: string, record: DesignRecord): Solution
     try {
       return readdirSync(dir, { withFileTypes: true }).filter(e => (files ? e.isFile() : e.isDirectory()))
         .map(e => (strip !== '' && e.name.endsWith(strip) ? e.name.slice(0, -strip.length) : strip === '' ? e.name : ''))
-        .filter(name => DESIGN_ID_PATTERN.test(name) && !/\.(?:tmp|lock)$/.test(name))
+        .filter(name => solutionRule(name) === undefined)
     } catch { return [] }
   }
   for (const name of dirNames(join(root, 'refs', 'heads'), true)) names.add(name)
   for (const name of dirNames(join(root, 'solutions'), true, '.json')) names.add(name)
   if (record.workdir !== undefined) {
     const folder = join(workspace, ...record.workdir.split('/'))
-    for (const name of dirNames(folder, false)) if (!RESERVED_SOLUTIONS.includes(name)) names.add(name)
+    for (const name of dirNames(folder, false)) names.add(name)
     for (const name of dirNames(join(folder, VARIANTS_DIR), false)) names.add(name)
   }
+  const statuses = solutionStatuses(workspace, record.id)
   return [...names].sort().slice(0, MAX_ROWS).map((name) => {
     const head = solutionHead(workspace, record.id, name)
     const dir = record.workdir === undefined ? undefined : workingCopyDir(workspace, record.workdir, name)
-    const at = mtimeIso(join(root, 'refs', 'heads', name)) ?? mtimeIso(join(root, 'solutions', `${name}.json`))
-      ?? (dir === undefined ? undefined : mtimeIso(dir))
+    const registered = mtimeIso(join(root, 'solutions', `${name}.json`))
+    const at = mtimeIso(join(root, 'refs', 'heads', name)) ?? registered ?? (dir === undefined ? undefined : mtimeIso(dir))
     return {
       name, ...(head === undefined ? {} : { head }), ...(dir !== undefined && isDir(dir) ? { dir } : {}),
-      ...(at === undefined ? {} : { updated_at: at }),
+      ...(at === undefined ? {} : { updated_at: at }), status: statuses.get(name) ?? 'active',
+      ...(registered === undefined ? {} : { registered: true as const }),
     }
   })
 }
 
 /**
- * The solution a conversation continues when it names none: the branch HEAD names when that branch exists; else, of the
- * solutions that have nodes, the only one or the one that changed last; else (nothing recorded yet) the requirement's
- * first solution (`s1`, or the baseline `main` of a requirement made before solutions, else the first by name); a
- * requirement without any: `FIRST_SOLUTION`.
+ * The solution a conversation continues when it names none, in this order:
+ *
+ * 1. `last`: the solution this conversation last worked on in the requirement, when it still exists;
+ * 2. the solution marked `chosen`;
+ * 3. the most recently changed solution that is not `abandoned`: of those that have nodes, else of those that are
+ *    registered (a solution record, nothing committed yet), else of those that are only a working folder (the first
+ *    solution `s1`, or the baseline `main` of a requirement made before solutions, before any other);
+ * 4. every solution abandoned: the branch HEAD names, else the most recently changed one;
+ * 5. a requirement without any: `FIRST_SOLUTION`.
+ *
+ * HEAD is only the last resort: under the Host every command carries its solution, so the Kit writes HEAD once, at the
+ * tree's first commit, and it stays on the first solution whatever happens to that solution later.
+ * @param rows - the requirement's solutions when the caller has them (default: {@link listSolutions}).
  */
-export function defaultSolution(workspace: string, record: DesignRecord): string {
-  const rows = listSolutions(workspace, record)
+export function defaultSolution(workspace: string, record: DesignRecord, last?: string,
+                                rows: readonly SolutionRow[] = listSolutions(workspace, record)): string {
+  if (last !== undefined && rows.some(r => r.name === last)) return last
+  const chosen = rows.find(r => r.status === 'chosen')
+  if (chosen !== undefined) return chosen.name
+  const newest = (list: readonly SolutionRow[]): string | undefined =>
+    [...list].sort((x, y) => (y.updated_at ?? '').localeCompare(x.updated_at ?? '') || x.name.localeCompare(y.name))[0]?.name
+  const open = rows.filter(r => r.status !== 'abandoned')
+  const known = newest(open.filter(r => r.head !== undefined)) ?? newest(open.filter(r => r.registered === true))
+  if (known !== undefined) return known
+  for (const name of [FIRST_SOLUTION, BASELINE_DIR]) if (open.some(r => r.name === name)) return name
+  const folder = newest(open)
+  if (folder !== undefined) return folder
   const head = headOf(workspace, record.id)
   if (head?.branch !== undefined && head.node !== undefined && rows.some(r => r.name === head.branch)) return head.branch
-  const recorded = rows.filter(r => r.head !== undefined)
-  if (recorded.length > 0) {
-    return [...recorded].sort((x, y) => (y.updated_at ?? '').localeCompare(x.updated_at ?? '') || x.name.localeCompare(y.name))[0]!.name
-  }
-  for (const name of [FIRST_SOLUTION, BASELINE_DIR]) if (rows.some(r => r.name === name)) return name
-  return rows[0]?.name ?? FIRST_SOLUTION
+  return newest(rows) ?? FIRST_SOLUTION
 }
 
 /** HEAD of a requirement's tree (or of the workspace-wide tree for `legacy`), read from its ref files. */
@@ -532,8 +609,9 @@ export type SeedPlan =
  *
  * A binding that names a solution: the node it started from (`base`, required: a failure refuses the binding); else
  * the solution's own newest node (a solution that already has nodes but no folder here, best effort); else, for the
- * first solution of a derived requirement (nothing committed yet), the source node (else the source's newest node), or
- * a copy of the source's working folder; else empty (a solution that starts from the requirement).
+ * first solution of a derived requirement (nothing committed yet), the source node (else the newest node of the
+ * source's current solution, `defaultSolution`), or a copy of the source's working folder; else empty (a solution that
+ * starts from the requirement).
  *
  * A binding made before solutions (no solution named, the baseline `main`): a derived requirement as above; a
  * requirement adopted from the unscoped records, or a new one: empty; a baseline registered before working folders
@@ -546,8 +624,8 @@ export function seedPlan(binding: DesignBinding, record: DesignRecord): SeedPlan
     if (source === null || !('design' in source)) return undefined
     const sourceRecord = readDesign(workspace, source.design)
     const from = sourceRecord === undefined ? undefined : defaultSolution(workspace, sourceRecord)
-    const node = source.node ?? headOf(workspace, source.design)?.node
-      ?? (from === undefined ? undefined : solutionHead(workspace, source.design, from))
+    const node = source.node ?? (from === undefined ? undefined : solutionHead(workspace, source.design, from))
+      ?? headOf(workspace, source.design)?.node
     if (node !== undefined && NODE_ID_PATTERN.test(node)) return { kind: 'node', design: source.design, node, required: true }
     const folder = sourceRecord?.workdir === undefined ? undefined : workingCopyDir(workspace, sourceRecord.workdir, from)
     const baseline = folder !== undefined && isDir(folder) ? folder
@@ -782,12 +860,27 @@ export function scopeMessage(binding: DesignBinding, title: string | undefined, 
 /** The denial text of a conversation whose solution another conversation took over. */
 export function takenOverMessage(binding: DesignBinding, by: TakeOver): string {
   const solution = solutionOf(binding)
-  const back = `\`${REQUIREMENT_TOOL}\` {"action":"solution","solution":${JSON.stringify(solution)}}`
   return `Another conversation (${by.root}) took over solution ${solution} of requirement ${binding.design} `
     + `(${binding.dir ?? 'its working folder'}) at ${by.bound_at}, after this conversation bound it. One solution has one `
-    + `writer at a time: this conversation may still read it, but runs no command and writes no file there. ${back} takes `
-    + `it back; \`${REQUIREMENT_TOOL}\` {"action":"solution","solution":"<a new name>","from":"current"} starts a solution `
-    + 'of this conversation\'s own from the same node.'
+    + 'writer at a time: this conversation may still read it, but runs no command and writes no file there. To go on, '
+    + `start a solution of this conversation's own from the same node: \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} `
+    + '(the runtime names it), then run this call again. Only when the user asks to take solution '
+    + `${solution} itself back from the other conversation: \`${REQUIREMENT_TOOL}\` {"action":"solution","solution":${JSON.stringify(solution)}}.`
+}
+
+/**
+ * The denial text of a Session bound to a solution whose name cannot be used (a binding made before the name rule,
+ * `solutionNameProblem`: the Kit refuses the name, and on Windows a device name's folder cannot be entered), or
+ * undefined when the name is fine. It names the call that leaves it.
+ */
+export function unusableSolutionMessage(binding: DesignBinding): string | undefined {
+  const name = solutionOf(binding)
+  const rule = solutionRule(name)
+  if (rule === undefined) return undefined
+  return `This conversation is bound to solution ${JSON.stringify(name)} of requirement ${binding.design}, and that name cannot be used `
+    + `(${rule}): no Kit command works there. Nothing ran and no file was changed. Move this conversation to a solution with a valid name: `
+    + `\`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} (the runtime names it and copies this solution's files); if that is `
+    + `refused, \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"requirement"} starts an empty one. Then run this call again.`
 }
 
 /** The conversation that took a solution over, and when. */
@@ -882,6 +975,8 @@ export class DesignBindings {
   private copies: WorkingCopyOptions = {}
   /** Bindings whose folder was checked against their registration (by Session id). */
   private readonly checked = new Map<string, DesignBinding>()
+  /** The solution each Session last bound itself to, per requirement (`<workspace>\n<id>`), oldest first. */
+  private readonly last = new Map<string, Map<string, string>>()
   private readonly preparing = new Map<string, Promise<Prepared>>()
 
   /** How working folders are seeded and linked. */
@@ -898,6 +993,7 @@ export class DesignBindings {
     this.parents.clear()
     this.resolved.clear()
     this.sources.clear()
+    this.last.clear()
     this.file = options.dataDir === undefined ? undefined : join(options.dataDir, ...BINDINGS_FILE)
     if (this.file !== undefined) this.load(this.file)
     return this
@@ -921,12 +1017,45 @@ export class DesignBindings {
       const { dir, ...rest } = binding
       this.own.set(id, dir === undefined || inside(binding.workspace, dir) ? binding : rest)
     }
+    // The solutions each conversation last worked on (absent in a file written before this was kept: what it is bound
+    // to now is the only one known).
+    const last = (doc as { last?: unknown }).last
+    for (const [id, rows] of Object.entries(last !== null && typeof last === 'object' && !Array.isArray(last) ? last as Record<string, unknown> : {})) {
+      for (const row of Array.isArray(rows) ? rows as { workspace?: unknown; design?: unknown; solution?: unknown }[] : []) {
+        if (row !== null && typeof row === 'object' && typeof row.workspace === 'string' && typeof row.design === 'string' && typeof row.solution === 'string') {
+          this.remember(id, { workspace: row.workspace, design: row.design, variant: row.solution })
+        }
+      }
+    }
+    for (const [id, binding] of this.own) if (binding.origin !== 'inherited') this.remember(id, binding)
+  }
+
+  /** Note the solution a Session bound itself to (the newest per requirement; at most `MAX_LAST_SOLUTIONS` each). */
+  private remember(sessionId: string, binding: Pick<DesignBinding, 'workspace' | 'design' | 'variant'>): void {
+    const rows = this.last.get(sessionId) ?? new Map<string, string>()
+    const slot = `${binding.workspace}\n${binding.design}`
+    rows.delete(slot)
+    rows.set(slot, solutionOf(binding))
+    while (rows.size > MAX_LAST_SOLUTIONS) rows.delete(rows.keys().next().value!)
+    this.last.set(sessionId, rows)
+  }
+
+  /**
+   * The solution of requirement `design` a Session last bound itself to (by `continue`, `new`, `solution`, `derive`,
+   * the first write or the workbench; never a binding it only inherited), or undefined. Kept with the bindings file.
+   */
+  lastSolution(sessionId: string, workspace: string, design: string): string | undefined {
+    return this.last.get(sessionId)?.get(`${workspace}\n${design}`)
   }
 
   private save(): void {
     if (this.file === undefined) return
     try {
-      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own) })
+      const last = Object.fromEntries([...this.last].map(([id, rows]) => [id, [...rows].map(([slot, solution]) => {
+        const [workspace = '', design = ''] = slot.split('\n')
+        return { workspace, design, solution }
+      })]))
+      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last })
     } catch (error) {
       this.options.warn?.(`os-optics design binding: could not write ${this.file}: ${errorText(error)}`)
     }
@@ -1132,6 +1261,7 @@ export class DesignBindings {
   /** Record a Session's own binding (persisted). */
   bind(sessionId: string, binding: DesignBinding): void {
     this.own.set(sessionId, binding)
+    if (binding.origin !== 'inherited') this.remember(sessionId, binding)
     // Helpers below it that hold a variant of another design are stale now: they follow this binding again.
     for (const [id, own] of [...this.own]) {
       if (id !== sessionId && !sameDesign(own, binding) && this.descendsFrom(id, sessionId)) this.own.delete(id)
@@ -1178,11 +1308,34 @@ const HELP = /(?:^|\s)(?:-h|--help|--version|help)(?=\s|$)/
 const KIT_READ_ONLY: ReadonlySet<string> = new Set(['', 'doctor', 'skills', 'summary', 'compare', 'view', 'contrib',
   'mode', 'dfx', 'schema', 'version'])
 const KIT_READ_ONLY_SUB: Readonly<Record<string, ReadonlySet<string>>> = {
-  node: new Set(['log', 'show', 'diff', 'schema']),
   team: new Set(['status']),
   cases: new Set(['list', 'show', 'verify']),
   live: new Set(['demo']),
 }
+
+/** `read`: the command changes nothing of a requirement; `write`: it does, or it needs one to work in. */
+export type KitCommandKind = 'read' | 'write'
+/**
+ * Every subcommand of the Kit's tree commands (`os-optics-kit node ...`, `os-optics-kit requirement ...`), classified on
+ * purpose: a `read` runs in a conversation that has no requirement yet without creating or asking for one; a `write` is
+ * its first write. A subcommand that is not here is a write. `test/unit/requirement-tree.test.ts` fails when the Kit's
+ * `node_tool.py` or `requirement_tool.py` gains a subcommand this table does not know.
+ *
+ * - `node status`, `verify`, `log`, `show`, `diff`, `schema`, `solution list`, and `requirement list`: lookups.
+ * - `node reproduce`: runs the Engine on a private checkout of a node and compares; it never writes to the tree.
+ * - `node commit`, `mark`, `unmark`, `ref`, `gc`, `solution start|status|title`: they change the tree.
+ * - `node checkout`: writes a Project file into the working folder (and outside a host moves HEAD).
+ * - `node layout`: journals a hint in the tree's event log.
+ * - `requirement new|use|set`: they change the workspace's requirements (refused by the Kit inside a host).
+ */
+export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly<Record<string, KitCommandKind | Readonly<Record<string, KitCommandKind>>>>>> = Object.freeze({
+  node: Object.freeze({
+    commit: 'write', status: 'read', mark: 'write', unmark: 'write', verify: 'read', log: 'read', show: 'read', diff: 'read',
+    checkout: 'write', ref: 'write', gc: 'write', layout: 'write', schema: 'read', reproduce: 'read',
+    solution: Object.freeze({ start: 'write', list: 'read', status: 'write', title: 'write' }),
+  }),
+  requirement: Object.freeze({ list: 'read', new: 'write', use: 'write', set: 'write' }),
+})
 /** Engine command groups whose commands change a design (others read or concern the device, catalog or account). */
 const ENGINE_WRITES: ReadonlySet<string> = new Set(['project', 'workspace', 'assembly'])
 const ENGINE_READ_ONLY_SUB: ReadonlySet<string> = new Set(['status', 'history', 'select', 'show', 'describe', 'schema',
@@ -1198,6 +1351,12 @@ function kitWrites(args: string): boolean {
   const [command = '', sub = '', third = ''] = words(args)
   if (command.startsWith('.')) return true // `python -m os_optics_kit.<module>`: an internal entry point
   if (KIT_READ_ONLY.has(command)) return false
+  if (Object.hasOwn(KIT_TREE_COMMANDS, command)) {
+    const commands = KIT_TREE_COMMANDS[command as keyof typeof KIT_TREE_COMMANDS]
+    const kind = Object.hasOwn(commands, sub) ? commands[sub] : undefined
+    const leaf = typeof kind === 'object' ? (Object.hasOwn(kind, third) ? kind[third] : undefined) : kind
+    return leaf !== 'read'
+  }
   const readOnly = KIT_READ_ONLY_SUB[command]
   if (readOnly !== undefined && readOnly.has(sub)) return false
   if (command === 'team' && (third === 'list' || third === 'show')) return false
@@ -1489,6 +1648,10 @@ export const CONTINUE_CALL = `\`${REQUIREMENT_TOOL}\` {"action":"continue","requ
 export const NEW_CALL = `\`${REQUIREMENT_TOOL}\` {"action":"new","name":"<short name, at most ${NAME_MAX} characters>","statement":"<what is to be designed, in the user's words, with its numbers and units>"}`
 const LIST_CALL = `\`${REQUIREMENT_TOOL}\` {"action":"list"}`
 const NOT_BOUND = `no requirement is bound yet: start one (${NEW_CALL}) or continue one (${CONTINUE_CALL}; ${LIST_CALL} shows them) first`
+/** What a helper of a conversation without a requirement is told: no call of this tool helps it (only its lead binds). */
+const HELPER_UNBOUND = 'this conversation has no requirement yet, and only its lead can bind one: for a helper `continue`, `new` and '
+  + '`solution` are refused until then, so stop calling this tool. Report to your lead that it must choose or start a requirement first, '
+  + 'and wait for its instruction'
 
 /**
  * Metadata of one requirement (never its chats, judgements or files).
@@ -1612,6 +1775,8 @@ export function renameDesign(deps: Pick<ActionDeps, 'now'>, workspace: string, i
  */
 function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'): string | undefined {
   if (scope === 'conversation' && caller.id !== caller.root) {
+    // The `solution` call is offered only where it works: in a conversation that has a requirement.
+    if (deps.store.bindingFor(caller.id) === undefined) return `a helper cannot choose the requirement of the conversation it works in: ${HELPER_UNBOUND}`
     return 'a helper cannot change the requirement of the conversation it works in; the lead decides (a helper may start a solution for itself: '
       + `\`${REQUIREMENT_TOOL}\` {"action":"solution","solution":"<name>","from":"current"})`
   }
@@ -1622,6 +1787,8 @@ function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'):
 /**
  * Bind a Session to a solution of a requirement: its folder made (and seeded once) first, then the binding recorded.
  * @param design - the requirement id, or its registration (`write`: not on disk yet; written once the folder is ready).
+ * A solution that is registered and has no node yet is bound with the node its record names as `base`
+ * ({@link solutionStart}), so a folder made now is seeded from it.
  * @param options - `strict`: a solution that must start from a node is refused when seeding fails; `plan`: the first
  *   contents of a new folder when the caller decides them; `unanswered`: see {@link BindingChange}.
  */
@@ -1632,9 +1799,13 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
   const id = record?.id ?? (design as string)
   const workdir = record?.workdir ?? ensureWorkdir(workspace, id)
   const before = deps.store.bindingFor(sessionId)
+  // A solution that was registered (`node solution start`, by this Host earlier or in a shell) and has no node yet
+  // starts from the node its record names: its folder is seeded from that node, as the Kit parents its first commit.
+  const base = extra.base ?? (extra.variant === undefined || solutionHead(workspace, id, extra.variant) !== undefined
+    ? undefined : solutionStart(workspace, id, extra.variant))
   const binding: DesignBinding = {
     workspace, design: id, ...(extra.variant === undefined ? {} : { variant: extra.variant }),
-    ...(extra.base === undefined ? {} : { base: extra.base }), origin, bound_at: deps.now().toISOString(),
+    ...(base === undefined ? {} : { base }), origin, bound_at: deps.now().toISOString(),
     ...(workdir === undefined ? {} : { dir: workingCopyDir(workspace, workdir, extra.variant) }),
   }
   const prepared = await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }),
@@ -1663,12 +1834,65 @@ function unavailable(action: ToolAction, error: unknown): Fail {
 
 const NEW_CHOICE = 'new'
 
-/** Why `name` cannot name a solution, or undefined. */
-export function solutionNameProblem(name: string): string | undefined {
-  if (!DESIGN_ID_PATTERN.test(name)) {
-    return `${JSON.stringify(name)} is not a solution name: use lowercase letters, digits and . _ - (at most 63 characters, starting with a letter or digit), for example "b2" or "wide-field"`
+/** Windows device names: a file or folder whose name before the first `.` is one of them cannot be used there. */
+const DEVICE_STEMS: ReadonlySet<string> = new Set(['con', 'prn', 'aux', 'nul',
+  ...Array.from({ length: 9 }, (_, i) => `com${i + 1}`), ...Array.from({ length: 9 }, (_, i) => `lpt${i + 1}`)])
+
+/**
+ * Which rule of the solution grammar `name` breaks, or undefined. The one rule for every place a solution name enters
+ * (`new`, `continue`, `derive`, `solution`, the route, a name the Kit returned): the Kit's `branch_problem`
+ * (`tree/store.py`) and the Host's own reserved folder names. A name that passes is a branch the Kit accepts and a
+ * folder every platform can use. (The Kit also refuses 64 hex characters, a node id; the pattern's 63 already does.)
+ */
+function solutionRule(name: string): string | undefined {
+  if (!DESIGN_ID_PATTERN.test(name)) return 'use lowercase letters, digits and . _ - (at most 63 characters, starting with a letter or digit)'
+  if (name.includes('..') || /(?:\.|\.lock|\.tmp)$/.test(name)) return 'a solution name has no ".." and does not end in ".", ".lock" or ".tmp"'
+  if (DEVICE_STEMS.has(name.split('.', 1)[0]!)) return 'the part before the first "." cannot be a Windows device name (con, prn, aux, nul, com1-9, lpt1-9)'
+  if (name === 'head') return '"head" would clash with the tree\'s HEAD'
+  if (RESERVED_SOLUTIONS.includes(name)) return 'it is a folder name of the earlier layout'
+  return undefined
+}
+
+/** A valid solution name close to `name` (`b2` when nothing of it can be kept). */
+export function suggestSolutionName(name: string): string {
+  let out = name.normalize('NFKD').replace(/\p{M}+/gu, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^[^a-z0-9]+/, '')
+  for (let again = true; again;) {
+    const cut = out.replace(/(?:\.lock|\.tmp|[._-])$/, '')
+    again = cut !== out
+    out = cut
   }
-  return RESERVED_SOLUTIONS.includes(name) ? `${JSON.stringify(name)} is reserved (a folder of the earlier layout); choose another solution name` : undefined
+  out = out.slice(0, 40).replace(/[._-]+$/, '')
+  if (out !== '' && solutionRule(out) !== undefined) out = `s-${out}`.slice(0, 40).replace(/[._-]+$/, '')
+  return out !== '' && solutionRule(out) === undefined ? out : 'b2'
+}
+
+/** Why `name` cannot name a solution (with a valid name to use instead), or undefined. */
+export function solutionNameProblem(name: string): string | undefined {
+  const rule = solutionRule(name)
+  if (rule === undefined) return undefined
+  return `${JSON.stringify(name)} cannot name a solution: ${rule}. Choose another solution name, for example ${JSON.stringify(suggestSolutionName(name))}`
+}
+
+/** `binding` without its solution and folder: the requirement alone (its commands then carry the solution `main`). */
+function requirementOnly(binding: DesignBinding): DesignBinding {
+  const { variant: _solution, base: _base, dir: _dir, ...rest } = binding
+  return rest
+}
+
+/**
+ * The conversation (its lead's Session id) that runs a turn on solution `solution` of a requirement right now, other
+ * than the caller's own; undefined when none does. A Session whose solution another conversation took over does not
+ * count: it may not write there.
+ */
+async function runningElsewhere(deps: ActionDeps, caller: Caller, workspace: string, design: string, solution: string): Promise<string | undefined> {
+  for (const id of deps.running()) {
+    const root = deps.store.rootOf(id)
+    if (root === caller.root) continue
+    const bound = deps.store.bindingFor(id)
+    if (bound === undefined || bound.workspace !== workspace || bound.design !== design || solutionOf(bound) !== solution) continue
+    if (await deps.store.takenOver(id) === undefined) return root
+  }
+  return undefined
 }
 
 /** Solution names the Host is registering itself right now (`<workspace>\n<requirement>\n<name>`). */
@@ -1688,7 +1912,10 @@ function nextSolutionName(taken: ReadonlySet<string>): string {
 async function startSolution(deps: ActionDeps, caller: Caller, current: DesignBinding, requested: string, from: string | undefined,
                              taken: ReadonlySet<string>): Promise<{ name: string; via: 'kit' | 'host'; release(): void } | { refused: string }> {
   let answer: KitSolutionAnswer | undefined
-  try { answer = await deps.kitSolution?.(current, requested, from, caller) } catch { answer = undefined }
+  // A caller bound to a solution whose name the Kit refuses (a binding made before the name rule) could never leave
+  // it through the Kit: the Kit is then asked under the requirement alone.
+  const context = solutionRule(solutionOf(current)) === undefined ? current : requirementOnly(current)
+  try { answer = await deps.kitSolution?.(context, requested, from, caller) } catch { answer = undefined }
   if (answer !== undefined && 'refused' in answer) {
     return { refused: `the Kit refused to start solution ${requested}: ${answer.refused.code === undefined ? '' : `${answer.refused.code}: `}${answer.refused.message}` }
   }
@@ -1702,6 +1929,50 @@ async function startSolution(deps: ActionDeps, caller: Caller, current: DesignBi
     return { name: candidate, via: 'host', release: () => { startingSolutions.delete(slot(candidate)) } }
   }
   return { refused: `no free name for solution ${requested}; choose a shorter or another name` }
+}
+
+/**
+ * `continue` of a requirement whose solution `held` another conversation (`holder`) is working on right now: the
+ * caller is bound to a new solution of its own, started from the newest node of `held` (nothing recorded there yet: a
+ * copy of its working files), and the answer says so. `held`, its folder and its writer are untouched.
+ */
+async function ownSolution(deps: ActionDeps, caller: Caller, action: ToolAction, origin: BindingOrigin, workspace: string, record: DesignRecord,
+                           rows: readonly SolutionRow[], held: string, holder: string,
+                           done: (binding: DesignBinding | undefined, extra?: Omit<Extract<ActionResult, { ok: true }>, 'ok' | 'action' | 'binding'>) => ActionResult): Promise<ActionResult> {
+  const takeOver = `\`${REQUIREMENT_TOOL}\` {"action":"continue","requirement":${JSON.stringify(record.id)},"solution":${JSON.stringify(held)}}`
+  const base = solutionHead(workspace, record.id, held)
+  const folder = record.workdir === undefined ? undefined : workingCopyDir(workspace, record.workdir, held)
+  const plan: SeedPlan | undefined = base !== undefined ? undefined
+    : folder !== undefined && isDir(folder) ? { kind: 'copy', from: folder } : { kind: 'empty' }
+  const taken = new Set(rows.map(row => row.name))
+  const requested = nextSolutionName(taken)
+  // The Kit is asked under the requirement and the held solution (the tree the new solution belongs to).
+  const context: DesignBinding = { workspace, design: record.id, variant: held, origin, bound_at: deps.now().toISOString() }
+  const started = await startSolution(deps, caller, context, requested, base, taken)
+  const busyText = `olution ${held} of requirement ${record.id} is being worked on by another conversation (${holder}) right now`
+  if ('refused' in started) {
+    return fail(action, 'DESIGN_INVALID', `s${busyText}, and a solution of this conversation's own could not be started (${started.refused}); nothing changed. `
+      + `Start a new requirement instead: ${NEW_CALL}; or, only when the user asks to take solution ${held} from the other conversation: ${takeOver}`, { solutions: rows })
+  }
+  try {
+    const binding = await bindTo(deps, caller.id, workspace, record, origin, { variant: started.name, ...(base === undefined ? {} : { base }) },
+      { strict: true, ...(plan === undefined ? {} : { plan }) })
+    const from = base !== undefined ? `node ${base}, the newest node of solution ${held}`
+      : plan?.kind === 'copy' ? `a copy of the files of solution ${held} (it has no node yet)` : `nothing (solution ${held} has no node and no files yet)`
+    return done(binding, {
+      solution: { name: started.name, started: true, via: started.via }, solutions: listSolutions(workspace, record),
+      note: `S${busyText}, so it is left to that conversation: one solution has one writer at a time. This conversation now works on `
+        + `its own new solution ${started.name} of the same requirement, started from ${from}, in ${binding.dir ?? 'its working folder'}. Solution ${held} was not changed. `
+        + `(Only when the user asks to take solution ${held} itself from the other conversation: ${takeOver}.)`,
+    })
+  } catch (error) {
+    if (started.via !== 'kit') return unavailable(action, error)
+    return fail(action, 'UNAVAILABLE', `s${busyText}; solution ${started.name} was registered for this conversation, but its working folder could not be made: ${errorText(error)}. `
+      + `To enter solution ${started.name} without registering another name: \`${REQUIREMENT_TOOL}\` {"action":"continue","requirement":${JSON.stringify(record.id)},"solution":${JSON.stringify(started.name)}}`,
+    { solutions: listSolutions(workspace, record) })
+  } finally {
+    started.release()
+  }
 }
 
 /**
@@ -1731,6 +2002,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
 
   if (action === 'current') {
     if (current !== undefined) return done(current)
+    if (caller.id !== caller.root) return done(undefined, { note: `No requirement is bound: ${HELPER_UNBOUND}.` })
     const known = workspace === undefined || !isAbsolute(workspace) ? 0 : listDesigns(workspace).length
     return done(undefined, { note: known === 0
       ? `No requirement is bound, and this workspace has none yet. Before the first write, call ${NEW_CALL}.`
@@ -1781,7 +2053,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   }
 
   if (action === 'solution' || action === 'variant') {
-    if (current === undefined) return fail(action, 'DESIGN_NOT_FOUND', NOT_BOUND)
+    if (current === undefined) return fail(action, 'DESIGN_NOT_FOUND', caller.id === caller.root ? NOT_BOUND : HELPER_UNBOUND)
     const why = busy(deps, caller, 'self')
     if (why !== undefined) return fail(action, 'DESIGN_BUSY', why)
     const record = readDesign(current.workspace, current.design)
@@ -1801,10 +2073,15 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       const keep = own !== undefined && own.origin !== 'inherited' && own.design === current.design && own.workspace === current.workspace
         && solutionOf(own) === asked && await deps.store.takenOver(caller.id) === undefined
       try {
-        const binding = keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: asked })
+        // Strict: a registered solution that has no node yet is entered with the files of the node it starts from, or
+        // not at all (an empty folder there would be committed as a continuation of that node).
+        const binding = keep ? deps.store.bindingFor(caller.id) ?? own
+          : await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: asked }, { strict: true })
         return done(binding, { solution: { name: asked, started: false }, solutions: listSolutions(current.workspace, record) })
       } catch (error) {
-        return unavailable(action, error)
+        return fail(action, 'UNAVAILABLE', `solution ${asked} could not be entered: ${errorText(error)}; nothing changed, this conversation still works on solution ${mine}. `
+          + `Start another solution instead: \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} (from where this conversation is), or `
+          + `\`${REQUIREMENT_TOOL}\` {"action":"solution","from":"requirement"} (from nothing)`, { solutions: rows })
       }
     }
     // A new solution: from the requirement (nothing), from the solution the caller is on, or from a node.
@@ -1834,7 +2111,12 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
         ...(started.name === requested ? {} : { note: `the name ${requested} was taken, so this solution is ${started.name}; ${requested} is untouched` }),
       })
     } catch (error) {
-      return unavailable(action, error)
+      if (started.via !== 'kit') return unavailable(action, error)
+      // The Kit registered the name before its folder could be made: say so, and give the call that enters it without
+      // registering another name (the same request again would get NAME-2, NAME-3, ...).
+      return fail(action, 'UNAVAILABLE', `solution ${started.name} is registered, but its working folder could not be made: ${errorText(error)}. `
+        + `This conversation still works on solution ${mine}. To enter solution ${started.name} without registering another name: `
+        + `\`${REQUIREMENT_TOOL}\` {"action":"solution","solution":${JSON.stringify(started.name)}}`, { solutions: listSolutions(current.workspace, record) })
     } finally {
       started.release()
     }
@@ -1929,15 +2211,21 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
         { solutions: rows })
     }
     const own = deps.store.ownBinding(caller.id)
-    // Without a solution named: the one this conversation already holds of that requirement, else the requirement's
-    // current one.
-    const solution = firstSolution ?? (own !== undefined && own.origin !== 'inherited' && own.design === only.id && own.workspace === workspace
-      ? solutionOf(own) : defaultSolution(workspace, only))
+    // Without a solution named: the one this conversation already holds of that requirement, else the one it last
+    // worked on there, the chosen one, the most recently changed one (`defaultSolution`). A name the Kit refuses (a
+    // binding made before the name rule) is never continued.
+    const held = own !== undefined && own.origin !== 'inherited' && own.design === only.id && own.workspace === workspace
+      && solutionRule(solutionOf(own)) === undefined ? solutionOf(own) : undefined
+    const solution = firstSolution ?? held ?? defaultSolution(workspace, only, deps.store.lastSolution(caller.id, workspace, only.id), rows)
     // Continuing what this conversation already holds keeps it, unless another conversation took it over since: then
     // this explicit continue takes it back (a new binding time). A binding it only inherited (a side conversation
     // opened from another one) is not its own: an explicit continue binds it anew, so it takes the solution over.
-    const keep = own !== undefined && own.origin !== 'inherited' && own.design === only.id
-      && own.workspace === workspace && solutionOf(own) === solution && await deps.store.takenOver(caller.id) === undefined
+    const keep = held === solution && await deps.store.takenOver(caller.id) === undefined
+    // Without a solution named, a solution another conversation is working on right now is never taken from it: this
+    // conversation gets a solution of its own, started from that solution's newest node (each conversation on its own
+    // solution, one writer each). Taking a solution over needs its name.
+    const holder = firstSolution !== undefined || keep ? undefined : await runningElsewhere(deps, caller, workspace, only.id, solution)
+    if (holder !== undefined) return ownSolution(deps, caller, action, origin, workspace, only, rows, solution, holder, done)
     try {
       const binding = keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, workspace, only, origin, { variant: solution })
       const others = listSolutions(workspace, only)
@@ -2047,27 +2335,32 @@ function choiceRow(row: DesignSummary, index: number, detail: boolean): string {
 export function choiceMessage(rows: readonly DesignSummary[], options: { helper?: boolean; mode?: DesignMode } = {}): string {
   const own = rows.filter(row => row.status !== 'historical')
   const shown = own.slice(0, CHOICE_ROWS)
+  const helper = options.helper === true
   const lines = [
     `This conversation has not chosen a requirement yet, and this workspace already has ${own.length === 1 ? 'one' : String(own.length)}. `
-      + 'Nothing ran and no file was changed. Choose before writing:',
+      + `Nothing ran and no file was changed. ${helper ? 'Its lead must choose before anything is written:' : 'Choose before writing:'}`,
     ...shown.map((row, index) => choiceRow(row, index, true)),
   ]
   if (own.length > shown.length) lines.push(`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`)
   if (rows.some(row => row.status === 'historical')) {
     lines.push(`(The workspace also has History, read-only records made before requirements; \`${REQUIREMENT_TOOL}\` {"action":"derive","source":"${LEGACY_DESIGN}","name":"<short name>"} adopts it as a new requirement.)`)
   }
-  lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
-  lines.push(`To start a new requirement, call ${NEW_CALL}`)
-  const unclear = options.mode === 'user-directed'
-    ? 'if the user\'s message does not say which, ask the user one short question first'
-    : options.mode === 'autonomous'
-      ? 'if the user\'s message does not say which, start a new requirement (nobody can be asked now)'
-      : 'if the user\'s message does not say which, ask the user (User-Directed mode) or start a new requirement (Autonomous mode)'
-  lines.push(`Then run this call again. Continue only the requirement the user means; ${unclear}.`)
-  if (options.helper === true) {
-    lines.push('You are a helper: only the lead of this conversation can make this choice. Report this to your lead, or run the call again.')
+  if (helper) {
+    // A helper can make neither answer: it is given no call it would be refused, only what to tell its lead.
+    lines.push('You are a helper: only the lead of this conversation can make this choice, and the `' + REQUIREMENT_TOOL + '` tool refuses it '
+      + 'for a helper. Report this list to your lead and wait for its choice.')
+  } else {
+    lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
+    lines.push('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.')
+    lines.push(`To start a new requirement, call ${NEW_CALL}`)
+    const unclear = options.mode === 'user-directed'
+      ? 'if the user\'s message does not say which, ask the user one short question first'
+      : options.mode === 'autonomous'
+        ? 'if the user\'s message does not say which, start a new requirement (nobody can be asked now)'
+        : 'if the user\'s message does not say which, ask the user (User-Directed mode) or start a new requirement (Autonomous mode)'
+    lines.push(`Then run this call again. Continue only the requirement the user means; ${unclear}.`)
   }
-  lines.push('This choice is asked once. If this conversation writes again without choosing, the runtime starts a new requirement for it, '
+  lines.push(`This choice is asked once. If this conversation writes again without ${helper ? 'its lead ' : ''}choosing, the runtime starts a new requirement for it, `
     + 'named from the user\'s first message; the existing requirements stay untouched.')
   return lines.join('\n')
 }
@@ -2209,15 +2502,20 @@ export const TOOL_PARAMETERS = {
 export const TOOL_DESCRIPTION = 'The requirement this conversation works on, and its solution. A requirement is what is to be '
   + 'designed (a short name and the full statement); it owns one design tree. A solution is a named line of development '
   + 'answering it, with its own working folder; a node is one recorded state of a solution. Every Kit, Engine and '
-  + 'workspace-script command you run already reads and writes the bound requirement and solution (the runtime sets '
-  + 'DSH_OSO_DESIGN_*; never set them yourself) and runs in the solution\'s working folder (binding.working_folder, also '
-  + 'DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that folder. '
+  + 'workspace-script command you run already works in the bound requirement and writes the bound solution (the runtime '
+  + 'sets DSH_OSO_DESIGN_*; never set them yourself) and runs in the solution\'s working folder (binding.working_folder, '
+  + 'also DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that '
+  + 'folder. Reading the tree, name your solution (`os-optics-kit node log <solution>`, `node show <solution>`): a bare '
+  + '`node log`, `HEAD` and `HEAD~n` follow the tree\'s HEAD, which may be another solution. '
   + 'Bind before the first write: in a workspace that already has requirements the first write of an unbound '
   + 'conversation is refused once with the list; in an empty workspace it registers a requirement named from the '
   + 'user\'s first message. Answering a question needs no requirement. Actions: current; list (the workspace\'s '
   + 'requirements: name, statement, status); new {name, statement, solution?} (always a new requirement, even for a '
   + 'familiar statement; you name it and record the statement in full); continue {requirement | query, solution?} (an '
-  + 'existing requirement the user means; when several match you get candidates: in User-Directed mode ask the user one '
+  + 'existing requirement the user means; without "solution" you get the solution you last worked on there, else the '
+  + 'chosen or most recently changed one, and when another conversation is working on that solution right now you get a '
+  + 'new solution of your own started from its newest node, as the answer says; when several requirements match you get '
+  + 'candidates: in User-Directed mode ask the user one '
   + 'short question, in Autonomous mode a new requirement is started and the originals stay untouched); solution '
   + '{solution?, from?} (start a new solution of the bound requirement from "requirement", from "current" or from a node '
   + 'id, or return to an existing one by its name; a taken name comes back with a suffix; one solution has one writer at a '
@@ -2272,7 +2570,7 @@ export function toolDocument(value: unknown): unknown {
     ...(d.source === null ? {} : { derived_from: 'design' in d.source ? `${d.source.design}${d.source.node === undefined ? '' : `@${d.source.node}`}` : `${LEGACY_DESIGN}${d.source.node === undefined ? '' : `@${d.source.node}`}` }),
   })
   const solutions = (rows: readonly SolutionRow[] | undefined): Record<string, unknown> => (rows === undefined ? {} : {
-    solutions: rows.map(r => ({ name: r.name, newest_node: r.head ?? null, ...(r.updated_at === undefined ? {} : { updated_at: r.updated_at }) })),
+    solutions: rows.map(r => ({ name: r.name, status: r.status, newest_node: r.head ?? null, ...(r.updated_at === undefined ? {} : { updated_at: r.updated_at }) })),
   })
   const action = result.action === 'variant' ? 'solution' : result.action
   if (!result.ok) {
@@ -2627,6 +2925,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       grantWorkspace(agent, bound)
       if (!shell && !writes) return next()
       if (shell || writtenPaths(exec.name, exec.arguments).length > 0) {
+        const unusable = unusableSolutionMessage(bound)
+        if (unusable !== undefined) return deny('DESIGN_UNAVAILABLE', unusable)
         const by = await store.takenOver(agent.id)
         if (by !== undefined) return deny('DESIGN_TAKEN_OVER', takenOverMessage(bound, by))
         const missing = await ready(bound)

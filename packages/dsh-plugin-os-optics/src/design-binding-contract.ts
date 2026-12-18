@@ -167,7 +167,8 @@ export interface DesignBinding {
   /** The requirement's id. */
   readonly design: string
   /** The solution (a branch of the requirement's tree). Set on every binding made since solutions; absent on an
-   *  earlier baseline binding, which is the solution `main` ({@link solutionOf}). */
+   *  earlier baseline binding, which is the solution `main` ({@link solutionOf}; its commands carry
+   *  `DSH_OSO_DESIGN_VARIANT=main`). */
   readonly variant?: string
   /** The node a solution started from. */
   readonly base?: string
@@ -267,8 +268,10 @@ export type DesignGateCode = 'DESIGN_SCOPE' | 'DESIGN_TAKEN_OVER' | 'DESIGN_UNAV
 /**
  * The shell environment of a binding: the {@link BINDING_ENV} names, only those with a value (a contributor leaves
  * the others out, and the runtime discards any ambient `DSH_*` value, so an unbound call carries none of them).
- * `source` is set for a design derived from another registered design (`<id>[@<node>]`); a design adopted from the
- * workspace's unscoped records has no source design to name, so it carries none.
+ * `DSH_OSO_DESIGN_VARIANT` is always the solution the Host shows for the binding ({@link solutionOf}): a binding stored
+ * before solutions carries `main`, so the Kit writes the branch the Host names (the stored binding and its folder are
+ * not rewritten). `source` is set for a design derived from another registered design (`<id>[@<node>]`); a design
+ * adopted from the workspace's unscoped records has no source design to name, so it carries none.
  * @param binding - the binding, or undefined (unbound).
  * @param source - the bound design's registration `source`, when known.
  */
@@ -277,8 +280,8 @@ export function bindingEnv(binding: DesignBinding | undefined, source?: DesignSo
   if (binding === undefined) return {}
   const out: Partial<Record<BindingEnvKey, string>> = {
     [BINDING_ENV.design]: binding.design, [BINDING_ENV.workspace]: binding.workspace,
+    [BINDING_ENV.variant]: solutionOf(binding),
   }
-  if (binding.variant !== undefined && binding.variant !== '') out[BINDING_ENV.variant] = binding.variant
   if (binding.base !== undefined && binding.base !== '') out[BINDING_ENV.base] = binding.base
   if (binding.dir !== undefined && binding.dir !== '') out[BINDING_ENV.dir] = binding.dir
   if (source !== undefined && source !== null && 'design' in source) {

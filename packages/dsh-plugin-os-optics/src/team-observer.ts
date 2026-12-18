@@ -789,12 +789,15 @@ export function designDir(binding: DesignBinding): string {
   return join(binding.workspace, DESIGN_STORE_DIR, DESIGNS_DIR, binding.design)
 }
 
-/** The binding's shell variables when the source gives none (`DSH_OSO_DESIGN_*`; source provenance is the Host's). */
+/**
+ * The binding's shell variables when the source gives none (`DSH_OSO_DESIGN_*`; source provenance is the Host's). The
+ * solution is always carried, as `bindingEnv` does: a binding stored before solutions is the solution `main`.
+ */
 export function bindingVariables(binding: DesignBinding): Record<string, string> {
   return {
     [BINDING_ENV.design]: binding.design,
     [BINDING_ENV.workspace]: binding.workspace,
-    ...(binding.variant === undefined ? {} : { [BINDING_ENV.variant]: binding.variant }),
+    [BINDING_ENV.variant]: solutionOf(binding),
     ...(binding.base === undefined ? {} : { [BINDING_ENV.base]: binding.base }),
     ...(binding.dir === undefined || binding.dir === '' ? {} : { [BINDING_ENV.dir]: binding.dir }),
   }

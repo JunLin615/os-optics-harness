@@ -14,13 +14,14 @@
  */
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, SWITCH_KIND, TOOL_ACTIONS, TOOL_DESCRIPTION,
-  TOOL_PARAMETERS, choiceMessage, defaultSolution, designDir, folderContextText, installDesignBinding, kitSolutionAnswer,
-  listDesigns, listSolutions, nameOf, readDesign, renameDesign, statementOf, statementText, switchKind, toolDocument,
+  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, choiceMessage, defaultSolution, designCommand, designDir, folderContextText,
+  installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, readDesign, readOnlyCommand, renameDesign,
+  solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
   type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
 import {
@@ -310,6 +311,7 @@ const EXPECTED_CHOICE = (rows: string[], tail: string): string => [
   `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. Choose before writing:`,
   ...rows,
   'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}',
+  'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.',
   'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}',
   tail,
   'This choice is asked once. If this conversation writes again without choosing, the runtime starts a new requirement for it, named from the user\'s first message; the existing requirements stay untouched.',
@@ -409,7 +411,11 @@ test('P2.1 escape without step information and for a helper; an empty workspace 
   const helper = h.addAgent('S-helper', ws, 'S-lead2')
   await h.step(helper)
   const told = denied(await h.call(helper, 'bash', WRITE), 'REQUIREMENT_CHOICE')
-  assert.match(told, /You are a helper: only the lead of this conversation can make this choice\. Report this to your lead, or run the call again\./)
+  assert.match(told, /Nothing ran and no file was changed\. Its lead must choose before anything is written:\n1\. d-/)
+  assert.match(told, /You are a helper: only the lead of this conversation can make this choice, and the `requirement` tool refuses it for a helper\. Report this list to your lead and wait for its choice\./)
+  assert.match(told, /If this conversation writes again without its lead choosing, the runtime starts a new requirement for it/)
+  // words-and-client-3: the helper's text holds no call the tool would refuse it, and no instruction to ask the user.
+  assert.doesNotMatch(told, /"action":"continue"|"action":"new"|Then run this call again|ask the user/)
   denied(await h.call(helper, 'bash', WRITE), 'REQUIREMENT_CHOICE')
   allowed(await h.call(lead2, 'bash', WRITE))
   assert.equal(h.store.ownBinding('S-lead2')?.origin, 'auto')
@@ -607,8 +613,8 @@ test('P3.2: solution starts through the Kit as a host call and binds to the name
   assert.deepEqual([h.kitCalls.length, calls.length], [kitBefore, seedBefore])
   // Refusals say what to do; nothing changes.
   const bad = (await h.tool(lead, { action: 'solution', solution: 'Bad Name' })).value
-  assert.match(bad.error.message, /is not a solution name: use lowercase letters, digits and \. _ -/)
-  assert.match((await h.tool(lead, { action: 'solution', solution: 'variants' })).value.error.message, /is reserved/)
+  assert.equal(bad.error.message, '"Bad Name" cannot name a solution: use lowercase letters, digits and . _ - (at most 63 characters, starting with a letter or digit). Choose another solution name, for example "bad-name"')
+  assert.match((await h.tool(lead, { action: 'solution', solution: 'variants' })).value.error.message, /"variants" cannot name a solution: it is a folder name of the earlier layout\. Choose another solution name, for example "s-variants"/)
   assert.match((await h.tool(lead, { action: 'solution', solution: 'x', from: 'somewhere' })).value.error.message, /"from" is "requirement" \(start from nothing\), "current" \(the newest node of solution a\) or a node id/)
   const unbound = (await h.tool(h.addAgent('S-unbound', tmp()), { action: 'solution', solution: 'x' })).value
   assert.equal(unbound.error.code, 'DESIGN_NOT_FOUND')
@@ -666,6 +672,9 @@ test('P3.6: folders made before solutions keep working: main is the solution mai
     created_at: '2026-12-10T00:00:00.000Z', updated_at: '2026-12-11T00:00:00.000Z', created_by: { root: 'S-old' }, source: null, workdir }))
   nodeTree(designDir(ws, id), 'abcdef12', { project: { from: 'main' } })
   nodeTree(designDir(ws, id), '123456ab', { project: { from: 'wide' } }, 'wide')
+  // The baseline changed last (the variant was left a day earlier).
+  utimesSync(join(designDir(ws, id), 'refs', 'heads', 'wide'), new Date('2026-12-10T08:00:00Z'), new Date('2026-12-10T08:00:00Z'))
+  utimesSync(join(designDir(ws, id), 'refs', 'heads', 'main'), new Date('2026-12-11T08:00:00Z'), new Date('2026-12-11T08:00:00Z'))
   const main = join(ws, ...workdir.split('/'), 'main')
   const wide = join(ws, ...workdir.split('/'), 'variants', 'wide')
   mkdirSync(main, { recursive: true })
@@ -685,12 +694,16 @@ test('P3.6: folders made before solutions keep working: main is the solution mai
   assert.deepEqual([h.store.bindingFor('S-wide')?.dir, h.store.bindingFor('S-wide')?.variant], [wide, 'wide'])
   allowed(await h.call(old, 'bash', WRITE))
   allowed(await h.call(wideAgent, 'bash', WRITE))
-  assert.equal(h.store.envOf(h.store.bindingFor('S-old'))[BINDING_ENV.variant], undefined, 'an earlier binding is not rewritten')
+  // An earlier binding is not rewritten (no solution stored, the same folder), but its commands carry the solution
+  // the Host shows for it, so the Kit writes that branch and no other.
+  assert.equal(h.store.envOf(h.store.bindingFor('S-old'))[BINDING_ENV.variant], 'main')
+  assert.deepEqual([h.store.bindingFor('S-old')?.variant, h.store.bindingFor('S-old')?.dir], [undefined, main])
+  assert.equal(JSON.parse(readFileSync(join(data, ...BINDINGS_FILE), 'utf8')).sessions['S-old'].variant, undefined)
   assert.equal((await h.tool(old, { action: 'current' })).read.binding.solution, 'main')
   // Its solutions, as the Host lists them: by the tree's branches and the folders of both layouts.
   const record = readDesign(ws, id)!
   assert.deepEqual(listSolutions(ws, record).map(row => [row.name, row.head, row.dir]), [['main', 'abcdef12', main], ['wide', '123456ab', wide]])
-  assert.equal(defaultSolution(ws, record), 'main', 'HEAD names it')
+  assert.equal(defaultSolution(ws, record), 'main', 'the most recently changed solution')
   // A new conversation continues it: the solution main, in the same folder, now carried as DSH_OSO_DESIGN_VARIANT;
   // it takes the solution over from the earlier baseline binding (one writer), which reads but does not write.
   const fresh = h.addAgent('S-fresh', ws)
@@ -700,7 +713,8 @@ test('P3.6: folders made before solutions keep working: main is the solution mai
   assert.deepEqual(continued.solutions.map((s: any) => s.name), ['main', 'wide'])
   const takenOver = denied(await h.call(old, 'bash', WRITE), 'DESIGN_TAKEN_OVER')
   assert.match(takenOver, /took over solution main of requirement d-00000000beef/)
-  assert.match(takenOver, /`requirement` \{"action":"solution","solution":"main"\} takes it back/)
+  // The way on that keeps one writer per solution comes first; taking the solution back needs the user's wish.
+  assert.match(takenOver, /To go on, start a solution of this conversation's own from the same node: `requirement` \{"action":"solution","from":"current"\} \(the runtime names it\), then run this call again\. Only when the user asks to take solution main itself back from the other conversation: `requirement` \{"action":"solution","solution":"main"\}\.$/)
   // Continuing with the earlier variant by its name: its folder under variants/.
   const other = h.addAgent('S-other', ws)
   const onWide = (await h.tool(other, { action: 'continue', requirement: id, solution: 'wide' })).value
@@ -782,4 +796,490 @@ test('P6.2: History stays read-only in the list and is adopted as a requirement,
   assert.deepEqual(readDesign(ws, node.binding.design)!.source, { legacy: true, node: 'abcdef12' })
   const none = (await h.tool(h.addAgent('S-none', tmp()), { action: 'derive', source: 'legacy', name: 'x' })).value
   assert.equal(none.error.message, 'this workspace has no History (records made before requirements)')
+})
+// ------------------------------------------------------------------------------------------------ the review round: one writer per solution
+
+/** A requirement registration written by hand (as an earlier version, or another conversation, left it). */
+function registered(ws: string, id: string, name: string, workdir: string): void {
+  mkdirSync(designDir(ws, id), { recursive: true })
+  writeFileSync(join(designDir(ws, id), 'design.json'), JSON.stringify({ schema: 'os-optics.design', v: 1, id, title: name, spec: 'x', name, requirement: 'x',
+    created_at: '2026-12-10T00:00:00.000Z', updated_at: '2026-12-10T00:00:00.000Z', created_by: { root: 'S-earlier' }, source: null, workdir }))
+}
+/** Set when a solution's branch last changed (its ref file's time), so "most recently changed" is not a race. */
+function refTime(ws: string, id: string, solution: string, iso: string): void {
+  utimesSync(join(designDir(ws, id), 'refs', 'heads', solution), new Date(iso), new Date(iso))
+}
+/** Append marks as the Kit writes them (`marks.jsonl`). */
+function marks(ws: string, id: string, ...lines: (Record<string, unknown> | string)[]): void {
+  mkdirSync(designDir(ws, id), { recursive: true })
+  appendFileSync(join(designDir(ws, id), 'marks.jsonl'), lines.map(line => `${typeof line === 'string' ? line : JSON.stringify(line)}\n`).join(''))
+}
+const status = (solution: string, value: string, at = '2026-12-18T09:00:00Z'): Record<string, unknown> =>
+  ({ v: 1, kind: 'solution.status', solution, status: value, reason: value === 'abandoned' ? 'too long' : null, actor: null, at })
+
+test('gate-and-binding-1: a binding stored before solutions carries the solution main, so the Kit writes what the Host shows and the one-writer check compares true names', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const id = 'd-0000000f5f60'
+  const workdir = 'designs/expander-0f5f60'
+  registered(ws, id, 'Expander', workdir)
+  // The tree an earlier Kit left: two branches the assistant named itself, and a HEAD that names `main`, which has no node.
+  nodeTree(designDir(ws, id), 'aaaa1111', { project: { line: 'catalog' } }, 'catalog-galilean')
+  nodeTree(designDir(ws, id), 'bbbb2222', { project: { line: 'asphere' } }, 'custom-asphere')
+  refTime(ws, id, 'catalog-galilean', '2026-12-10T08:00:00Z')
+  refTime(ws, id, 'custom-asphere', '2026-12-11T08:00:00Z')
+  writeFileSync(join(designDir(ws, id), 'refs', 'HEAD'), 'ref: refs/heads/main\n')
+  const main = join(ws, ...workdir.split('/'), 'main')
+  mkdirSync(main, { recursive: true })
+  mkdirSync(join(data, 'oso', 'designs'), { recursive: true })
+  writeFileSync(join(data, ...BINDINGS_FILE), JSON.stringify({ schema: 'os-optics.design-bindings', v: 1,
+    sessions: { 'S-a': { workspace: ws, design: id, origin: 'agent', bound_at: '2026-12-11T00:00:00.000Z', dir: main } } }))
+  const h = host({ data })
+  const a = h.addAgent('S-a', ws, undefined, 'running')
+  const envOf = (session: string): Record<string, string | undefined> => h.store.envOf(h.store.bindingFor(session))
+  // What the Host shows and what every command of that conversation carries are the same solution.
+  assert.equal((await h.tool(a, { action: 'current' })).read.binding.solution, 'main')
+  assert.deepEqual([envOf('S-a')[BINDING_ENV.variant], envOf('S-a')[BINDING_ENV.dir]], ['main', main])
+  assert.equal(h.contextText(a), `Requirement: ${id} ("Expander"), solution main. Working folder: ${main}. Shell commands without a workdir and relative file paths run there; the workspace ${ws} stays readable by absolute path.`)
+  // A second conversation continues the requirement: the most recently changed solution, which is not A's.
+  const b = h.addAgent('S-b', ws)
+  denied(await h.call(b, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  const continued = (await h.tool(b, { action: 'continue', requirement: id })).value
+  assert.equal(continued.binding.variant, 'custom-asphere')
+  assert.equal(envOf('S-b')[BINDING_ENV.variant], 'custom-asphere')
+  // Two solutions, two writers: neither is refused, and neither environment names the other's branch.
+  allowed(await h.call(a, 'bash', WRITE))
+  allowed(await h.call(b, 'bash', WRITE))
+  assert.equal(await h.store.takenOver('S-a'), undefined)
+  // A third conversation that names `main` takes it over from A, by that name.
+  a.status = 'idle'
+  const c = h.addAgent('S-c', ws)
+  const onMain = (await h.tool(c, { action: 'continue', requirement: id, solution: 'main' })).value
+  assert.deepEqual([onMain.binding.variant, onMain.binding.dir], ['main', main])
+  assert.match(denied(await h.call(a, 'bash', WRITE), 'DESIGN_TAKEN_OVER'), /Another conversation \(S-c\) took over solution main of requirement d-0000000f5f60/)
+  // The stored binding of A was not rewritten.
+  assert.equal(JSON.parse(readFileSync(join(data, ...BINDINGS_FILE), 'utf8')).sessions['S-a'].variant, undefined)
+})
+
+test('gate-and-binding-2: continue without a solution never takes a solution from a conversation that is working on it: the caller gets its own, and is told', async () => {
+  const ws = tmp()
+  const calls: SeedCall[] = []
+  const h = host({ seed: fakeSeeder(calls), kit: ({ args }) => kitOk(String(args[3]), String(args[3])) })
+  const a = h.addAgent('S-a', ws, undefined, 'running')
+  const made = (await h.tool(a, { action: 'new', name: '780 nm 2x beam expander', statement: '2x, 780 nm' })).value
+  const id: string = made.binding.design
+  const folder = join(ws, ...readDesign(ws, id)!.workdir!.split('/'))
+  writeFileSync(join(folder, 's1', 'project.json'), '{"a":1}\n')
+  nodeTree(designDir(ws, id), 'aaaa1111', { project: { a: 1 } }, 's1')
+  allowed(await h.call(a, 'bash', WRITE))
+  // The second conversation is refused once; the text says what continuing a requirement in use gives it.
+  const b = h.addAgent('S-b', ws, undefined, 'running')
+  const choice = denied(await h.call(b, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  assert.match(choice, /^1\. d-\w+ "780 nm 2x beam expander": 2x, 780 nm \[in progress; /m)
+  assert.match(choice, /^Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution\.$/m)
+  const kitBefore = h.kitCalls.length
+  const continued = await h.tool(b, { action: 'continue', requirement: id })
+  assert.equal(continued.value.ok, true, JSON.stringify(continued.value))
+  // Its own solution, registered through the Kit from the newest node of the one in use, seeded from that node.
+  assert.deepEqual([continued.value.binding.design, continued.value.binding.variant, continued.value.binding.base, continued.value.binding.dir],
+    [id, 's2', 'aaaa1111', join(folder, 's2')])
+  assert.deepEqual(h.kitCalls.slice(kitBefore).map(c => c.args), [['node', 'solution', 'start', 's2', '--from', 'aaaa1111']])
+  assert.deepEqual([h.kitCalls.at(-1)!.env.DSH_OSO_DESIGN_ID, h.kitCalls.at(-1)!.env.DSH_OSO_DESIGN_VARIANT, h.kitCalls.at(-1)!.env.DSH_SESSION_ID], [id, 's1', 'S-b'])
+  assert.deepEqual(JSON.parse(readFileSync(join(folder, 's2', 'project.json'), 'utf8')), { a: 1 })
+  assert.equal(continued.read.note, `Solution s1 of requirement ${id} is being worked on by another conversation (S-a) right now, so it is left to that conversation: one solution has one writer at a time. `
+    + `This conversation now works on its own new solution s2 of the same requirement, started from node aaaa1111, the newest node of solution s1, in ${join(folder, 's2')}. Solution s1 was not changed. `
+    + `(Only when the user asks to take solution s1 itself from the other conversation: \`requirement\` {"action":"continue","requirement":"${id}","solution":"s1"}.)`)
+  assert.deepEqual([continued.read.binding.solution, continued.read.binding.from_node, continued.read.started], ['s2', 'aaaa1111', true])
+  assert.deepEqual(continued.read.solutions.map((s: any) => [s.name, s.status]), [['s1', 'active'], ['s2', 'active']])
+  // Both go on, each on its own solution: nobody is refused, a lookup included, however often they alternate.
+  for (let round = 0; round < 2; round++) {
+    allowed(await h.call(a, 'bash', WRITE))
+    allowed(await h.call(a, 'bash', { command: 'ls' }))
+    allowed(await h.call(b, 'bash', WRITE))
+  }
+  assert.deepEqual([await h.store.takenOver('S-a'), await h.store.takenOver('S-b')], [undefined, undefined])
+  assert.deepEqual([h.store.bindingFor('S-a')?.variant, h.store.bindingFor('S-b')?.variant], ['s1', 's2'])
+  // Continuing again keeps what it holds (no third solution), and so does the workbench's own continue.
+  assert.equal((await h.tool(b, { action: 'continue', requirement: id })).value.binding.variant, 's2')
+  const d = h.addAgent('S-d', ws)
+  const byUser = await h.post({ action: 'continue', rootSessionId: 'S-d', design: id })
+  assert.deepEqual([byUser.status, byUser.body.binding.variant], [200, 's3'], JSON.stringify(byUser.body))
+  // Naming the solution is the one way to take it from its writer; the writer's refusal then puts its own solution first.
+  const taken = (await h.tool(d, { action: 'continue', requirement: id, solution: 's1' })).value
+  assert.equal(taken.binding.variant, 's1')
+  const refusal = denied(await h.call(a, 'bash', WRITE), 'DESIGN_TAKEN_OVER')
+  assert.ok(refusal.indexOf('{"action":"solution","from":"current"}') > 0 && refusal.indexOf('{"action":"solution","from":"current"}') < refusal.indexOf('{"action":"solution","solution":"s1"}'), refusal)
+  const own = (await h.tool(a, { action: 'solution', from: 'current' })).value
+  assert.deepEqual([own.ok, own.binding.variant, own.binding.base], [true, 's4', 'aaaa1111'])
+  allowed(await h.call(a, 'bash', WRITE))
+  allowed(await h.call(d, 'bash', WRITE))
+  // A conversation that is not working is no writer to protect: continuing lands on its solution, as before.
+  const idle = tmp()
+  const first = h.addAgent('S-first', idle)
+  const other: string = (await h.tool(first, { action: 'new', name: 'Relay', statement: '1:1' })).value.binding.design
+  assert.equal((await h.tool(h.addAgent('S-next', idle), { action: 'continue', requirement: other })).value.binding.variant, 's1')
+})
+
+test('gate-and-binding-2: a solution in use that has no node yet is copied, not shared; without a Kit the Host registers the name itself', async () => {
+  const ws = tmp()
+  const h = host()
+  const a = h.addAgent('S-a', ws, undefined, 'running')
+  const id: string = (await h.tool(a, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const folder = join(ws, ...readDesign(ws, id)!.workdir!.split('/'))
+  writeFileSync(join(folder, 's1', 'project.json'), '{"draft":1}\n')
+  mkdirSync(join(folder, 's1', 'results'))
+  const b = h.addAgent('S-b', ws)
+  const continued = await h.tool(b, { action: 'continue', requirement: id })
+  assert.deepEqual([continued.value.binding.variant, continued.value.binding.base, continued.value.solution.via], ['s2', undefined, 'host'])
+  assert.deepEqual(readdirSync(join(folder, 's2')), ['project.json'], 'its files, not its runs')
+  assert.match(continued.read.note, /started from a copy of the files of solution s1 \(it has no node yet\), in /)
+  writeFileSync(join(folder, 's2', 'project.json'), '{"draft":2}\n')
+  assert.equal(readFileSync(join(folder, 's1', 'project.json'), 'utf8'), '{"draft":1}\n')
+  // The Kit refuses to register a solution: nothing is bound, and the refusal names what to do instead.
+  const refusing = host({ kit: () => ({ exit: 4, stdout: '', stderr: '{"error":{"code":"TREE_CORRUPT","message":"the tree cannot be read"}}\n' }) })
+  const ws2 = tmp()
+  const a2 = refusing.addAgent('S-a', ws2, undefined, 'running')
+  const id2: string = (await refusing.tool(a2, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const refused = (await refusing.tool(refusing.addAgent('S-b', ws2), { action: 'continue', requirement: id2 })).value
+  assert.equal(refused.ok, false)
+  assert.equal(refusing.store.bindingFor('S-b'), undefined)
+  assert.match(refused.error.message, /^solution s1 of requirement d-\w+ is being worked on by another conversation \(S-a\) right now, and a solution of this conversation's own could not be started \(the Kit refused to start solution s2: TREE_CORRUPT: the tree cannot be read\); nothing changed\. Start a new requirement instead: `requirement` \{"action":"new",/)
+})
+
+test('gate-and-binding-3: continue without a solution: the one this conversation last worked on, else the chosen one, else the most recently changed one that is not abandoned; HEAD last', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const h = host({ data })
+  const a = h.addAgent('S-a', ws)
+  const id: string = (await h.tool(a, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const record = (): ReturnType<typeof readDesign> & {} => readDesign(ws, id)!
+  // The baseline on s1 (HEAD names it, as the Kit writes it at the first commit and never again), then b2 and c3.
+  nodeTree(designDir(ws, id), 'aaaa1111', { project: { s: 1 } }, 's1')
+  nodeTree(designDir(ws, id), 'bbbb2222', { project: { s: 2 } }, 'b2')
+  nodeTree(designDir(ws, id), 'cccc3333', { project: { s: 3 } }, 'c3')
+  refTime(ws, id, 's1', '2026-12-10T08:00:00Z')
+  refTime(ws, id, 'c3', '2026-12-11T08:00:00Z')
+  refTime(ws, id, 'b2', '2026-12-12T08:00:00Z')
+  assert.equal(readFileSync(join(designDir(ws, id), 'refs', 'HEAD'), 'utf8'), 'ref: refs/heads/s1\n')
+  // No marks: the most recently changed solution, not the one HEAD names.
+  assert.equal(defaultSolution(ws, record()), 'b2')
+  // Abandoned solutions are passed over; a damaged or unfinished line changes nothing.
+  marks(ws, id, status('b2', 'abandoned'), 'not json', { v: 1, kind: 'solution.status', solution: 'c3', status: 'retired', at: 'x' }, { v: 2, kind: 'solution.status', solution: 'c3', status: 'abandoned', at: 'x' })
+  assert.deepEqual([...solutionStatuses(ws, id)], [['b2', 'abandoned']])
+  assert.equal(defaultSolution(ws, record()), 'c3')
+  appendFileSync(join(designDir(ws, id), 'marks.jsonl'), JSON.stringify(status('c3', 'abandoned')))
+  assert.equal(defaultSolution(ws, record()), 'c3', 'a line without its newline is not read yet')
+  appendFileSync(join(designDir(ws, id), 'marks.jsonl'), '\n')
+  assert.equal(defaultSolution(ws, record()), 's1')
+  // The chosen solution wins over a newer one; the newest record of a solution is its status; one solution is chosen.
+  marks(ws, id, status('b2', 'active'), status('c3', 'chosen'))
+  assert.deepEqual(listSolutions(ws, record()).map(row => [row.name, row.status]), [['b2', 'active'], ['c3', 'chosen'], ['s1', 'active']])
+  assert.equal(defaultSolution(ws, record()), 'c3')
+  marks(ws, id, status('s1', 'chosen'))
+  assert.deepEqual([...solutionStatuses(ws, id)].sort(), [['b2', 'active'], ['c3', 'active'], ['s1', 'chosen']])
+  assert.equal(defaultSolution(ws, record()), 's1')
+  marks(ws, id, status('s1', 'abandoned'), status('c3', 'abandoned'))
+  assert.equal(defaultSolution(ws, record()), 'b2')
+  // A new conversation continues: not the abandoned first solution, and it reads each solution's status.
+  const b = h.addAgent('S-b', ws)
+  const continued = await h.tool(b, { action: 'continue', requirement: id })
+  assert.equal(continued.value.binding.variant, 'b2')
+  assert.deepEqual(continued.read.solutions.map((s: any) => [s.name, s.status, s.newest_node]), [['b2', 'active', 'bbbb2222'], ['c3', 'abandoned', 'cccc3333'], ['s1', 'abandoned', 'aaaa1111']])
+  // The conversation that worked on c3 leaves for another requirement and comes back: to c3, whatever the others say.
+  await h.tool(a, { action: 'solution', solution: 'c3' })
+  const elsewhere: string = (await h.tool(a, { action: 'new', name: 'Other', statement: 'y' })).value.binding.design
+  assert.notEqual(elsewhere, id)
+  assert.equal(h.store.lastSolution('S-a', ws, id), 'c3')
+  assert.equal((await h.tool(a, { action: 'continue', requirement: id })).value.binding.variant, 'c3')
+  // ... also after the app was restarted in between (the bindings file keeps it).
+  await h.tool(a, { action: 'continue', requirement: elsewhere })
+  const again = host({ data })
+  assert.equal(again.store.lastSolution('S-a', ws, id), 'c3')
+  assert.equal((await again.tool(again.addAgent('S-a', ws), { action: 'continue', requirement: id })).value.binding.variant, 'c3')
+  // A solution it last worked on that is gone is not continued.
+  assert.equal(defaultSolution(ws, record(), 'gone'), 'b2')
+  // Every solution abandoned: the last resort is the branch HEAD names.
+  marks(ws, id, status('b2', 'abandoned'))
+  assert.equal(defaultSolution(ws, record()), 's1')
+  // No marks file, an unreadable one, one that is a folder: no statuses, no error.
+  assert.deepEqual([...solutionStatuses(ws, 'd-000000000000')], [])
+  rmSync(join(designDir(ws, id), 'marks.jsonl'))
+  mkdirSync(join(designDir(ws, id), 'marks.jsonl'))
+  assert.deepEqual(listSolutions(ws, record()).map(row => row.status), ['active', 'active', 'active'])
+})
+
+test('gate-and-binding-3: before anything is recorded the first solution is continued; a started solution without nodes comes after those that have some', async () => {
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-a', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const record = readDesign(ws, id)!
+  const folder = join(ws, ...record.workdir!.split('/'))
+  mkdirSync(join(folder, 'zz-later'))
+  assert.equal(defaultSolution(ws, record), 's1', 'working folders only: the first solution')
+  // A registered solution (the Kit's record) comes before a folder; a solution with nodes before both.
+  mkdirSync(join(designDir(ws, id), 'solutions'), { recursive: true })
+  writeFileSync(join(designDir(ws, id), 'solutions', 'b2.json'), JSON.stringify({ schema: 'os-optics-kit.tree.solution', v: 1, name: 'b2', title: null, from: null }))
+  assert.equal(defaultSolution(ws, record), 'b2')
+  nodeTree(designDir(ws, id), 'aaaa1111', { project: {} }, 's1')
+  utimesSync(join(designDir(ws, id), 'refs', 'heads', 's1'), new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'))
+  assert.equal(defaultSolution(ws, record), 's1')
+  assert.equal(defaultSolution(tmp(), record), 's1', 'a requirement without any solution: the first one')
+})
+
+// ------------------------------------------------------------------------------------------------ the review round: lookups
+
+/** Where the Kit's source is on the machine that develops both (`OS_OPTICS_KIT_SOURCE` names another place). */
+const KIT_SOURCE = process.env.OS_OPTICS_KIT_SOURCE ?? 'E:\\working\\codex\\opensci\\os-optics-kit-reqtree\\tools\\os_optics_kit'
+
+test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound conversation runs them without a choice and without a new requirement', async () => {
+  const reads = ['os-optics-kit requirement list', 'os-optics-kit node status', 'os-optics-kit node status --solution s1',
+    'os-optics-kit node status --requirement d-0123456789ab', 'os-optics-kit node verify', 'os-optics-kit node verify HEAD --no-engine',
+    'os-optics-kit node solution list', 'os-optics-kit node solution list --workspace .', 'os-optics-kit node reproduce abcdef12',
+    'os-optics-kit node reproduce abcdef12 --keep out', 'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
+    'os-optics-kit node diff a b --metrics-only', 'os-optics-kit node schema tree', 'python -m os_optics_kit requirement list',
+    'os-optics-kit.exe node status', 'os-optics-kit node status | head -40', 'os-optics-kit requirement --help', 'os-optics-kit node solution --help']
+  const writes = ['os-optics-kit requirement new --name x', 'os-optics-kit requirement use d-0123456789ab', 'os-optics-kit requirement set --name y',
+    'os-optics-kit requirement', 'os-optics-kit requirement rename x', 'os-optics-kit node commit p.json', 'os-optics-kit node solution start b2',
+    'os-optics-kit node solution status b2 abandoned --reason x', 'os-optics-kit node solution title b2 Asphere', 'os-optics-kit node solution',
+    'os-optics-kit node mark HEAD delivery', 'os-optics-kit node unmark HEAD milestone', 'os-optics-kit node checkout s1 --out p.json',
+    'os-optics-kit node ref s1 abcdef12', 'os-optics-kit node gc', 'os-optics-kit node layout docked', 'os-optics-kit node teleport',
+    'os-optics-kit node status > status.json', 'os-optics-kit node status && os-optics-kit node commit p.json']
+  for (const command of reads) {
+    assert.equal(readOnlyCommand(command), true, command)
+    assert.equal(designCommand(command), false, command)
+  }
+  for (const command of writes) assert.equal(readOnlyCommand(command), false, command)
+  // The table names every subcommand once, read or write, and nothing else.
+  const leaves = Object.values(KIT_TREE_COMMANDS).flatMap(group => Object.values(group)).flatMap(kind => (typeof kind === 'string' ? [kind] : Object.values(kind)))
+  assert.ok(leaves.length >= 22 && leaves.every(kind => kind === 'read' || kind === 'write'), JSON.stringify(leaves))
+  // At the gate: a workspace with a requirement, a new conversation that only looks.
+  const ws = tmp()
+  const h = host()
+  await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })
+  const looker = h.addAgent('S-looker', ws)
+  for (const command of reads) allowed(await h.call(looker, 'bash', { command }))
+  assert.equal(h.store.bindingFor('S-looker'), undefined)
+  assert.equal(listDesigns(ws).length, 1, 'no requirement was registered for a lookup')
+  assert.deepEqual(await h.step(looker), [], 'and nothing is said about a choice')
+  // An empty workspace: a lookup registers nothing either.
+  const empty = tmp()
+  const alone = h.addAgent('S-alone', empty)
+  allowed(await h.call(alone, 'bash', { command: 'os-optics-kit requirement list' }))
+  allowed(await h.call(alone, 'bash', { command: 'os-optics-kit node status' }))
+  assert.equal(listDesigns(empty).length, 0)
+  // The first real write is still the first write.
+  denied(await h.call(looker, 'bash', { command: 'os-optics-kit node commit project.json -m first' }), 'REQUIREMENT_CHOICE')
+})
+
+test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement` tools is classified (the Kit source, when it is on this machine)', { skip: !existsSync(join(KIT_SOURCE, 'node_tool.py')) }, () => {
+  /** The subcommands a Kit tool's parser registers: `sub("name", ...)`, `action("name", ...)`, `add_parser("name", ...)`. */
+  const parsed = (file: string, pattern: RegExp): string[] => [...readFileSync(join(KIT_SOURCE, file), 'utf8').matchAll(pattern)].map(match => match[1]!)
+  const node = parsed('node_tool.py', /\b(?:sub|commands\.add_parser)\(\s*"([a-z][a-z0-9_-]*)"/g)
+  const solution = parsed('node_tool.py', /\b(?:action|actions\.add_parser)\(\s*"([a-z][a-z0-9_-]*)"/g)
+  const requirement = parsed('requirement_tool.py', /\b(?:sub|commands\.add_parser)\(\s*"([a-z][a-z0-9_-]*)"/g)
+  // The parsers were read: the commands this change was written against are all there.
+  for (const name of ['commit', 'status', 'solution', 'mark', 'unmark', 'verify', 'log', 'show', 'diff', 'checkout', 'ref', 'gc', 'layout', 'schema']) assert.ok(node.includes(name), `node ${name}`)
+  assert.deepEqual([...solution].sort(), ['list', 'start', 'status', 'title'])
+  assert.deepEqual([...requirement].sort(), ['list', 'new', 'set', 'use'])
+  const known = (table: Record<string, unknown>): string[] => Object.keys(table)
+  const unknown = [
+    ...node.filter(name => !known(KIT_TREE_COMMANDS.node).includes(name)).map(name => `node ${name}`),
+    ...solution.filter(name => !known(KIT_TREE_COMMANDS.node.solution as Record<string, unknown>).includes(name)).map(name => `node solution ${name}`),
+    ...requirement.filter(name => !known(KIT_TREE_COMMANDS.requirement).includes(name)).map(name => `requirement ${name}`),
+  ]
+  assert.deepEqual(unknown, [], 'the Kit has a subcommand that KIT_TREE_COMMANDS (src/design-binding.ts) does not classify: decide whether it is a read or a write and add it')
+})
+
+// ------------------------------------------------------------------------------------------------ the review round: solution names
+
+test('windows-and-kit-1: one name rule, the Kit\'s, wherever a solution name enters; a refusal suggests a name that works', async () => {
+  // The Kit's `branch_problem` (tree/store.py): every one of these is refused there.
+  const refused: Record<string, string> = {
+    aux: 's-aux', con: 's-con', 'con.v2': 's-con.v2', nul: 's-nul', prn: 's-prn', com1: 's-com1', lpt9: 's-lpt9', head: 's-head', 'v1.': 'v1',
+    'a..b': 'a.b', 'x.tmp': 'x', 'x.lock': 'x', 'b2.lock.tmp': 'b2', variants: 's-variants', 'Wide Field': 'wide-field', '-b2': 'b2', '': 'b2', '...': 'b2',
+    [`${'a'.repeat(70)}`]: 'a'.repeat(40), 'Ünïcode 名': 'unicode',
+  }
+  for (const [name, suggestion] of Object.entries(refused)) {
+    const problem = solutionNameProblem(name)
+    assert.ok(problem !== undefined, `${JSON.stringify(name)} must be refused`)
+    assert.ok(problem.endsWith(`Choose another solution name, for example ${JSON.stringify(suggestion)}`), problem)
+    assert.equal(solutionNameProblem(suggestion), undefined, `the suggestion ${suggestion} must be valid`)
+    assert.equal(suggestSolutionName(name), suggestion)
+  }
+  for (const name of ['s1', 'b2', 'main', 'wide-field', 'v1.2', 'a_b', 'console', 'auxiliary', 'heads', 'com10', 'x.tmpl', '0', 'a'.repeat(63)]) {
+    assert.equal(solutionNameProblem(name), undefined, name)
+  }
+  assert.equal(solutionNameProblem('aux'), '"aux" cannot name a solution: the part before the first "." cannot be a Windows device name (con, prn, aux, nul, com1-9, lpt1-9). Choose another solution name, for example "s-aux"')
+  assert.equal(solutionNameProblem('head'), '"head" cannot name a solution: "head" would clash with the tree\'s HEAD. Choose another solution name, for example "s-head"')
+  assert.equal(solutionNameProblem('v1.'), '"v1." cannot name a solution: a solution name has no ".." and does not end in ".", ".lock" or ".tmp". Choose another solution name, for example "v1"')
+  // Every action that takes a solution name refuses it before anything is registered, made or bound.
+  const ws = tmp()
+  const h = host({ kit: ({ args }) => kitOk(String(args[3]), String(args[3])) })
+  const lead = h.addAgent('S-lead', ws)
+  for (const name of ['aux', 'head', 'v1.', 'x.tmp']) {
+    const made = (await h.tool(lead, { action: 'new', name: 'Expander', statement: '2x', solution: name })).value
+    assert.deepEqual([made.ok, made.error.code], [false, 'DESIGN_INVALID'], name)
+    assert.match(made.error.message, /cannot name a solution: .*Choose another solution name, for example "/)
+  }
+  assert.deepEqual([listDesigns(ws).length, existsSync(join(ws, 'designs')), h.store.bindingFor('S-lead')], [0, false, undefined])
+  const id: string = (await h.tool(lead, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const folder = join(ws, ...readDesign(ws, id)!.workdir!.split('/'))
+  const other = h.addAgent('S-other', ws)
+  assert.equal((await h.tool(other, { action: 'derive', source: id, name: 'Derived', solution: 'nul' })).value.error.code, 'DESIGN_INVALID')
+  assert.equal((await h.tool(other, { action: 'continue', requirement: id, solution: 'head' })).value.error.code, 'DESIGN_INVALID')
+  assert.equal((await h.tool(lead, { action: 'solution', solution: 'com1' })).value.error.code, 'DESIGN_INVALID')
+  assert.equal((await h.tool(lead, { action: 'solution', solution: 'b2.lock', from: 'current' })).value.error.code, 'DESIGN_INVALID')
+  const routed = await h.post({ action: 'solution', rootSessionId: 'S-lead', solution: 'aux' })
+  assert.deepEqual([routed.status, routed.body.error.code], [400, 'DESIGN_INVALID'])
+  assert.match(routed.body.error.message, /for example "s-aux"$/)
+  assert.equal((await h.post({ action: 'new', rootSessionId: 'S-other', name: 'By hand', solution: 'lpt1' })).status, 400)
+  assert.deepEqual(readdirSync(folder), ['s1'], 'no folder of a refused name was made')
+  assert.deepEqual([listDesigns(ws).length, h.kitCalls.length], [1, 0])
+  // A name the Kit hands back that breaks the rule is not bound either: the Host's own free name is used.
+  const odd = host({ kit: () => kitOk('aux', 'b2') })
+  const ws2 = tmp()
+  const lead2 = odd.addAgent('S-lead', ws2)
+  await odd.tool(lead2, { action: 'new', name: 'Expander', statement: '2x' })
+  assert.equal((await odd.tool(lead2, { action: 'solution', solution: 'b2' })).value.binding.variant, 'b2')
+})
+
+test('windows-and-kit-1: a conversation already bound to a name the Kit refuses is told the call that leaves it, and can leave', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const id = 'd-00000000dead'
+  const workdir = 'designs/trap-00dead'
+  registered(ws, id, 'Trap', workdir)
+  const stuck = join(ws, ...workdir.split('/'), 'head')
+  mkdirSync(stuck, { recursive: true })
+  writeFileSync(join(stuck, 'project.json'), '{"kept":true}\n')
+  mkdirSync(join(data, 'oso', 'designs'), { recursive: true })
+  writeFileSync(join(data, ...BINDINGS_FILE), JSON.stringify({ schema: 'os-optics.design-bindings', v: 1,
+    sessions: { 'S-stuck': { workspace: ws, design: id, variant: 'head', origin: 'agent', bound_at: '2026-12-18T00:00:00.000Z', dir: stuck } } }))
+  // The Kit as it is: any call under DSH_OSO_DESIGN_VARIANT=head is refused before it does anything.
+  const h = host({ data, kit: ({ args, env }) => (env.DSH_OSO_DESIGN_VARIANT === 'head'
+    ? { exit: 4, stdout: '', stderr: '{"error":{"code":"DESIGN_ID_INVALID","message":"DSH_OSO_DESIGN_VARIANT=\'head\' is not a branch name"}}\n' }
+    : kitOk(String(args[3]), String(args[3]))) })
+  const agent = h.addAgent('S-stuck', ws)
+  assert.equal(h.store.bindingFor('S-stuck')?.variant, 'head')
+  // Every command and file write is refused by the Host itself, with the exact next call; a lookup too (on Windows a
+  // device name's folder cannot even be entered).
+  for (const [tool, args] of [['bash', WRITE], ['bash', { command: 'ls' }], ['write', { file_path: 'project.json', content: '{}' }]] as const) {
+    const reason = denied(await h.call(agent, tool, args), 'DESIGN_UNAVAILABLE')
+    assert.equal(reason, `This conversation is bound to solution "head" of requirement ${id}, and that name cannot be used ("head" would clash with the tree's HEAD): `
+      + 'no Kit command works there. Nothing ran and no file was changed. Move this conversation to a solution with a valid name: '
+      + '`requirement` {"action":"solution","from":"current"} (the runtime names it and copies this solution\'s files); if that is refused, '
+      + '`requirement` {"action":"solution","from":"requirement"} starts an empty one. Then run this call again.')
+  }
+  // The tool is not gated; continuing the same requirement no longer keeps the unusable solution ...
+  assert.deepEqual(listSolutions(ws, readDesign(ws, id)!).map(row => row.name), [], 'a name that cannot be used is no solution to continue')
+  // ... and the call the refusal names leaves it: the Kit is asked under the requirement alone, the files come along.
+  const left = await h.tool(agent, { action: 'solution', from: 'current' })
+  assert.equal(left.value.ok, true, JSON.stringify(left.value))
+  assert.deepEqual(h.kitCalls.map(c => [c.args.join(' '), c.env.DSH_OSO_DESIGN_VARIANT, c.env.DSH_OSO_DESIGN_DIR]), [['node solution start s2 --from requirement', 'main', undefined]])
+  assert.deepEqual([left.value.binding.variant, left.value.binding.dir], ['s2', join(ws, ...workdir.split('/'), 's2')])
+  assert.equal(readFileSync(join(left.value.binding.dir, 'project.json'), 'utf8'), '{"kept":true}\n')
+  allowed(await h.call(agent, 'bash', WRITE))
+  assert.equal(readFileSync(join(stuck, 'project.json'), 'utf8'), '{"kept":true}\n', 'the old folder is left as it is')
+  // Another conversation in the same trap continues the requirement instead: it lands on a usable solution.
+  const data2 = tmp()
+  mkdirSync(join(data2, 'oso', 'designs'), { recursive: true })
+  writeFileSync(join(data2, ...BINDINGS_FILE), JSON.stringify({ schema: 'os-optics.design-bindings', v: 1,
+    sessions: { 'S-two': { workspace: ws, design: id, variant: 'head', origin: 'agent', bound_at: '2026-12-18T00:00:00.000Z', dir: stuck } } }))
+  const h2 = host({ data: data2 })
+  const two = h2.addAgent('S-two', ws)
+  const continued = (await h2.tool(two, { action: 'continue', requirement: id })).value
+  assert.deepEqual([continued.ok, continued.binding.variant], [true, 's2'])
+  allowed(await h2.call(two, 'bash', WRITE))
+})
+
+// ------------------------------------------------------------------------------------------------ the review round: smaller findings
+
+test('gate-and-binding-5: a helper of a conversation without a requirement is never sent from one refused call to another', async () => {
+  const ws = tmp()
+  const h = host({ mode: 'user-directed' })
+  await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })
+  h.addAgent('S-lead', ws)
+  const helper = h.addAgent('S-helper', ws, 'S-lead')
+  const answers = [
+    (await h.tool(helper, { action: 'continue', requirement: 'd-000000b00000' })).value,
+    (await h.tool(helper, { action: 'new', name: 'Mine', statement: 'x' })).value,
+    (await h.tool(helper, { action: 'solution', solution: 'b2', from: 'current' })).value,
+    (await h.tool(helper, { action: 'solution' })).value,
+  ]
+  assert.deepEqual(answers.map(a => a.error.code), ['DESIGN_BUSY', 'DESIGN_BUSY', 'DESIGN_NOT_FOUND', 'DESIGN_NOT_FOUND'])
+  for (const answer of answers) {
+    // No refusal quotes a call (they would all be refused); each says who decides and what the helper does now.
+    assert.doesNotMatch(answer.error.message, /\{"action"/, answer.error.message)
+    assert.match(answer.error.message, /this conversation has no requirement yet, and only its lead can bind one: for a helper `continue`, `new` and `solution` are refused until then, so stop calling this tool\. Report to your lead that it must choose or start a requirement first, and wait for its instruction$/)
+  }
+  const current = (await h.tool(helper, { action: 'current' })).read
+  assert.deepEqual([current.ok, current.binding], [true, null])
+  assert.doesNotMatch(current.note, /\{"action"/)
+  assert.equal(h.store.bindingFor('S-helper'), undefined)
+  // Once the lead has a requirement, a helper is offered the one call it may make, and it works.
+  const lead = h.agents.get('S-lead')!
+  await h.tool(lead, { action: 'continue', requirement: 'd-000000b00000' })
+  const refused = (await h.tool(helper, { action: 'new', name: 'Mine', statement: 'x' })).value
+  assert.match(refused.error.message, /a helper may start a solution for itself: `requirement` \{"action":"solution","solution":"<name>","from":"current"\}\)$/)
+  assert.equal((await h.tool(helper, { action: 'solution', solution: 'helper-own', from: 'current' })).value.binding.variant, 'helper-own')
+})
+
+test('windows-and-kit-4: a solution the Kit registered whose folder cannot be made is entered by its name, not registered again; entering it seeds its start node', async () => {
+  const ws = tmp()
+  const calls: SeedCall[] = []
+  let broken = true
+  const seed: DesignSeeder = async request => (broken ? { ok: false, message: 'simulated: the checkout did not verify' } : fakeSeeder(calls)(request))
+  // A Kit that registers as the real one does: the record first (never rewritten), a taken name with a suffix.
+  let root = ''
+  const h = host({ seed, kit: ({ args }) => {
+    const dir = join(root, 'solutions')
+    mkdirSync(dir, { recursive: true })
+    let name = String(args[3])
+    for (let n = 2; existsSync(join(dir, `${name}.json`)); n++) name = `${String(args[3])}-${n}`
+    const from = args[5] === 'requirement' ? null : { node: args[5] }
+    writeFileSync(join(dir, `${name}.json`), JSON.stringify({ schema: 'os-optics-kit.tree.solution', v: 1, name, title: null, from, origin: 'start' }))
+    return kitOk(name, String(args[3]))
+  } })
+  const lead = h.addAgent('S-lead', ws)
+  const id: string = (await h.tool(lead, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  root = designDir(ws, id)
+  const folder = join(ws, ...readDesign(ws, id)!.workdir!.split('/'))
+  nodeTree(root, 'aaaa1111', { project: { a: 1 } }, 's1')
+  const failed = (await h.tool(lead, { action: 'solution', solution: 'b2', from: 'current' })).value
+  assert.deepEqual([failed.ok, failed.error.code], [false, 'UNAVAILABLE'])
+  // It does not say "nothing changed": the name is registered, and the retry it names does not register another.
+  assert.equal(failed.error.message, 'solution b2 is registered, but its working folder could not be made: could not start this working folder from node aaaa1111 of '
+    + `${id}: simulated: the checkout did not verify. This conversation still works on solution s1. To enter solution b2 without registering another name: `
+    + '`requirement` {"action":"solution","solution":"b2"}')
+  assert.deepEqual(failed.solutions.map((s: any) => s.name), ['b2', 's1'])
+  assert.equal(h.store.bindingFor('S-lead')?.variant, 's1')
+  assert.equal(existsSync(join(folder, 'b2')), false)
+  // The named retry while the seeding still fails: refused again, nothing more registered, and a way on that cannot fail.
+  const again = (await h.tool(lead, { action: 'solution', solution: 'b2' })).value
+  assert.equal(again.error.code, 'UNAVAILABLE')
+  assert.match(again.error.message, /^solution b2 could not be entered: .*simulated: the checkout did not verify; nothing changed, this conversation still works on solution s1\. Start another solution instead: `requirement` \{"action":"solution","from":"current"\} \(from where this conversation is\), or `requirement` \{"action":"solution","from":"requirement"\} \(from nothing\)$/)
+  assert.deepEqual(readdirSync(join(root, 'solutions')), ['b2.json'], 'no b2-2, b2-3')
+  assert.equal(existsSync(join(folder, 'b2')), false, 'no empty folder that would be committed as a continuation of the node')
+  // Once the node can be checked out: entering the registered solution seeds its folder from the node it starts from.
+  broken = false
+  const entered = (await h.tool(lead, { action: 'solution', solution: 'b2' })).value
+  assert.deepEqual([entered.ok, entered.binding.variant, entered.binding.base, entered.solution.started], [true, 'b2', 'aaaa1111', false])
+  assert.deepEqual(calls.map(c => [c.node, c.outDir]), [['aaaa1111', join(folder, 'b2')]])
+  assert.deepEqual(JSON.parse(readFileSync(join(folder, 'b2', 'project.json'), 'utf8')), { a: 1 })
+  assert.equal(h.store.envOf(h.store.bindingFor('S-lead'))[BINDING_ENV.base], 'aaaa1111')
+  // A solution started in a shell (`os-optics-kit node solution start c3 --from NODE`) and entered through the tool
+  // or by continue: the same.
+  writeFileSync(join(root, 'solutions', 'c3.json'), JSON.stringify({ schema: 'os-optics-kit.tree.solution', v: 1, name: 'c3', title: null, from: { node: 'aaaa1111' }, origin: 'start' }))
+  assert.equal(solutionStart(ws, id, 'c3'), 'aaaa1111')
+  const other = h.addAgent('S-other', ws)
+  const continued = (await h.tool(other, { action: 'continue', requirement: id, solution: 'c3' })).value
+  assert.deepEqual([continued.binding.variant, continued.binding.base], ['c3', 'aaaa1111'])
+  assert.deepEqual(JSON.parse(readFileSync(join(folder, 'c3', 'project.json'), 'utf8')), { a: 1 })
+  // Without a Kit nothing is registered before the folder exists: "nothing changed" is true there.
+  const bare = host({ seed: async () => ({ ok: false, message: 'no Kit' }) })
+  const ws2 = tmp()
+  const solo = bare.addAgent('S-solo', ws2)
+  const id2: string = (await bare.tool(solo, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  nodeTree(designDir(ws2, id2), 'aaaa1111', { project: {} }, 's1')
+  assert.match((await bare.tool(solo, { action: 'solution', solution: 'b2', from: 'current' })).value.error.message, /no Kit; nothing changed$/)
 })

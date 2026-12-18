@@ -400,7 +400,7 @@ test('a bound call publishes only runs inside its working folder, under the bind
   assert.equal(one!.argv[2], runA)
   assert.equal(one!.env.DSH_OSO_DESIGN_ID, 'd-aaaaaaaaaaaa')
   assert.equal(one!.env.DSH_OSO_DESIGN_DIR, folderA)
-  assert.equal(one!.env.DSH_OSO_DESIGN_VARIANT, undefined)
+  assert.equal(one!.env.DSH_OSO_DESIGN_VARIANT, 'main', 'a binding stored before solutions is the solution main')
   // The next call runs under B: B's folder and variables.
   const runB = join(folderB, 'results/runs/a')
   await p.run('os-optics project run p.json --out-dir results/runs/a', { workdir: folderB, during: () => writeRun(runB) })

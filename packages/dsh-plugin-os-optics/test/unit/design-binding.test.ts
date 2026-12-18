@@ -24,6 +24,7 @@ import {
 } from '../../src/design-binding-contract.ts'
 import { hostCallEnv, type HeaderLike } from '../../src/identity-env.ts'
 import type { DesignMode } from '../../src/policy.ts'
+import { bindingVariables } from '../../src/team-observer.ts'
 import { fakeSeeder } from '../fixtures/design-seed/fake.ts'
 
 const roots: string[] = []
@@ -142,6 +143,13 @@ test('the binding environment and the route request grammar', () => {
     [BINDING_ENV.base]: 'abcdef12', [BINDING_ENV.source]: 'd-000000000009@abcdef12',
   })
   assert.equal(bindingEnv(b, { legacy: true })[BINDING_ENV.source], undefined)
+  // gate-and-binding-1: a binding stored before solutions names none; the Host calls it `main`, and so does every
+  // command it runs (else the Kit would write whichever branch HEAD names, and the one-writer check compares nothing).
+  const { variant: _none, base: _base, ...legacy } = b
+  assert.deepEqual(bindingEnv(legacy), { [BINDING_ENV.design]: 'd-000000000001', [BINDING_ENV.workspace]: '/w', [BINDING_ENV.variant]: 'main' })
+  assert.deepEqual(bindingEnv({ ...legacy, variant: '' }), bindingEnv(legacy))
+  assert.deepEqual(bindingVariables(legacy), { [BINDING_ENV.design]: 'd-000000000001', [BINDING_ENV.workspace]: '/w', [BINDING_ENV.variant]: 'main' })
+  assert.equal(bindingVariables(b)[BINDING_ENV.variant], 'wide')
   assert.deepEqual(parseDesignBindingRequest({ action: 'new', rootSessionId: 'S', title: 'T', spec: 'x' }),
     { action: 'new', rootSessionId: 'S', title: 'T', spec: 'x' })
   for (const body of [null, [], { action: 'drop', rootSessionId: 'S' }, { action: 'list' }, { action: 'list', rootSessionId: '' },
