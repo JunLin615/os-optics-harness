@@ -1258,12 +1258,19 @@ test('windows-and-kit-4: a solution the Kit registered whose folder cannot be ma
   // The named retry while the seeding still fails: refused again, nothing more registered, and a way on that cannot fail.
   const again = (await h.tool(lead, { action: 'solution', solution: 'b2' })).value
   assert.equal(again.error.code, 'UNAVAILABLE')
-  assert.match(again.error.message, /^solution b2 could not be entered: .*simulated: the checkout did not verify; nothing changed, this conversation still works on solution s1\. Start another solution instead: `requirement` \{"action":"solution","from":"current"\} \(from where this conversation is\), or `requirement` \{"action":"solution","from":"requirement"\} \(from nothing\)$/)
+  assert.match(again.error.message, /^solution b2 could not be entered: .*simulated: the checkout did not verify; nothing changed, this conversation still works on solution s1\. Do not ask for solution b2 again\. Start another solution instead: `requirement` \{"action":"solution","from":"requirement"\} \(from nothing: this cannot fail the same way\), or `requirement` \{"action":"solution","from":"<another node id>"\}$/)
+  // A model that repeats its first call as it was (the same name, the same start) does not pile up b2-2, b2-3 either:
+  // the solution that was registered for that very start is entered.
+  for (const from of ['current', 'aaaa1111']) {
+    const repeated = (await h.tool(lead, { action: 'solution', solution: 'b2', from })).value
+    assert.match(repeated.error.message, /^solution b2 could not be entered: /, from)
+  }
   assert.deepEqual(readdirSync(join(root, 'solutions')), ['b2.json'], 'no b2-2, b2-3')
+  assert.equal(h.kitCalls.length, 1, 'the Kit was asked to register once')
   assert.equal(existsSync(join(folder, 'b2')), false, 'no empty folder that would be committed as a continuation of the node')
   // Once the node can be checked out: entering the registered solution seeds its folder from the node it starts from.
   broken = false
-  const entered = (await h.tool(lead, { action: 'solution', solution: 'b2' })).value
+  const entered = (await h.tool(lead, { action: 'solution', solution: 'b2', from: 'current' })).value
   assert.deepEqual([entered.ok, entered.binding.variant, entered.binding.base, entered.solution.started], [true, 'b2', 'aaaa1111', false])
   assert.deepEqual(calls.map(c => [c.node, c.outDir]), [['aaaa1111', join(folder, 'b2')]])
   assert.deepEqual(JSON.parse(readFileSync(join(folder, 'b2', 'project.json'), 'utf8')), { a: 1 })

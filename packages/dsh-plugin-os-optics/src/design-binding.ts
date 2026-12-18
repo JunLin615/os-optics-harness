@@ -2072,24 +2072,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       if (problem !== undefined) return fail(action, 'DESIGN_INVALID', problem, { solutions: rows })
     }
     const start = (request.from ?? request.base)?.trim() || undefined
-    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over).
-    if (asked !== undefined && start === undefined && taken.has(asked)) {
-      const own = deps.store.ownBinding(caller.id)
-      const keep = own !== undefined && own.origin !== 'inherited' && own.design === current.design && own.workspace === current.workspace
-        && solutionOf(own) === asked && await deps.store.takenOver(caller.id) === undefined
-      try {
-        // Strict: a registered solution that has no node yet is entered with the files of the node it starts from, or
-        // not at all (an empty folder there would be committed as a continuation of that node).
-        const binding = keep ? deps.store.bindingFor(caller.id) ?? own
-          : await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: asked }, { strict: true })
-        return done(binding, { solution: { name: asked, started: false }, solutions: listSolutions(current.workspace, record) })
-      } catch (error) {
-        return fail(action, 'UNAVAILABLE', `solution ${asked} could not be entered: ${errorText(error)}; nothing changed, this conversation still works on solution ${mine}. `
-          + `Start another solution instead: \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} (from where this conversation is), or `
-          + `\`${REQUIREMENT_TOOL}\` {"action":"solution","from":"requirement"} (from nothing)`, { solutions: rows })
-      }
-    }
-    // A new solution: from the requirement (nothing), from the solution the caller is on, or from a node.
+    // Where a new solution would start: the requirement (nothing), the solution the caller is on, or a node.
     const startFrom = start ?? (action === 'variant' ? 'current' : 'requirement')
     let base: string | undefined
     let plan: SeedPlan | undefined
@@ -2105,6 +2088,28 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     } else {
       plan = { kind: 'empty' }
     }
+    // The same start asked again for a solution that was registered and got no folder (its working folder could not
+    // be made the first time): it is entered, not registered a second time under NAME-2.
+    const unfinished = asked === undefined ? undefined : rows.find(row => row.name === asked && row.registered === true && row.head === undefined && row.dir === undefined)
+    const again = unfinished !== undefined && start !== undefined && plan?.kind !== 'copy' && solutionStart(current.workspace, current.design, unfinished.name) === base
+    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over).
+    if (asked !== undefined && (start === undefined || again) && taken.has(asked)) {
+      const own = deps.store.ownBinding(caller.id)
+      const keep = own !== undefined && own.origin !== 'inherited' && own.design === current.design && own.workspace === current.workspace
+        && solutionOf(own) === asked && await deps.store.takenOver(caller.id) === undefined
+      try {
+        // Strict: a registered solution that has no node yet is entered with the files of the node it starts from, or
+        // not at all (an empty folder there would be committed as a continuation of that node).
+        const binding = keep ? deps.store.bindingFor(caller.id) ?? own
+          : await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: asked }, { strict: true })
+        return done(binding, { solution: { name: asked, started: false }, solutions: listSolutions(current.workspace, record) })
+      } catch (error) {
+        return fail(action, 'UNAVAILABLE', `solution ${asked} could not be entered: ${errorText(error)}; nothing changed, this conversation still works on solution ${mine}. `
+          + `Do not ask for solution ${asked} again. Start another solution instead: \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"requirement"} (from nothing: `
+          + `this cannot fail the same way), or \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"<another node id>"}`, { solutions: rows })
+      }
+    }
+    // A new solution.
     const requested = asked ?? nextSolutionName(taken)
     const started = await startSolution(deps, caller, current, requested, base, taken)
     if ('refused' in started) {
