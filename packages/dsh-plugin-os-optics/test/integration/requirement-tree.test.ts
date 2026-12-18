@@ -259,6 +259,66 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.deepEqual(three.slice(0, 2), two)
   })
 
+  test('two conversations at work on one requirement at the same moment: a lookup asks nothing, continue gives the second its own solution, and neither is ever refused the other\'s', async () => {
+    const ws = await rt.addWorkspace({ name: 'scenario-2-at-once' })
+    const kit = kitShim(ws)
+    const release = join(ws.path, 'release-a')
+    // Conversation A starts the requirement and stays inside its turn (it waits for the test to let it go on).
+    const { sessionId: a } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: LEAD_PRESET })
+    const scriptA = scriptMarker({ steps: [
+      [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4' })],
+      [sh(`"${kit.bin}" node commit project.json -m a-first`)],
+      [sh(`i=0; while [ ! -f "${release}" ] && [ $i -lt 400 ]; do sleep 0.2; i=$((i+1)); done; echo A-WAITED`)],
+      [sh(`"${kit.bin}" node commit project.json -m a-second`)],
+    ], final: 'A AT ONCE DONE.' })
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: a, mode: 'queue', content: [{ type: 'text', text: `Design a 50 mm F/1.4 portrait lens. ${scriptA}` }] })
+    await rt.waitForTrace(a, t => t.some(r => r.type === 'tool/call' && JSON.stringify(r.data ?? {}).includes('A-WAITED')), { timeoutMs: 120_000 })
+    const [first] = requirementsOf(ws)
+    const folder = join(ws.path, ...first.workdir.split('/'))
+    try {
+      // Conversation B, while A works: it looks first (no question, no new requirement), is asked once at its first
+      // write, and continues the requirement.
+      const b = await converse(ws, 'Continue the portrait lens with an aspheric front element.', [
+        [sh(`"${kit.bin}" node status`)],
+        [sh(`"${kit.bin}" requirement list`)],
+        [sh(`"${kit.bin}" node commit project.json -m b-refused`)],
+        [requirement({ action: 'continue', requirement: first.id })],
+        [sh(`"${kit.bin}" node commit project.json -m b-first`)],
+        [sh('ls')],
+      ], 'B AT ONCE DONE.')
+      // Five shell calls: two lookups, the refused write, the write after the choice, one more lookup.
+      const ran = results(b.trace, 'bash')
+      assert.equal(ran.length, 5)
+      assert.ok(ran[0]!.includes('COMPLETED') && ran[1]!.includes('COMPLETED'), JSON.stringify(ran.slice(0, 2)))
+      assert.deepEqual(kit.calls().filter(c => c.args === 'node status' || c.args === 'requirement list').map(c => [c.id, c.solution]), [['', ''], ['', '']],
+        'the lookups ran without a requirement')
+      assert.ok(ran[2]!.includes('This conversation has not chosen a requirement yet, and this workspace already has one.'), ran[2])
+      assert.ok(ran[2]!.includes('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.'), ran[2])
+      assert.equal(requirementsOf(ws).length, 1, 'neither the lookups nor the refused write registered a requirement')
+      // The answer of continue: its own solution, and the words that say so.
+      const [continued] = answersOf(b.trace)
+      assert.deepEqual([continued.ok, continued.binding.requirement, continued.binding.solution, continued.binding.working_folder, continued.started],
+        [true, first.id, 's2', join(folder, 's2'), true])
+      assert.ok(continued.note.startsWith(`Solution s1 of requirement ${first.id} is being worked on by another conversation (${a}) right now, so it is left to that conversation`), continued.note)
+      assert.ok(continued.note.includes(`This conversation now works on its own new solution s2 of the same requirement`) && continued.note.includes(join(folder, 's2')), continued.note)
+      // B's write ran on its solution, in its folder; nothing of B was refused after the one question.
+      assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's2', workspace: ws.path, cwd: join(folder, 's2'), args: 'node commit project.json -m b-first' })
+      assert.ok(ran.slice(3).every(text => !/took over|has not chosen|did not run|nothing ran/i.test(text)), JSON.stringify(ran.slice(3)))
+      assert.equal(kit.calls().some(c => c.args.includes('b-refused')), false)
+      assert.deepEqual(markers(b.trace), [], 'its first binding is no switch')
+    } finally {
+      writeFileSync(release, 'go\n')
+    }
+    // A goes on where it was: its next command is not refused, and it still writes its own solution.
+    const done = await rt.waitForTrace(a, t => ended(t) && JSON.stringify(t).includes('A AT ONCE DONE.'), { timeoutMs: 180_000 })
+    const ranA = results(done, 'bash')
+    assert.ok(ranA.some(text => text.includes('A-WAITED')), JSON.stringify(ranA))
+    assert.ok(ranA.every(text => !/took over|did not run|nothing ran/i.test(text)), JSON.stringify(ranA))
+    assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's1', workspace: ws.path, cwd: join(folder, 's1'), args: 'node commit project.json -m a-second' })
+    assert.deepEqual(markers(done), [])
+    assert.equal(requirementsOf(ws).length, 1)
+  })
+
   test('scenario 4: one conversation, several requirements: the assistant switches, the chat shows it and the binding the Viewer follows changes', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-4' })
     const kit = kitShim(ws)
