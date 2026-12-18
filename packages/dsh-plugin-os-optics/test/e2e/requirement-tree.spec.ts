@@ -9,6 +9,7 @@
  * | 4. One conversation, several requirements | the assistant starts another requirement: the chat shows one marker line, the header follows, the Viewer's select names the new requirement |
  * | 2. Several conversations, one requirement | a second conversation's first write is refused with the choice; it continues the requirement on its own solution: the header shows the same requirement and that solution |
  * | 3. Several conversations, several requirements | an unbound conversation shows "Choose requirement"; the user starts a new one there, and the assistant's first write lands in it without a refusal |
+ * | The person settles the choice | the assistant is refused until a requirement is chosen; the line over the chat offers the requirements by name; one click binds the conversation while it works, the assistant is told, and its next write lands there |
  *
  * The scripted assistant is the mock model's per-conversation script (`scriptMarker`). Files are read from the
  * runtime's workspace; nothing outside the run root is touched.
@@ -154,7 +155,7 @@ test('scenarios 1 and 4: the first change creates the requirement the assistant 
   expect(requirements().map(r => r.name)).toEqual(['780 nm 2x beam expander', '200 mm F/8 objective'])
 })
 
-test('scenario 2: a second conversation is refused once, continues the requirement on its own solution; the header shows both', async ({ page }) => {
+test('scenario 2: a second conversation is refused until it chooses, continues the requirement on its own solution; the header shows both', async ({ page }) => {
   expect(firstRequirement).not.toBe('')
   const other = await background('Continue the beam expander with an aspheric lens.', [
     [WRITE],
@@ -214,4 +215,43 @@ test('scenario 3: an unbound conversation shows "Choose requirement"; the user s
   expect(requirements()).toHaveLength(3)
   expect(markers(fresh)).toEqual([])
   await expect.poll(() => selects().at(-1), { timeout: 30_000 }).toMatchObject({ session: fresh, design: mine.design, scope: 'design' })
+})
+
+test('the choice in the line over the chat: the assistant is refused until a requirement is chosen; one click on a name binds the conversation while it works, and the assistant is told', async ({ page }) => {
+  expect(firstRequirement).not.toBe('')
+  const fresh = await background('', [], '')
+  await openWorkbench(page, rt)
+  await focus(page, fresh)
+  await expect(control(page)).toHaveAttribute('data-os-optics-design-binding', 'unbound', { timeout: 30_000 })
+  const line = page.locator('[data-os-optics-requirement-choice]')
+  // Nobody was refused yet: no line.
+  await expect(line).toHaveCount(0)
+  // The assistant writes without choosing (refused), then thinks for a while; meanwhile the person answers in the line.
+  await submitBrief(page, `Continue the beam expander with a second solution. ${scriptMarker({ steps: [
+    [WRITE],
+    [{ ...requirement({ action: 'current' }), delayMs: 30_000 }],
+    [WRITE],
+  ], final: 'S5 DONE.' })}`)
+  await expect(line).toBeVisible({ timeout: 20_000 })
+  await expect(line.locator('.osw-switch-text')).toHaveText(designBindingEn['binding.choice.ask'])
+  await expect(line.locator('[data-os-optics-requirement-choice-option]')).toHaveCount(3)
+  await expect(line.locator('[data-os-optics-requirement-choice-new]')).toHaveText(designBindingEn['binding.choice.new'])
+  expect(await line.innerText()).not.toMatch(/d-[0-9a-f]{12}/)
+  // One click on the name: the existing route binds the conversation although it is working.
+  await line.locator('[data-os-optics-requirement-choice-option]', { hasText: '780 nm 2x beam expander' }).click()
+  await expect(title(page)).toHaveText('780 nm 2x beam expander', { timeout: 15_000 })
+  await expect(line).toHaveCount(0)
+  const chosen = await bound(page)
+  expect(chosen.design).toBe(firstRequirement)
+  // The assistant's next step brings it the switch notice, and its write lands in the chosen requirement.
+  await expect(chat(page).getByText('S5 DONE.')).toBeVisible({ timeout: 120_000 })
+  const ran = results(fresh, 'bash')
+  expect(ran).toHaveLength(2)
+  expect(ran[0]).toContain('This conversation has not chosen a requirement yet, and this workspace already has 3.')
+  expect(ran[1]).toContain(`WROTE:${firstRequirement}:${chosen.solution}:`)
+  expect(markers(fresh)).toEqual([`Now working on requirement "780 nm 2x beam expander", solution ${chosen.solution}`])
+  const notice = (rt.sessionTrace(fresh) as { type: string; data?: any }[]).find(r => r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND)
+  expect(JSON.stringify(notice?.data?.content ?? [])).toContain('The user chose this in the workbench.')
+  expect(requirements()).toHaveLength(3)
+  await expect.poll(() => selects().at(-1), { timeout: 30_000 }).toMatchObject({ session: fresh, design: firstRequirement, scope: 'design' })
 })
