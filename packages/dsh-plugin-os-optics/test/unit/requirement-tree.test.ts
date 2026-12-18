@@ -461,10 +461,9 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
   const b = h.addAgent('S-b', ws)
   const first: string = (await h.tool(a, { action: 'new', name: 'Expander', statement: '2x, 780 nm' })).value.binding.design
   const second: string = (await h.tool(b, { action: 'new', name: '望远物镜', statement: '200 mm F/8' })).value.binding.design
-  const fresh = h.addAgent('S-fresh', ws)
-  // The list is read at most every few seconds: a new agent's first context here comes from a new Host.
-  const h2 = host()
-  const reader = h2.addAgent('S-reader', ws)
+  // The list an unbound agent read a moment ago is not reused across a registration: the new requirements are there.
+  const reader = h.addAgent('S-reader', ws)
+  const h2 = h
   const text = h2.contextText(reader)
   assert.equal(text, [
     'This conversation has no requirement yet. Requirements of this workspace (2):',
@@ -477,7 +476,6 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
       + 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.',
   ].join('\n'))
   assert.equal(h2.contextText(reader), text, 'no status and no time: the text only changes when the list does')
-  void fresh
   // A helper of an unbound conversation cannot choose: it is told who does.
   h2.addAgent('S-lead', ws)
   const helper = h2.addAgent('S-helper', ws, 'S-lead')
@@ -538,6 +536,11 @@ test('P2.4: a switch of requirement or solution is one notice of the lead\'s nex
   // At most five markers wait for a lead that takes no step.
   for (const name of ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7']) await h.post({ action: 'solution', rootSessionId: 'S-lead', solution: name })
   assert.equal((await h.step(lead)).length, 5)
+  // A name is written as it is, whatever it holds.
+  const odd = h.addAgent('S-odd', ws)
+  await h.tool(odd, { action: 'continue', requirement: a })
+  await h.tool(odd, { action: 'new', name: 'Lens $& {solution} $1', statement: 'x' })
+  assert.equal((await h.step(odd))[0].source.summary, '现在处理需求「Lens $& {solution} $1」，方案 s1')
   // The pure classification.
   const at = (design: string, variant?: string): DesignBinding => ({ workspace: ws, design, origin: 'agent', bound_at: 't', ...(variant === undefined ? {} : { variant }) })
   assert.equal(switchKind({ before: undefined, after: at(a, 's1'), unanswered: false }), undefined)

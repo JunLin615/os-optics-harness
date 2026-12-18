@@ -34,6 +34,7 @@ interface Runtime {
   cookie: string
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   registration: { workspace: { workspaceId: string } }
+  addWorkspace(options: { name: string }): Promise<{ workspaceId: string }>
   sessionTrace(sessionId: string): Rec[]
   childTraces(sessionId: string): { sessionId: string; parentSessionId: string; trace: Rec[] }[]
   waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number }): Promise<Rec[]>
@@ -55,8 +56,15 @@ function tarball(): string {
   return path
 }
 
-async function create(rt: Runtime): Promise<string> {
-  const { sessionId } = await rt.api('session', 'create', { workspaceId: rt.registration.workspace.workspaceId, agentPreset: LEAD_PRESET })
+/**
+ * A new conversation of the lead preset.
+ * @param own - in a workspace of its own. The conversations of this file would else share one workspace, and the first
+ *   write of every conversation after the first would be refused once with the choice of a requirement, which is not
+ *   what these tests are about.
+ */
+async function create(rt: Runtime, own?: string): Promise<string> {
+  const workspaceId = own === undefined ? rt.registration.workspace.workspaceId : (await rt.addWorkspace({ name: own })).workspaceId
+  const { sessionId } = await rt.api('session', 'create', { workspaceId, agentPreset: LEAD_PRESET })
   return sessionId
 }
 async function prompt(rt: Runtime, sessionId: string, text: string): Promise<void> {
@@ -107,9 +115,9 @@ describe('Stop whole design in the product composition', { timeout: TIMEOUT }, (
       final: 'LEAD DONE.',
     })}`)
     // ---- unrelated: a conversation working in a shell call, and one whose helper works in the background ----
-    const busy = await create(rt)
+    const busy = await create(rt, 'unrelated-busy')
     await prompt(rt, busy, `Unrelated work. ${scriptMarker({ steps: [[sh('sleep 25')]], final: 'BUSY DONE.' })}`)
-    const background = await create(rt)
+    const background = await create(rt, 'unrelated-team')
     await prompt(rt, background, `Unrelated team. ${scriptMarker({ steps: [[helperCall('worker', 25, 'WORKER DONE.')]], final: 'BACKGROUND LEAD DONE.' })}`)
 
     const child = await until(() => rt.childTraces(lead).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'bash')),
@@ -198,7 +206,7 @@ describe('Stop whole design in the product composition', { timeout: TIMEOUT }, (
   test('Harness #38: Stop, then Stop and archive, undo and reopen: the stop holds, no observer wake, never a completed design', async () => {
     // A lead with a helper bound to a Kit task (so the team observer would notify the lead when it stops) that blocks
     // in a shell call, and the lead itself blocks in one.
-    const lead = await create(rt)
+    const lead = await create(rt, 'harness-38')
     const child = scriptMarker({ steps: [[sh('sleep 300')]], final: 'TASK DONE.' })
     await prompt(rt, lead, `Design a relay. ${scriptMarker({
       steps: [[{ tool: 'subagent', args: { description: 'Team helper relay', name: 'relay', agent_preset: 'os-optics-commander',

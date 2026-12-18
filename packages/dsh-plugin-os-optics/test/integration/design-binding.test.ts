@@ -1,24 +1,28 @@
 /**
- * The design binding in a real `dsh web` runtime with the product composition, the plugin tarball and the
+ * The requirement binding in a real `dsh web` runtime with the product composition, the plugin tarball and the
  * deterministic mock model (no browser, no paid calls). Each conversation is one scripted lead (`scriptMarker`).
+ * (The four scenarios of the requirement tree, the choice before the first write and the switch marker:
+ * `requirement-tree.test.ts`.)
  *
  * - An answer-only conversation ("什么是球差？") registers nothing and stays unbound.
- * - The first design write of an unbound conversation (a Kit command, here a stand-in `bin/os-optics-kit` that records
- *   its environment and folder) registers a NEW design (title from the first user message) with its own working folder
- *   (`designs/<folder>/main`, created now) and binds the conversation to it BEFORE it runs: the same call, made once,
- *   runs in that folder (the runtime's effective folder) with the binding; no denial, no retry. A real helper inherits
- *   the binding (and starts in its folder); a helper's variant binds that helper only, and its next shell call runs in
- *   the variant's folder (the lead keeps the baseline).
+ * - The first write of an unbound conversation in a workspace without requirements (a Kit command, here a stand-in
+ *   `bin/os-optics-kit` that records its environment and folder) registers a NEW requirement (fallback name and
+ *   statement from the first user message) with the working folder of its first solution (`designs/<folder>/s1`,
+ *   created now) and binds the conversation to it BEFORE it runs: the same call, made once, runs in that folder (the
+ *   runtime's effective folder) with the binding, the solution included (`DSH_OSO_DESIGN_VARIANT`); no denial, no
+ *   retry. A real helper inherits the binding (and starts in its folder); a helper's own solution binds that helper
+ *   only, and its next shell call runs in that solution's folder (the lead keeps its own).
  * - A first default write (no workdir, relative paths) in a new custom workspace and in a managed one (`scripts/` with
- *   `_common.py`, linked into the folder) runs once in `<ws>/designs/<name>/main` and writes nothing into the workspace
- *   root; a second conversation writing `project.json` relatively leaves the first design's file byte-identical; a
- *   regular file named `designs` refuses the first write (`DESIGN_UNAVAILABLE`) and nothing is written; the workspace's
- *   `AGENTS.md` still reaches a conversation that works in its design folder.
- * - The `design` tool: `new` registers and binds a new design (the same request again before any write is the same
- *   design; never the design of another conversation with a similar spec); a bound shell call with its folder as
- *   `workdir` runs and carries `DSH_OSO_DESIGN_ID` and `DSH_OSO_DESIGN_DIR`; a shell command that sets
- *   `DSH_OSO_DESIGN_ID` itself is denied; an ambiguous `continue` in Autonomous mode binds a new design (its own
- *   folder) and returns the matches as suggestions, leaving them untouched.
+ *   `_common.py`, linked into the folder) runs once in `<ws>/designs/<name>/s1` and writes nothing into the workspace
+ *   root; a second requirement's conversation writing `project.json` relatively leaves the first one's file
+ *   byte-identical; a regular file named `designs` refuses the first write (`DESIGN_UNAVAILABLE`) and nothing is
+ *   written; the workspace's `AGENTS.md` still reaches a conversation that works in its solution's folder.
+ * - The `requirement` tool (and its earlier name `design`, with the earlier parameter names): `new` registers and binds
+ *   a new requirement (the same request again before any write is the same one; never the requirement of another
+ *   conversation with a similar statement); a bound shell call with its folder as `workdir` runs and carries
+ *   `DSH_OSO_DESIGN_ID` and `DSH_OSO_DESIGN_DIR`; a shell command that sets `DSH_OSO_DESIGN_ID` itself is denied; an
+ *   ambiguous `continue` in Autonomous mode binds a new requirement (its own folder) and returns the matches as
+ *   suggestions, leaving them untouched.
  * - The route answers status and list, and after an app restart the bindings are still there (the data folder's
  *   `oso/designs/bindings.json`, the same store every shell call's environment is resolved from).
  *
@@ -67,6 +71,8 @@ function tarball(): string {
 
 const sh = (command: string, workdir?: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command,
   ...(workdir === undefined ? {} : { workdir }) } })
+const requirement = (args: Record<string, string>) => ({ tool: 'requirement', args })
+/** The tool under its earlier name (a working alias). */
 const design = (args: Record<string, string>) => ({ tool: 'design', args })
 const ended = (trace: Rec[]) => trace.filter(r => r.type === 'turn/start').length > 0
   && trace.filter(r => r.type === 'turn/start').length === trace.filter(r => r.type === 'turn/end').length
@@ -76,7 +82,7 @@ function kitShim(ws: Workspace): string {
   const bin = join(ws.path, 'bin')
   mkdirSync(bin, { recursive: true })
   const file = join(bin, 'os-optics-kit')
-  writeFileSync(file, '#!/bin/sh\nprintf \'%s|%s|%s|%s\\n\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*" >> "$(dirname "$0")/kit-calls.log"\n'
+  writeFileSync(file, '#!/bin/sh\nprintf \'%s|%s|%s|%s|%s\\n\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_VARIANT" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*" >> "$(dirname "$0")/kit-calls.log"\n'
     + 'echo \'{"status":"COMPLETED"}\'\n')
   chmodSync(file, 0o755)
   return join(bin, 'kit-calls.log')
@@ -95,9 +101,10 @@ function results(trace: Rec[], name?: string): string[] {
   return trace.filter(r => r.type === 'tool/result' && (name === undefined || calls.get(r.data?.message?.toolCallId) === name))
     .map(r => (r.data?.message?.content ?? []).map((c: { text?: string }) => c.text ?? '').join(''))
 }
-const designAnswers = (trace: Rec[]): any[] => results(trace, 'design').map(text => JSON.parse(text))
+/** What the model read of its `requirement` calls (the tool's document: `binding.requirement`, `binding.solution`, `binding.working_folder`). */
+const answersOf = (trace: Rec[], tool = 'requirement'): any[] => results(trace, tool).map(text => JSON.parse(text))
 
-describe('design binding in the product composition', { timeout: TIMEOUT }, () => {
+describe('requirement binding in the product composition', { timeout: TIMEOUT }, () => {
   let rt: Runtime
   let data: string
   before(async () => {
@@ -128,7 +135,7 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     return { status: response.status, body: await response.json() }
   }
 
-  test('answer-only creates nothing; the first design write registers a new design with its folder and runs there once; helpers inherit; variants bind one helper', async () => {
+  test('answer-only creates nothing; the first write registers a new requirement with its first solution\'s folder and runs there once; helpers inherit; a helper\'s solution binds that helper', async () => {
     const ws = await rt.addWorkspace({ name: 'binding-a' })
     const kitLog = kitShim(ws)
 
@@ -140,18 +147,19 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     assert.equal(unbound.status, 200, JSON.stringify(unbound.body))
     assert.equal(unbound.body.binding, undefined)
 
-    // ---- the first design write ----
+    // ---- the first write ----
+    // The helper uses the tool's earlier name and the earlier action name: both still work.
     const helper = scriptMarker({
-      steps: [[design({ action: 'current' })], [design({ action: 'variant', name: 'wide' })],
+      steps: [[requirement({ action: 'current' })], [design({ action: 'variant', name: 'wide' })],
               [sh('echo "HELPER2:$DSH_OSO_DESIGN_VARIANT:$PWD:"')]],
       final: 'HELPER DONE.',
     })
     const lead = await converse(ws, `Design a 50 mm F/1.4 portrait lens for a full-frame camera. ${scriptMarker({
       steps: [
         [sh(`"${join(ws.path, 'bin', 'os-optics-kit')}" node commit project.json -m first`)],
-        [design({ action: 'current' })],
+        [requirement({ action: 'current' })],
         [{ tool: 'subagent', args: { description: 'Team helper wide', name: 'wide', agent_preset: 'os-optics-commander', prompt: `Try a wide route. ${helper}` } }],
-        [design({ action: 'current' })],
+        [requirement({ action: 'current' })],
       ],
       final: 'LEAD DONE.',
     })}`)
@@ -165,33 +173,38 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     assert.equal(registered.created_by.root, lead)
     assert.equal(registered.source, null)
     assert.match(registered.workdir, /^designs\/design-a-50-mm-f-1-4-portrait-lens-[a-z0-9-]*[0-9a-f]{6}$/)
-    const mainDir = join(ws.path, ...registered.workdir.split('/'), 'main')
-    assert.ok(existsSync(mainDir), 'the working folder is made at registration')
-    // The Kit command that triggered the registration ran once, in the new folder, with the new binding.
+    assert.equal(registered.name, registered.title, 'the fallback name, also as the title for earlier readers')
+    assert.ok(registered.requirement.startsWith('Design a 50 mm F/1.4 portrait lens for a full-frame camera.'), registered.requirement)
+    const mainDir = join(ws.path, ...registered.workdir.split('/'), 's1')
+    assert.ok(existsSync(mainDir), 'the working folder of the first solution is made at registration')
+    // The Kit command that triggered the registration ran once, in the new folder, with the new binding (its solution too).
     assert.deepEqual(readFileSync(kitLog, 'utf8').trim().split('\n'),
-      [`${registered.id}|${ws.path}|${mainDir}|node commit project.json -m first`])
+      [`${registered.id}|s1|${ws.path}|${mainDir}|node commit project.json -m first`])
     const ran = results(trace, 'bash')
     assert.equal(ran.length, 1, JSON.stringify(ran))
     assert.ok(!/DESIGN_SCOPE|DESIGN_UNAVAILABLE/.test(ran[0]!), ran[0])
-    const answers = designAnswers(trace)
-    assert.deepEqual(answers.map(a => [a.binding?.design, a.binding?.variant, a.binding?.dir]),
-      [[registered.id, undefined, mainDir], [registered.id, undefined, mainDir]], 'the lead keeps the baseline after its helper took a variant')
+    const answers = answersOf(trace)
+    assert.deepEqual(answers.map(a => [a.binding?.requirement, a.binding?.solution, a.binding?.working_folder]),
+      [[registered.id, 's1', mainDir], [registered.id, 's1', mainDir]], 'the lead keeps its solution after its helper started one')
+    assert.equal(answers[0].requirement.name, registered.name)
     const child = rt.childTraces(lead)[0]!
-    const helperAnswers = designAnswers(child.trace)
-    assert.equal(helperAnswers[0].binding.design, registered.id, 'the helper inherits the lead\'s design')
-    assert.equal(helperAnswers[0].binding.dir, mainDir)
-    const wideDir = join(ws.path, ...registered.workdir.split('/'), 'variants', 'wide')
-    assert.deepEqual([helperAnswers[1].binding.variant, helperAnswers[1].binding.dir], ['wide', wideDir], 'the helper\'s variant binds the helper')
+    const helperFirst = answersOf(child.trace)[0]
+    assert.deepEqual([helperFirst.binding.requirement, helperFirst.binding.solution, helperFirst.binding.working_folder], [registered.id, 's1', mainDir],
+      'the helper inherits the lead\'s requirement and solution')
+    const wideDir = join(ws.path, ...registered.workdir.split('/'), 'wide')
+    const helperOwn = answersOf(child.trace, 'design')[0]
+    assert.deepEqual([helperOwn.action, helperOwn.binding.solution, helperOwn.binding.working_folder, helperOwn.started], ['solution', 'wide', wideDir, true],
+      'the helper\'s solution binds the helper')
     assert.ok(existsSync(wideDir))
-    // The helper's shell call (no workdir) ran once in its variant's folder.
+    // The helper's shell call (no workdir) ran once in its solution's folder.
     const helperRan = results(child.trace, 'bash')
     assert.equal(helperRan.length, 1, JSON.stringify(helperRan))
     assert.ok(helperRan[0]!.includes(`HELPER2:wide:${wideDir}:`), helperRan[0])
-    // The conversation's status: its design, unchanged by the helper's variant.
+    // The conversation's status: its requirement and solution, unchanged by the helper's own solution.
     const status = await route({ action: 'status', rootSessionId: lead })
     assert.equal(status.body.binding.design, registered.id)
     assert.equal(status.body.binding.origin, 'auto')
-    assert.equal(status.body.binding.variant, undefined)
+    assert.equal(status.body.binding.variant, 's1')
     assert.equal(status.body.binding.dir, mainDir)
     assert.equal(status.body.design.title, registered.title)
     const helperStatus = await route({ action: 'status', rootSessionId: child.sessionId })
@@ -199,17 +212,17 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     assert.equal(helperStatus.body.error.code, 'NOT_A_CONVERSATION')
   })
 
-  test('the design tool: new (idempotent per request), a denied env override, an ambiguous continue in Autonomous mode; restart keeps bindings', async () => {
+  test('the requirement tool: new (idempotent per request), a denied env override, an ambiguous continue in Autonomous mode; restart keeps bindings', async () => {
     const ws = await rt.addWorkspace({ name: 'binding-b' })
-    // The user starts the design in the workbench first (the route), so the script can name its working folder.
+    // The user starts the requirement in the workbench first (the route), so the script can name its working folder.
     const { sessionId: first } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: LEAD_PRESET })
-    const started = await route({ action: 'new', rootSessionId: first, title: '50 mm portrait', spec: 'f=50 mm, F/1.4' })
+    const started = await route({ action: 'new', rootSessionId: first, name: '50 mm portrait', statement: 'f=50 mm, F/1.4' })
     assert.equal(started.status, 200, JSON.stringify(started.body))
     const firstDir: string = started.body.binding.dir
     assert.ok(existsSync(firstDir), firstDir)
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: first, mode: 'queue', content: [{ type: 'text', text: `Start a design. ${scriptMarker({
       steps: [
-        [design({ action: 'new', title: '50 mm portrait', spec: 'f=50 mm, F/1.4' })],
+        [requirement({ action: 'new', name: '50 mm portrait', statement: 'f=50 mm, F/1.4' })],
         [design({ action: 'new', title: '50 mm portrait', spec: 'f=50 mm, F/1.4' })],
         [sh('DSH_OSO_DESIGN_ID=d-000000000000 echo "OVERRIDE"', firstDir)],
         [sh('echo "FIRST:$DSH_OSO_DESIGN_ID:$DSH_OSO_DESIGN_DIR:"', firstDir)],
@@ -217,41 +230,44 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
       final: 'FIRST DONE.',
     })}` }] })
     const firstTrace = await finished(first, 'FIRST DONE.')
-    const answers = designAnswers(firstTrace)
-    assert.equal(answers.length, 2, JSON.stringify(results(firstTrace, 'design')))
+    const answers = [...answersOf(firstTrace), ...answersOf(firstTrace, 'design')]
+    assert.equal(answers.length, 2, JSON.stringify(results(firstTrace)))
     assert.equal(answers[0].ok, true)
-    const firstId = answers[0].binding.design
+    const firstId = answers[0].binding.requirement
     assert.equal(firstId, started.body.binding.design)
-    assert.equal(answers[1].binding.design, firstId)
+    assert.equal(answers[0].reused, true, 'the same request as the workbench\'s, before any write: the same requirement')
+    // The earlier tool name with the earlier parameter names: the same requirement again.
+    assert.equal(answers[1].binding.requirement, firstId)
     assert.equal(answers[1].reused, true)
-    assert.equal(answers[1].binding.dir, firstDir)
+    assert.equal(answers[1].binding.working_folder, firstDir)
+    assert.deepEqual([answers[1].requirement.name, answers[1].requirement.statement], ['50 mm portrait', 'f=50 mm, F/1.4'])
     assert.ok(JSON.stringify(firstTrace).includes(`FIRST:${firstId}:${firstDir}:`), 'a bound call in its folder runs and carries the folder')
     const denied = results(firstTrace, 'bash').find(r => r.includes('DSH_OSO_DESIGN') && !r.includes('FIRST:'))
     assert.ok(denied !== undefined && /DESIGN_ENV_RESERVED|sets DSH_OSO_DESIGN|may not set/.test(denied), denied)
     assert.ok(!JSON.stringify(firstTrace).includes('"OVERRIDE\\n'), 'the overriding command did not run')
 
-    // Another conversation, same spec: its own design.
+    // Another conversation, same statement: its own requirement.
     const second = await converse(ws, `Another one. ${scriptMarker({
-      steps: [[design({ action: 'new', title: '50 mm portrait', spec: 'f=50 mm, F/1.4' })]], final: 'SECOND DONE.' })}`)
-    const secondId = designAnswers(await finished(second, 'SECOND DONE.'))[0].binding.design
+      steps: [[requirement({ action: 'new', name: '50 mm portrait', statement: 'f=50 mm, F/1.4' })]], final: 'SECOND DONE.' })}`)
+    const secondId = answersOf(await finished(second, 'SECOND DONE.'))[0].binding.requirement
     assert.notEqual(secondId, firstId)
 
-    // Ambiguous continue, Autonomous mode: a new design, the matches as suggestions, originals untouched.
+    // Ambiguous continue, Autonomous mode: a new requirement, the matches as suggestions, originals untouched.
     const before = designsOf(ws).map(d => JSON.stringify(d)).sort()
     const third = await converse(ws, `Continue the 50 mm one. ${scriptMarker({
-      steps: [[design({ action: 'continue', query: '50 mm portrait' })], [sh('echo "THIRD:$DSH_OSO_DESIGN_ID:"', firstDir)]], final: 'THIRD DONE.' })}`)
+      steps: [[requirement({ action: 'continue', query: '50 mm portrait' })], [sh('echo "THIRD:$DSH_OSO_DESIGN_ID:"', firstDir)]], final: 'THIRD DONE.' })}`)
     const thirdTrace = await finished(third, 'THIRD DONE.')
-    const ambiguous = designAnswers(thirdTrace)[0]
+    const ambiguous = answersOf(thirdTrace)[0]
     assert.equal(ambiguous.ok, true, JSON.stringify(ambiguous))
     assert.deepEqual(ambiguous.suggestions.map((s: { id: string }) => s.id).sort(), [firstId, secondId].sort())
-    const thirdId = ambiguous.binding.design
+    const thirdId = ambiguous.binding.requirement
     assert.ok(![firstId, secondId].includes(thirdId))
-    // Its own folder: an explicit workdir in the first design's folder is still denied and names the new one.
-    assert.notEqual(ambiguous.binding.dir, firstDir)
+    // Its own folder: an explicit workdir in the first requirement's folder is still denied and names the new one.
+    assert.notEqual(ambiguous.binding.working_folder, firstDir)
     const outside = results(thirdTrace, 'bash')[0] ?? ''
-    assert.ok(outside.includes(ambiguous.binding.dir) && !JSON.stringify(thirdTrace).includes(`THIRD:${thirdId}:\\n`), outside)
+    assert.ok(outside.includes(ambiguous.binding.working_folder) && !JSON.stringify(thirdTrace).includes(`THIRD:${thirdId}:\\n`), outside)
     const after = designsOf(ws).map(d => JSON.stringify(d))
-    for (const row of before) assert.ok(after.includes(row), 'an original design changed')
+    for (const row of before) assert.ok(after.includes(row), 'an original requirement changed')
 
     const listed = await route({ action: 'list', rootSessionId: first })
     assert.equal(listed.status, 200)
@@ -270,11 +286,11 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     const id = await converse(ws, `${text} ${scriptMarker({ steps, final })}`)
     return { id, trace: await finished(id, final) }
   }
-  const folderOf = (ws: Workspace, design: any): string => join(ws.path, ...design.workdir.split('/'), 'main')
+  const folderOf = (ws: Workspace, design: any): string => join(ws.path, ...design.workdir.split('/'), 's1')
   const rootFiles = (ws: Workspace): string[] => readdirSync(ws.path).filter(name => !['.os-optics', 'designs', 'scripts', 'schemas', 'AGENTS.md', 'designs-notes'].includes(name)).sort()
-  const scopeDenials = (trace: Rec[]): string[] => results(trace).filter(text => /DESIGN_SCOPE|DESIGN_UNAVAILABLE|did not run|nothing ran/.test(text))
+  const scopeDenials = (trace: Rec[]): string[] => results(trace).filter(text => /DESIGN_SCOPE|DESIGN_UNAVAILABLE|REQUIREMENT_CHOICE|did not run|nothing ran|Nothing ran/.test(text))
 
-  test('a first default write runs once in the new design folder, in a custom and in a managed workspace; nothing lands in the root', async () => {
+  test('a first default write runs once in the new requirement\'s folder, in a custom and in a managed workspace; nothing lands in the root', async () => {
     // A new custom workspace: no scripts/.
     const custom = await rt.addWorkspace({ name: 'first-write-custom' })
     const before = rootFiles(custom)
@@ -310,17 +326,21 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     assert.equal(existsSync(join(managed.path, 'results')), false)
   })
 
-  test('another design writing project.json relatively leaves the first design\'s file byte-identical; an explicit outside workdir is denied', async () => {
+  test('another requirement writing project.json relatively leaves the first one\'s file byte-identical; an explicit outside workdir is denied', async () => {
     const ws = await rt.addWorkspace({ name: 'two-designs' })
     await scripted(ws, 'Design lens A.', [[sh('printf \'{"lens":"A"}\\n\' > project.json')]], 'A DONE.')
     const [a] = designsOf(ws)
     const fileA = join(folderOf(ws, a), 'project.json')
     const bytesA = readFileSync(fileA)
-    const second = await scripted(ws, 'Design lens B.', [[{ tool: 'write', args: { file_path: 'project.json', content: '{"lens":"B"}\n' } }],
+    // The workspace has a requirement now: the second conversation names its own before it writes.
+    const second = await scripted(ws, 'Design lens B.', [
+      [requirement({ action: 'new', name: 'Lens B', statement: 'A second lens, apart from lens A.' })],
+      [{ tool: 'write', args: { file_path: 'project.json', content: '{"lens":"B"}\n' } }],
       [sh('echo "OUTSIDE:$PWD:"', ws.path)]], 'B DONE.')
     const b = designsOf(ws).find(d => d.id !== a.id)
     assert.ok(b !== undefined)
-    assert.deepEqual(readFileSync(fileA), bytesA, 'the first design\'s project.json is untouched')
+    assert.deepEqual([b.name, b.requirement], ['Lens B', 'A second lens, apart from lens A.'])
+    assert.deepEqual(readFileSync(fileA), bytesA, 'the first requirement\'s project.json is untouched')
     assert.equal(readFileSync(join(folderOf(ws, b), 'project.json'), 'utf8'), '{"lens":"B"}\n')
     assert.equal(existsSync(join(ws.path, 'project.json')), false)
     // The explicit workdir in the workspace root: denied, naming B's folder; it did not run.
@@ -342,16 +362,16 @@ describe('design binding in the product composition', { timeout: TIMEOUT }, () =
     assert.equal((await route({ action: 'status', rootSessionId: id })).body.binding, undefined, 'the conversation stays unbound')
   })
 
-  test('project instructions: the workspace AGENTS.md reaches a conversation that works in its design folder', async () => {
+  test('project instructions: the workspace AGENTS.md reaches a conversation that works in its solution\'s folder', async () => {
     // A workspace outside every git checkout (as a user's is): only then is the project root not found by `.git` above.
     const outside = mkdtempSync(join(tmpdir(), 'oso-instructions-'))
     roots.push(outside)
     for (let dir = outside; dirname(dir) !== dir; dir = dirname(dir)) assert.equal(existsSync(join(dir, '.git')), false, `${dir} is in a git checkout`)
     const ws = await rt.addWorkspace({ name: 'instructions', path: join(outside, 'ws') })
     writeFileSync(join(ws.path, 'AGENTS.md'), `# Workspace rules\n\n${WORKSPACE_MARKER}\n`)
-    // Bound before its first request (the workbench), so every request is assembled in the design folder.
+    // Bound before its first request (the workbench), so every request is assembled in its solution's folder.
     const { sessionId } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: LEAD_PRESET })
-    const started = await route({ action: 'new', rootSessionId: sessionId, title: 'Instructions check', spec: '' })
+    const started = await route({ action: 'new', rootSessionId: sessionId, name: 'Instructions check', statement: '' })
     assert.equal(started.status, 200, JSON.stringify(started.body))
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: `Check. ${scriptMarker({
       steps: [[sh('echo "INSTR:$PWD:"')]], final: 'INSTR BOUND DONE.' })}` }] })

@@ -1,0 +1,301 @@
+/**
+ * The requirement tree in a real `dsh web` runtime with the product composition, the plugin tarball and the
+ * deterministic mock model (no browser, no paid calls): the four scenarios of the plan (section 2.4), two conversations
+ * on one requirement at once, and the escape of the choice before the first write. Each conversation is one scripted
+ * lead (`scriptMarker`); a second prompt of the same conversation starts a new script.
+ *
+ * | Scenario | What is checked |
+ * |---|---|
+ * | 1. One conversation, one requirement | the first write creates the requirement; the assistant names it and records the statement |
+ * | 2. Several conversations, one requirement | the second conversation's first write is refused once with the list; it continues the requirement on its own solution; both write the same tree at once |
+ * | 3. Several conversations, several requirements | the refused conversation starts a new requirement with a name and a statement |
+ * | 4. One conversation, several requirements | the assistant switches (new, then back); the chat gets a marker each time and the route answers the new binding (what the Viewer's select follows) |
+ *
+ * The stand-in `bin/os-optics-kit` records the binding every command carries (`DSH_OSO_DESIGN_ID`,
+ * `DSH_OSO_DESIGN_VARIANT`), the folder it ran in and its arguments. The Host finds no Kit of its own here (none on its
+ * PATH), so a solution is registered by the Host's fallback, as with a Kit that has no `node solution start`.
+ *
+ * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it.
+ */
+import { after, before, describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+// @ts-expect-error -- plain ESM harness without declarations
+import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+// @ts-expect-error -- plain ESM fixture without declarations
+import { scriptMarker } from '../fixtures/mock-model/server.mjs'
+import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
+import { SWITCH_KIND } from '../../src/design-binding.ts'
+import { LEAD_PRESET } from '../../src/policy.ts'
+
+type Rec = { seq: number; type: string; data?: any }
+interface Workspace { name: string; path: string; workspaceId: string }
+interface Runtime {
+  origin: string
+  cookie: string
+  mock: { requests(): any[] }
+  api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
+  addWorkspace(options: { name: string; path?: string }): Promise<Workspace>
+  sessionTrace(sessionId: string): Rec[]
+  childTraces(sessionId: string): { sessionId: string; parentSessionId: string; trace: Rec[] }[]
+  waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number }): Promise<Rec[]>
+  stop(): Promise<void>
+}
+
+const TIMEOUT = 600_000
+
+function tarball(): string {
+  const given = process.env.OS_OPTICS_WB_TARBALL
+  if (given !== undefined && given !== '') return given
+  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: PKG_DIR, stdio: ['ignore', 'ignore', 'inherit'] })
+  const out = execFileSync(process.execPath, ['scripts/pack.mjs'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+  const path = out.trim().split('\n').at(-1) ?? ''
+  if (!existsSync(path)) throw new Error(`pack did not produce a tarball: ${out}`)
+  process.env.OS_OPTICS_WB_TARBALL = path
+  return path
+}
+
+const requirement = (args: Record<string, string>) => ({ tool: 'requirement', args })
+const ended = (trace: Rec[]) => trace.filter(r => r.type === 'turn/start').length > 0
+  && trace.filter(r => r.type === 'turn/start').length === trace.filter(r => r.type === 'turn/end').length
+
+/** One call of the stand-in Kit, as it recorded it. */
+interface KitCall { id: string; solution: string; workspace: string; cwd: string; args: string }
+
+/** A stand-in Kit in the workspace: records the binding it was given, the folder it ran in and its argv. */
+function kitShim(ws: Workspace): { bin: string; calls(): KitCall[] } {
+  const bin = join(ws.path, 'bin')
+  mkdirSync(bin, { recursive: true })
+  const file = join(bin, 'os-optics-kit')
+  writeFileSync(file, '#!/bin/sh\nprintf \'%s|%s|%s|%s|%s\\n\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_VARIANT" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*" >> "$(dirname "$0")/kit-calls.log"\n'
+    + 'echo \'{"status":"COMPLETED"}\'\n')
+  chmodSync(file, 0o755)
+  const log = join(bin, 'kit-calls.log')
+  return {
+    bin: file,
+    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(line => line !== '') : []).map((line) => {
+      const [id = '', solution = '', workspace = '', cwd = '', ...rest] = line.split('|')
+      return { id, solution, workspace, cwd, args: rest.join('|') }
+    }),
+  }
+}
+
+function requirementsOf(ws: Workspace): any[] {
+  const dir = join(ws.path, '.os-optics', 'designs')
+  if (!existsSync(dir)) return []
+  return readdirSync(dir).map(id => JSON.parse(readFileSync(join(dir, id, 'design.json'), 'utf8')))
+    .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+}
+
+/** Tool result texts of a trace (the rendered content), optionally of one tool. */
+function results(trace: Rec[], name?: string): string[] {
+  const calls = new Map<string, string>()
+  for (const r of trace) if (r.type === 'tool/call') calls.set(r.data?.callId, r.data?.name)
+  return trace.filter(r => r.type === 'tool/result' && (name === undefined || calls.get(r.data?.message?.toolCallId) === name))
+    .map(r => (r.data?.message?.content ?? []).map((c: { text?: string }) => c.text ?? '').join(''))
+}
+const answersOf = (trace: Rec[]): any[] => results(trace, 'requirement').map(text => JSON.parse(text))
+/** The chat's switch markers of a conversation: the notice messages the Host steered into it. */
+const markers = (trace: Rec[]): { summary: string; text: string }[] => trace
+  .filter(r => r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND)
+  .map(r => ({ summary: String(r.data.source.summary), text: (r.data.content ?? []).map((c: { text?: string }) => c.text ?? '').join('') }))
+
+describe('the requirement tree in the product composition', { timeout: TIMEOUT }, () => {
+  let rt: Runtime
+  let data: string
+  before(async () => {
+    data = mkdtempSync(join(tmpdir(), 'oso-requirement-tree-data-'))
+    rt = await startWorkbenchRuntime({ label: 'requirement-tree', pluginTarball: tarball(), composition: true,
+                                       env: { OS_OPTICS_DATA_DIR: data } }) as Runtime
+  }, { timeout: TIMEOUT })
+  after(async () => {
+    await rt?.stop()
+    if (data !== undefined) rmSync(data, { recursive: true, force: true })
+  })
+
+  async function prompt(sessionId: string, text: string, steps: unknown[][], final: string): Promise<Rec[]> {
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: `${text} ${scriptMarker({ steps, final })}` }] })
+    return rt.waitForTrace(sessionId, t => ended(t) && JSON.stringify(t).includes(final)
+      && rt.childTraces(sessionId).every(c => ended(c.trace)), { timeoutMs: 120_000 })
+  }
+  /** A new conversation of one scripted lead; its trace once the final text is there. */
+  async function converse(ws: Workspace, text: string, steps: unknown[][], final: string): Promise<{ id: string; trace: Rec[] }> {
+    const { sessionId } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: LEAD_PRESET })
+    return { id: sessionId, trace: await prompt(sessionId, text, steps, final) }
+  }
+  async function status(sessionId: string): Promise<any> {
+    const response = await fetch(`${rt.origin}${DESIGN_BINDING_PATH}`, {
+      method: 'POST', headers: { cookie: rt.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'status', rootSessionId: sessionId }),
+    })
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  /**
+   * What the session context had told the model when it answered `final`, and before its first step in the
+   * conversation that started after the mock had logged `from` requests.
+   */
+  const contextAtEnd = (final: string): unknown => rt.mock.requests().find(r => r.text === final)?.requirementContext
+  const contextAtStart = (from: number): unknown => rt.mock.requests().slice(from).find(r => r.classification === 'tool-call' && r.lastRole === 'user')?.requirementContext
+  const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
+
+  test('scenario 1: one conversation, one requirement: the first write creates it; the assistant names it and records the statement', async () => {
+    const ws = await rt.addWorkspace({ name: 'scenario-1' })
+    const kit = kitShim(ws)
+    const from = rt.mock.requests().length
+    const one = await converse(ws, 'Design a 2x beam expander for 780 nm with a 3 mm input beam, as short as possible.', [
+      [sh(`"${kit.bin}" node commit project.json -m s1-first`)],
+      [requirement({ action: 'rename', name: '780 nm 2x beam expander', statement: '2x beam expander for 780 nm.\n3 mm input beam.\nShortest overall length.' })],
+      [sh(`"${kit.bin}" node commit project.json -m s1-second`)],
+      [requirement({ action: 'current' })],
+    ], 'S1 DONE.')
+    const all = requirementsOf(ws)
+    assert.equal(all.length, 1, JSON.stringify(all))
+    const record = all[0]
+    // The first write ran once, with the binding, in the first solution's folder; nothing was refused.
+    const folder = join(ws.path, ...record.workdir.split('/'), 's1')
+    assert.deepEqual(kit.calls(), [
+      { id: record.id, solution: 's1', workspace: ws.path, cwd: folder, args: 'node commit project.json -m s1-first' },
+      { id: record.id, solution: 's1', workspace: ws.path, cwd: folder, args: 'node commit project.json -m s1-second' },
+    ])
+    assert.ok(results(one.trace, 'bash').every(text => !/has not chosen a requirement|did not run|nothing ran/i.test(text)), JSON.stringify(results(one.trace, 'bash')))
+    // The record: the assistant's name and statement; the fallback statement (the first message) is kept as a revision.
+    assert.deepEqual([record.name, record.title, record.requirement], ['780 nm 2x beam expander', '780 nm 2x beam expander', '2x beam expander for 780 nm.\n3 mm input beam.\nShortest overall length.'])
+    assert.equal(record.spec, '2x beam expander for 780 nm. 3 mm input beam. Shortest overall length.')
+    assert.equal(record.revisions.length, 1)
+    assert.ok(record.revisions[0].requirement.startsWith('Design a 2x beam expander for 780 nm with a 3 mm input beam, as short as possible.'), record.revisions[0].requirement)
+    assert.equal(record.created_by.root, one.id)
+    const [renamed, current] = answersOf(one.trace)
+    assert.deepEqual([renamed.ok, renamed.requirement.name], [true, '780 nm 2x beam expander'])
+    assert.deepEqual([current.binding.requirement, current.binding.solution, current.binding.working_folder, current.binding.bound_by], [record.id, 's1', folder, 'auto'])
+    assert.deepEqual(markers(one.trace), [], 'the first requirement of a conversation is no switch')
+    // What the model was told: nothing to choose from before the write, its requirement and solution after it.
+    assert.equal(contextAtStart(from), 'none')
+    assert.equal(contextAtEnd('S1 DONE.'), `${record.id}/s1`)
+    const bound = await status(one.id)
+    assert.deepEqual([bound.binding.design, bound.binding.variant, bound.design.title, bound.design.statement],
+      [record.id, 's1', '780 nm 2x beam expander', '2x beam expander for 780 nm.\n3 mm input beam.\nShortest overall length.'])
+  })
+
+  test('scenarios 2 and 3: a new conversation in a workspace with requirements is refused once with the list; it continues one on its own solution, or starts a new one', async () => {
+    const ws = await rt.addWorkspace({ name: 'scenario-2' })
+    const kit = kitShim(ws)
+    const a = await converse(ws, 'Design a 50 mm F/1.4 portrait lens.', [
+      [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4, full frame', solution: 'a' })],
+      [sh(`"${kit.bin}" node commit project.json -m a-first`)],
+    ], 'A DONE.')
+    const [first] = requirementsOf(ws)
+    const folder = join(ws.path, ...first.workdir.split('/'))
+    assert.deepEqual(kit.calls().map(c => [c.id, c.solution, c.cwd, c.args]), [[first.id, 'a', join(folder, 'a'), 'node commit project.json -m a-first']])
+
+    // ---- scenario 2: several conversations, one requirement ----
+    const fromB = rt.mock.requests().length
+    const b = await converse(ws, 'Continue the portrait lens with an aspheric front element.', [
+      [sh(`"${kit.bin}" node commit project.json -m b-refused`)],
+      [requirement({ action: 'continue', requirement: first.id })],
+      [requirement({ action: 'solution', solution: 'b', from: 'requirement' })],
+      [sh(`"${kit.bin}" node commit project.json -m b-first`)],
+    ], 'B DONE.')
+    const refusal = results(b.trace, 'bash')[0] ?? ''
+    assert.ok(refusal.includes('This conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), refusal)
+    assert.ok(refusal.includes(`1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4, full frame [`), refusal)
+    assert.ok(refusal.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}') && refusal.includes('`requirement` {"action":"new","name":"<short name, at most 60 characters>"'), refusal)
+    assert.ok(refusal.includes('This choice is asked once.'), refusal)
+    assert.equal(kit.calls().some(c => c.args.includes('b-refused')), false, 'the refused command did not run')
+    assert.equal(contextAtStart(fromB), 'list:1', 'the session context had listed the requirement before the write')
+    const [continued, started] = answersOf(b.trace)
+    assert.deepEqual([continued.binding.requirement, continued.binding.solution], [first.id, 'a'], 'continue lands on the requirement\'s solution')
+    assert.deepEqual([started.binding.requirement, started.binding.solution, started.binding.working_folder, started.started], [first.id, 'b', join(folder, 'b'), true])
+    assert.equal(requirementsOf(ws).length, 1, 'the same requirement, the same tree')
+    assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 'b', workspace: ws.path, cwd: join(folder, 'b'), args: 'node commit project.json -m b-first' })
+    assert.deepEqual(markers(b.trace).map(m => m.summary), ['Switched to solution b of requirement "50 mm portrait lens"'],
+      'the first binding is no switch; the move to its own solution is')
+    // Two conversations on one requirement at once, each on its own solution: A writes again, B writes again; no one
+    // is refused (B held A's solution only until it started its own; one solution has one writer at a time).
+    const again = await prompt(a.id, 'Go on with the first solution.', [[sh(`"${kit.bin}" node commit project.json -m a-second`)]], 'A AGAIN DONE.')
+    assert.ok(results(again, 'bash').every(text => !/took over|has not chosen|did not run/.test(text)), JSON.stringify(results(again, 'bash')))
+    await prompt(b.id, 'Go on with yours.', [[sh(`"${kit.bin}" node commit project.json -m b-second`)]], 'B AGAIN DONE.')
+    assert.deepEqual(kit.calls().slice(-2).map(c => [c.id, c.solution, c.args]),
+      [[first.id, 'a', 'node commit project.json -m a-second'], [first.id, 'b', 'node commit project.json -m b-second']])
+    assert.deepEqual([(await status(a.id)).binding.variant, (await status(b.id)).binding.variant], ['a', 'b'])
+
+    // ---- scenario 3: several conversations, several requirements ----
+    const c = await converse(ws, 'A different job: a 10x laser beam expander for 1064 nm.', [
+      [{ tool: 'write', args: { file_path: 'project.json', content: '{"c":1}\n' } }],
+      [requirement({ action: 'new', name: '1064 nm 10x beam expander', statement: '10x expander for 1064 nm, 2 mm input' })],
+      [{ tool: 'write', args: { file_path: 'project.json', content: '{"c":2}\n' } }],
+    ], 'C DONE.')
+    assert.ok((results(c.trace, 'write')[0] ?? '').includes('This conversation has not chosen a requirement yet'), JSON.stringify(results(c.trace, 'write')))
+    const two = requirementsOf(ws)
+    assert.deepEqual(two.map(r => r.name), ['50 mm portrait lens', '1064 nm 10x beam expander'])
+    const second = two[1]
+    assert.equal(readFileSync(join(ws.path, ...second.workdir.split('/'), 's1', 'project.json'), 'utf8'), '{"c":2}\n', 'only the write after the choice landed')
+    assert.equal(existsSync(join(ws.path, 'project.json')), false)
+    assert.deepEqual(markers(c.trace), [])
+
+    // ---- the escape: a model that ignores the refusal is not refused twice ----
+    const d = await converse(ws, 'Sketch a relay lens for the bench.', [
+      [sh(`"${kit.bin}" node commit project.json -m d-first`)],
+      [sh(`"${kit.bin}" node commit project.json -m d-second`)],
+      [sh(`"${kit.bin}" node commit project.json -m d-third`)],
+    ], 'D DONE.')
+    const ran = results(d.trace, 'bash')
+    assert.equal(ran.length, 3)
+    assert.ok(ran[0]!.includes('has not chosen a requirement yet') && !ran[1]!.includes('has not chosen') && !ran[2]!.includes('has not chosen'), JSON.stringify(ran))
+    const three = requirementsOf(ws)
+    assert.equal(three.length, 3)
+    const escaped = three[2]
+    assert.ok(escaped.name.startsWith('Sketch a relay lens for the bench.'), escaped.name)
+    assert.deepEqual(kit.calls().slice(-2).map(c2 => [c2.id, c2.solution, c2.args]),
+      [[escaped.id, 's1', 'node commit project.json -m d-second'], [escaped.id, 's1', 'node commit project.json -m d-third']])
+    const told = markers(d.trace)
+    assert.equal(told.length, 1)
+    assert.ok(told[0]!.summary.startsWith('No requirement was chosen: started the new requirement "Sketch a relay lens for the bench.'), told[0]!.summary)
+    assert.ok(told[0]!.text.includes(`requirement ${escaped.id}`) && told[0]!.text.includes('{"action":"rename"') && told[0]!.text.includes('{"action":"continue"'), told[0]!.text)
+    // The existing requirements are byte-identical.
+    assert.deepEqual(three.slice(0, 2), two)
+  })
+
+  test('scenario 4: one conversation, several requirements: the assistant switches, the chat shows it and the binding the Viewer follows changes', async () => {
+    const ws = await rt.addWorkspace({ name: 'scenario-4' })
+    const kit = kitShim(ws)
+    const one = await converse(ws, 'Design a 2x beam expander for 780 nm.', [
+      [requirement({ action: 'new', name: '780 nm 2x beam expander', statement: '2x, 780 nm, 3 mm input' })],
+      [sh(`"${kit.bin}" node commit project.json -m e-a1`)],
+    ], 'E1 DONE.')
+    const [a] = requirementsOf(ws)
+    assert.deepEqual(markers(one.trace), [])
+    assert.equal((await status(one.id)).binding.design, a.id)
+    // The user raises a different requirement in the same conversation: a new one, then back to the first.
+    const trace = await prompt(one.id, 'Now something else: a telescope objective, 200 mm F/8. Then go back to the expander.', [
+      [requirement({ action: 'new', name: '200 mm F/8 objective', statement: 'Achromatic objective, f = 200 mm, F/8' })],
+      [sh(`"${kit.bin}" node commit project.json -m e-b1`)],
+      [requirement({ action: 'continue', requirement: a.id })],
+      [sh(`"${kit.bin}" node commit project.json -m e-a2`)],
+    ], 'E2 DONE.')
+    const [, b] = requirementsOf(ws)
+    assert.deepEqual([a.name, b.name], ['780 nm 2x beam expander', '200 mm F/8 objective'])
+    // Every command went to the requirement the conversation was on at that moment, in its own folder.
+    assert.deepEqual(kit.calls().map(c => [c.id, c.solution, c.args.split(' ').at(-1)]),
+      [[a.id, 's1', 'e-a1'], [b.id, 's1', 'e-b1'], [a.id, 's1', 'e-a2']])
+    assert.deepEqual(kit.calls().map(c => c.cwd), [a, b, a].map(r => join(ws.path, ...r.workdir.split('/'), 's1')))
+    // The chat: one marker per switch, in order, each right after the call that switched.
+    const shown = markers(trace)
+    assert.deepEqual(shown.map(m => m.summary), [
+      'Now working on requirement "200 mm F/8 objective", solution s1',
+      'Now working on requirement "780 nm 2x beam expander", solution s1',
+    ])
+    assert.ok(shown[0]!.text.includes(`this conversation now works on requirement ${b.id} ("200 mm F/8 objective"), solution s1.`)
+      && shown[0]!.text.includes(`Before, it worked on requirement ${a.id} ("780 nm 2x beam expander"), solution s1, which stays as it is.`), shown[0]!.text)
+    const order = trace.filter(r => (r.type === 'tool/call' && (r.data?.name === 'requirement' || r.data?.name === 'bash')) || (r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND))
+      .map(r => (r.type === 'tool/call' ? r.data.name : 'marker'))
+    assert.deepEqual(order.slice(-6), ['requirement', 'marker', 'bash', 'requirement', 'marker', 'bash'])
+    // The route (which the workbench reads to tell the Viewer the conversation's requirement) answers the last one.
+    const end = await status(one.id)
+    assert.deepEqual([end.binding.design, end.binding.variant, end.design.title], [a.id, 's1', '780 nm 2x beam expander'])
+    assert.equal(contextAtEnd('E2 DONE.'), `${a.id}/s1`)
+  })
+})

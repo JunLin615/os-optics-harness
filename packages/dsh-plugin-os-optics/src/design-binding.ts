@@ -1570,8 +1570,12 @@ export function createDesign(deps: Pick<ActionDeps, 'now' | 'newId'>, workspace:
   return record
 }
 
+/** Counts the registrations this Host wrote: a list read before the last one is not reused (the session context). */
+let registrations = 0
+
 function writeRecord(workspace: string, record: DesignRecord): void {
   writeJsonAtomic(join(designDir(workspace, record.id), DESIGN_FILE), record)
+  registrations++
 }
 
 /**
@@ -1598,6 +1602,7 @@ export function renameDesign(deps: Pick<ActionDeps, 'now'>, workspace: string, i
     ...raw, title: name, spec: clip(statement, SPEC_MAX), name, requirement: statement,
     ...(revisions.length === 0 ? {} : { revisions: revisions.slice(-REVISIONS_MAX) }), updated_at: at,
   })
+  registrations++
   return readDesign(workspace, id)
 }
 
@@ -2165,7 +2170,7 @@ export function switchNotice(change: BindingChange, names: { before?: string | u
   const { before, after } = change
   const name = names.after ?? after.design
   const solution = solutionOf(after)
-  const summary = SWITCH_SUMMARY[locale][kind].replace('{name}', name).replace('{solution}', solution)
+  const summary = SWITCH_SUMMARY[locale][kind].replace('{solution}', () => solution).replace('{name}', () => name)
   const now = `requirement ${after.design} (${JSON.stringify(name)}), solution ${solution}`
   const folder = after.dir === undefined ? '' : ` Its working folder is ${after.dir}: shell commands without a workdir and relative file paths run there.`
   const who = change.origin === 'user' ? ' The user chose this in the workbench.' : ''
@@ -2691,16 +2696,17 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
 
   // The session context: a bound agent's requirement, solution and working folder; an unbound one's workspace list
   // (id, name, statement summary, newest first: the text changes only when the list does) and the rule to bind first.
-  const contextRows = new Map<string, { at: number; rows: DesignSummary[] }>()
+  const contextRows = new Map<string, { at: number; version: number; rows: DesignSummary[] }>()
   const rowsOf = (workspace: string): DesignSummary[] => {
     const cached = contextRows.get(workspace)
     const now = Date.now()
-    if (cached !== undefined && now - cached.at < CONTEXT_ROWS_TTL_MS) return cached.rows
+    // Reused for a few seconds (a request reads it at every step), never across a registration this Host wrote.
+    if (cached !== undefined && cached.version === registrations && now - cached.at < CONTEXT_ROWS_TTL_MS) return cached.rows
     const rows = listDesigns(workspace).reverse().map((record): DesignSummary => ({
       id: record.id, title: nameOf(record), spec: record.spec !== '' ? record.spec : clip(statementOf(record), SPEC_MAX),
       status: 'idle', updated_at: '', source: record.source,
     }))
-    contextRows.set(workspace, { at: now, rows })
+    contextRows.set(workspace, { at: now, version: registrations, rows })
     return rows
   }
   const contextText = (agent: AgentRef | undefined): string => {

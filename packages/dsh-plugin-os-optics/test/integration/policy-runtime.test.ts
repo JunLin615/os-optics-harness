@@ -241,10 +241,11 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     const span = Math.max(...slow.map(r => r.end!)) - Math.min(...slow.map(r => r.start!))
     assert.ok(span < fetches * delay / 2, `the fetches took ${span} ms, far less than one after another`)
     // The shell calls did not overlap each other. They write a file, so the conversation's first one registered its
-    // design and both ran in that design's working folder (designs/<folder>/main), not in the workspace root.
+    // requirement and both ran in the working folder of its first solution (designs/<folder>/s1), not in the workspace
+    // root.
     assert.equal(existsSync(join(rt.workspace, 'policy-shell-times.txt')), false)
     const folders = existsSync(join(rt.workspace, 'designs')) ? readdirSync(join(rt.workspace, 'designs')) : []
-    const written = folders.map(name => join(rt.workspace, 'designs', name, 'main', 'policy-shell-times.txt')).filter(file => existsSync(file))
+    const written = folders.map(name => join(rt.workspace, 'designs', name, 's1', 'policy-shell-times.txt')).filter(file => existsSync(file))
     assert.equal(written.length, 1, JSON.stringify(folders))
     const times = readFileSync(written[0]!, 'utf8').trim().split('\n')
       .map(line => line.split(' ')).map(([label, s, e]) => ({ label, start: Number(s), end: Number(e) }))
