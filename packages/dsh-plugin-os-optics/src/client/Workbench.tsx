@@ -44,7 +44,7 @@ import type { ProductState } from './product-client.ts'
 import { aboutView, type AboutFact } from './about.ts'
 import { HIDDEN as DESIGN_STOP_HIDDEN, type DesignActivity, type DesignStopControls, type DesignStopView } from './design-stop.ts'
 import { boundDesignOf, HIDDEN as DESIGN_BINDING_HIDDEN, teamActivityText, viewerScopeOf, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
-import { DesignBindingControl } from './DesignBindingControl.tsx'
+import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingControl.tsx'
 import { DesignStopBar } from './DesignStopBar.tsx'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
 import { projectViewerPane } from './project-viewer-pane.ts'
@@ -720,6 +720,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             <button type="button" ref={restoreRef} data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
           </div>
           {controls.designStop === undefined ? null : <DesignStopBar controls={controls.designStop} t={t} variant="banner" />}
+          {controls.designBinding === undefined ? null : <RequirementSwitchLine controls={controls.designBinding} t={t} />}
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
           </div>

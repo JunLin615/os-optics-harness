@@ -364,6 +364,7 @@ export function apply(ctx: Context): void {
     rename: (name, statement) => binding?.rename(name, statement) ?? Promise.resolve(),
     browse: (on) => { binding?.browse(on) },
     dismiss: () => { binding?.dismiss() },
+    acknowledge: () => { binding?.acknowledge() },
   }
 
   // ---- Events tail over the same Remote; read-only, never written back ----

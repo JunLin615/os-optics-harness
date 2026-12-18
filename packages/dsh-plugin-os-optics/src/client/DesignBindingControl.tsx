@@ -20,6 +20,27 @@ function useView(controls: DesignBindingControls): DesignBindingView {
   return useSyncExternalStore(controls.view.subscribe, controls.view.getSnapshot, controls.view.getSnapshot)
 }
 
+/**
+ * The line over the chat that says the focused conversation switched to another requirement or solution (the
+ * assistant's own switch, or the user's): always in view, unlike the transcript's own marker, which the compact
+ * transcript folds with the turn's work. Shown until the user closes it or opens another conversation.
+ */
+export function RequirementSwitchLine({ controls, t }: { readonly controls: DesignBindingControls; readonly t: DesignBindingT }): ReactNode {
+  const view = useView(controls)
+  if (view.state !== 'ready' || view.switched === undefined) return null
+  const { kind, name, solution } = view.switched
+  const text = t(kind === 'solution' ? 'binding.switched.solution' : 'binding.switched.requirement')
+    .replace('{solution}', () => solution).replace('{name}', () => name)
+  return (
+    <div className="osw-switch" role="status" aria-live="polite" data-os-optics-requirement-switch={kind}>
+      <span className="osw-switch-text" title={text}>{text}</span>
+      <button type="button" className="osw-reset" data-os-optics-requirement-switch-close="" aria-label={t('binding.switched.close')} onClick={() => { controls.acknowledge() }}>
+        {t('binding.switched.close')}
+      </button>
+    </div>
+  )
+}
+
 export function DesignBindingControl({ controls, t, open, setOpen, canBrowse }: {
   readonly controls: DesignBindingControls
   readonly t: DesignBindingT

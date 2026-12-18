@@ -342,9 +342,23 @@ test('requirement tree: every request carries the workbench language; a working 
   assert.ok(host.requests.length >= idle + 3, `${host.requests.length - idle} re-reads while working`)
   assert.equal(boundSolutionOf(view.getSnapshot()), 'achromat')
   assert.equal(viewerScopeOf(view.getSnapshot()), undefined, 'browsing ends when the solution changes')
+  // The switch is kept for the line over the chat, until the user closes it; re-reading the same binding keeps it.
+  assert.deepEqual(ready().switched, { kind: 'solution', name: 'Expander', solution: 'achromat' })
+  await new Promise(r => { setTimeout(r, 40) })
+  assert.deepEqual(ready().switched, { kind: 'solution', name: 'Expander', solution: 'achromat' })
+  bound.acknowledge()
+  assert.equal(ready().switched, undefined)
   design = D2
   await new Promise(r => { setTimeout(r, 60) })
   assert.equal(boundDesignOf(view.getSnapshot()), D2, 'the Viewer\'s select follows the new requirement')
+  assert.deepEqual(ready().switched, { kind: 'requirement', name: 'Expander', solution: 'achromat' })
+  // Another conversation: nothing of the earlier one's switch.
+  rootCell.set('S2')
+  await settle()
+  assert.equal(ready().switched, undefined)
+  rootCell.set('S1')
+  await settle()
+  assert.equal(ready().switched, undefined, 'a first reading of a conversation is no switch')
   // A binding made before solutions reads as the solution main; an unbound view has none.
   assert.equal(boundSolutionOf({ state: 'ready', rootSessionId: 'S1', binding: bindingOf(D1) as never, busy: false, browsing: false }), 'main')
   assert.equal(boundSolutionOf({ state: 'ready', rootSessionId: 'S1', busy: false, browsing: false }), undefined)

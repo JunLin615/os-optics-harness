@@ -36,6 +36,14 @@ button.osw-binding-item:focus-visible { outline: 2px solid var(--osw-accent); ou
 .osw-binding-form textarea { resize: vertical; min-height: 54px; max-height: 40vh; line-height: 18px; }
 .osw-binding-actions { display: flex; gap: 8px; }
 .osw-binding-panel > .osw-reset { align-self: flex-start; margin: 2px 8px; }
+/* The conversation switched its requirement or solution: one line over the chat, always in view. */
+.osw-switch {
+  flex: none; display: flex; align-items: center; gap: 8px; box-sizing: border-box; margin: 6px 12px 0; padding: 4px 10px;
+  border-radius: 8px; border: 1px solid var(--osw-border); background: var(--osw-surface); color: var(--osw-label-2);
+  font-size: 12px; line-height: 18px;
+}
+.osw-switch-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.osw-switch .osw-reset { flex: none; }
 /* The team's activity: over the Command Center's stage, separate from the Viewer's own state and counters. */
 .osw-activity {
   position: absolute; top: 12px; left: 12px; z-index: 2; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px;

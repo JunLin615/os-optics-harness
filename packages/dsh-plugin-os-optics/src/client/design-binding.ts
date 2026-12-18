@@ -38,7 +38,20 @@ export type DesignBindingView =
     readonly error?: string | undefined
     /** The user browses every requirement of the workspace in the Viewer (read-only). */
     readonly browsing: boolean
+    /**
+     * The conversation moved to another requirement or solution while this page showed it (the assistant's switch or
+     * the user's own): shown as one line over the chat until the user closes it or opens another conversation.
+     */
+    readonly switched?: BindingSwitch | undefined
   }
+
+/** A switch of the focused conversation: to another requirement, or to another solution of the same one. */
+export interface BindingSwitch {
+  readonly kind: 'requirement' | 'solution'
+  /** The requirement's name after the switch. */
+  readonly name: string
+  readonly solution: string
+}
 
 export const HIDDEN: DesignBindingView = { state: 'hidden' }
 
@@ -183,6 +196,8 @@ export interface DesignBindingControls {
   browse(on: boolean): void
   /** Forget the last refusal. */
   dismiss(): void
+  /** Close the line that says the conversation switched. */
+  acknowledge(): void
 }
 
 /**
@@ -207,14 +222,20 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
     return call(deps.fetcher, typeof locale === 'string' && locale !== '' ? { ...request, locale } : request)
   }
   const apply = (reply: Extract<BindingReply, { kind: 'answer' }>): void => {
-    const before = current?.binding?.design
+    const was = current?.binding
+    const before = was?.design
     const sameDesign = before === reply.binding?.design
-      && (current?.binding === undefined ? undefined : solutionOf(current.binding)) === (reply.binding === undefined ? undefined : solutionOf(reply.binding))
+      && (was === undefined ? undefined : solutionOf(was)) === (reply.binding === undefined ? undefined : solutionOf(reply.binding))
+    // A switch: bound before and bound now, to another requirement or another solution (a first binding is none).
+    const name = reply.design?.title ?? ''
+    const switched: BindingSwitch | undefined = was === undefined || reply.binding === undefined || sameDesign || name === '' ? current?.switched
+      : { kind: before === reply.binding.design ? 'solution' : 'requirement', name, solution: solutionOf(reply.binding) }
     current = {
       state: 'ready', rootSessionId: reply.rootSessionId, binding: reply.binding, design: reply.design,
       designs: reply.designs ?? current?.designs, busy: current?.busy ?? false, error: current?.error,
-      // Browsing ends when the conversation's design changes.
+      // Browsing ends when the conversation's requirement or solution changes.
       browsing: sameDesign ? current?.browsing ?? false : false,
+      ...(switched === undefined ? {} : { switched }),
     }
   }
   const refresh = async (): Promise<void> => {
@@ -312,6 +333,12 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       current = { ...current, error: undefined }
       publish()
     },
+    acknowledge: () => {
+      if (current?.switched === undefined) return
+      const { switched: _closed, ...rest } = current
+      current = rest
+      publish()
+    },
     dispose: () => {
       disposed = true
       clearInterval(timer)
@@ -354,6 +381,7 @@ export function installDesignBindingClient(faces: DesignStopClientFaces & { read
     rename: (name, statement) => bound.rename(name, statement),
     browse: (on) => { bound.browse(on) },
     dismiss: () => { bound.dismiss() },
+    acknowledge: () => { bound.acknowledge() },
     dispose: () => {
       for (const off of offs) off()
       bound.dispose()

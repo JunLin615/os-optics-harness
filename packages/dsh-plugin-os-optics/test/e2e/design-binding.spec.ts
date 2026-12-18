@@ -152,6 +152,11 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   await expect(menu).toHaveCount(0)
   await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('Relay for the bench')
   await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D2, scope: 'design' })
+  // The switch is said over the chat, until closed.
+  const switched = page.locator('[data-os-optics-requirement-switch]')
+  await expect(switched.locator('.osw-switch-text')).toHaveText('Now working on requirement "Relay for the bench", solution main')
+  await switched.locator('[data-os-optics-requirement-switch-close]').click()
+  await expect(switched).toHaveCount(0)
 
   // Browse all requirements: a Viewer choice only (no binding change), then back.
   await control(page).click()

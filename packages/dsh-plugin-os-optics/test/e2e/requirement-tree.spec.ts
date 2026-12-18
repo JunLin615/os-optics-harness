@@ -138,9 +138,17 @@ test('scenarios 1 and 4: the first change creates the requirement the assistant 
   const second = await bound(page)
   expect(second.design).not.toBe(first.design)
   expect(results(session, 'bash').at(-1)).toContain(`WROTE:${second.design}:s1:`)
-  // The chat: one marker for the switch, written in the workbench's language.
+  // The switch is shown: one line over the chat, in the workbench's language, until the user closes it. (The transcript
+  // records the same words as a marker beside the call that switched; the compact transcript folds that with the turn's
+  // work, so the line over the chat is what stays in view.)
   expect(markers(session)).toEqual(['Now working on requirement "200 mm F/8 objective", solution s1'])
-  await expect(chat(page).getByText('Now working on requirement "200 mm F/8 objective", solution s1')).toBeVisible()
+  await expect(chat(page).locator('[data-context-summary]').filter({ hasText: 'Now working on requirement "200 mm F/8 objective"' })).toHaveCount(1)
+  const line = page.locator('[data-os-optics-requirement-switch]')
+  await expect(line).toBeVisible()
+  await expect(line).toHaveAttribute('data-os-optics-requirement-switch', 'requirement')
+  await expect(line.locator('.osw-switch-text')).toHaveText(designBindingEn['binding.switched.requirement'].replace('{name}', '200 mm F/8 objective').replace('{solution}', 's1'))
+  await line.locator('[data-os-optics-requirement-switch-close]').click()
+  await expect(line).toHaveCount(0)
   // The Viewer follows: its select names the new requirement.
   await expect.poll(() => selects().at(-1), { timeout: 30_000 }).toMatchObject({ session, design: second.design, scope: 'design' })
   expect(requirements().map(r => r.name)).toEqual(['780 nm 2x beam expander', '200 mm F/8 objective'])
