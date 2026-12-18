@@ -5,7 +5,8 @@
  * - P1.3 / P2.3: the registration's `name`, `requirement` and `revisions`, with `title` and `spec` kept in step; `new`
  *   takes a name and a statement; a record the Kit wrote outside the app lists and binds.
  * - P1.2 / D7: the tool `requirement` with its alias `design`; what the model reads uses Requirement, Solution, Node.
- * - P2.1: the choice before the first write (refused once, the exact text, the same step refused again, then the escape).
+ * - P2.1: the choice before the first write is the lead's (the lead refused until it chooses, the exact texts, a helper
+ *   refused without counting, the notice to the lead, the two limits and the last resort, the person's answer).
  * - P2.2: the session context lists the workspace's requirements and says to bind first.
  * - P2.4: a switch of requirement or solution is one notice of the lead's next step.
  * - P3.2 / P3.6: `solution` through the Kit (and the Host's fallback without the command), solution folders, the earlier
@@ -1019,7 +1020,7 @@ test('gate-and-binding-2: continue without a solution never takes a solution fro
   writeFileSync(join(folder, 's1', 'project.json'), '{"a":1}\n')
   nodeTree(designDir(ws, id), 'aaaa1111', { project: { a: 1 } }, 's1')
   allowed(await h.call(a, 'bash', WRITE))
-  // The second conversation is refused once; the text says what continuing a requirement in use gives it.
+  // The second conversation is refused until it chooses; the text says what continuing a requirement in use gives it.
   const b = h.addAgent('S-b', ws, undefined, 'running')
   const choice = denied(await h.call(b, 'bash', WRITE), 'REQUIREMENT_CHOICE')
   assert.match(choice, /^1\. d-\w+ "780 nm 2x beam expander": 2x, 780 nm \[in progress; /m)

@@ -1,7 +1,7 @@
 /**
  * The requirement tree in a real `dsh web` runtime with the product composition, the plugin tarball and the
  * deterministic mock model (no browser, no paid calls): the four scenarios of the plan (section 2.4), two conversations
- * on one requirement at once, and the escape of the choice before the first write. Each conversation is one scripted
+ * on one requirement at once, and the choice before the first write (the lead's, and its last resort). Each conversation is one scripted
  * lead (`scriptMarker`); a second prompt of the same conversation starts a new script.
  *
  * | Scenario | What is checked |
@@ -291,8 +291,8 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     const [first] = requirementsOf(ws)
     const folder = join(ws.path, ...first.workdir.split('/'))
     try {
-      // Conversation B, while A works: it looks first (no question, no new requirement), is asked once at its first
-      // write, and continues the requirement.
+      // Conversation B, while A works: it looks first (no question, no new requirement), is refused at its first
+      // write with the choice, and continues the requirement.
       const b = await converse(ws, 'Continue the portrait lens with an aspheric front element.', [
         [sh(`"${kit.bin}" node status`)],
         [sh(`"${kit.bin}" requirement list`)],
