@@ -1,9 +1,11 @@
 /**
- * The design binding on the Host (`design-binding.ts`): the store, lineage inheritance, the design-write gate with its
- * automatic registration, the `design` tool and the route, on synthetic temporary workspaces and fake runtime services.
- * The owner's behaviour table: answer-only creates nothing; `new` is a new design even for the same spec; one
- * reliable match continues; a variant keeps the baseline; derive keeps provenance; show is read-only; an ambiguous
- * continue asks in User-Directed mode and starts a new safe design in Autonomous mode, originals untouched.
+ * The requirement binding on the Host (`design-binding.ts`): the store, lineage inheritance, the write gate with its
+ * automatic registration, the `requirement` tool (alias `design`) and the route, on synthetic temporary workspaces and
+ * fake runtime services. The owner's behaviour table: answer-only creates nothing; `new` is a new requirement even for
+ * the same statement; one reliable match continues; a new solution leaves the one it started from untouched; derive
+ * keeps provenance; show is read-only; an ambiguous continue asks in User-Directed mode and starts a new safe
+ * requirement in Autonomous mode, originals untouched. (The choice before the first write, the record's name and
+ * statement, solutions through the Kit and the switch marker: `requirement-tree.test.ts`.)
  */
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -120,7 +122,7 @@ test('titles and matches: clipped titles, one id or exact title wins, words matc
   assert.equal([...clip('x'.repeat(200), TITLE_MAX)].length, TITLE_MAX)
   assert.equal(clip('  50 mm\n  F/1.4  ', 60), '50 mm F/1.4')
   assert.equal(autoFields('设计一个 50 mm F1.4 人像镜头', new Date()).title, '设计一个 50 mm F1.4 人像镜头')
-  assert.match(autoFields(undefined, new Date(Date.UTC(2026, 0, 2, 3, 4))).title, /^Design 2026-01-02 03:04$/)
+  assert.match(autoFields(undefined, new Date(Date.UTC(2026, 0, 2, 3, 4))).title, /^Requirement 2026-01-02 03:04$/)
   const rec = (id: string, title: string, spec: string) => ({ schema: 'os-optics.design' as const, v: 1 as const, id, title, spec,
     created_at: '', updated_at: '', created_by: { root: 'r' }, source: null })
   const records = [rec('d-1', '50 mm portrait lens', 'f=50 F/1.4'), rec('d-2', '50 mm macro lens', 'f=50 F/2.8'), rec('d-3', 'Laser expander', '10x')]
@@ -175,7 +177,7 @@ test('bindings persist atomically in the data folder; without one they live in m
   assert.equal(warnings.length, 1)
 })
 
-test('lineage: a helper follows its lead (and its variant); rewind copies, side keeps the design only; cold Sessions through stat', async () => {
+test('lineage: a helper follows its lead (and its solution); rewind copies, side keeps the requirement and solution; cold Sessions through stat', async () => {
   const headers: Record<string, HeaderLike> = {
     'S-lead': { id: 'S-lead' },
     'S-cmd': { id: 'S-cmd', origin: 'subagent', parentSession: 'S-lead' },
@@ -200,7 +202,8 @@ test('lineage: a helper follows its lead (and its variant); rewind copies, side 
   assert.deepEqual({ ...rewind, bound_at: 't' }, { ...bound, origin: 'inherited' })
   const side = await store.ensureBinding({ id: 'S-side', session: { header: headers['S-side']! } })
   assert.equal(side?.design, 'd-000000000001')
-  assert.equal(side?.variant, undefined)
+  assert.equal(side?.variant, 'wide')
+  assert.equal(side?.base, undefined)
   assert.equal(side?.origin, 'inherited')
   assert.equal((await store.ensureBinding({ id: 'S-rw2', session: { header: headers['S-rw2']! } }))?.design, 'd-000000000001')
   // A helper's own variant binds that helper (and its own helpers) only.
@@ -223,7 +226,9 @@ test('new: a new design per request, even for the same spec; the same request ag
   const record = readDesign(ws, id)!
   assert.deepEqual({ title: record.title, spec: record.spec, root: record.created_by.root, source: record.source },
     { title: '50 mm portrait', spec: 'f=50 F/1.4', root: 'S-a', source: null })
+  assert.deepEqual([record.name, record.requirement], ['50 mm portrait', 'f=50 F/1.4'])
   assert.equal(store.bindingFor('S-a')?.origin, 'agent')
+  assert.equal(first.binding!.variant, 's1', 'a new requirement starts on its first solution')
   // A retried call: same design.
   const again = ok(await run(d, lead('S-a', ws), { action: 'new', title: ' 50 MM portrait ', spec: 'f=50  F/1.4' }))
   assert.equal(again.binding!.design, id)
@@ -269,24 +274,25 @@ test('continue: one reliable match binds it; ambiguous asks (User-Directed) or s
   assert.equal(store.bindingFor('S-2')?.design, b)
 })
 
-test('variant: a working copy of the bound design from its head node; the baseline branch is never the variant', async () => {
+test('variant (the earlier name of solution): a new solution of the bound requirement from the newest node of the current one', async () => {
   const ws = tmp()
   const store = new DesignBindings().configure({ header: id => (id === 'S-helper' ? { id, origin: 'subagent', parentSession: 'S-lead' } : undefined) })
   const d = deps(store)
   refused(await run(d, lead('S-lead', ws), { action: 'variant' }), 'DESIGN_NOT_FOUND')
   const id = ok(await run(d, lead('S-lead', ws), { action: 'new', title: 'Expander', spec: '10x' })).binding!.design
-  tree(designDir(ws, id), 'abcdef1234')
+  tree(designDir(ws, id), 'abcdef1234', 's1')
   const record = readFileSync(join(designDir(ws, id), 'design.json'), 'utf8')
   const variant = ok(await run(d, lead('S-lead', ws), { action: 'variant', name: 'wide' })).binding!
   assert.deepEqual({ design: variant.design, variant: variant.variant, base: variant.base }, { design: id, variant: 'wide', base: 'abcdef1234' })
   assert.equal(readFileSync(join(designDir(ws, id), 'design.json'), 'utf8'), record)
-  assert.equal(readFileSync(join(designDir(ws, id), 'refs', 'heads', 'main'), 'utf8'), 'abcdef1234\n')
-  refused(await run(d, lead('S-lead', ws), { action: 'variant', name: 'main' }), 'DESIGN_INVALID')
+  assert.equal(readFileSync(join(designDir(ws, id), 'refs', 'heads', 's1'), 'utf8'), 'abcdef1234\n')
+  refused(await run(d, lead('S-lead', ws), { action: 'variant', name: 'variants' }), 'DESIGN_INVALID')
   refused(await run(d, lead('S-lead', ws), { action: 'variant', name: 'Bad Name' }), 'DESIGN_INVALID')
   refused(await run(d, lead('S-lead', ws), { action: 'variant', base: 'not-a-node' }), 'DESIGN_INVALID')
   const named = ok(await run(d, lead('S-lead', ws), { action: 'variant' })).binding!
-  assert.match(named.variant!, /^v-[0-9a-f]{6}$/)
-  // A helper's variant binds that helper only.
+  assert.match(named.variant!, /^s[0-9]+$/)
+  assert.notEqual(named.variant, 's1')
+  // A helper's solution binds that helper only.
   const helper: Caller = { id: 'S-helper', header: { id: 'S-helper', origin: 'subagent', parentSession: 'S-lead' }, root: 'S-lead', workspace: ws }
   const own = ok(await run(d, helper, { action: 'variant', name: 'narrow', base: 'abcdef1234' })).binding!
   assert.equal(own.variant, 'narrow')
@@ -344,7 +350,7 @@ test('show and list are read-only: metadata, the head node (the Kit only for tha
   refused(await run(d, lead('S-1', ws), { action: 'show', design: 'd-ffffffffffff' }), 'DESIGN_NOT_FOUND')
 
   const listed = ok(await run(deps(store, { running: ['S-2'] }), lead('S-1', ws), { action: 'list' }))
-  assert.deepEqual(listed.designs!.map(r => [r.title, r.status]), [['Theirs', 'active'], ['Mine', 'idle'], ['Historical records', 'historical']])
+  assert.deepEqual(listed.designs!.map(r => [r.title, r.status]), [['Theirs', 'active'], ['Mine', 'idle'], ['History (read-only)', 'historical']])
   mkdirSync(join(ws, 'deliverable'))
   writeFileSync(join(ws, 'deliverable', 'outcome.json'), JSON.stringify({ design: mine.design, status: 'DELIVERED' }))
   assert.equal(ok(await run(d, lead('S-1', ws), { action: 'current' })).design!.status, 'delivered')
@@ -380,20 +386,20 @@ test('a helper\'s variant never outlives its conversation\'s design: new, contin
     assert.equal(store.bindingFor('S-h')?.variant, 'wide')
   }
   await takeVariant()
-  // The idle helper's lead moves the conversation: the helper follows it, without the old variant.
+  // The idle helper's lead moves the conversation: the helper follows it, on the lead's solution.
   const b = ok(await run(deps(store), lead('S-lead', ws), { action: 'new', title: 'B 50 mm', spec: '' })).binding!.design
   assert.notEqual(b, a)
   assert.equal(store.bindingFor('S-h')?.design, b)
-  assert.equal(store.bindingFor('S-h')?.variant, undefined)
+  assert.equal(store.bindingFor('S-h')?.variant, 's1')
   assert.equal(store.ownBinding('S-h'), undefined)
   assert.equal(store.envOf(store.bindingFor('S-h')).DSH_OSO_DESIGN_ID, b)
   await takeVariant()
   ok(await run(deps(store), lead('S-lead', ws), { action: 'continue', design: a }))
-  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [a, undefined])
+  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [a, 's1'])
   await takeVariant()
   const c = ok(await run(deps(store), lead('S-lead', ws), { action: 'derive', source: a, title: 'C' })).binding!.design
-  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [c, undefined])
-  // A variant of the design the conversation is on stays (the lead's own variant changes nothing for it).
+  assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [c, 's1'])
+  // A solution of the requirement the conversation is on stays (the lead's own new solution changes nothing for it).
   await takeVariant()
   ok(await run(deps(store), lead('S-lead', ws), { action: 'variant', name: 'fast' }))
   assert.deepEqual([store.bindingFor('S-h')?.design, store.bindingFor('S-h')?.variant], [c, 'wide'])
@@ -505,11 +511,11 @@ test('gate: a command that sets a binding variable itself is denied, bound or no
   assert.equal(h.store.bindingFor('S-lead'), undefined)
 })
 
-test('the design tool: schema, an agent-only call, and actions through the store', async () => {
+test('the requirement tool: schema, an agent-only call, and actions through the store', async () => {
   const ws = tmp()
   const h = host()
   const def = h.tool()
-  assert.equal(def.name, 'design')
+  assert.equal(def.name, 'requirement')
   assert.deepEqual(def.parameters, TOOL_PARAMETERS)
   assert.deepEqual(def.output.schema, {})
   assert.deepEqual(def.output.render({}, { ok: true }), [{ type: 'text', text: '{"ok":true}' }])
@@ -566,7 +572,7 @@ test('the route: status, list, new, continue, variant, derive; busy while the co
   const moved = await h.post({ action: 'new', rootSessionId: 'S-lead', title: 'Another' })
   assert.equal(moved.status, 200)
   assert.notEqual(moved.body.binding.design, id)
-  assert.deepEqual([h.store.bindingFor('S-helper')?.design, h.store.bindingFor('S-helper')?.variant], [moved.body.binding.design, undefined])
+  assert.deepEqual([h.store.bindingFor('S-helper')?.design, h.store.bindingFor('S-helper')?.variant], [moved.body.binding.design, 's1'])
   assert.equal(hostCallEnv({}, { header: { id: 'S-helper', origin: 'subagent', parentSession: 'S-lead' }, root: 'S-lead' }).DSH_OSO_DESIGN_ID,
     moved.body.binding.design)
 })

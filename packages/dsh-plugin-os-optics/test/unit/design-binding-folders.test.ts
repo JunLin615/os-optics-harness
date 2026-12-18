@@ -1,7 +1,8 @@
 /**
- * Working folders of the design binding (round 9, Decision 1), on synthetic temporary workspaces and fake runtime
- * services: every working copy has its own folder (`designs/<folder>/main`, `.../variants/<v>`) fixed at registration,
- * created and seeded once by the Host (a fake seeder, and the real `kitSeeder` against a fake Kit Python that honours
+ * Working folders of the requirement binding, on synthetic temporary workspaces and fake runtime services: every
+ * solution has its own folder (`designs/<folder>/<solution>`; a folder made before solutions stays where it is,
+ * `.../main` and `.../variants/<v>`) under the requirement's folder fixed at registration, created and seeded once by
+ * the Host (a fake seeder, and the real `kitSeeder` against a fake Kit Python that honours
  * the contract interface), with the workspace's `scripts/`/`schemas/` linked in; the tool gate keeps a bound Session's
  * shell calls and file writes inside it (`DESIGN_SCOPE`; a call without a workdir and relative paths run in it, the
  * effective folder the runtime's `working-directory/access` answers) and stops a conversation whose working copy
@@ -69,6 +70,7 @@ interface FakeAgent { id: string; status: string; session: { header: HeaderLike 
 
 function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: string; platform?: NodeJS.Platform; link?: LinkMaker } = {}) {
   let preExecute: Listener | undefined
+  let preStep: ((payload: any, next: () => Promise<any>) => Promise<any>) | undefined
   let access: ((request: any, next: () => Promise<string>) => Promise<string>) | undefined
   let context: any
   let tool: any
@@ -98,6 +100,7 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
     },
     on: (event: string, listener: any) => {
       if (event === 'tools/pre-execute') preExecute = listener
+      if (event === 'agent/pre-step') preStep = listener
       if (event === 'working-directory/access') access = listener
     },
     inject: (_names: string[], callback: (child: any) => void) => {
@@ -123,6 +126,8 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
   const call = async (agent: FakeAgent, name: string, args: unknown, decision: any = { kind: 'allow' }): Promise<any> =>
     preExecute!({ name, arguments: Object.freeze(args), agent }, async () => decision)
   const design = async (agent: FakeAgent, args: Record<string, string>): Promise<any> => tool.execute(args, { agent })
+  /** One `agent/pre-step` of an agent (the runtime fires it before every step). */
+  const step = async (agent: FakeAgent, messages: unknown[] = []): Promise<any> => preStep!({ agent }, async () => ({ kind: 'enter', messages }))
   /** The runtime's `workingDirectory.ensure` (`path` null) or `set` (a path) for an agent whose directory is `current`. */
   const ensure = async (agent: FakeAgent, path: string | null = null, current = agent.session.header.cwd!): Promise<string> =>
     access!({ agent, path, signal: new AbortController().signal }, async () => current)
@@ -131,7 +136,7 @@ function host(options: { data?: string; seed?: DesignSeeder; firstMessage?: stri
     const response: Response = await route.fetch(new Request('http://x/', { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
   }
-  return { store, agents, addAgent, call, design, post, warnings, moves, ensure, contextText, context: () => context }
+  return { store, agents, addAgent, call, design, step, post, warnings, moves, ensure, contextText, context: () => context }
 }
 const allowed = (decision: any): void => assert.deepEqual(decision, { kind: 'allow' })
 const denied = (decision: any, code: string): string => {
@@ -154,8 +159,8 @@ test('folder names: the same title in two designs gets two folders; the user\'s 
   assert.equal(ra.workdir, `designs/${designFolderName('50 mm Portrait!', a.design)}`)
   assert.match(ra.workdir!, /^designs\/50-mm-portrait-[0-9a-f]{6}$/)
   assert.notEqual(ra.workdir, rb.workdir)
-  assert.equal(a.dir, join(ws, ...ra.workdir!.split('/'), 'main'))
-  assert.equal(b.dir, join(ws, ...rb.workdir!.split('/'), 'main'))
+  assert.equal(a.dir, join(ws, ...ra.workdir!.split('/'), 's1'))
+  assert.equal(b.dir, join(ws, ...rb.workdir!.split('/'), 's1'))
   assert.ok(existsSync(a.dir!) && existsSync(b.dir!))
   // A folder of the user's own with that name, and one another design claims: skipped.
   const id = 'd-000000abcdef'
@@ -278,7 +283,7 @@ test('kitSeeder: runs the Kit Python with the seeder module and no binding varia
 
 // ------------------------------------------------------------------------------------------------ seeding
 
-test('a variant starts from its base node, the baseline stays byte-identical while the variant changes; never re-seeded', async () => {
+test('a new solution starts from its base node, the solution it started from stays byte-identical while it changes; never re-seeded', async () => {
   const ws = tmp()
   workspaceScripts(ws)
   const calls: SeedCall[] = []
@@ -288,31 +293,31 @@ test('a variant starts from its base node, the baseline stays byte-identical whi
   assert.equal(calls.length, 0, 'a new design starts empty')
   // The baseline's own work, committed as node abcdef12 (the node holds that version).
   writeFileSync(join(a.dir!, 'project.json'), '{"surfaces":[1,2]}\n')
-  nodeTree(designDir(ws, a.design), 'abcdef12', { project: { surfaces: [1, 2] } })
+  nodeTree(designDir(ws, a.design), 'abcdef12', { project: { surfaces: [1, 2] } }, 's1')
   const original = readFileSync(join(a.dir!, 'project.json'))
   assert.ok(lstatSync(join(a.dir!, 'scripts')).isSymbolicLink())
 
   const wide = ok(await runAction(d, lead('S-a', ws), { action: 'variant', name: 'wide' }, 'agent')).binding!
-  assert.equal(wide.dir, join(ws, ...readDesign(ws, a.design)!.workdir!.split('/'), 'variants', 'wide'))
+  assert.equal(wide.dir, join(ws, ...readDesign(ws, a.design)!.workdir!.split('/'), 'wide'))
   assert.equal(wide.base, 'abcdef12')
   assert.deepEqual(calls.map(c => [c.design, c.node]), [[a.design, 'abcdef12']])
   assert.deepEqual(JSON.parse(readFileSync(join(wide.dir!, 'project.json'), 'utf8')), { surfaces: [1, 2] })
-  assert.ok(lstatSync(join(wide.dir!, 'scripts')).isSymbolicLink(), 'scripts/ linked into the variant too')
+  assert.ok(lstatSync(join(wide.dir!, 'scripts')).isSymbolicLink(), 'scripts/ linked into the new solution too')
   assert.deepEqual(store.envOf(store.bindingFor('S-a'))[BINDING_ENV.dir], wide.dir)
   // Editing the variant leaves the baseline (and the node) byte-identical.
   writeFileSync(join(wide.dir!, 'project.json'), '{"surfaces":[1,2,3]}\n')
   assert.deepEqual(readFileSync(join(a.dir!, 'project.json')), original)
-  // Binding the same working copy again (here a helper of another conversation): no re-seeding, the edit stays.
+  // Binding the same solution again (here another conversation returns to it by its name): no re-seeding, the edit stays.
   ok(await runAction(d, lead('S-b', ws), { action: 'continue', design: a.design }, 'agent'))
   ok(await runAction(d, lead('S-b', ws), { action: 'variant', name: 'wide' }, 'agent'))
   assert.equal(calls.length, 1)
   assert.equal(readFileSync(join(wide.dir!, 'project.json'), 'utf8'), '{"surfaces":[1,2,3]}\n')
-  // A variant of a design without nodes: a copy of the baseline's own files.
+  // A new solution from the current one of a requirement without nodes: a copy of the current solution's own files.
   const b = ok(await runAction(d, lead('S-c', ws), { action: 'new', title: 'Collimator', spec: '' }, 'agent')).binding!
   writeFileSync(join(b.dir!, 'notes.md'), 'n')
   mkdirSync(join(b.dir!, 'results'))
   const copy = ok(await runAction(d, lead('S-c', ws), { action: 'variant', name: 'wide' }, 'agent')).binding!
-  assert.notEqual(copy.dir, wide.dir, 'the same variant name in two designs: two folders')
+  assert.notEqual(copy.dir, wide.dir, 'the same solution name in two requirements: two folders')
   assert.equal(readFileSync(join(copy.dir!, 'notes.md'), 'utf8'), 'n')
   assert.equal(existsSync(join(copy.dir!, 'results')), false)
   assert.equal(calls.length, 1)
@@ -324,12 +329,12 @@ test('a variant whose seeding fails is refused: nothing bound, no folder left', 
   const failing: DesignSeeder = async () => ({ ok: false, message: 'NODE_NOT_FOUND: gone' })
   const d = deps(store, failing)
   const a = ok(await runAction(d, lead('S-a', ws), { action: 'new', title: 'Relay', spec: '' }, 'agent')).binding!
-  nodeTree(designDir(ws, a.design), 'abcdef12')
+  nodeTree(designDir(ws, a.design), 'abcdef12', undefined, 's1')
   const failure = refused(await runAction(d, lead('S-a', ws), { action: 'variant', name: 'wide' }, 'agent'), 'UNAVAILABLE')
   assert.match(failure.error.message, /abcdef12.*NODE_NOT_FOUND: gone; nothing changed/)
   assert.deepEqual(store.bindingFor('S-a'), a)
-  const variants = join(ws, ...readDesign(ws, a.design)!.workdir!.split('/'), 'variants')
-  assert.equal(existsSync(variants), false)
+  const wide = join(ws, ...readDesign(ws, a.design)!.workdir!.split('/'), 'wide')
+  assert.equal(existsSync(wide), false)
 })
 
 test('derive: from the source node (else the source\'s baseline files); a failed seeding registers nothing; legacy starts empty', async () => {
@@ -345,7 +350,7 @@ test('derive: from the source node (else the source\'s baseline files); a failed
   const derived = ok(await runAction(d, lead('S-2', ws), { action: 'derive', source: `${src.design}@abcdef12`, title: 'Faster lens' }, 'agent')).binding!
   assert.deepEqual(calls.at(-1), { workspace: ws, design: src.design, node: 'abcdef12', outDir: calls.at(-1)!.outDir })
   assert.deepEqual(JSON.parse(readFileSync(join(derived.dir!, 'project.json'), 'utf8')), { v: 1 })
-  assert.match(derived.dir!, /designs\/faster-lens-[0-9a-f]{6}\/main$/)
+  assert.match(derived.dir!.replace(/\\/g, '/'), /designs\/faster-lens-[0-9a-f]{6}\/s1$/)
   writeFileSync(join(derived.dir!, 'project.json'), '{"v":9}\n')
   assert.deepEqual(readFileSync(join(src.dir!, 'project.json')), before)
   // No node named: the source's HEAD node.
@@ -409,9 +414,10 @@ test('gate: a bound Session runs shell calls in its folder (no workdir, relative
     allowed(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Add File: ${join(dir, 'a.json')}\n+{}\n*** End Patch` }))
     denied(await h.call(agent, 'str_replace_editor', { command: 'create', path: join(ws, 'x.md') }), 'DESIGN_SCOPE')
     allowed(await h.call(agent, 'str_replace_editor', { command: 'view', path: join(ws, 'x.md') }))
-    // Reads, other tools and the design tool are never gated.
+    // Reads, other tools and the requirement tool (under both names) are never gated.
     allowed(await h.call(agent, 'read', { file_path: join(ws, 'project.json') }))
     allowed(await h.call(agent, 'todo_write', { todos: [] }))
+    allowed(await h.call(agent, 'requirement', { action: 'current' }))
     allowed(await h.call(agent, 'design', { action: 'current' }))
   }
   // Another listener's denial still stands for an in-scope call.
@@ -422,7 +428,7 @@ test('gate: a bound Session runs shell calls in its folder (no workdir, relative
   assert.equal(h.store.envOf(h.store.bindingFor('S-helper'))[BINDING_ENV.dir], dir)
 })
 
-test('gate: an unbound conversation\'s first write registers its design before it runs: allowed once in the new folder, no denial', async () => {
+test('gate: in a workspace without requirements an unbound conversation\'s first write registers its requirement before it runs: allowed once in the new folder, no denial', async () => {
   const ws = tmp()
   const data = tmp()
   const h = host({ data, firstMessage: 'Design a laser beam expander 10x' })
@@ -436,31 +442,34 @@ test('gate: an unbound conversation\'s first write registers its design before i
   assert.equal(existsSync(join(ws, '.os-optics')), false)
   assert.equal(existsSync(join(ws, 'designs')), false)
   assert.equal(await h.ensure(lead), ws, 'unbound: the runtime\'s own directory')
-  assert.match(h.contextText(lead), /per-design folder chosen at the first design write/)
+  assert.match(h.contextText(lead), /has no requirement yet, and this workspace has none\. Before the first command or file write of design work, bind one: `requirement` \{"action":"new"/)
   // The first write (no workdir): registered and bound first, then allowed; the runtime runs it in the new folder.
   allowed(await h.call(lead, 'bash', { command: 'python create_project.py' }))
   const record = listDesigns(ws)[0]!
-  const dir = join(ws, ...record.workdir!.split('/'), 'main')
-  assert.equal(h.store.bindingFor('S-lead')?.dir, dir)
+  const dir = join(ws, ...record.workdir!.split('/'), 's1')
+  assert.deepEqual([h.store.bindingFor('S-lead')?.dir, h.store.bindingFor('S-lead')?.variant], [dir, 's1'])
+  assert.equal(h.store.envOf(h.store.bindingFor('S-lead'))[BINDING_ENV.variant], 's1', 'the first solution of a new requirement is carried too')
   assert.ok(existsSync(dir))
   assert.equal(await h.ensure(lead), dir)
-  assert.equal(h.contextText(lead), `Design working folder: ${dir}. Shell commands without a workdir and relative file paths run there; the workspace ${ws} stays readable by absolute path.`)
+  assert.equal(h.contextText(lead), `Requirement: ${record.id} ("Design a laser beam expander 10x"), solution s1. Working folder: ${dir}. Shell commands without a workdir and relative file paths run there; the workspace ${ws} stays readable by absolute path.`)
   allowed(await h.call(lead, 'bash', { command: 'os-optics-kit node commit p.json -m x' }))
   assert.equal(listDesigns(ws).length, 1)
-  // A relative first file write: the same.
-  const other = h.addAgent('S-other', ws)
+  // A relative first file write in another empty workspace: the same.
+  const ws2 = tmp()
+  const other = h.addAgent('S-other', ws2)
   allowed(await h.call(other, 'write', { file_path: 'project.json', content: '{}' }))
-  assert.equal(listDesigns(ws).length, 2)
-  assert.notEqual(h.store.bindingFor('S-other')?.dir, dir)
+  assert.equal(listDesigns(ws2).length, 1)
   // An explicit workdir (or path) outside the new folder, the workspace root included, is still denied once, naming it.
-  const third = h.addAgent('S-third', ws)
-  const reason = denied(await h.call(third, 'bash', { command: 'python create_project.py', workdir: ws }), 'DESIGN_SCOPE')
+  const ws3 = tmp()
+  const third = h.addAgent('S-third', ws3)
+  const reason = denied(await h.call(third, 'bash', { command: 'python create_project.py', workdir: ws3 }), 'DESIGN_SCOPE')
   const thirdDir = h.store.bindingFor('S-third')!.dir!
-  assert.ok(reason.includes('registered design') && reason.includes(thirdDir) && reason.includes('did not run'), reason)
-  const fourth = h.addAgent('S-fourth', ws)
-  denied(await h.call(fourth, 'write', { file_path: join(ws, 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
-  assert.equal(existsSync(join(ws, 'project.json')), false)
-  assert.equal(listDesigns(ws).length, 4)
+  assert.ok(reason.includes('registered requirement') && reason.includes(thirdDir) && reason.includes('did not run'), reason)
+  const ws4 = tmp()
+  const fourth = h.addAgent('S-fourth', ws4)
+  denied(await h.call(fourth, 'write', { file_path: join(ws4, 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
+  assert.equal(existsSync(join(ws4, 'project.json')), false)
+  assert.equal(listDesigns(ws4).length, 1)
 })
 
 test('read-only lookups: the conservative allowlist (Codex cases A-E are writes); PowerShell names are case-insensitive', () => {
@@ -574,17 +583,20 @@ test('two conversations at once: separate folders; each is kept out of the other
   denied(await h.call(one, 'write', { file_path: join(b.binding.dir, 'project.json'), content: '{}' }), 'DESIGN_SCOPE')
   allowed(await h.call(two, 'bash', { command: 'true', workdir: b.binding.dir }))
   denied(await h.call(two, 'bash', { command: 'true', workdir: a.binding.dir }), 'DESIGN_SCOPE')
-  // Two helpers of one conversation taking the same variant name at once: one folder, seeded once.
+  // Two helpers of one conversation starting a solution of the same name at once: each gets its own (one keeps the
+  // name, the other a suffix), each seeded once; neither is refused.
   const calls: SeedCall[] = []
   const h2 = host({ seed: fakeSeeder(calls) })
   const lead = h2.addAgent('S-lead', ws)
   const c = await h2.design(lead, { action: 'new', title: 'Third', spec: '' })
-  nodeTree(designDir(ws, c.binding.design), 'abcdef12')
+  nodeTree(designDir(ws, c.binding.design), 'abcdef12', undefined, 's1')
   const x = h2.addAgent('S-x', ws, 'S-lead')
   const y = h2.addAgent('S-y', ws, 'S-lead')
   const [vx, vy] = await Promise.all([h2.design(x, { action: 'variant', name: 'fast' }), h2.design(y, { action: 'variant', name: 'fast' })])
-  assert.equal(vx.binding.dir, vy.binding.dir)
-  assert.equal(calls.length, 1)
+  assert.deepEqual([vx.ok, vy.ok], [true, true], JSON.stringify([vx, vy]))
+  assert.deepEqual([vx.binding.variant, vy.binding.variant].sort(), ['fast', 'fast-2'])
+  assert.notEqual(vx.binding.dir, vy.binding.dir)
+  assert.equal(calls.length, 2)
 })
 
 test('reopen: a new plugin instance reads bindings.json (with dir) and gates the same folder', async () => {
@@ -635,6 +647,7 @@ test('a round-8 binding without dir: the registration gets a workdir (other fiel
   const workdir = `designs/${designFolderName('Old portrait', id)}-2`
   const rewritten = JSON.parse(readFileSync(join(designDir(ws, id), 'design.json'), 'utf8'))
   assert.deepEqual(rewritten, { ...round8, workdir })
+  // The binding names no solution (made before solutions): the baseline folder `main`, where it always was.
   const dir = join(ws, ...workdir.split('/'), 'main')
   assert.equal(JSON.parse(readFileSync(join(data, ...BINDINGS_FILE), 'utf8')).sessions['S-old'].dir, dir)
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'project.json'), 'utf8')), { from: 'head' }, 'its HEAD version, best effort')
@@ -654,7 +667,7 @@ test('a round-8 binding without dir: the registration gets a workdir (other fiel
   assert.ok(h2.warnings.some(w => w.includes('no Kit')), h2.warnings.join('\n'))
 })
 
-test('take over: a later explicit continue of the same working copy by another conversation stops the first one\'s writes until it continues back', async () => {
+test('take over: a later explicit continue of the same solution by another conversation stops the first one\'s writes until it continues back', async () => {
   const ws = tmp()
   const data = tmp()
   const h = host({ data })
@@ -669,7 +682,7 @@ test('take over: a later explicit continue of the same working copy by another c
   assert.equal((await h.design(b, { action: 'continue', design: id })).binding.dir, dir)
   for (const agent of [a, helper]) {
     const reason = denied(await h.call(agent, 'bash', { command: 'true', workdir: dir }), 'DESIGN_TAKEN_OVER')
-    assert.ok(reason.includes('S-b') && reason.includes('continue') && reason.includes(dir), reason)
+    assert.ok(reason.includes('S-b') && reason.includes('{"action":"solution","solution":"s1"}') && reason.includes(dir), reason)
     denied(await h.call(agent, 'write', { file_path: join(dir, 'p.json'), content: '' }), 'DESIGN_TAKEN_OVER')
     allowed(await h.call(agent, 'read', { file_path: join(dir, 'p.json') }))
   }
@@ -685,7 +698,7 @@ test('take over: a later explicit continue of the same working copy by another c
   allowed(await h.call(a, 'bash', { command: 'true', workdir: dir }))
   allowed(await h.call(helper, 'write', { file_path: join(dir, 'p.json'), content: '' }))
   denied(await h.call(b, 'bash', { command: 'true', workdir: dir }), 'DESIGN_TAKEN_OVER')
-  // Another working copy is not taken over: B's own variant writes freely.
+  // Another solution is not taken over: B's own new solution writes freely.
   const own = await h.design(b, { action: 'variant', name: 'mine' })
   allowed(await h.call(b, 'bash', { command: 'true', workdir: own.binding.dir }))
   allowed(await h.call(a, 'bash', { command: 'true', workdir: dir }))

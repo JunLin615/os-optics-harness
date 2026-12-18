@@ -18,9 +18,10 @@
  * independent review itself (through the Kit and the runtime's subagent service) when the lead ignores the checkpoint
  * and keeps working alone, keeps a Kit task or review to a single helper, and keeps reviews independent. "Stop whole
  * design" (`design-stop.ts`) stops a conversation's lead and every helper it still runs, without archive. Each
- * conversation writes one registered optical design (`design-binding.ts`: the `design` tool, its route, and a new
- * design registered automatically at the first design write of a conversation that has none), and every command it
- * runs carries that binding. The project
+ * conversation writes one solution of one registered requirement at a time (`design-binding.ts`: the `requirement`
+ * tool with its alias `design`, its route, the choice before the first write in a workspace that already has
+ * requirements, and a new requirement registered automatically at the first write in one that has none), and every
+ * command it runs carries that binding. The project
  * Viewers route (`workspace-viewer.ts`) lists the projects workbench windows show, for the OS Optics launcher to serve.
  */
 import z from '@deepseek-ai/schemastery'
@@ -30,7 +31,7 @@ import { installPolicy, type PolicyHostContext } from './policy-host.ts'
 import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
 import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
 import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, type ObserverContext } from './team-observer.ts'
-import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner } from './design-binding.ts'
+import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner, type KitHostRunner } from './design-binding.ts'
 import { installRunPublish, type RunPublishContext } from './run-publish.ts'
 import { installConnectionTest, type ConnectionHostContext } from './connection-test.ts'
 import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from './default-model.ts'
@@ -90,6 +91,15 @@ function kitNodeLog(hostEnv: NodeJS.ProcessEnv): KitHeadRunner {
   }
 }
 
+/** One Kit command in a workspace, through the same Kit the team observer runs (never a shell). */
+function kitHost(hostEnv: NodeJS.ProcessEnv): KitHostRunner {
+  return async (args, workspace, env) => {
+    const command = await resolveKitCommand({ env: hostEnv })
+    if ('missing' in command) return { exit: 'KIT_NOT_FOUND', stdout: '', stderr: '' }
+    return runKitProcess(command.file, [...command.args, ...args], { cwd: workspace, env: kitProcessEnv(env, command) })
+  }
+}
+
 export function apply(ctx: HostContext, config: HostConfig): void {
   let provider: ProjectSkillProvider | undefined
   ctx.skills.registerProvider((control) => {
@@ -123,10 +133,10 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // before the design binding, so its pre-execute listener is outside the gate's: it captures a call after every gate
   // decided (`await next()` first), when a registration of that very call is already visible.
   installRunPublish(ctx as unknown as RunPublishContext, { bindings: designBindings })
-  // The design binding: each conversation writes one registered design (`design` tool, route, automatic registration
-  // before the first write); its shell calls and the host's Kit calls carry it (`DSH_OSO_DESIGN_*`) and run in its
-  // working folder (`working-directory/access`).
-  installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env) })
+  // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,
+  // route, the choice or the automatic registration before the first write); its shell calls and the host's Kit calls
+  // carry it (`DSH_OSO_DESIGN_*`) and run in its working folder (`working-directory/access`).
+  installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env), kit: kitHost(process.env) })
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
   const team = installTeamObserver(ctx as unknown as ObserverContext, {

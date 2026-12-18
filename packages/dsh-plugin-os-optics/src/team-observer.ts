@@ -71,7 +71,7 @@ import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
   summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
-import { BINDING_ENV, DESIGNS_DIR, DESIGN_STORE_DIR, type DesignBinding } from './design-binding-contract.ts'
+import { BINDING_ENV, DESIGNS_DIR, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
 export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
 export const REVIEW_CHECK_KIND = 'os-optics-review-check'
@@ -443,6 +443,35 @@ export function kitAnswer(text: string): Record<string, unknown> | undefined {
     } catch { /* not JSON */ }
   }
   return undefined
+}
+
+/**
+ * Whether a Kit refusal says the Kit does not know the command or option at all (an earlier Kit): its parser's usage
+ * error (`ValueError`: "invalid choice", "unrecognized arguments"). The Host then does without the command.
+ */
+export function kitLacksCommand(error: { readonly code?: unknown; readonly message?: unknown }): boolean {
+  return (error.code === undefined || error.code === 'ValueError')
+    && /invalid choice|unrecognized arguments|arguments are required/.test(String(error.message ?? ''))
+}
+
+/**
+ * What the delivery step marks for a written outcome of solution `solution` (P4.4), or undefined when there is nothing
+ * to mark (the outcome is not DELIVERED): the delivered node, which is the last committed node the outcome lists for
+ * this solution, else the solution's newest node (`head`; every finished run is a node); or, for a deliverable that
+ * has no node at all, the outcome's Project file to commit with the mark.
+ */
+export function deliveryTarget(outcome: unknown, solution: string, head: string | undefined):
+{ node: string } | { project: string } | undefined {
+  const doc = outcome as { status?: unknown; nodes?: unknown; project?: unknown } | null
+  if (doc === null || typeof doc !== 'object' || doc.status !== 'DELIVERED') return undefined
+  const listed = (Array.isArray(doc.nodes) ? doc.nodes : []).filter((n): n is { id: string; branch?: unknown } =>
+    n !== null && typeof n === 'object' && typeof (n as { id?: unknown }).id === 'string' && NODE_ID_PATTERN.test((n as { id: string }).id)
+    && (n as { status?: unknown }).status !== 'PENDING_KIT_NODE')
+    .filter(n => n.branch === undefined || n.branch === null || n.branch === solution)
+  const node = listed.at(-1)?.id ?? (head !== undefined && NODE_ID_PATTERN.test(head) ? head : undefined)
+  if (node !== undefined) return { node }
+  const path = (doc.project as { path?: unknown } | null | undefined)?.path
+  return typeof path === 'string' && path !== '' ? { project: path } : undefined
 }
 
 /** The text of a user message: its text parts, verbatim, joined. */
@@ -997,6 +1026,8 @@ interface RootState {
   reviewsAtWork: ReadonlySet<string>
   /** A delivery check is being made now. */
   delivering: boolean
+  /** What the delivery step already marked in this conversation (a node id, or `commit:<Project path>`). */
+  readonly deliveryMarks: Set<string>
 }
 
 interface SubagentsLike {
@@ -1102,6 +1133,7 @@ export class TeamObserver {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
       work: 0, workDetail: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
+      deliveryMarks: new Set(),
     }
     const own = await this.ownEvents(root)
     for (const [index, event] of own.entries()) {
@@ -1353,6 +1385,7 @@ export class TeamObserver {
     // Children never get checkpoints; the root's own calls (nested ones included) decide.
     if (isSubagent(agent.session.header)) return
     if (signal.kind === 'terminal') {
+      try { await this.markDelivered(agent, state) } catch (error) { this.ctx.logger?.warn(`os-optics team observer: delivery mark: ${errorText(error)}`) }
       await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
       return
     }
@@ -1636,6 +1669,46 @@ export class TeamObserver {
       const id = await subagents?.resolveName(agent, name, exec.signal ?? new AbortController().signal)
       if (typeof id === 'string') this.bindings.set(id, Promise.resolve(binding))
     } catch { /* the binding is read from the helper's own first message instead */ }
+  }
+
+  /**
+   * Delivery marks the delivered node (P4.4): after the root lead wrote a DELIVERED outcome for its bound solution, the
+   * Host tells the Kit `node mark <node> delivery` (`deliveryTarget`), or `node commit <Project> --mark delivery` for a
+   * deliverable that has no node, as the lead would (its identity, its binding). In every mode and for every preset:
+   * the mark records what was delivered, it asks for nothing. Once per node in a conversation. A Kit without the
+   * command (an earlier one) changes nothing and is not an error; any other failure is logged and tried again at the
+   * next outcome.
+   */
+  private async markDelivered(agent: LiveAgent, state: RootState): Promise<void> {
+    const binding = await this.designOf(agent)
+    if (binding === undefined) return
+    const dir = binding.dir !== undefined && binding.dir !== '' ? binding.dir : binding.workspace
+    let outcome: unknown
+    try { outcome = JSON.parse(await readFile(join(dir, OUTCOME), 'utf8')) } catch { return }
+    const solution = solutionOf(binding)
+    let head: string | undefined
+    try { head = (await readFile(join(designDir(binding), 'refs', 'heads', solution), 'utf8')).trim() } catch { head = undefined }
+    const target = deliveryTarget(outcome, solution, head)
+    if (target === undefined) return
+    const key = 'node' in target ? target.node : `commit:${target.project}`
+    if (state.deliveryMarks.has(key)) return
+    state.deliveryMarks.add(key)
+    const made = await this.kitFor(agent, 'node' in target ? binding.workspace : dir, binding)
+    if ('limit' in made) return
+    const done = await made.kit('node' in target ? ['node', 'mark', target.node, 'delivery']
+      : ['node', 'commit', target.project, '--mark', 'delivery', '-m', 'Delivered'])
+    const what = 'node' in target ? `node ${target.node}` : `Project ${target.project}`
+    if (done.limit === undefined) {
+      this.ctx.logger?.info?.(`os-optics team observer: delivery of requirement ${binding.design}, solution ${solution}: marked ${what}`)
+      return
+    }
+    const limit = done.limit
+    if (limit.code === 'KIT_FAILED' && kitLacksCommand({ code: limit.kitCode, message: limit.message })) {
+      this.ctx.logger?.info?.(`os-optics team observer: this Kit has no delivery mark (${what} of requirement ${binding.design} is not marked)`)
+      return
+    }
+    state.deliveryMarks.delete(key)
+    this.ctx.logger?.warn(`os-optics team observer: could not mark the delivery of requirement ${binding.design}, solution ${solution} (${what}): ${limitReason(limit)}`)
   }
 
   private async checkDelivery(agent: LiveAgent, state: RootState, cwd: unknown): Promise<void> {

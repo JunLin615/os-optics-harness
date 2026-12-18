@@ -1,46 +1,63 @@
 /**
- * The design binding on the plugin Host (`design-binding-contract.ts`): which optical design each conversation writes.
+ * The requirement binding on the plugin Host (`design-binding-contract.ts`): which requirement and which solution each
+ * conversation writes. (The file, the store and the wire names keep the earlier word "design"; see the contract.)
  *
  * - **The store** (`DesignBindings`, the process-wide `designBindings`): the binding of every Session that has one of
- *   its own (a lead's, a helper's variant, a rewind or side child's inherited copy), kept in memory and written
+ *   its own (a lead's, a helper's own solution, a rewind or side child's inherited copy), kept in memory and written
  *   atomically to `<OS_OPTICS_DATA_DIR>/oso/designs/bindings.json` (no data folder: memory only). A helper has no
- *   binding of its own until it takes a variant: it writes its lead's design (and variant). `bindingFor` answers
+ *   binding of its own until it starts a solution: it writes its lead's requirement and solution. `bindingFor` answers
  *   synchronously (the shell environment needs that); `ensureBinding` first walks a cold lineage through the stored
  *   Session headers (`sessionPersistence.stat`): a subagent follows its parent, a rewind child takes a copy of its
- *   source's binding, a side child the same design without the variant (a new entry point).
- * - **Registrations**: `<workspace>/.os-optics/designs/<id>/design.json`, written here only (atomically). The Kit keeps
- *   the design's tree and team store in the same folder.
+ *   source's binding, a side child the same requirement and solution (a new entry point).
+ * - **Registrations**: `<workspace>/.os-optics/designs/<id>/design.json` (`name`, `requirement`, `revisions`, with
+ *   `title` and `spec` kept in step for earlier readers), written here (atomically) for a bound conversation; the Kit
+ *   writes one only outside a host, and such a record lists and binds like any other (it gets its working folder on its
+ *   first binding). The Kit keeps the requirement's tree, solutions, marks and team store in the same folder.
  * - **The gate** (`tools/pre-execute`): a shell command may not set or clear a `DSH_OSO_DESIGN_*` variable itself; and
- *   right before the first write of a conversation that has no design (any shell command that is not a clearly
- *   read-only lookup, `readOnlyCommand`, or a file tool writing inside the workspace), the runtime registers a NEW
- *   design (title from the conversation's first user message) and binds the conversation to it, so the same call runs
- *   in its working folder. A question that is only answered, or only looked up, never creates a design. A registration
- *   or working folder that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
- * - **Working folders**: every working copy (a design's baseline, each variant) has its own user-visible folder,
- *   `<workspace>/designs/<folder>/main` and `<workspace>/designs/<folder>/variants/<variant>` (`DesignRecord.workdir`
- *   fixed at registration, `-2`, `-3`, ... when the folder is the user's own). The binding's `dir` is that folder
- *   (`DSH_OSO_DESIGN_DIR`). The Host creates it on the first binding to that working copy and seeds it once (a variant
- *   from its base node, a derived design from its source node, through the Kit's `os_optics_kit.design_seed`), and
- *   links the workspace's `scripts/` and `schemas/` into it.
+ *   right before the first write of a conversation that has no requirement (any shell command that is not a clearly
+ *   read-only lookup, `readOnlyCommand`, or a file tool writing inside the workspace):
+ *   - in a workspace without requirements the runtime registers a NEW requirement (fallback name and statement from the
+ *     conversation's first user message) and binds the conversation to it, so the same call runs in its working folder;
+ *   - in a workspace that already has requirements the write is refused ONCE (`REQUIREMENT_CHOICE`) with the list and
+ *     the two exact answers (continue one, or a new one with a name and a statement). The next write of a conversation
+ *     that still chose nothing is not refused again: the runtime starts a new requirement for it (fallback fields), as
+ *     in an empty workspace, and says so in the chat. A new requirement never changes an existing one, so the escape is
+ *     safe when nobody answers, and a weaker model cannot loop on the refusal.
+ *   A question that is only answered, or only looked up, never creates a requirement. A registration or working folder
+ *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
+ * - **Working folders**: every solution has its own user-visible folder, `<workspace>/designs/<folder>/<solution>`
+ *   (`DesignRecord.workdir` fixed at registration, `-2`, `-3`, ... when the folder is the user's own). Folders made
+ *   before solutions keep working: `<folder>/main` (the solution `main`) and `<folder>/variants/<name>`. The binding's
+ *   `dir` is that folder (`DSH_OSO_DESIGN_DIR`). The Host creates it on the first binding to that solution and seeds it
+ *   once (a solution started from a node: that node; a derived requirement: its source node; through the Kit's
+ *   `os_optics_kit.design_seed`), and links the workspace's `scripts/` and `schemas/` into it.
  * - **The effective folder** (`effectiveFolder`): the runtime's `workingDirectory.ensure`, which every shell call
  *   without a workdir, every relative file path and the file search resolve against, answers a bound Session's working
  *   folder (the `working-directory/access` listener). `workingDirectory.get` (the sandbox and authorization root, the
  *   directory the runtime context names) stays the conversation's workspace; nothing moves it.
  *   A helper a bound lead starts begins in the lead's folder (the runtime starts it in `ensure(parent)`); the
- *   conversation's workspace is granted to it as a writable root, so it still writes the design store and variants.
+ *   conversation's workspace is granted to it as a writable root, so it still writes the store and its own solution.
  * - **The scope gate** (bound Sessions): every shell call runs inside the binding's folder (no workdir, or a relative
  *   one: in it), and every file write lands inside it (symlinks of the existing part resolved), else `DESIGN_SCOPE`; a
  *   working folder that is missing and cannot be made again refuses the call (`DESIGN_UNAVAILABLE`); a conversation
- *   whose working copy another conversation took over later by an explicit `continue`/`variant` may read but not write
- *   (`DESIGN_TAKEN_OVER`, derived from the bindings file) until its own explicit `continue`/`variant` takes it back.
- * - **The model tool `design`**: current, list, new, continue, variant, derive, show (`designTool`).
- * - **The route** `DESIGN_BINDING_PATH` for the workbench: status, list, new, continue, variant, derive.
+ *   whose solution another conversation took over later by an explicit `continue`/`solution` may read but not write
+ *   (`DESIGN_TAKEN_OVER`, derived from the bindings file) until its own explicit `continue`/`solution` takes it back.
+ *   One solution has one writer at a time.
+ * - **The model tool `requirement`** (alias `design`): current, list, new, continue, solution (alias variant), derive,
+ *   show, rename (`runAction`). `solution` starts a solution through the Kit (`os-optics-kit node solution start`, a
+ *   host call) and binds to the name the Kit returned; a Kit without that command gets the Host's own fallback.
+ * - **The session context** (`systemPrompt.context`): a bound agent is told its requirement, solution and working
+ *   folder; an unbound one the workspace's requirements and the rule to bind first (and to ask when unsure).
+ * - **Switch markers**: a change of requirement or solution inside a conversation is told to its lead as a notice
+ *   message (`SWITCH_KIND`), which the chat shows as one line; the Viewer follows through the binding route.
+ * - **The route** `DESIGN_BINDING_PATH` for the workbench: status, list, new, continue, solution, variant, derive,
+ *   rename.
  *
  * A binding never changes under running work: rebinding a conversation whose lead or helpers are inside a turn (other
  * than the caller's own step) is refused `DESIGN_BUSY`. Browsing, listing and `show` never change a binding.
  */
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
   statSync, symlinkSync,
@@ -50,28 +67,38 @@ import { writeJsonAtomic } from './import-files.ts'
 import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
 import { currentMode, type DesignMode } from './policy.ts'
 import { resolveKitPython } from './run-publish.ts'
-import { kitAnswer, kitProcessEnv, type KitRunner } from './team-observer.ts'
+import { kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
 import {
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
-  DESIGN_STORE_DIR, DESIGN_TOOL, DESIGNS_DIR, LEGACY_DESIGN, NODE_ID_PATTERN, SPEC_MAX, TITLE_MAX, VARIANTS_DIR,
-  WORK_ROOT, bindingEnv, designFolderName, parseDesignBindingRequest, workingCopyRel,
+  DESIGN_STORE_DIR, DESIGN_TOOL, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
+  REQUIREMENT_TOOL, RESERVED_SOLUTIONS, REVISIONS_MAX, SPEC_MAX, STATEMENT_MAX, VARIANTS_DIR, WORK_ROOT, bindingEnv,
+  designFolderName, parseDesignBindingRequest, solutionOf, solutionRel, workingCopyRel,
   type BindingEnvKey, type BindingOrigin, type DesignBinding, type DesignBindingAnswer, type DesignBindingError,
   type DesignBindingErrorCode, type DesignBindingRequest, type DesignGateCode, type DesignRecord, type DesignSource,
-  type DesignSummary,
+  type DesignSummary, type RequirementRevision,
 } from './design-binding-contract.ts'
 
 export const BINDINGS_SCHEMA = 'os-optics.design-bindings'
 /** The store file, relative to the data folder. */
 export const BINDINGS_FILE: readonly string[] = Object.freeze(['oso', 'designs', 'bindings.json'])
 export const DENIAL_INFO_NAME = 'OsOpticsDesignBinding'
+/** Most switch markers kept for a lead that has not taken its next step yet. */
+export const MAX_PENDING_MARKERS = 5
+/** How long the session context's list of a workspace's requirements is reused. */
+export const CONTEXT_ROWS_TTL_MS = 3000
 /** Most rows a list or a refusal names. */
 export const MAX_ROWS = 50
 
 // ------------------------------------------------------------------------------------------------ text
 
+/** NFKC with the ellipsis kept (NFKC alone turns it into three dots, so a text cut once would be cut again). */
+function nfkc(value: string): string {
+  return value.split('…').map(part => part.normalize('NFKC')).join('…')
+}
+
 /** NFKC, whitespace collapsed, trimmed. */
 export function normalizeText(value: unknown): string {
-  return typeof value === 'string' ? value.normalize('NFKC').replace(/\s+/g, ' ').trim() : ''
+  return typeof value === 'string' ? nfkc(value).replace(/\s+/g, ' ').trim() : ''
 }
 
 /** `value` normalized and cut to `max` characters (code points), the last one an ellipsis when cut. */
@@ -81,6 +108,28 @@ export function clip(value: unknown, max: number): string {
 }
 
 const key = (value: unknown): string => normalizeText(value).toLowerCase()
+
+/**
+ * A requirement statement as it is kept: NFKC, line ends as `\n`, trailing blanks of each line and blank lines at both
+ * ends removed, cut to `max` characters (code points), the last one an ellipsis when cut. Line breaks stay.
+ */
+export function statementText(value: unknown, max: number = STATEMENT_MAX): string {
+  if (typeof value !== 'string') return ''
+  const text = nfkc(value).replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n')
+    .replace(/\n{3,}/g, '\n\n').trim()
+  const chars = [...text]
+  return chars.length <= max ? text : `${chars.slice(0, max - 1).join('').trimEnd()}…`
+}
+
+/** A requirement's name: `name`, else `title` (a record written before names). */
+export function nameOf(record: Pick<DesignRecord, 'name' | 'title'>): string {
+  return record.name !== undefined && record.name !== '' ? record.name : record.title
+}
+
+/** A requirement's statement: `requirement`, else `spec` (a record written before statements). */
+export function statementOf(record: Pick<DesignRecord, 'requirement' | 'spec'>): string {
+  return record.requirement !== undefined && record.requirement !== '' ? record.requirement : record.spec
+}
 
 // ------------------------------------------------------------------------------------------------ registrations
 
@@ -100,14 +149,32 @@ function isSource(value: unknown): value is DesignSource {
   return record.legacy === true || (typeof record.design === 'string' && DESIGN_ID_PATTERN.test(record.design))
 }
 
-/** A design's registration, or undefined when absent, unreadable or not a registration of that id. */
+function revisionsOf(value: unknown): RequirementRevision[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((r): r is RequirementRevision => r !== null && typeof r === 'object'
+    && typeof (r as RequirementRevision).at === 'string' && typeof (r as RequirementRevision).requirement === 'string')
+    .map(r => ({ at: r.at, requirement: r.requirement })).slice(-REVISIONS_MAX)
+}
+
+/**
+ * A requirement's registration, or undefined when absent, unreadable or not a registration of that id. A record the Kit
+ * wrote outside a host reads the same (no `workdir`, `created_by.root` the session or `"kit"`); one that carries only
+ * `name` (no `title`) or only `requirement` (no `spec`) is completed from the other.
+ */
 export function readDesign(workspace: string, id: string): DesignRecord | undefined {
   if (!DESIGN_ID_PATTERN.test(id)) return undefined
   const doc = readJson(join(designDir(workspace, id), DESIGN_FILE)) as Partial<DesignRecord> | undefined
   if (doc === undefined || doc === null || typeof doc !== 'object' || doc.schema !== DESIGN_SCHEMA || doc.id !== id) return undefined
-  if (typeof doc.title !== 'string' || typeof doc.created_at !== 'string') return undefined
+  const name = typeof doc.name === 'string' && doc.name.trim() !== '' ? doc.name : undefined
+  const title = typeof doc.title === 'string' && doc.title !== '' ? doc.title : name
+  if (title === undefined || typeof doc.created_at !== 'string') return undefined
+  const statement = typeof doc.requirement === 'string' ? doc.requirement : undefined
+  const revisions = revisionsOf(doc.revisions)
   return {
-    schema: DESIGN_SCHEMA, v: 1, id, title: doc.title, spec: typeof doc.spec === 'string' ? doc.spec : '',
+    schema: DESIGN_SCHEMA, v: 1, id, title,
+    spec: typeof doc.spec === 'string' ? doc.spec : statement === undefined ? '' : clip(statement, SPEC_MAX),
+    ...(name === undefined ? {} : { name }), ...(statement === undefined ? {} : { requirement: statement }),
+    ...(revisions.length === 0 ? {} : { revisions }),
     created_at: doc.created_at, updated_at: typeof doc.updated_at === 'string' ? doc.updated_at : doc.created_at,
     created_by: { root: typeof doc.created_by?.root === 'string' ? doc.created_by.root : '' },
     source: isSource(doc.source) ? doc.source : null,
@@ -115,7 +182,7 @@ export function readDesign(workspace: string, id: string): DesignRecord | undefi
   }
 }
 
-/** Every registered design of a workspace, oldest first (folders without a valid registration are skipped). */
+/** Every registered requirement of a workspace, oldest first (folders without a valid registration are skipped). */
 export function listDesigns(workspace: string): DesignRecord[] {
   let names: string[]
   try {
@@ -151,7 +218,78 @@ export function legacyExists(workspace: string): boolean {
   try { return readdirSync(join(store, 'nodes')).some(name => name.endsWith('.json')) } catch { return false }
 }
 
-/** HEAD of a design's tree (or of the workspace-wide tree for `legacy`), read from its ref files. */
+/** The newest node of a solution of a requirement's tree (`refs/heads/<solution>`), or undefined. */
+export function solutionHead(workspace: string, id: string, solution: string): string | undefined {
+  if (!DESIGN_ID_PATTERN.test(solution)) return undefined
+  let node: string
+  try { node = readFileSync(join(designDir(workspace, id), 'refs', 'heads', solution), 'utf8').trim() } catch { return undefined }
+  return NODE_ID_PATTERN.test(node) ? node : undefined
+}
+
+/** One solution of a requirement, as the Host sees it without the Kit: its files only. */
+export interface SolutionRow {
+  readonly name: string
+  /** Its newest node (`refs/heads/<name>`). */
+  readonly head?: string
+  /** Its working folder, when it exists. */
+  readonly dir?: string
+  /** When it last changed (its ref, else its record, else its folder). */
+  readonly updated_at?: string
+}
+
+/**
+ * The solutions of a requirement, by name: every branch of its tree (`refs/heads`), every solution record
+ * (`solutions/<name>.json`) and every working folder (`<workdir>/<name>`, and the earlier `<workdir>/variants/<name>`).
+ * Read-only and never throwing; at most `MAX_ROWS`.
+ */
+export function listSolutions(workspace: string, record: DesignRecord): SolutionRow[] {
+  const root = designDir(workspace, record.id)
+  const names = new Set<string>()
+  const dirNames = (dir: string, files: boolean, strip = ''): string[] => {
+    try {
+      return readdirSync(dir, { withFileTypes: true }).filter(e => (files ? e.isFile() : e.isDirectory()))
+        .map(e => (strip !== '' && e.name.endsWith(strip) ? e.name.slice(0, -strip.length) : strip === '' ? e.name : ''))
+        .filter(name => DESIGN_ID_PATTERN.test(name) && !/\.(?:tmp|lock)$/.test(name))
+    } catch { return [] }
+  }
+  for (const name of dirNames(join(root, 'refs', 'heads'), true)) names.add(name)
+  for (const name of dirNames(join(root, 'solutions'), true, '.json')) names.add(name)
+  if (record.workdir !== undefined) {
+    const folder = join(workspace, ...record.workdir.split('/'))
+    for (const name of dirNames(folder, false)) if (!RESERVED_SOLUTIONS.includes(name)) names.add(name)
+    for (const name of dirNames(join(folder, VARIANTS_DIR), false)) names.add(name)
+  }
+  return [...names].sort().slice(0, MAX_ROWS).map((name) => {
+    const head = solutionHead(workspace, record.id, name)
+    const dir = record.workdir === undefined ? undefined : workingCopyDir(workspace, record.workdir, name)
+    const at = mtimeIso(join(root, 'refs', 'heads', name)) ?? mtimeIso(join(root, 'solutions', `${name}.json`))
+      ?? (dir === undefined ? undefined : mtimeIso(dir))
+    return {
+      name, ...(head === undefined ? {} : { head }), ...(dir !== undefined && isDir(dir) ? { dir } : {}),
+      ...(at === undefined ? {} : { updated_at: at }),
+    }
+  })
+}
+
+/**
+ * The solution a conversation continues when it names none: the branch HEAD names when that branch exists; else, of the
+ * solutions that have nodes, the only one or the one that changed last; else (nothing recorded yet) the requirement's
+ * first solution (`s1`, or the baseline `main` of a requirement made before solutions, else the first by name); a
+ * requirement without any: `FIRST_SOLUTION`.
+ */
+export function defaultSolution(workspace: string, record: DesignRecord): string {
+  const rows = listSolutions(workspace, record)
+  const head = headOf(workspace, record.id)
+  if (head?.branch !== undefined && head.node !== undefined && rows.some(r => r.name === head.branch)) return head.branch
+  const recorded = rows.filter(r => r.head !== undefined)
+  if (recorded.length > 0) {
+    return [...recorded].sort((x, y) => (y.updated_at ?? '').localeCompare(x.updated_at ?? '') || x.name.localeCompare(y.name))[0]!.name
+  }
+  for (const name of [FIRST_SOLUTION, BASELINE_DIR]) if (rows.some(r => r.name === name)) return name
+  return rows[0]?.name ?? FIRST_SOLUTION
+}
+
+/** HEAD of a requirement's tree (or of the workspace-wide tree for `legacy`), read from its ref files. */
 export function headOf(workspace: string, id: string | undefined): { branch?: string; node?: string } | undefined {
   const root = id === undefined ? join(workspace, DESIGN_STORE_DIR) : designDir(workspace, id)
   let head: string
@@ -169,7 +307,7 @@ function mtimeIso(file: string): string | undefined {
   try { return statSync(file).mtime.toISOString() } catch { return undefined }
 }
 
-/** When a design last changed: its registration, its tree journal or its team journal, whichever is newest. */
+/** When a requirement last changed: its registration, its tree journal or its team journal, whichever is newest. */
 export function updatedAt(workspace: string, record: DesignRecord): string {
   const dir = designDir(workspace, record.id)
   const times = [record.updated_at, mtimeIso(join(dir, 'events.jsonl')), mtimeIso(join(dir, 'team', 'journal.jsonl'))]
@@ -177,19 +315,19 @@ export function updatedAt(workspace: string, record: DesignRecord): string {
 }
 
 /**
- * The designs a query names. One id or exact title wins; otherwise every design whose title and spec together contain
- * every word of the query. One result is a reliable match; several are ambiguous.
+ * The requirements a query names. One id or exact name wins; otherwise every requirement whose name and statement
+ * together contain every word of the query. One result is a reliable match; several are ambiguous.
  */
 export function matchDesigns(records: readonly DesignRecord[], query: string): DesignRecord[] {
   const q = key(query)
   if (q === '') return []
   const byId = records.filter(r => r.id === query.trim())
   if (byId.length > 0) return byId
-  const byTitle = records.filter(r => key(r.title) === q)
+  const byTitle = records.filter(r => key(nameOf(r)) === q)
   if (byTitle.length > 0) return byTitle
   const words = q.split(/[\s,，;；:：/|、]+/).filter(w => w !== '')
   return records.filter((r) => {
-    const hay = key(`${r.title} ${r.spec}`)
+    const hay = key(`${nameOf(r)} ${r.spec} ${statementOf(r)}`)
     return words.every(word => hay.includes(word))
   })
 }
@@ -256,14 +394,22 @@ export function ensureWorkdir(workspace: string, id: string): string | undefined
   if (record.workdir !== undefined) return record.workdir
   const file = join(designDir(workspace, id), DESIGN_FILE)
   const raw = readJson(file) as Record<string, unknown>
-  const workdir = freeWorkdir(workspace, record.title, id)
+  const workdir = freeWorkdir(workspace, nameOf(record), id)
   writeJsonAtomic(file, { ...raw, workdir })
   return workdir
 }
 
-/** The absolute folder of a working copy: `<workspace>/<workdir>/main` or `<workspace>/<workdir>/variants/<variant>`. */
-export function workingCopyDir(workspace: string, workdir: string, variant?: string): string {
-  return join(workspace, ...workingCopyRel(workdir, variant).split('/'))
+/**
+ * The absolute working folder of a solution: `<workspace>/<workdir>/<solution>`. A folder made before solutions is
+ * still used where it is: `<workdir>/variants/<solution>` when that folder exists, and `<workdir>/main` for a binding
+ * that names no solution (the baseline, the solution `main`).
+ */
+export function workingCopyDir(workspace: string, workdir: string, solution?: string): string {
+  if (solution !== undefined && solution !== '') {
+    const earlier = join(workspace, ...workingCopyRel(workdir, solution).split('/'))
+    if (isDir(earlier)) return earlier
+  }
+  return join(workspace, ...solutionRel(workdir, solution).split('/'))
 }
 
 /** The link type of a managed workspace link: a junction on Windows (no privilege needed), a directory symlink elsewhere. */
@@ -382,27 +528,43 @@ export type SeedPlan =
   | { readonly kind: 'copy'; readonly from: string }
 
 /**
- * The first contents of a working copy that has no folder yet. A variant: its base node (else the design's HEAD
- * node), or a copy of the baseline folder when the tree has no node. A derived design: the source node (else the
- * source's HEAD node), or a copy of the source's baseline folder. A design adopted from the unscoped records, or a new
- * one: empty. A baseline registered before working folders existed whose tree has nodes: its HEAD node, best effort.
+ * The first contents of a working folder that does not exist yet.
+ *
+ * A binding that names a solution: the node it started from (`base`, required: a failure refuses the binding); else
+ * the solution's own newest node (a solution that already has nodes but no folder here, best effort); else, for the
+ * first solution of a derived requirement (nothing committed yet), the source node (else the source's newest node), or
+ * a copy of the source's working folder; else empty (a solution that starts from the requirement).
+ *
+ * A binding made before solutions (no solution named, the baseline `main`): a derived requirement as above; a
+ * requirement adopted from the unscoped records, or a new one: empty; a baseline registered before working folders
+ * existed whose tree has nodes: its HEAD node, best effort.
  */
 export function seedPlan(binding: DesignBinding, record: DesignRecord): SeedPlan {
   const workspace = binding.workspace
-  if (binding.variant !== undefined && binding.variant !== '') {
-    const node = binding.base ?? headOf(workspace, binding.design)?.node
-    if (node !== undefined && NODE_ID_PATTERN.test(node)) return { kind: 'node', design: binding.design, node, required: true }
-    const baseline = record.workdir === undefined ? undefined : workingCopyDir(workspace, record.workdir)
-    return baseline !== undefined && isDir(baseline) ? { kind: 'copy', from: baseline } : { kind: 'empty' }
-  }
   const source = record.source
-  if (source !== null && 'design' in source) {
+  const derived = (): SeedPlan | undefined => {
+    if (source === null || !('design' in source)) return undefined
+    const sourceRecord = readDesign(workspace, source.design)
+    const from = sourceRecord === undefined ? undefined : defaultSolution(workspace, sourceRecord)
     const node = source.node ?? headOf(workspace, source.design)?.node
+      ?? (from === undefined ? undefined : solutionHead(workspace, source.design, from))
     if (node !== undefined && NODE_ID_PATTERN.test(node)) return { kind: 'node', design: source.design, node, required: true }
-    const from = readDesign(workspace, source.design)?.workdir
-    const baseline = from === undefined ? undefined : workingCopyDir(workspace, from)
+    const folder = sourceRecord?.workdir === undefined ? undefined : workingCopyDir(workspace, sourceRecord.workdir, from)
+    const baseline = folder !== undefined && isDir(folder) ? folder
+      : sourceRecord?.workdir === undefined ? undefined : workingCopyDir(workspace, sourceRecord.workdir)
     return baseline !== undefined && isDir(baseline) ? { kind: 'copy', from: baseline } : { kind: 'empty' }
   }
+  if (binding.variant !== undefined && binding.variant !== '') {
+    if (binding.base !== undefined && NODE_ID_PATTERN.test(binding.base)) {
+      return { kind: 'node', design: binding.design, node: binding.base, required: true }
+    }
+    const own = solutionHead(workspace, binding.design, binding.variant)
+    if (own !== undefined) return { kind: 'node', design: binding.design, node: own, required: false }
+    // Nothing committed in this requirement yet: its first solution starts from what it was derived from.
+    return listSolutions(workspace, record).some(row => row.head !== undefined) ? { kind: 'empty' } : derived() ?? { kind: 'empty' }
+  }
+  const fromSource = derived()
+  if (fromSource !== undefined) return fromSource
   if (source !== null) return { kind: 'empty' }
   const head = headOf(workspace, record.id)?.node
   return head === undefined ? { kind: 'empty' } : { kind: 'node', design: record.id, node: head, required: false }
@@ -426,6 +588,8 @@ export interface PrepareOptions {
   /** A required seeding that fails throws (`SeedError`) instead of starting empty. */
   readonly strict?: boolean
   readonly warn?: ((message: string) => void) | undefined
+  /** The first contents, when the caller decides them (default: {@link seedPlan}). */
+  readonly plan?: SeedPlan | undefined
 }
 
 /**
@@ -442,7 +606,7 @@ export async function prepareWorkingCopy(binding: DesignBinding, record: DesignR
     links()
     return { created: false }
   }
-  const plan = seedPlan(binding, record)
+  const plan = options.plan ?? seedPlan(binding, record)
   const parent = dirname(dir)
   const madeParent = !occupied(parent)
   mkdirSync(parent, { recursive: true })
@@ -464,7 +628,7 @@ export async function prepareWorkingCopy(binding: DesignBinding, record: DesignR
         result = { ok: false, message: errorText(error) }
       }
       if (!result.ok) {
-        const why = `could not start this working copy from node ${plan.node} of ${plan.design}: ${result.message}`
+        const why = `could not start this working folder from node ${plan.node} of ${plan.design}: ${result.message}`
         if (plan.required && options.strict === true) throw new SeedError(why)
         warning = why
         rmSync(dir, { recursive: true, force: true })
@@ -600,31 +764,38 @@ export function scopeViolation(input: ScopeInput): string | undefined {
   return undefined
 }
 
+/** How a text names a binding's requirement and solution: `requirement d-... ("name"), solution s1`. */
+function boundText(binding: DesignBinding, title: string | undefined): string {
+  return `requirement ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`}, solution ${solutionOf(binding)}`
+}
+
 /** The denial text of a call outside the working folder. */
 export function scopeMessage(binding: DesignBinding, title: string | undefined, why: string, registered = false): string {
-  const copy = binding.variant === undefined ? 'its baseline' : `its working copy ${binding.variant}`
   const lead = registered
-    ? `This conversation had no design yet, so the runtime registered design ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`} for this write and bound the conversation to it; this call did not run. `
-    : `This conversation works on design ${binding.design}${title === undefined ? '' : ` (${JSON.stringify(title)})`}, ${copy}. `
+    ? `This conversation had no requirement yet, so the runtime registered ${boundText(binding, title)} for this write and bound the conversation to it; this call did not run. `
+    : `This conversation works on ${boundText(binding, title)}. `
   return `${lead}Its working folder is ${binding.dir}: ${why}. Shell commands without a workdir and relative file paths `
     + `run in that folder: leave the workdir out (or keep it inside ${JSON.stringify(binding.dir)}) and write files only `
     + `inside the folder. The workspace ${binding.workspace} stays readable by absolute path.`
 }
 
-/** The denial text of a conversation whose working copy another conversation took over. */
+/** The denial text of a conversation whose solution another conversation took over. */
 export function takenOverMessage(binding: DesignBinding, by: TakeOver): string {
-  const copy = binding.variant === undefined ? `the baseline of design ${binding.design}` : `working copy ${binding.variant} of design ${binding.design}`
-  const back = binding.variant === undefined ? `\`${DESIGN_TOOL}\` continue (design ${binding.design})` : `\`${DESIGN_TOOL}\` variant (name ${binding.variant})`
-  return `Another conversation (${by.root}) took over ${copy} (${binding.dir ?? 'its working folder'}) at ${by.bound_at}, after this `
-    + `conversation bound it. This conversation may still read it, but runs no command and writes no file there. ${back} takes it `
-    + `back; \`${DESIGN_TOOL}\` variant with a new name makes this conversation its own copy.`
+  const solution = solutionOf(binding)
+  const back = `\`${REQUIREMENT_TOOL}\` {"action":"solution","solution":${JSON.stringify(solution)}}`
+  return `Another conversation (${by.root}) took over solution ${solution} of requirement ${binding.design} `
+    + `(${binding.dir ?? 'its working folder'}) at ${by.bound_at}, after this conversation bound it. One solution has one `
+    + `writer at a time: this conversation may still read it, but runs no command and writes no file there. ${back} takes `
+    + `it back; \`${REQUIREMENT_TOOL}\` {"action":"solution","solution":"<a new name>","from":"current"} starts a solution `
+    + 'of this conversation\'s own from the same node.'
 }
 
-/** The conversation that took a working copy over, and when. */
+/** The conversation that took a solution over, and when. */
 export interface TakeOver { readonly root: string; readonly session: string; readonly bound_at: string }
 
+/** The same solution of the same requirement (a binding without a solution is the baseline `main`). */
 const sameCopy = (a: DesignBinding, b: DesignBinding): boolean =>
-  a.workspace === b.workspace && a.design === b.design && (a.variant ?? '') === (b.variant ?? '')
+  a.workspace === b.workspace && a.design === b.design && solutionOf(a) === solutionOf(b)
 
 // ------------------------------------------------------------------------------------------------ the store
 
@@ -640,7 +811,7 @@ interface StoreOptions {
 
 interface AgentRef { readonly id: string; readonly session: { readonly header: HeaderLike } }
 
-/** Whether two bindings name the same design (same workspace and id; the variant may differ). */
+/** Whether two bindings name the same requirement (same workspace and id; the solution may differ). */
 function sameDesign(a: DesignBinding, b: DesignBinding): boolean {
   return a.workspace === b.workspace && a.design === b.design
 }
@@ -696,7 +867,7 @@ export function unavailableMessage(workspace: string, targets: readonly string[]
   const todo = blocker !== undefined
     ? `Move or rename the file ${blocker} (a folder of that name is needed), then retry`
     : `Make sure ${targets.join(' and ')} can be created as folders and are writable, then retry`
-  return `The runtime could not prepare a working folder for this design write: ${cause}. ${todo}; nothing ran and no file `
+  return `The runtime could not prepare a working folder for this write: ${cause}. ${todo}; nothing ran and no file `
     + 'was changed.'
 }
 
@@ -820,7 +991,8 @@ export class DesignBindings {
    * Make sure a binding's working folder exists (created and seeded once; concurrent calls share one attempt).
    * @param strict - a required seeding that fails throws instead of starting the folder empty.
    */
-  async prepare(binding: DesignBinding, options: { strict?: boolean; record?: DesignRecord; seed?: DesignSeeder | undefined } = {}): Promise<Prepared> {
+  async prepare(binding: DesignBinding, options: { strict?: boolean; record?: DesignRecord; seed?: DesignSeeder | undefined
+    plan?: SeedPlan | undefined } = {}): Promise<Prepared> {
     const dir = binding.dir
     if (dir === undefined || dir === '') return { created: false }
     const pending = this.preparing.get(dir)
@@ -829,7 +1001,7 @@ export class DesignBindings {
     if (record === undefined) return { created: false }
     const attempt = prepareWorkingCopy(binding, record, {
       seed: options.seed ?? this.copies.seed, platform: this.copies.platform, link: this.copies.link, strict: options.strict === true,
-      warn: message => this.options.warn?.(`os-optics design binding: ${message}`),
+      plan: options.plan, warn: message => this.options.warn?.(`os-optics design binding: ${message}`),
     }).then((done) => {
       if (done.warning !== undefined) this.options.warn?.(`os-optics design binding: ${dir}: ${done.warning}`)
       return done
@@ -893,7 +1065,8 @@ export class DesignBindings {
 
   /**
    * Resolve an agent's lineage (cold parents and fork sources through the stored headers), then answer its binding.
-   * A rewind child takes a copy of its source's binding, a side child the source's design as a new entry point.
+   * A rewind child takes a copy of its source's binding, a side child the source's requirement and solution as a new
+   * entry point (inherited: it never takes the solution over until its own explicit `continue` or `solution`).
    */
   async ensureBinding(agent: AgentRef): Promise<DesignBinding | undefined> {
     await this.resolve(agent.id, agent.session.header, 0)
@@ -934,7 +1107,8 @@ export class DesignBindings {
       if (source === undefined) return
       const copy: DesignBinding = known.origin === 'rewind'
         ? { ...source, origin: 'inherited', bound_at: new Date().toISOString() }
-        : { workspace: source.workspace, design: source.design, origin: 'inherited', bound_at: new Date().toISOString() }
+        : { workspace: source.workspace, design: source.design, ...(source.variant === undefined ? {} : { variant: source.variant }),
+            origin: 'inherited', bound_at: new Date().toISOString() }
       this.bind(id, copy)
     }
   }
@@ -1186,22 +1360,40 @@ const ENV_OVERRIDE = new RegExp([
 
 export function overridesBindingEnv(command: string): boolean { return ENV_OVERRIDE.test(command) }
 
-export const ENV_DENIAL = 'The runtime binds this conversation to its design and sets DSH_OSO_DESIGN_* for every '
-  + 'command itself; a command may not set or clear them. Run the command without them; to work on another design or '
-  + `a working copy, use the \`${DESIGN_TOOL}\` tool (continue, new, variant, derive).`
+export const ENV_DENIAL = 'The runtime binds this conversation to its requirement and solution and sets '
+  + 'DSH_OSO_DESIGN_* for every command itself; a command may not set or clear them. Run the command without them; to '
+  + `work on another requirement or solution, use the \`${REQUIREMENT_TOOL}\` tool (continue, new, solution, derive).`
 
 // ------------------------------------------------------------------------------------------------ actions
 
-export type ToolAction = 'current' | 'list' | 'new' | 'continue' | 'variant' | 'derive' | 'show'
-export const TOOL_ACTIONS: readonly ToolAction[] = Object.freeze(['current', 'list', 'new', 'continue', 'variant', 'derive', 'show'])
+/** `variant` is the earlier name of `solution` (a new solution that starts from the bound solution's newest node). */
+export type ToolAction = 'current' | 'list' | 'new' | 'continue' | 'solution' | 'variant' | 'derive' | 'show' | 'rename'
+/** The actions the `requirement` tool offers. */
+export const TOOL_ACTIONS: readonly ToolAction[] = Object.freeze(['current', 'list', 'new', 'continue', 'solution', 'derive', 'show', 'rename'])
+/** Every action a call may name: the offered ones and the earlier `variant`. */
+export const ACCEPTED_ACTIONS: readonly ToolAction[] = Object.freeze([...TOOL_ACTIONS, 'variant'])
 
+/** One action. The earlier parameter names still work: `design`, `title`, `spec`, `base`, and `name` for a solution. */
 export interface ActionRequest {
   readonly action: ToolAction
+  /** continue / show / rename: a requirement id. */
+  readonly requirement?: string | undefined
+  /** Earlier name of `requirement`. */
   readonly design?: string | undefined
   readonly query?: string | undefined
-  readonly title?: string | undefined
-  readonly spec?: string | undefined
+  /** new / derive / rename: the requirement's name. solution / variant: the solution's name (earlier spelling). */
   readonly name?: string | undefined
+  /** Earlier name of `name` (new / derive). */
+  readonly title?: string | undefined
+  /** new / derive / rename: the statement. */
+  readonly statement?: string | undefined
+  /** Earlier name of `statement`. */
+  readonly spec?: string | undefined
+  /** solution: the solution to start or return to; new / continue / derive: the solution to work on. */
+  readonly solution?: string | undefined
+  /** solution: where a new solution starts: `requirement`, `current` or a node id. */
+  readonly from?: string | undefined
+  /** Earlier name of `from` (a node id); derive: the source's node. */
   readonly base?: string | undefined
   readonly source?: string | undefined
 }
@@ -1215,12 +1407,25 @@ export interface HeadNode {
   readonly nodes?: number
 }
 
+/** What the `solution` action did. */
+export interface SolutionOutcome {
+  /** The solution the caller is bound to now. */
+  readonly name: string
+  /** Started now (false: an existing solution the caller returned to). */
+  readonly started: boolean
+  /** Who registered a started solution: the Kit (`node solution start`), or the Host (a Kit without that command). */
+  readonly via?: 'kit' | 'host'
+  /** The name asked for, when the solution got another one (the name was taken). */
+  readonly requested?: string
+}
+
 export type ActionResult =
   | { readonly ok: true; readonly action: ToolAction; readonly binding: DesignBinding | null; readonly design?: DesignSummary
       readonly designs?: readonly DesignSummary[]; readonly head?: HeadNode | null; readonly reused?: boolean
-      readonly suggestions?: readonly DesignSummary[]; readonly note?: string }
+      readonly suggestions?: readonly DesignSummary[]; readonly note?: string
+      readonly solutions?: readonly SolutionRow[]; readonly solution?: SolutionOutcome }
   | { readonly ok: false; readonly action: ToolAction; readonly error: { readonly code: DesignBindingErrorCode; readonly message: string }
-      readonly candidates?: readonly DesignSummary[]; readonly choices?: readonly string[] }
+      readonly candidates?: readonly DesignSummary[]; readonly choices?: readonly string[]; readonly solutions?: readonly SolutionRow[] }
 
 /** Who asks: the calling Session, its conversation, and what the runtime knows of its state. */
 export interface Caller {
@@ -1228,8 +1433,24 @@ export interface Caller {
   readonly header: HeaderLike
   /** The conversation's lead (the caller itself for a lead). */
   readonly root: string
-  /** The folder of a new design: the conversation's workspace. */
+  /** The folder of a new requirement: the conversation's workspace. */
   readonly workspace: string | undefined
+}
+
+/**
+ * The Kit's answer to `node solution start`: the name it registered (the asked one, or one with a suffix when that was
+ * taken), or its refusal. A Kit that is missing or has no such command is `undefined` (the Host's own fallback).
+ */
+export type KitSolutionAnswer = { readonly solution: string } | { readonly refused: { readonly code?: string; readonly message: string } }
+
+/** A change of a Session's binding, as `bindTo` reports it. */
+export interface BindingChange {
+  readonly sessionId: string
+  readonly before: DesignBinding | undefined
+  readonly after: DesignBinding
+  readonly origin: BindingOrigin
+  /** The runtime started this requirement itself after the conversation was asked to choose and chose nothing. */
+  readonly unanswered: boolean
 }
 
 /** What the actions need from the runtime (fakes in unit tests). */
@@ -1241,20 +1462,39 @@ export interface ActionDeps {
   /** Session ids that run a turn now (live Agents with status `running`). */
   running(): readonly string[]
   /**
-   * The Kit's head node of a design (`node log`), host-run with the caller's identity and that design's binding (no
-   * binding: the workspace's unscoped tree); undefined when unavailable.
+   * The Kit's head node of a requirement (`node log`), host-run with the caller's identity and that requirement's
+   * binding (no binding: the workspace's unscoped tree); undefined when unavailable.
    */
   kitHead?(workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | undefined>
+  /**
+   * `os-optics-kit node solution start NAME --from NODE|requirement`, host-run with the caller's identity and its
+   * binding `binding` (the requirement the solution belongs to).
+   * @param from - the node the solution starts from; undefined: the requirement.
+   */
+  kitSolution?(binding: DesignBinding, name: string, from: string | undefined, caller: Caller): Promise<KitSolutionAnswer | undefined>
+  /** The conversation's first user message (the fallback statement of `new`). */
+  firstMessage?(root: string): Promise<string | undefined>
   /** Seeds a new working folder from a tree node (default: the store's seeder). */
   readonly seed?: DesignSeeder | undefined
+  /** Told after a Session's binding was recorded (the switch marker). */
+  switched?(change: BindingChange): void
 }
 
 type Fail = Extract<ActionResult, { ok: false }>
 const fail = (action: ToolAction, code: DesignBindingErrorCode, message: string,
-              extra: Partial<Pick<Fail, 'candidates' | 'choices'>> = {}): Fail => ({ ok: false, action, error: { code, message }, ...extra })
+              extra: Partial<Pick<Fail, 'candidates' | 'choices' | 'solutions'>> = {}): Fail => ({ ok: false, action, error: { code, message }, ...extra })
 
-/** Metadata of one design (never its chats, judgements or files). */
-export function summaryOf(workspace: string, record: DesignRecord, deps: Pick<ActionDeps, 'store' | 'running'>): DesignSummary {
+/** The exact calls that bind a conversation (every refusal that needs one quotes them). */
+export const CONTINUE_CALL = `\`${REQUIREMENT_TOOL}\` {"action":"continue","requirement":"<id from the list>"}`
+export const NEW_CALL = `\`${REQUIREMENT_TOOL}\` {"action":"new","name":"<short name, at most ${NAME_MAX} characters>","statement":"<what is to be designed, in the user's words, with its numbers and units>"}`
+const LIST_CALL = `\`${REQUIREMENT_TOOL}\` {"action":"list"}`
+const NOT_BOUND = `no requirement is bound yet: start one (${NEW_CALL}) or continue one (${CONTINUE_CALL}; ${LIST_CALL} shows them) first`
+
+/**
+ * Metadata of one requirement (never its chats, judgements or files).
+ * @param full - also the full statement (the answers about one requirement).
+ */
+export function summaryOf(workspace: string, record: DesignRecord, deps: Pick<ActionDeps, 'store' | 'running'>, full = false): DesignSummary {
   const active = deps.running().some(id => deps.store.bindingFor(id)?.design === record.id
     && deps.store.bindingFor(id)?.workspace === workspace)
   const delivered = deliverableFolders(workspace, record).some((folder) => {
@@ -1262,35 +1502,38 @@ export function summaryOf(workspace: string, record: DesignRecord, deps: Pick<Ac
     return outcome?.design === record.id && outcome.status === 'DELIVERED'
   })
   return {
-    id: record.id, title: record.title, spec: record.spec,
+    id: record.id, title: nameOf(record), spec: record.spec !== '' ? record.spec : clip(statementOf(record), SPEC_MAX),
+    ...(full ? { statement: statementOf(record) } : {}),
     status: active ? 'active' : delivered ? 'delivered' : 'idle', updated_at: updatedAt(workspace, record), source: record.source,
   }
 }
 
-/** Where a design's delivery records are: each working copy's `deliverable/` (and the workspace's, written before
+/** Where a requirement's delivery records are: each solution's `deliverable/` (and the workspace's, written before
  *  working folders existed). */
 function deliverableFolders(workspace: string, record: DesignRecord): string[] {
   const folders = [join(workspace, 'deliverable')]
   if (record.workdir === undefined) return folders
-  folders.push(join(workingCopyDir(workspace, record.workdir), 'deliverable'))
-  const variants = join(workspace, ...record.workdir.split('/'), VARIANTS_DIR)
-  try {
-    for (const name of readdirSync(variants).filter(n => DESIGN_ID_PATTERN.test(n)).slice(0, MAX_ROWS)) {
-      folders.push(join(variants, name, 'deliverable'))
-    }
-  } catch { /* no variants */ }
+  const seen = new Set<string>()
+  for (const dir of [workingCopyDir(workspace, record.workdir), ...listSolutions(workspace, record).map(row => row.dir)]) {
+    if (dir === undefined || seen.has(dir)) continue
+    seen.add(dir)
+    folders.push(join(dir, 'deliverable'))
+  }
   return folders
 }
 
-/** The one `historical` row: the workspace's unscoped records. */
+/** The name of the one `historical` row. */
+export const HISTORY_NAME = 'History (read-only)'
+
+/** The one `historical` row: the workspace's unscoped records (made before requirements), read-only. */
 export function legacySummary(workspace: string): DesignSummary | undefined {
   if (!legacyExists(workspace)) return undefined
   const times = ['events.jsonl', join('team', 'journal.jsonl'), 'VERSION']
     .map(name => mtimeIso(join(workspace, DESIGN_STORE_DIR, name))).filter((t): t is string => t !== undefined).sort()
-  return { id: LEGACY_DESIGN, title: 'Historical records', spec: '', status: 'historical', updated_at: times.at(-1) ?? '', source: null }
+  return { id: LEGACY_DESIGN, title: HISTORY_NAME, spec: '', status: 'historical', updated_at: times.at(-1) ?? '', source: null }
 }
 
-/** Every design of the workspace, most recently changed first, then the historical row (when there is one). */
+/** Every requirement of the workspace, most recently changed first, then the historical row (when there is one). */
 export function summaries(workspace: string, deps: Pick<ActionDeps, 'store' | 'running'>): DesignSummary[] {
   const rows = listDesigns(workspace).map(record => summaryOf(workspace, record, deps))
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id))
@@ -1298,15 +1541,30 @@ export function summaries(workspace: string, deps: Pick<ActionDeps, 'store' | 'r
   return legacy === undefined ? rows : [...rows, legacy]
 }
 
-/** Register a new design in `workspace` (its `design.json`, atomically). */
-export function createDesign(deps: Pick<ActionDeps, 'now' | 'newId'>, workspace: string,
-                             fields: { title: string; spec: string; root: string; source: DesignSource | null }, write = true): DesignRecord {
+/** The fields of a new registration. `title` and `spec` are the earlier spellings of `name` and `statement`. */
+export interface NewRequirement {
+  readonly name?: string
+  readonly statement?: string
+  readonly title?: string
+  readonly spec?: string
+  readonly root: string
+  readonly source: DesignSource | null
+}
+
+/**
+ * Register a new requirement in `workspace` (its `design.json`, atomically): `name` and `requirement` as given, with
+ * `title` = the name and `spec` = the statement cut to one line, for earlier readers.
+ */
+export function createDesign(deps: Pick<ActionDeps, 'now' | 'newId'>, workspace: string, fields: NewRequirement, write = true): DesignRecord {
   let id = deps.newId()
   for (let attempt = 0; readDesign(workspace, id) !== undefined && attempt < 8; attempt++) id = deps.newId()
   const at = deps.now().toISOString()
+  const name = clip(fields.name ?? fields.title, NAME_MAX)
+  const statement = statementText(fields.statement ?? fields.spec)
   const record: DesignRecord = {
-    schema: DESIGN_SCHEMA, v: 1, id, title: fields.title, spec: fields.spec, created_at: at, updated_at: at,
-    created_by: { root: fields.root }, source: fields.source, workdir: freeWorkdir(workspace, fields.title, id),
+    schema: DESIGN_SCHEMA, v: 1, id, title: name, spec: clip(statement, SPEC_MAX), name, requirement: statement,
+    created_at: at, updated_at: at, created_by: { root: fields.root }, source: fields.source,
+    workdir: freeWorkdir(workspace, name, id),
   }
   if (write) writeRecord(workspace, record)
   return record
@@ -1317,33 +1575,65 @@ function writeRecord(workspace: string, record: DesignRecord): void {
 }
 
 /**
- * Whether the caller may change its binding now: a helper never rebinds its conversation (only takes a variant for
+ * Change a requirement's name and/or statement (its `design.json`, atomically; every other field kept, unknown ones
+ * included). A changed statement moves the earlier one to `revisions` (dated now, oldest first, at most
+ * `REVISIONS_MAX`); `title` and `spec` follow. Its id and working folder never change.
+ * @returns the new record, or undefined when the requirement is not registered.
+ */
+export function renameDesign(deps: Pick<ActionDeps, 'now'>, workspace: string, id: string,
+                             fields: { name?: string | undefined; statement?: string | undefined }): DesignRecord | undefined {
+  const record = readDesign(workspace, id)
+  if (record === undefined) return undefined
+  const file = join(designDir(workspace, id), DESIGN_FILE)
+  const raw = (readJson(file) ?? {}) as Record<string, unknown>
+  const name = fields.name === undefined ? nameOf(record) : clip(fields.name, NAME_MAX)
+  const before = statementOf(record)
+  const statement = fields.statement === undefined ? before : statementText(fields.statement)
+  const at = deps.now().toISOString()
+  const revisions = [...(record.revisions ?? [])]
+  if (statement !== before && before !== '') revisions.push({ at, requirement: before })
+  const changed = name !== nameOf(record) || statement !== before || record.name === undefined || record.requirement === undefined
+  if (!changed) return record
+  writeJsonAtomic(file, {
+    ...raw, title: name, spec: clip(statement, SPEC_MAX), name, requirement: statement,
+    ...(revisions.length === 0 ? {} : { revisions: revisions.slice(-REVISIONS_MAX) }), updated_at: at,
+  })
+  return readDesign(workspace, id)
+}
+
+/**
+ * Whether the caller may change its binding now: a helper never rebinds its conversation (only starts a solution for
  * itself), and nobody rebinds while one of its own helpers runs.
  */
 function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'): string | undefined {
   if (scope === 'conversation' && caller.id !== caller.root) {
-    return 'a helper cannot change the design of the conversation it works in; the lead decides (a helper may take a variant for itself)'
+    return 'a helper cannot change the requirement of the conversation it works in; the lead decides (a helper may start a solution for itself: '
+      + `\`${REQUIREMENT_TOOL}\` {"action":"solution","solution":"<name>","from":"current"})`
   }
   const others = deps.running().filter(id => id !== caller.id && deps.store.descendsFrom(id, caller.id))
-  return others.length > 0 ? `${others.length} helper(s) of this agent are still working; wait for them before changing the design` : undefined
+  return others.length > 0 ? `${others.length} helper(s) of this agent are still working; wait for them before changing the requirement or solution` : undefined
 }
 
 /**
- * Bind a Session to a working copy: its folder made (and seeded once) first, then the binding recorded.
- * @param design - the design id, or its registration (`write`: not on disk yet; written once the folder is ready).
- * @param options - `strict`: a working copy that must start from a node is refused when seeding fails.
+ * Bind a Session to a solution of a requirement: its folder made (and seeded once) first, then the binding recorded.
+ * @param design - the requirement id, or its registration (`write`: not on disk yet; written once the folder is ready).
+ * @param options - `strict`: a solution that must start from a node is refused when seeding fails; `plan`: the first
+ *   contents of a new folder when the caller decides them; `unanswered`: see {@link BindingChange}.
  */
 async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, design: string | DesignRecord, origin: BindingOrigin,
-                      extra: { variant?: string; base?: string } = {}, options: { strict?: boolean; write?: boolean } = {}): Promise<DesignBinding> {
+                      extra: { variant?: string; base?: string } = {},
+                      options: { strict?: boolean; write?: boolean; plan?: SeedPlan; unanswered?: boolean } = {}): Promise<DesignBinding> {
   const record = typeof design === 'string' ? undefined : design
   const id = record?.id ?? (design as string)
   const workdir = record?.workdir ?? ensureWorkdir(workspace, id)
+  const before = deps.store.bindingFor(sessionId)
   const binding: DesignBinding = {
     workspace, design: id, ...(extra.variant === undefined ? {} : { variant: extra.variant }),
     ...(extra.base === undefined ? {} : { base: extra.base }), origin, bound_at: deps.now().toISOString(),
     ...(workdir === undefined ? {} : { dir: workingCopyDir(workspace, workdir, extra.variant) }),
   }
-  const prepared = await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }), seed: deps.seed })
+  const prepared = await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }),
+                                                       seed: deps.seed, plan: options.plan })
   if (record !== undefined && options.write === true) {
     try {
       writeRecord(workspace, record)
@@ -1357,6 +1647,7 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
     }
   }
   deps.store.bind(sessionId, binding)
+  try { deps.switched?.({ sessionId, before, after: binding, origin, unanswered: options.unanswered === true }) } catch { /* a marker only */ }
   return binding
 }
 
@@ -1367,142 +1658,285 @@ function unavailable(action: ToolAction, error: unknown): Fail {
 
 const NEW_CHOICE = 'new'
 
+/** Why `name` cannot name a solution, or undefined. */
+export function solutionNameProblem(name: string): string | undefined {
+  if (!DESIGN_ID_PATTERN.test(name)) {
+    return `${JSON.stringify(name)} is not a solution name: use lowercase letters, digits and . _ - (at most 63 characters, starting with a letter or digit), for example "b2" or "wide-field"`
+  }
+  return RESERVED_SOLUTIONS.includes(name) ? `${JSON.stringify(name)} is reserved (a folder of the earlier layout); choose another solution name` : undefined
+}
+
+/** Solution names the Host is registering itself right now (`<workspace>\n<requirement>\n<name>`). */
+const startingSolutions = new Set<string>()
+
+/** The next unused generated solution name: `s2`, `s3`, ... */
+function nextSolutionName(taken: ReadonlySet<string>): string {
+  for (let n = Math.max(2, taken.size + 1); n < 100_000; n++) if (!taken.has(`s${n}`)) return `s${n}`
+  return `s-${randomBytes(3).toString('hex')}`
+}
+
+/**
+ * Register a new solution of the caller's requirement: through the Kit (`node solution start`, which gives a taken
+ * name a suffix), else by the Host itself (a Kit without that command, or no Kit: the first free of `NAME`, `NAME-2`,
+ * `NAME-3`, ..., reserved in this process until `release` is called).
+ */
+async function startSolution(deps: ActionDeps, caller: Caller, current: DesignBinding, requested: string, from: string | undefined,
+                             taken: ReadonlySet<string>): Promise<{ name: string; via: 'kit' | 'host'; release(): void } | { refused: string }> {
+  let answer: KitSolutionAnswer | undefined
+  try { answer = await deps.kitSolution?.(current, requested, from, caller) } catch { answer = undefined }
+  if (answer !== undefined && 'refused' in answer) {
+    return { refused: `the Kit refused to start solution ${requested}: ${answer.refused.code === undefined ? '' : `${answer.refused.code}: `}${answer.refused.message}` }
+  }
+  if (answer !== undefined && solutionNameProblem(answer.solution) === undefined) return { name: answer.solution, via: 'kit', release: () => undefined }
+  const slot = (name: string): string => `${current.workspace}\n${current.design}\n${name}`
+  for (let n = 1; n < 1000; n++) {
+    const candidate = n === 1 ? requested : `${requested}-${n}`
+    if (taken.has(candidate) || startingSolutions.has(slot(candidate))) continue
+    if (solutionNameProblem(candidate) !== undefined) break
+    startingSolutions.add(slot(candidate))
+    return { name: candidate, via: 'host', release: () => { startingSolutions.delete(slot(candidate)) } }
+  }
+  return { refused: `no free name for solution ${requested}; choose a shorter or another name` }
+}
+
 /**
  * Run one action for a caller.
  * @param origin - `agent` (the model tool) or `user` (the workbench route).
  * @param interactive - for `continue` with several matches: true asks (`DESIGN_AMBIGUOUS` with candidates and a
- *   `new` choice), false starts a new design and returns the matches as `suggestions` (the originals are untouched).
+ *   `new` choice), false starts a new requirement and returns the matches as `suggestions` (the originals are
+ *   untouched).
  */
 export async function runAction(deps: ActionDeps, caller: Caller, request: ActionRequest, origin: BindingOrigin,
                                 interactive?: boolean): Promise<ActionResult> {
   const action = request.action
   const current = deps.store.bindingFor(caller.id)
   const workspace = current?.workspace ?? caller.workspace
+  const wantedId = (request.requirement ?? request.design)?.trim()
+  const givenName = request.name ?? request.title
+  const givenStatement = request.statement ?? request.spec
   const summary = (b: DesignBinding | undefined): DesignSummary | undefined => {
     if (b === undefined) return undefined
     const record = readDesign(b.workspace, b.design)
-    return record === undefined ? undefined : summaryOf(b.workspace, record, deps)
+    return record === undefined ? undefined : summaryOf(b.workspace, record, deps, true)
   }
   const done = (binding: DesignBinding | undefined, extra: Omit<Extract<ActionResult, { ok: true }>, 'ok' | 'action' | 'binding'> = {}): ActionResult => {
     const design = summary(binding)
     return { ok: true, action, binding: binding ?? null, ...(design === undefined ? {} : { design }), ...extra }
   }
 
-  if (action === 'current') return done(current)
+  if (action === 'current') {
+    if (current !== undefined) return done(current)
+    const known = workspace === undefined || !isAbsolute(workspace) ? 0 : listDesigns(workspace).length
+    return done(undefined, { note: known === 0
+      ? `No requirement is bound, and this workspace has none yet. Before the first write, call ${NEW_CALL}.`
+      : `No requirement is bound. This workspace has ${known}: ${LIST_CALL} shows them; then call ${CONTINUE_CALL}, or ${NEW_CALL}.` })
+  }
   if (workspace === undefined || !isAbsolute(workspace)) return fail(action, 'DESIGN_INVALID', 'this conversation has no workspace folder')
   const all = (): DesignSummary[] => summaries(workspace, deps).slice(0, MAX_ROWS)
   if (action === 'list') return done(current, { designs: all() })
 
   if (action === 'show') {
-    const id = (request.design ?? current?.design ?? '').trim()
+    const id = (wantedId ?? current?.design ?? '').trim()
     if (id === LEGACY_DESIGN) {
       const legacy = legacySummary(workspace)
-      if (legacy === undefined) return fail(action, 'DESIGN_NOT_FOUND', 'this workspace has no historical records')
-      return { ok: true, action, binding: current ?? null, design: legacy, head: await head(deps, workspace, undefined, caller) }
+      if (legacy === undefined) return fail(action, 'DESIGN_NOT_FOUND', 'this workspace has no History (records made before requirements)')
+      return {
+        ok: true, action, binding: current ?? null, design: legacy, head: await head(deps, workspace, undefined, caller),
+        note: `History is read-only. To build on it, adopt it as a new requirement: \`${REQUIREMENT_TOOL}\` {"action":"derive","source":"${LEGACY_DESIGN}","name":"<short name>","statement":"<what is to be designed>"}.`,
+      }
     }
     const record = readDesign(workspace, id)
-    if (record === undefined) return fail(action, 'DESIGN_NOT_FOUND', `no design ${JSON.stringify(id)} in this workspace`, { candidates: all() })
+    if (record === undefined) {
+      return fail(action, 'DESIGN_NOT_FOUND', id === '' ? `show needs a requirement id (${LIST_CALL} shows them); ${NOT_BOUND}`
+        : `no requirement ${JSON.stringify(id)} in this workspace; ${LIST_CALL} shows them`, { candidates: all() })
+    }
     const shown: DesignBinding = { workspace, design: record.id, origin: 'inherited', bound_at: record.created_at }
-    return { ok: true, action, binding: current ?? null, design: summaryOf(workspace, record, deps), head: await head(deps, workspace, shown, caller) }
+    return { ok: true, action, binding: current ?? null, design: summaryOf(workspace, record, deps, true),
+             head: await head(deps, workspace, shown, caller), solutions: listSolutions(workspace, record) }
   }
 
-  if (action === 'variant') {
-    if (current === undefined) return fail(action, 'DESIGN_NOT_FOUND', 'no design is bound yet: start one (new) or continue one first')
-    const why = busy(deps, caller, 'self')
-    if (why !== undefined) return fail(action, 'DESIGN_BUSY', why)
-    const name = (request.name ?? `v-${deps.newId().slice(-6)}`).trim()
-    if (!DESIGN_ID_PATTERN.test(name)) return fail(action, 'DESIGN_INVALID', `${JSON.stringify(name)} is not a variant name ([a-z0-9][a-z0-9._-]{0,62})`)
-    const headNow = headOf(current.workspace, current.design)
-    const baseline = headNow?.branch ?? 'main'
-    if (name === baseline) return fail(action, 'DESIGN_INVALID', `${name} is the design's baseline branch; a variant needs its own name`)
-    const base = request.base?.trim() || headNow?.node
-    if (base !== undefined && !NODE_ID_PATTERN.test(base)) return fail(action, 'DESIGN_INVALID', `${JSON.stringify(base)} is not a node id`)
+  if (action === 'rename') {
+    if (caller.id !== caller.root) return fail(action, 'NOT_A_CONVERSATION', 'a helper cannot rename the requirement of the conversation it works in; tell the lead the better name or statement')
+    const id = (wantedId ?? current?.design ?? '').trim()
+    if (id === LEGACY_DESIGN) return fail(action, 'DESIGN_INVALID', 'History is read-only and has no name to change')
+    if (id === '') return fail(action, 'DESIGN_NOT_FOUND', `rename needs a requirement: ${NOT_BOUND}`)
+    const name = givenName === undefined ? undefined : clip(givenName, NAME_MAX)
+    const statement = givenStatement === undefined ? undefined : statementText(givenStatement)
+    if ((name === undefined || name === '') && statement === undefined) {
+      return fail(action, 'DESIGN_INVALID', `rename needs a name, a statement or both: \`${REQUIREMENT_TOOL}\` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}`)
+    }
+    let renamed: DesignRecord | undefined
     try {
-      return done(await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: name, ...(base === undefined ? {} : { base }) },
-        { strict: true }))
+      renamed = renameDesign(deps, workspace, id, { ...(name === undefined || name === '' ? {} : { name }), ...(statement === undefined ? {} : { statement }) })
     } catch (error) {
       return unavailable(action, error)
     }
+    if (renamed === undefined) return fail(action, 'DESIGN_NOT_FOUND', `no requirement ${JSON.stringify(id)} in this workspace; ${LIST_CALL} shows them`, { candidates: all() })
+    return { ok: true, action, binding: current ?? null, design: summaryOf(workspace, renamed, deps, true) }
   }
 
-  // new, continue, derive: they change the conversation's design.
+  if (action === 'solution' || action === 'variant') {
+    if (current === undefined) return fail(action, 'DESIGN_NOT_FOUND', NOT_BOUND)
+    const why = busy(deps, caller, 'self')
+    if (why !== undefined) return fail(action, 'DESIGN_BUSY', why)
+    const record = readDesign(current.workspace, current.design)
+    if (record === undefined) return fail(action, 'DESIGN_NOT_FOUND', `requirement ${current.design} is no longer registered in this workspace; ${NOT_BOUND}`)
+    const rows = listSolutions(current.workspace, record)
+    const mine = solutionOf(current)
+    const taken = new Set([...rows.map(row => row.name), mine])
+    const asked = (request.solution ?? request.name)?.trim() || undefined
+    if (asked !== undefined) {
+      const problem = solutionNameProblem(asked)
+      if (problem !== undefined) return fail(action, 'DESIGN_INVALID', problem, { solutions: rows })
+    }
+    const start = (request.from ?? request.base)?.trim() || undefined
+    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over).
+    if (asked !== undefined && start === undefined && taken.has(asked)) {
+      const own = deps.store.ownBinding(caller.id)
+      const keep = own !== undefined && own.origin !== 'inherited' && own.design === current.design && own.workspace === current.workspace
+        && solutionOf(own) === asked && await deps.store.takenOver(caller.id) === undefined
+      try {
+        const binding = keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, current.workspace, current.design, origin, { variant: asked })
+        return done(binding, { solution: { name: asked, started: false }, solutions: listSolutions(current.workspace, record) })
+      } catch (error) {
+        return unavailable(action, error)
+      }
+    }
+    // A new solution: from the requirement (nothing), from the solution the caller is on, or from a node.
+    const startFrom = start ?? (action === 'variant' ? 'current' : 'requirement')
+    let base: string | undefined
+    let plan: SeedPlan | undefined
+    if (startFrom === 'current') {
+      base = solutionHead(current.workspace, current.design, mine) ?? (current.variant === undefined ? headOf(current.workspace, current.design)?.node : undefined)
+      // Nothing recorded yet on the current solution: its own files are what the new one starts from.
+      if (base === undefined) plan = current.dir !== undefined && isDir(current.dir) ? { kind: 'copy', from: current.dir } : { kind: 'empty' }
+    } else if (startFrom !== 'requirement') {
+      if (!NODE_ID_PATTERN.test(startFrom)) {
+        return fail(action, 'DESIGN_INVALID', `${JSON.stringify(startFrom)} is not a start point: "from" is "requirement" (start from nothing), "current" (the newest node of solution ${mine}) or a node id`)
+      }
+      base = startFrom
+    } else {
+      plan = { kind: 'empty' }
+    }
+    const requested = asked ?? nextSolutionName(taken)
+    const started = await startSolution(deps, caller, current, requested, base, taken)
+    if ('refused' in started) return fail(action, 'DESIGN_INVALID', `${started.refused}; nothing changed`, { solutions: rows })
+    try {
+      const binding = await bindTo(deps, caller.id, current.workspace, current.design, origin,
+        { variant: started.name, ...(base === undefined ? {} : { base }) }, { strict: true, ...(plan === undefined ? {} : { plan }) })
+      return done(binding, {
+        solution: { name: started.name, started: true, via: started.via, ...(started.name === requested ? {} : { requested }) },
+        ...(started.name === requested ? {} : { note: `the name ${requested} was taken, so this solution is ${started.name}; ${requested} is untouched` }),
+      })
+    } catch (error) {
+      return unavailable(action, error)
+    } finally {
+      started.release()
+    }
+  }
+
+  // new, continue, derive: they change the conversation's requirement.
   const why = busy(deps, caller, 'conversation')
   if (why !== undefined) return fail(action, 'DESIGN_BUSY', why)
   const records = listDesigns(workspace)
+  const firstSolution = request.solution?.trim() || undefined
+  if (firstSolution !== undefined) {
+    const problem = solutionNameProblem(firstSolution)
+    if (problem !== undefined) return fail(action, 'DESIGN_INVALID', problem)
+  }
 
   if (action === 'new') {
-    const title = clip(request.title, TITLE_MAX)
-    const spec = clip(request.spec, SPEC_MAX)
-    if (title === '') return fail(action, 'DESIGN_INVALID', 'a new design needs a title')
-    // The same request again before anything was written: the same design (a retried call, not a second design).
-    const same = records.filter(r => r.created_by.root === caller.root && key(r.title) === key(title) && key(r.spec) === key(spec)
-      && !hasWrites(workspace, r.id)).at(-1)
+    const name = clip(givenName, NAME_MAX)
+    if (name === '') return fail(action, 'DESIGN_INVALID', `a new requirement needs a name: ${NEW_CALL}`)
+    let statement = statementText(givenStatement)
+    // The statement is the assistant's to write; the conversation's first message is only the fallback.
+    if (statement === '' && origin === 'agent') {
+      try { statement = statementText(await deps.firstMessage?.(caller.root)) } catch { statement = '' }
+    }
+    // The same request again before anything was written: the same requirement (a retried call, not a second one).
+    const same = records.filter(r => r.created_by.root === caller.root && key(nameOf(r)) === key(name)
+      && (key(statementOf(r)) === key(statement) || key(r.spec) === key(statement)) && !hasWrites(workspace, r.id)).at(-1)
     try {
       if (same !== undefined) {
-        const binding = current?.design === same.id && current.workspace === workspace && current.variant === undefined
-          ? current : await bindTo(deps, caller.id, workspace, same, origin)
+        const solution = firstSolution ?? (current?.design === same.id ? solutionOf(current) : defaultSolution(workspace, same))
+        const binding = current?.design === same.id && current.workspace === workspace && solutionOf(current) === solution
+          ? current : await bindTo(deps, caller.id, workspace, same, origin, { variant: solution })
         return done(binding, { reused: true })
       }
-      const record = createDesign(deps, workspace, { title, spec, root: caller.root, source: null })
-      return done(await bindTo(deps, caller.id, workspace, record, origin))
+      const record = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
+      return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }))
     } catch (error) {
       return unavailable(action, error)
     }
   }
 
   if (action === 'derive') {
-    const raw = (request.source ?? request.design ?? '').trim()
+    const raw = (request.source ?? wantedId ?? '').trim()
     const [sourceId = '', atNode] = raw.split('@')
     const node = (atNode ?? request.base)?.trim() || undefined
     if (node !== undefined && !NODE_ID_PATTERN.test(node)) return fail(action, 'DESIGN_INVALID', `${JSON.stringify(node)} is not a node id`)
     let source: DesignSource
     let sourceRecord: DesignRecord | undefined
     if (sourceId === LEGACY_DESIGN) {
-      if (!legacyExists(workspace)) return fail(action, 'DESIGN_NOT_FOUND', 'this workspace has no historical records')
+      if (!legacyExists(workspace)) return fail(action, 'DESIGN_NOT_FOUND', 'this workspace has no History (records made before requirements)')
       source = { legacy: true, ...(node === undefined ? {} : { node }) }
     } else {
       sourceRecord = readDesign(workspace, sourceId)
-      if (sourceRecord === undefined) return fail(action, 'DESIGN_NOT_FOUND', `no design ${JSON.stringify(sourceId)} in this workspace`, { candidates: all() })
+      if (sourceRecord === undefined) {
+        return fail(action, 'DESIGN_NOT_FOUND', sourceId === '' ? `derive needs a source: \`${REQUIREMENT_TOOL}\` {"action":"derive","source":"<requirement id, optionally id@node, or ${LEGACY_DESIGN}>","name":"<short name>"}`
+          : `no requirement ${JSON.stringify(sourceId)} in this workspace; ${LIST_CALL} shows them`, { candidates: all() })
+      }
       source = { design: sourceRecord.id, ...(node === undefined ? {} : { node }) }
     }
-    const title = clip(request.title, TITLE_MAX)
-    if (title === '') return fail(action, 'DESIGN_INVALID', 'a derived design needs a title')
-    const spec = clip(request.spec ?? sourceRecord?.spec, SPEC_MAX)
-    // Registered only once its folder holds the source version: a failed seeding leaves no half-made design.
-    const record = createDesign(deps, workspace, { title, spec, root: caller.root, source }, false)
+    const name = clip(givenName, NAME_MAX)
+    if (name === '') return fail(action, 'DESIGN_INVALID', `a derived requirement needs a name: \`${REQUIREMENT_TOOL}\` {"action":"derive","source":${JSON.stringify(raw)},"name":"<short name>","statement":"<what is to be designed>"}`)
+    const statement = givenStatement === undefined && sourceRecord !== undefined ? statementOf(sourceRecord) : statementText(givenStatement)
+    // Registered only once its folder holds the source version: a failed seeding leaves no half-made requirement.
+    const record = createDesign(deps, workspace, { name, statement, root: caller.root, source }, false)
     try {
-      return done(await bindTo(deps, caller.id, workspace, record, origin, {}, { strict: true, write: true }))
+      return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { strict: true, write: true }))
     } catch (error) {
       return unavailable(action, error)
     }
   }
 
   // continue
-  const wanted = request.design?.trim()
+  const wanted = wantedId
   const query = request.query?.trim()
   let matches: DesignRecord[]
   if (wanted !== undefined && wanted !== '') {
     if (wanted === LEGACY_DESIGN) {
-      return fail(action, 'DESIGN_INVALID', 'historical records are read-only: derive a new design from them (derive source=legacy)')
+      return fail(action, 'DESIGN_INVALID', `History is read-only: adopt it as a new requirement with \`${REQUIREMENT_TOOL}\` {"action":"derive","source":"${LEGACY_DESIGN}","name":"<short name>","statement":"<what is to be designed>"}`)
     }
     matches = records.filter(r => r.id === wanted)
-    if (matches.length === 0) return fail(action, 'DESIGN_NOT_FOUND', `no design ${JSON.stringify(wanted)} in this workspace`, { candidates: all() })
+    if (matches.length === 0) return fail(action, 'DESIGN_NOT_FOUND', `no requirement ${JSON.stringify(wanted)} in this workspace; pick an id from the candidates, or start a new one: ${NEW_CALL}`, { candidates: all() })
   } else if (query !== undefined && query !== '') {
     matches = matchDesigns(records, query)
-    if (matches.length === 0) return fail(action, 'DESIGN_NOT_FOUND', `no design matches ${JSON.stringify(query)}`, { candidates: all() })
+    if (matches.length === 0) return fail(action, 'DESIGN_NOT_FOUND', `no requirement matches ${JSON.stringify(query)}; pick an id from the candidates (${CONTINUE_CALL}), or start a new one: ${NEW_CALL}`, { candidates: all() })
   } else {
-    return fail(action, 'DESIGN_INVALID', 'continue needs a design id or a query')
+    return fail(action, 'DESIGN_INVALID', `continue needs a requirement id or a query: ${CONTINUE_CALL} (${LIST_CALL} shows the ids)`, { candidates: all() })
   }
   if (matches.length === 1) {
     const only = matches[0]!
+    const rows = listSolutions(workspace, only)
+    if (firstSolution !== undefined && !rows.some(row => row.name === firstSolution)) {
+      return fail(action, 'DESIGN_NOT_FOUND', `requirement ${only.id} has no solution ${JSON.stringify(firstSolution)}: leave "solution" out to continue its current one, pick one of its solutions, or continue first and then start a new one with \`${REQUIREMENT_TOOL}\` {"action":"solution","solution":${JSON.stringify(firstSolution)}}`,
+        { solutions: rows })
+    }
     const own = deps.store.ownBinding(caller.id)
+    // Without a solution named: the one this conversation already holds of that requirement, else the requirement's
+    // current one.
+    const solution = firstSolution ?? (own !== undefined && own.origin !== 'inherited' && own.design === only.id && own.workspace === workspace
+      ? solutionOf(own) : defaultSolution(workspace, only))
     // Continuing what this conversation already holds keeps it, unless another conversation took it over since: then
     // this explicit continue takes it back (a new binding time). A binding it only inherited (a side conversation
-    // opened from another one) is not its own: an explicit continue binds it anew, so it takes the working copy over.
+    // opened from another one) is not its own: an explicit continue binds it anew, so it takes the solution over.
     const keep = own !== undefined && own.origin !== 'inherited' && own.design === only.id
-      && own.workspace === workspace && own.variant === undefined && await deps.store.takenOver(caller.id) === undefined
+      && own.workspace === workspace && solutionOf(own) === solution && await deps.store.takenOver(caller.id) === undefined
     try {
-      return done(keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, workspace, only, origin))
+      const binding = keep ? deps.store.bindingFor(caller.id) ?? own : await bindTo(deps, caller.id, workspace, only, origin, { variant: solution })
+      const others = listSolutions(workspace, only)
+      return done(binding, others.length > 1 ? { solutions: others } : {})
     } catch (error) {
       return unavailable(action, error)
     }
@@ -1510,16 +1944,21 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   const candidates = matches.map(r => summaryOf(workspace, r, deps)).slice(0, MAX_ROWS)
   const ask = interactive ?? (await deps.mode()) === 'user-directed'
   if (ask) {
-    return fail(action, 'DESIGN_AMBIGUOUS', `${matches.length} designs match; ask the user which one to continue, or whether to start a new design`,
+    return fail(action, 'DESIGN_AMBIGUOUS', `${matches.length} requirements match; ask the user which one to continue, or whether to start a new requirement, then call ${CONTINUE_CALL} or ${NEW_CALL}`,
       { candidates, choices: [...candidates.map(c => c.id), NEW_CHOICE] })
   }
-  // Autonomous: nobody answers now. A new design keeps every original untouched; the matches are suggestions.
-  const title = clip(request.title ?? query ?? wanted, TITLE_MAX)
-  const record = createDesign(deps, workspace, { title, spec: clip(request.spec, SPEC_MAX), root: caller.root, source: null })
+  // Autonomous: nobody answers now. A new requirement keeps every original untouched; the matches are suggestions.
+  const name = clip(givenName ?? query ?? wanted, NAME_MAX)
+  let statement = statementText(givenStatement)
+  if (statement === '') {
+    try { statement = statementText(await deps.firstMessage?.(caller.root)) } catch { statement = '' }
+  }
+  const record = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
   try {
-    return done(await bindTo(deps, caller.id, workspace, record, origin), {
+    return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: FIRST_SOLUTION }), {
       suggestions: candidates,
-      note: 'several designs matched and nobody can be asked now, so this conversation works on a new design; the matching designs are untouched (derive from one later to build on it)',
+      note: 'several requirements matched and nobody can be asked now, so this conversation works on a new requirement; the matching ones are untouched '
+        + `(to work on one of them instead: ${CONTINUE_CALL}; to give the new one a better name or statement: \`${REQUIREMENT_TOOL}\` {"action":"rename","name":"...","statement":"..."})`,
     })
   } catch (error) {
     return unavailable(action, error)
@@ -1527,12 +1966,20 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
 }
 
 async function head(deps: ActionDeps, workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | null> {
-  const files = headOf(workspace, binding?.design)
+  let files = headOf(workspace, binding?.design)
+  if (files?.node === undefined && binding !== undefined) {
+    // HEAD names no existing solution (a tree made before solutions were named, or nothing committed on HEAD's): the
+    // requirement's current solution answers.
+    const record = readDesign(workspace, binding.design)
+    const solution = record === undefined ? undefined : defaultSolution(workspace, record)
+    const node = solution === undefined ? undefined : solutionHead(workspace, binding.design, solution)
+    if (solution !== undefined && node !== undefined) files = { branch: solution, node }
+  }
   if (files?.node === undefined) return null
   const base: HeadNode = { node_id: files.node, ...(files.branch === undefined ? {} : { branch: files.branch }) }
   try {
     const kit = await deps.kitHead?.(workspace, binding, caller)
-    // Only the Kit's answer for this very node (an older Kit reads another tree: its answer is not this design's).
+    // Only the Kit's answer for this very node (an older Kit reads another tree: its answer is not this requirement's).
     if (kit !== undefined && kit.node_id === files.node) return { ...kit, ...base }
   } catch { /* the files' answer stands */ }
   return base
@@ -1540,69 +1987,316 @@ async function head(deps: ActionDeps, workspace: string, binding: DesignBinding 
 
 // ------------------------------------------------------------------------------------------------ automatic registration
 
-/** The conversation's first user message, cut to a title (`TITLE_MAX`) and a spec (`SPEC_MAX`). */
-export function autoFields(firstMessage: string | undefined, now: Date): { title: string; spec: string } {
+/**
+ * The fallback fields of a requirement nobody named: the conversation's first user message, cut to a name
+ * (`NAME_MAX`), kept as the statement (`STATEMENT_MAX`) and cut to its one-line summary (`title`, `spec`: the earlier
+ * names of the name and the summary).
+ */
+export function autoFields(firstMessage: string | undefined, now: Date): { title: string; spec: string; name: string; statement: string } {
   const text = normalizeText(firstMessage)
-  if (text === '') return { title: `Design ${now.toISOString().slice(0, 16).replace('T', ' ')}`, spec: '' }
-  return { title: clip(text, TITLE_MAX), spec: clip(text, SPEC_MAX) }
+  if (text === '') {
+    const name = `Requirement ${now.toISOString().slice(0, 16).replace('T', ' ')}`
+    return { title: name, spec: '', name, statement: '' }
+  }
+  const name = clip(text, NAME_MAX)
+  return { title: name, spec: clip(text, SPEC_MAX), name, statement: statementText(firstMessage) }
 }
 
-/** Before a design write of an unbound conversation: register a new design for it and bind its lead (`auto`). */
-export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessage: () => Promise<string | undefined>):
-  Promise<DesignBinding | undefined> {
+/**
+ * Before a write of an unbound conversation: register a new requirement for it (fallback fields) and bind its lead to
+ * the requirement's first solution (`auto`).
+ * @param unanswered - the conversation was asked to choose a requirement and wrote again without choosing.
+ */
+export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessage: () => Promise<string | undefined>,
+                                   unanswered = false): Promise<DesignBinding | undefined> {
   const existing = deps.store.bindingFor(caller.id)
   if (existing !== undefined) return existing
   if (caller.workspace === undefined || !isAbsolute(caller.workspace)) return undefined
   const fields = autoFields(await firstMessage(), deps.now())
   // Registered only once its working folder is ready: a folder that cannot be made leaves no registration behind.
-  const record = createDesign(deps, caller.workspace, { ...fields, root: caller.root, source: null }, false)
-  return bindTo(deps, caller.root, caller.workspace, record, 'auto', {}, { write: true })
+  const record = createDesign(deps, caller.workspace, { name: fields.name, statement: fields.statement, root: caller.root, source: null }, false)
+  return bindTo(deps, caller.root, caller.workspace, record, 'auto', { variant: FIRST_SOLUTION }, { write: true, unanswered })
+}
+
+// ------------------------------------------------------------------------------------------------ the choice before the first write
+
+/** Most requirements a refusal or the session context lists. */
+export const CHOICE_ROWS = 12
+const STATUS_WORDS: Readonly<Record<DesignSummary['status'], string>> = Object.freeze({
+  active: 'in progress', idle: 'idle', delivered: 'delivered', historical: 'read-only',
+})
+
+function choiceRow(row: DesignSummary, index: number, detail: boolean): string {
+  const statement = clip(row.spec, 160)
+  const tail = detail ? ` [${STATUS_WORDS[row.status]}; last activity ${row.updated_at === '' ? 'unknown' : row.updated_at.slice(0, 16).replace('T', ' ')} UTC]` : ''
+  return `${index + 1}. ${row.id} ${JSON.stringify(row.title)}${statement === '' ? '' : `: ${statement}`}${tail}`
+}
+
+/**
+ * The refusal of the first write of an unbound conversation in a workspace that already has requirements
+ * (`REQUIREMENT_CHOICE`): the list (name, statement summary, status, last activity), the two exact answers, and what
+ * happens when the conversation writes again without choosing.
+ * @param rows - the workspace's requirements, most recently changed first (the historical row included, if any).
+ * @param options - `helper`: the caller is a helper (only its lead can choose); `mode`: the design mode in force.
+ */
+export function choiceMessage(rows: readonly DesignSummary[], options: { helper?: boolean; mode?: DesignMode } = {}): string {
+  const own = rows.filter(row => row.status !== 'historical')
+  const shown = own.slice(0, CHOICE_ROWS)
+  const lines = [
+    `This conversation has not chosen a requirement yet, and this workspace already has ${own.length === 1 ? 'one' : String(own.length)}. `
+      + 'Nothing ran and no file was changed. Choose before writing:',
+    ...shown.map((row, index) => choiceRow(row, index, true)),
+  ]
+  if (own.length > shown.length) lines.push(`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`)
+  if (rows.some(row => row.status === 'historical')) {
+    lines.push(`(The workspace also has History, read-only records made before requirements; \`${REQUIREMENT_TOOL}\` {"action":"derive","source":"${LEGACY_DESIGN}","name":"<short name>"} adopts it as a new requirement.)`)
+  }
+  lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
+  lines.push(`To start a new requirement, call ${NEW_CALL}`)
+  const unclear = options.mode === 'user-directed'
+    ? 'if the user\'s message does not say which, ask the user one short question first'
+    : options.mode === 'autonomous'
+      ? 'if the user\'s message does not say which, start a new requirement (nobody can be asked now)'
+      : 'if the user\'s message does not say which, ask the user (User-Directed mode) or start a new requirement (Autonomous mode)'
+  lines.push(`Then run this call again. Continue only the requirement the user means; ${unclear}.`)
+  if (options.helper === true) {
+    lines.push('You are a helper: only the lead of this conversation can make this choice. Report this to your lead, or run the call again.')
+  }
+  lines.push('This choice is asked once. If this conversation writes again without choosing, the runtime starts a new requirement for it, '
+    + 'named from the user\'s first message; the existing requirements stay untouched.')
+  return lines.join('\n')
+}
+
+// ------------------------------------------------------------------------------------------------ the session context and the switch marker
+
+/** The runtime-context entry naming the requirement, solution and working folder (right after the runtime's working directory). */
+export const FOLDER_CONTEXT = 'os-optics:design-working-folder'
+export const FOLDER_CONTEXT_ORDER_AFTER = 'WORKING_DIRECTORY'
+
+/**
+ * The runtime-context text of an agent. Bound: its requirement, solution and working folder. Unbound: the workspace's
+ * requirements (`rows`: id, name and statement summary; no status or time, so the text only changes when the list
+ * does) and the rule to bind first.
+ * @param rows - the workspace's requirements for an unbound agent (undefined: unknown, the short rule only).
+ */
+export function folderContextText(store: DesignBindings, agentId: string | undefined, rows?: readonly DesignSummary[],
+                                  options: { helper?: boolean } = {}): string {
+  if (agentId === undefined) return ''
+  try {
+    const binding = store.bindingFor(agentId)
+    const dir = effectiveFolder(store, agentId)
+    if (binding !== undefined && dir !== undefined) {
+      const record = readDesign(binding.workspace, binding.design)
+      return `Requirement: ${binding.design}${record === undefined ? '' : ` (${JSON.stringify(nameOf(record))})`}, solution ${solutionOf(binding)}. `
+        + `Working folder: ${dir}. Shell commands without a workdir and relative file paths run there; the `
+        + `workspace ${binding.workspace} stays readable by absolute path.`
+    }
+    if (binding !== undefined) return ''
+    const folder = 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.'
+    if (options.helper === true) {
+      return `This conversation has no requirement yet; its lead binds one with the \`${REQUIREMENT_TOOL}\` tool before design work is written. ${folder}`
+    }
+    const own = (rows ?? []).filter(row => row.status !== 'historical')
+    if (rows === undefined || own.length === 0) {
+      return `This conversation has no requirement yet${rows === undefined ? '' : ', and this workspace has none'}. Before the first command or file write of design work, `
+        + `bind one: ${NEW_CALL}. A first write without it registers a requirement named from the user's first message. ${folder}`
+    }
+    const shown = own.slice(0, CHOICE_ROWS)
+    return [
+      `This conversation has no requirement yet. Requirements of this workspace (${own.length}):`,
+      ...shown.map((row, index) => choiceRow(row, index, false)),
+      ...(own.length > shown.length ? [`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`] : []),
+      `Before the first command or file write of design work, bind this conversation: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
+        + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
+        + `A first write without a choice is refused once with this list. ${folder}`,
+    ].join('\n')
+  } catch {
+    return ''
+  }
+}
+
+/** The source kind of the switch marker (a notice message of the conversation's lead). */
+export const SWITCH_KIND = 'os-optics-requirement-switch'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** The conversation moved to another requirement or solution (or the runtime started a requirement for it). */
+    'os-optics-requirement-switch': { kind: 'os-optics-requirement-switch'; form: 'notice'; summary: string }
+  }
+}
+
+/** The languages the marker's one line is written in (the workbench tells the Host which one it shows). */
+export type MarkerLocale = 'en' | 'zh'
+
+/**
+ * The marker's one line, as the chat shows it. The only Host strings a person reads; `test/unit/vocabulary.test.ts`
+ * checks them with the client's dictionaries.
+ */
+export const SWITCH_SUMMARY: Readonly<Record<MarkerLocale, Readonly<Record<'requirement' | 'solution' | 'unanswered', string>>>> = Object.freeze({
+  en: Object.freeze({
+    requirement: 'Now working on requirement "{name}", solution {solution}',
+    solution: 'Switched to solution {solution} of requirement "{name}"',
+    unanswered: 'No requirement was chosen: started the new requirement "{name}", solution {solution}',
+  }),
+  zh: Object.freeze({
+    requirement: '现在处理需求「{name}」，方案 {solution}',
+    solution: '已切换到需求「{name}」的方案 {solution}',
+    unanswered: '未选择需求：已新建需求「{name}」，方案 {solution}',
+  }),
+})
+
+/** What a binding change is to the chat: nothing, another solution of the same requirement, or another requirement. */
+export function switchKind(change: Pick<BindingChange, 'before' | 'after' | 'unanswered'>): 'requirement' | 'solution' | 'unanswered' | undefined {
+  if (change.unanswered) return 'unanswered'
+  const { before, after } = change
+  if (before === undefined) return undefined
+  if (before.workspace !== after.workspace || before.design !== after.design) return 'requirement'
+  return solutionOf(before) === solutionOf(after) ? undefined : 'solution'
+}
+
+/**
+ * The switch marker of a binding change, or undefined when it is none (a first binding the assistant or the user
+ * made, or the same solution bound again).
+ * @param names - the names of the requirements before and after (their ids when unknown).
+ */
+export function switchNotice(change: BindingChange, names: { before?: string | undefined; after?: string | undefined }, locale: MarkerLocale): unknown {
+  const kind = switchKind(change)
+  if (kind === undefined) return undefined
+  const { before, after } = change
+  const name = names.after ?? after.design
+  const solution = solutionOf(after)
+  const summary = SWITCH_SUMMARY[locale][kind].replace('{name}', name).replace('{solution}', solution)
+  const now = `requirement ${after.design} (${JSON.stringify(name)}), solution ${solution}`
+  const folder = after.dir === undefined ? '' : ` Its working folder is ${after.dir}: shell commands without a workdir and relative file paths run there.`
+  const who = change.origin === 'user' ? ' The user chose this in the workbench.' : ''
+  let text: string
+  if (kind === 'unanswered') {
+    text = `OS Optics requirement: no requirement was chosen for this conversation after the runtime asked, so it started a new one: ${now}, `
+      + `named from the user's first message. The existing requirements are untouched.${folder} To give it a proper name and statement: `
+      + `\`${REQUIREMENT_TOOL}\` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}. To work on an existing requirement instead: ${CONTINUE_CALL}.`
+  } else {
+    const was = before === undefined ? '' : ` Before, it worked on requirement ${before.design}${names.before === undefined ? '' : ` (${JSON.stringify(names.before)})`}, solution ${solutionOf(before)}, which stays as it is.`
+    text = `OS Optics requirement switch: this conversation now works on ${now}.${who}${folder} Every command and file write from here on belongs to it.${was}`
+  }
+  const message = { role: 'user', id: randomUUID(), content: [Object.freeze({ type: 'text', text })], source: Object.freeze({ kind: SWITCH_KIND, form: 'notice', summary }) }
+  Object.freeze(message.content)
+  return Object.freeze(message)
 }
 
 // ------------------------------------------------------------------------------------------------ the model tool
 
-/** The `design` tool's parameters (JSON Schema, the runtime's supported subset). */
+/** The `requirement` tool's parameters (JSON Schema, the runtime's supported subset). */
 export const TOOL_PARAMETERS = {
   type: 'object',
   properties: {
     action: { type: 'string', enum: [...TOOL_ACTIONS], description: 'What to do.' },
-    design: { type: 'string', description: 'continue/show: a design id from list.' },
-    query: { type: 'string', description: 'continue: words of the design the user means (its title or spec).' },
-    title: { type: 'string', description: 'new/derive: a short name the user would recognise.' },
-    spec: { type: 'string', description: 'new/derive: one line of the authorised requirements.' },
-    name: { type: 'string', description: 'variant: the working copy\'s name (a branch name); optional.' },
-    base: { type: 'string', description: 'variant: the node it starts from (default: the design\'s current head node).' },
-    source: { type: 'string', description: 'derive: the design id to start from (optionally id@node), or "legacy" for the historical records.' },
+    requirement: { type: 'string', description: 'continue/show/rename: a requirement id from list (show and rename default to the bound one).' },
+    query: { type: 'string', description: 'continue: words of the requirement the user means (its name or statement).' },
+    name: { type: 'string', description: `new/derive/rename: a short name the user would recognise (at most ${NAME_MAX} characters).` },
+    statement: { type: 'string', description: `new/derive/rename: what is to be designed, in full: the user's requirements with their numbers and units (at most ${STATEMENT_MAX} characters).` },
+    solution: { type: 'string', description: 'solution: the name of the solution to start or to return to (lowercase letters, digits, . _ -; optional). new/continue/derive: the solution to work on (optional).' },
+    from: { type: 'string', description: 'solution: where a new solution starts: "requirement" (from nothing, the default), "current" (the newest node of the solution you are on) or a node id.' },
+    source: { type: 'string', description: 'derive: the requirement id to start from (optionally id@node), or "legacy" for the workspace\'s History (read-only records made before requirements).' },
   },
   required: ['action'],
 } as const
 
-export const TOOL_DESCRIPTION = 'The optical design this conversation works on. Every Kit, Engine and workspace-script '
-  + 'command you run already reads and writes the bound design (the runtime sets DSH_OSO_DESIGN_*; never set them '
-  + 'yourself). A bound conversation works in its working folder (binding.dir, also DSH_OSO_DESIGN_DIR; scripts/ is '
-  + 'linked there): run every shell command with that folder as workdir and write files only inside it. Answering a '
-  + 'question needs no design; the first design write of an unbound conversation registers a '
-  + 'new one automatically. Actions: current; list (designs of this workspace: title, spec, status); new {title, spec} '
-  + '(always a new design, even for a familiar spec); continue {design | query} (an existing design the user means; '
-  + 'when several match you get candidates: in User-Directed mode ask the user one short question, in Autonomous mode '
-  + 'a new design is started and the originals stay untouched); variant {name?, base?} (your own working copy, a '
-  + 'branch of the design from base; the baseline stays protected); derive {source, title, spec} (a new design built '
-  + 'on another design or on "legacy" historical records, keeping provenance); show {design} (read-only summary and '
-  + 'head node; never changes the binding).'
+export const TOOL_DESCRIPTION = 'The requirement this conversation works on, and its solution. A requirement is what is to be '
+  + 'designed (a short name and the full statement); it owns one design tree. A solution is a named line of development '
+  + 'answering it, with its own working folder; a node is one recorded state of a solution. Every Kit, Engine and '
+  + 'workspace-script command you run already reads and writes the bound requirement and solution (the runtime sets '
+  + 'DSH_OSO_DESIGN_*; never set them yourself) and runs in the solution\'s working folder (binding.working_folder, also '
+  + 'DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that folder. '
+  + 'Bind before the first write: in a workspace that already has requirements the first write of an unbound '
+  + 'conversation is refused once with the list; in an empty workspace it registers a requirement named from the '
+  + 'user\'s first message. Answering a question needs no requirement. Actions: current; list (the workspace\'s '
+  + 'requirements: name, statement, status); new {name, statement, solution?} (always a new requirement, even for a '
+  + 'familiar statement; you name it and record the statement in full); continue {requirement | query, solution?} (an '
+  + 'existing requirement the user means; when several match you get candidates: in User-Directed mode ask the user one '
+  + 'short question, in Autonomous mode a new requirement is started and the originals stay untouched); solution '
+  + '{solution?, from?} (start a new solution of the bound requirement from "requirement", from "current" or from a node '
+  + 'id, or return to an existing one by its name; a taken name comes back with a suffix; one solution has one writer at a '
+  + 'time); derive {source, name, statement?} (a new requirement built on another one or on "legacy", the workspace\'s '
+  + 'History, keeping provenance); rename {name?, statement?, requirement?} (correct the name or the statement; an '
+  + 'earlier statement is kept as a dated revision); show {requirement?} (read-only summary, solutions and newest node; '
+  + 'never changes the binding).'
+
+/** The alias tool's parameters: the same, plus the earlier action and parameter names. */
+export const ALIAS_PARAMETERS = {
+  type: 'object',
+  properties: {
+    ...TOOL_PARAMETERS.properties,
+    action: { type: 'string', enum: [...ACCEPTED_ACTIONS], description: 'What to do (variant: the earlier name of solution with from "current").' },
+    design: { type: 'string', description: 'Earlier name of requirement.' },
+    title: { type: 'string', description: 'Earlier name of name (new/derive).' },
+    spec: { type: 'string', description: 'Earlier name of statement.' },
+    base: { type: 'string', description: 'Earlier name of from (a node id).' },
+  },
+  required: ['action'],
+} as const
+
+export const ALIAS_DESCRIPTION = `Earlier name of the \`${REQUIREMENT_TOOL}\` tool, kept for one release: the same actions and `
+  + `answers. Use \`${REQUIREMENT_TOOL}\`.`
+
+const ARGUMENT_NAMES = ['requirement', 'design', 'query', 'name', 'title', 'statement', 'spec', 'solution', 'from', 'base', 'source'] as const
 
 function argsOf(args: unknown): ActionRequest | string {
   const record = (args ?? {}) as Record<string, unknown>
   const action = record.action
-  if (!TOOL_ACTIONS.includes(action as ToolAction)) return `action must be one of ${TOOL_ACTIONS.join(', ')}`
+  if (!ACCEPTED_ACTIONS.includes(action as ToolAction)) return `action must be one of ${TOOL_ACTIONS.join(', ')}`
   const out: Record<string, unknown> = { action }
-  for (const name of ['design', 'query', 'title', 'spec', 'name', 'base', 'source'] as const) {
+  for (const name of ARGUMENT_NAMES) {
     const value = record[name]
     if (value === undefined || value === null) continue
     if (typeof value !== 'string') return `${name} must be a string`
-    if (value.length > 2000) return `${name} is too long`
+    if (value.length > (name === 'statement' || name === 'spec' ? 2 * STATEMENT_MAX : 2000)) return `${name} is too long`
     out[name] = value
   }
   return out as unknown as ActionRequest
+}
+
+/**
+ * What the model reads of an action's result: the same facts in the words Requirement, Solution and Node only (the
+ * route's answer keeps its wire names).
+ */
+export function toolDocument(value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || typeof (value as { action?: unknown }).action !== 'string') return value
+  const result = value as ActionResult
+  const row = (d: DesignSummary): Record<string, unknown> => ({
+    id: d.id, name: d.title, statement: d.statement ?? d.spec, status: STATUS_WORDS[d.status], updated_at: d.updated_at,
+    ...(d.source === null ? {} : { derived_from: 'design' in d.source ? `${d.source.design}${d.source.node === undefined ? '' : `@${d.source.node}`}` : `${LEGACY_DESIGN}${d.source.node === undefined ? '' : `@${d.source.node}`}` }),
+  })
+  const solutions = (rows: readonly SolutionRow[] | undefined): Record<string, unknown> => (rows === undefined ? {} : {
+    solutions: rows.map(r => ({ name: r.name, newest_node: r.head ?? null, ...(r.updated_at === undefined ? {} : { updated_at: r.updated_at }) })),
+  })
+  const action = result.action === 'variant' ? 'solution' : result.action
+  if (!result.ok) {
+    return {
+      ok: false, action, error: result.error,
+      ...(result.candidates === undefined ? {} : { requirements: result.candidates.map(row) }),
+      ...(result.choices === undefined ? {} : { choices: result.choices }), ...solutions(result.solutions),
+    }
+  }
+  const b = result.binding
+  return {
+    ok: true, action,
+    binding: b === null ? null : {
+      requirement: b.design, solution: solutionOf(b), ...(b.base === undefined ? {} : { from_node: b.base }),
+      working_folder: b.dir ?? null, workspace: b.workspace, bound_by: b.origin, bound_at: b.bound_at,
+    },
+    ...(result.design === undefined ? {} : { requirement: row(result.design) }),
+    ...(result.designs === undefined ? {} : { requirements: result.designs.map(row) }),
+    ...solutions(result.solutions),
+    ...(result.head === undefined ? {} : { newest_node: result.head === null ? null : {
+      node_id: result.head.node_id, ...(result.head.branch === undefined ? {} : { solution: result.head.branch }),
+      ...(result.head.message === undefined ? {} : { message: result.head.message }), ...(result.head.t === undefined ? {} : { t: result.head.t }),
+      ...(result.head.nodes === undefined ? {} : { nodes: result.head.nodes }),
+    } }),
+    ...(result.solution === undefined ? {} : { started: result.solution.started, ...(result.solution.requested === undefined ? {} : { requested_solution: result.solution.requested }) }),
+    ...(result.reused === true ? { reused: true } : {}),
+    ...(result.suggestions === undefined ? {} : { suggestions: result.suggestions.map(row) }),
+    ...(result.note === undefined ? {} : { note: result.note }),
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ Host wiring
@@ -1611,6 +2305,7 @@ interface LiveAgent extends AgentRef { readonly status?: string; readonly ctx?: 
 interface ExecutionLike { readonly name: string; readonly arguments: unknown; readonly agent?: LiveAgent; readonly signal?: AbortSignal }
 type PreDecision = { kind: 'allow' } | { kind: 'deny'; reason: string; info?: { name: string; code: string } }
   | { kind: 'cancel' } | { kind: 'ask'; reason?: string }
+type StepDecision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[]; [key: string]: unknown }
 interface FetchRoute {
   readonly path: string
   readonly methods: readonly ('GET' | 'POST')[]
@@ -1640,6 +2335,8 @@ export interface DesignBindingHostContext {
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<PreDecision>) => Promise<PreDecision>): unknown
   on(event: 'working-directory/access', listener: (request: DirectoryAccess, next: () => Promise<string>) => Promise<string>): unknown
+  on(event: 'agent/pre-step', listener: (payload: { agent: AgentRef; signal?: AbortSignal },
+                                        next: () => Promise<StepDecision>) => Promise<StepDecision>): unknown
   inject(names: string[], callback: (ctx: {
     tools: { register(tool: ToolDefinitionLike): () => void }
     connection: { fetch: { register(route: FetchRoute): () => Promise<void> } }
@@ -1648,36 +2345,31 @@ export interface DesignBindingHostContext {
   }) => void): unknown
 }
 
-/** The runtime-context entry naming the design working folder (right after the runtime's working directory). */
-export const FOLDER_CONTEXT = 'os-optics:design-working-folder'
-export const FOLDER_CONTEXT_ORDER_AFTER = 'WORKING_DIRECTORY'
-
-/** The runtime-context line of an agent: its working folder when bound, else how the first design write picks one. */
-export function folderContextText(store: DesignBindings, agentId: string | undefined): string {
-  if (agentId === undefined) return ''
-  try {
-    const binding = store.bindingFor(agentId)
-    const dir = effectiveFolder(store, agentId)
-    if (binding !== undefined && dir !== undefined) {
-      return `Design working folder: ${dir}. Shell commands without a workdir and relative file paths run there; the `
-        + `workspace ${binding.workspace} stays readable by absolute path.`
-    }
-    if (binding !== undefined) return ''
-    return 'Design work runs in a per-design folder chosen at the first design write; leave the shell workdir out and '
-      + 'use relative paths for project files.'
-  } catch {
-    return ''
-  }
-}
-
 /** How the Host runs the Kit for `show` (from the team observer's launcher; absent: the ref files answer alone). */
 export type KitHeadRunner = (workspace: string, env: NodeJS.ProcessEnv) => Promise<{ exit: number | string | null; stdout: string }>
+/** How the Host runs one Kit command (`os-optics-kit <args>`) in a workspace, without a shell. */
+export type KitHostRunner = (args: readonly string[], workspace: string, env: NodeJS.ProcessEnv) =>
+  Promise<{ exit: number | string | null; stdout: string; stderr?: string }>
+
+/**
+ * Read the Kit's answer to `node solution start`: `{"solution": NAME, ...}` on stdout (exit 0), or a refusal
+ * (`{"error": {"code", "message"}}`, on stderr). No answer at all, or a Kit that lacks the command: undefined.
+ */
+export function kitSolutionAnswer(done: { exit: number | string | null; stdout: string; stderr?: string }): KitSolutionAnswer | undefined {
+  const answer = kitAnswer(done.stdout)
+  if (done.exit === 0 && typeof answer?.solution === 'string') return { solution: answer.solution }
+  const error = (kitAnswer(done.stderr ?? '')?.error ?? answer?.error) as { code?: unknown; message?: unknown } | undefined
+  if (error === undefined || error === null || typeof error.message !== 'string' || kitLacksCommand(error)) return undefined
+  return { refused: { ...(typeof error.code === 'string' ? { code: error.code } : {}), message: error.message.slice(0, 300) } }
+}
 
 export interface DesignBindingOptions {
   /** The design mode in force (`currentMode`). */
   mode?(): Promise<DesignMode>
   /** Runs `os-optics-kit node log HEAD --workspace <workspace>` with `env`. */
   kitLog?: KitHeadRunner
+  /** Runs one Kit command with `env` (`node solution start`); absent: the Host registers solutions itself. */
+  kit?: KitHostRunner
   readonly store?: DesignBindings
   now?(): Date
   newId?(): string
@@ -1718,7 +2410,7 @@ export function kitLogHead(stdout: string): HeadNode | undefined {
 }
 
 /**
- * Register the store, the gate, the `design` tool and the route.
+ * Register the store, the gate, the `requirement` tool (and its alias `design`), the session context and the route.
  * @param ctx - the plugin's Host context.
  * @param env - the Host environment (`OS_OPTICS_DATA_DIR`).
  */
@@ -1749,12 +2441,41 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       try { return (agents()?.list() ?? []).filter(a => a.status === 'running').map(a => a.id) } catch { return [] }
     },
     kitHead: options.kitLog === undefined ? undefined : async (workspace, binding, caller) => {
-      // The shown design's binding (none: the unscoped tree), never the caller's own.
+      // The shown requirement's binding (none: the unscoped tree), never the caller's own.
       const facts = { header: caller.header, root: caller.root, designEnv: store.envOf(binding) }
       const done = await options.kitLog!(workspace, hostCallEnv(env, facts))
       return done.exit === 0 ? kitLogHead(done.stdout) : undefined
     },
+    kitSolution: options.kit === undefined ? undefined : async (binding, name, from, caller) => {
+      // A host call in the caller's bound environment: its identity and the requirement the solution belongs to.
+      const facts = { header: caller.header, root: caller.root, designEnv: store.envOf(binding) }
+      const done = await options.kit!(['node', 'solution', 'start', name, '--from', from ?? 'requirement'], binding.workspace, hostCallEnv(env, facts))
+      return kitSolutionAnswer(done)
+    },
+    firstMessage: root => firstMessage(root),
+    switched: (change) => { onSwitch(change) },
   }
+  // The workbench's language, as its last route request said (the marker's one line is written in it).
+  let markerLocale: MarkerLocale | undefined
+  const notices = new Map<string, unknown[]>()
+  /** A lead's change of requirement or solution becomes one notice of its next step (the chat's marker). */
+  const onSwitch = (change: BindingChange): void => {
+    choices.delete(change.sessionId)
+    if (store.rootOf(change.sessionId) !== change.sessionId || switchKind(change) === undefined) return
+    const nameIn = (binding: DesignBinding | undefined): string | undefined => {
+      if (binding === undefined) return undefined
+      const record = readDesign(binding.workspace, binding.design)
+      return record === undefined ? undefined : nameOf(record)
+    }
+    const after = nameIn(change.after)
+    const locale = markerLocale ?? (/[\u3400-\u9fff]/.test(after ?? '') ? 'zh' : 'en')
+    const notice = switchNotice(change, { before: nameIn(change.before), after }, locale)
+    if (notice === undefined) return
+    notices.set(change.sessionId, [...(notices.get(change.sessionId) ?? []), notice].slice(-MAX_PENDING_MARKERS))
+  }
+  /** Conversations asked to choose a requirement (once each): who was refused, and in which step of that agent. */
+  const choices = new Map<string, { agent: string; step: number | undefined }>()
+  const steps = new Map<string, number>()
   const workingDirectory = (agent: LiveAgent | undefined, header: HeaderLike & { cwd?: unknown }): string | undefined => {
     let dir: unknown
     if (agent !== undefined) {
@@ -1793,21 +2514,26 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   }
   const registering = new Map<string, Promise<DesignBinding | undefined>>()
   // One registration per conversation, even when two of its agents (or the Host) write at once.
-  const register = async (caller: Caller): Promise<DesignBinding | undefined> => {
+  const register = async (caller: Caller, unanswered = false): Promise<DesignBinding | undefined> => {
     let pending = registering.get(caller.root)
     if (pending === undefined) {
-      pending = autoRegister(deps, caller, () => firstMessage(caller.root)).finally(() => registering.delete(caller.root))
+      pending = autoRegister(deps, caller, () => firstMessage(caller.root), unanswered).finally(() => registering.delete(caller.root))
       registering.set(caller.root, pending)
     }
     const bound = await pending
-    if (bound !== undefined) ctx.logger?.info?.(`os-optics design binding: conversation ${caller.root} is bound to design ${bound.design}`)
+    if (bound !== undefined) {
+      ctx.logger?.info?.(`os-optics design binding: conversation ${caller.root} is bound to requirement ${bound.design}, solution ${solutionOf(bound)}`)
+    }
     return bound
   }
   store.useRegistrar(async agent => register(callerOf(agent as LiveAgent)))
 
   const deny = (code: DesignGateCode | 'DESIGN_ENV_RESERVED', reason: string): PreDecision =>
     ({ kind: 'deny', reason, info: { name: DENIAL_INFO_NAME, code } })
-  const titleOf = (binding: DesignBinding): string | undefined => readDesign(binding.workspace, binding.design)?.title
+  const titleOf = (binding: DesignBinding): string | undefined => {
+    const record = readDesign(binding.workspace, binding.design)
+    return record === undefined ? undefined : nameOf(record)
+  }
   /** A bound call outside its working folder, as a denial (undefined: inside, or a read). Its cwd is the effective
    *  folder, as the runtime resolves it (`working-directory/access` below). */
   const outOfScope = (exec: ExecutionLike, agent: LiveAgent, binding: DesignBinding, registered: boolean): PreDecision | undefined => {
@@ -1823,7 +2549,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     if (dir === undefined || dir === '') {
       const file = join(designDir(binding.workspace, binding.design), DESIGN_FILE)
       return deny('DESIGN_UNAVAILABLE', unavailableMessage(binding.workspace, [file],
-        `design ${binding.design} has no working folder (its registration ${file} is missing or unreadable); use the \`${DESIGN_TOOL}\` tool (new or continue) to bind a design`))
+        `requirement ${binding.design} has no working folder (its registration ${file} is missing or unreadable); bind a requirement again: ${CONTINUE_CALL}, or ${NEW_CALL}`))
     }
     let cause = `${dir} is not a folder`
     try {
@@ -1837,9 +2563,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   }
 
   // A helper a bound lead started begins in the lead's working folder (the runtime's subagent manager starts a child in
-  // `ensure(parent)`), so its sandbox root (`workingDirectory.get`) is that folder. It still writes the design's store
-  // (`<workspace>/.os-optics/designs/<id>/`) and may take a variant (`<workspace>/designs/<folder>/variants/<v>`), as a
-  // helper did before: the conversation's workspace is granted to it as a writable root, once per live Session.
+  // `ensure(parent)`), so its sandbox root (`workingDirectory.get`) is that folder. It still writes the requirement's
+  // store (`<workspace>/.os-optics/designs/<id>/`) and may start a solution (`<workspace>/designs/<folder>/<solution>`),
+  // as a helper did before: the conversation's workspace is granted to it as a writable root, once per live Session.
   // (The access listener below moves such a helper back to the workspace; this grant covers a move it could not make.)
   const granted = new WeakSet<object>()
   const grantWorkspace = (agent: LiveAgent, binding: DesignBinding): void => {
@@ -1879,9 +2605,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     return effectiveFolder(store, request.agent.id) ?? current
   })
 
-  // The gate: no command sets the binding itself; the first write of an unbound conversation registers a design before
-  // it runs; a bound Session runs and writes inside its working folder only, and not at all in a working copy taken
-  // over. A folder that cannot be registered or made refuses the call; nothing falls back to the workspace root.
+  // The gate: no command sets the binding itself; the first write of an unbound conversation registers a requirement
+  // before it runs (in a workspace that already has requirements it is refused once with the choice instead); a bound
+  // Session runs and writes inside its working folder only, and not at all in a solution taken over. A folder that
+  // cannot be registered or made refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
     if (typeof command === 'string' && overridesBindingEnv(command)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
@@ -1914,14 +2641,34 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       return decision
     }
     if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
+    // Bound meanwhile (another call of this conversation registered or chose while this one waited): as a bound call.
+    const late = store.bindingFor(agent.id)
+    if (late !== undefined) return await ready(late) ?? outOfScope(exec, agent, late, false) ?? decision
+    // The choice before the first write: a workspace that already has requirements is asked about once. The calls of
+    // the same step of the same agent (a model that wrote several calls at once) get the same refusal; the next write
+    // of the conversation, in a later step or by another of its agents, is not refused again: nobody chose, so the
+    // runtime starts a new requirement, which changes no existing one (and a model cannot loop on the refusal).
+    let unanswered = false
+    if (caller.workspace !== undefined && registering.get(caller.root) === undefined && listDesigns(caller.workspace).length > 0) {
+      const asked = choices.get(caller.root)
+      const step = steps.get(agent.id)
+      if (asked === undefined || (asked.agent === agent.id && step !== undefined && asked.step === step)) {
+        if (asked === undefined) choices.set(caller.root, { agent: agent.id, step })
+        let mode: DesignMode | undefined
+        try { mode = await deps.mode() } catch { mode = undefined }
+        ctx.logger?.info?.(`os-optics design binding: conversation ${caller.root} is asked to choose a requirement before its first write`)
+        return deny('REQUIREMENT_CHOICE', choiceMessage(summaries(caller.workspace, deps), { helper: caller.id !== caller.root, ...(mode === undefined ? {} : { mode }) }))
+      }
+      unanswered = true
+    }
     let registered: DesignBinding | undefined
     try {
-      registered = await register(caller)
+      registered = await register(caller, unanswered)
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
       const ws = caller.workspace!
       return deny('DESIGN_UNAVAILABLE', unavailableMessage(ws, [join(ws, WORK_ROOT), join(ws, DESIGN_STORE_DIR, DESIGNS_DIR)],
-        `no design could be registered for it (${errorText(error)})`))
+        `no requirement could be registered for it (${errorText(error)})`))
     }
     if (registered === undefined) return decision
     // The same call is checked against the new folder: with no workdir and relative paths it runs there (the effective
@@ -1930,31 +2677,68 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     return await ready(now) ?? outOfScope(exec, agent, now, true) ?? decision
   })
 
-  // One runtime-context line: where design work runs (bound), or how its folder is chosen (unbound).
+  // Each step of an agent: its number (the choice above is asked within one step), and a lead's pending switch markers.
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    const id = payload.agent.id
+    if (decision.kind !== 'enter') return decision
+    steps.set(id, (steps.get(id) ?? 0) + 1)
+    const pending = notices.get(id)
+    if (pending === undefined || pending.length === 0 || payload.signal?.aborted === true) return decision
+    notices.delete(id)
+    return { ...decision, messages: [...decision.messages, ...pending] }
+  })
+
+  // The session context: a bound agent's requirement, solution and working folder; an unbound one's workspace list
+  // (id, name, statement summary, newest first: the text changes only when the list does) and the rule to bind first.
+  const contextRows = new Map<string, { at: number; rows: DesignSummary[] }>()
+  const rowsOf = (workspace: string): DesignSummary[] => {
+    const cached = contextRows.get(workspace)
+    const now = Date.now()
+    if (cached !== undefined && now - cached.at < CONTEXT_ROWS_TTL_MS) return cached.rows
+    const rows = listDesigns(workspace).reverse().map((record): DesignSummary => ({
+      id: record.id, title: nameOf(record), spec: record.spec !== '' ? record.spec : clip(statementOf(record), SPEC_MAX),
+      status: 'idle', updated_at: '', source: record.source,
+    }))
+    contextRows.set(workspace, { at: now, rows })
+    return rows
+  }
+  const contextText = (agent: AgentRef | undefined): string => {
+    if (agent === undefined) return ''
+    try {
+      if (store.bindingFor(agent.id) !== undefined) return folderContextText(store, agent.id)
+      const caller = callerOf(agent as LiveAgent)
+      const rows = caller.workspace === undefined ? undefined : rowsOf(caller.workspace)
+      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root })
+    } catch {
+      return folderContextText(store, agent.id)
+    }
+  }
   ctx.inject(['systemPrompt'], (child) => {
     const prompt = child.systemPrompt
     if (typeof prompt?.context !== 'function') return
     let order = 105
     try { order = (prompt.getContextOrder?.(FOLDER_CONTEXT_ORDER_AFTER) ?? 100) + 5 } catch { /* the default */ }
-    prompt.context({ name: FOLDER_CONTEXT, order, interpolate: false, text: context => folderContextText(store, context.agent?.id) })
+    prompt.context({ name: FOLDER_CONTEXT, order, interpolate: false, text: context => contextText(context.agent) })
   })
 
+  // The model tool, under its name `requirement` and its earlier name `design` (the same actions; what the model reads
+  // of an answer is `toolDocument`, in the words Requirement, Solution and Node).
   ctx.inject(['tools'], (child) => {
-    child.tools.register({
-      name: DESIGN_TOOL,
-      description: TOOL_DESCRIPTION,
-      parameters: TOOL_PARAMETERS as unknown as Record<string, unknown>,
-      output: { schema: {}, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-      async execute(args, exec) {
-        const agent = exec.agent
-        const parsed = argsOf(args)
-        const action = (typeof parsed === 'string' ? 'current' : parsed.action)
-        if (agent === undefined) return fail(action, 'NOT_A_CONVERSATION', 'the design tool works for an agent of a conversation')
-        if (typeof parsed === 'string') return fail(action, 'DESIGN_INVALID', parsed)
-        await store.ensureBinding(agent)
-        return runAction(deps, callerOf(agent), parsed, 'agent')
-      },
-    })
+    const execute = async (args: unknown, exec: ExecutionLike): Promise<unknown> => {
+      const agent = exec.agent
+      const parsed = argsOf(args)
+      const action = (typeof parsed === 'string' ? 'current' : parsed.action)
+      if (agent === undefined) return fail(action, 'NOT_A_CONVERSATION', `the ${REQUIREMENT_TOOL} tool works for an agent of a conversation`)
+      if (typeof parsed === 'string') return fail(action, 'DESIGN_INVALID', `${parsed}; for example ${LIST_CALL}`)
+      await store.ensureBinding(agent)
+      return runAction(deps, callerOf(agent), parsed, 'agent')
+    }
+    const render = (_args: unknown, value: unknown): { type: 'text'; text: string }[] => [{ type: 'text', text: JSON.stringify(toolDocument(value)) }]
+    child.tools.register({ name: DESIGN_TOOL, description: ALIAS_DESCRIPTION, parameters: ALIAS_PARAMETERS as unknown as Record<string, unknown>,
+                           output: { schema: {}, render }, execute })
+    child.tools.register({ name: REQUIREMENT_TOOL, description: TOOL_DESCRIPTION, parameters: TOOL_PARAMETERS as unknown as Record<string, unknown>,
+                           output: { schema: {}, render }, execute })
   })
 
   ctx.inject(['connection'], (child) => {
@@ -1971,6 +2755,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
           try { body = await request.json() } catch { return refuse(400, 'DESIGN_INVALID', 'body is not JSON') }
           const parsed = parseDesignBindingRequest(body)
           if (parsed === undefined) return refuse(400, 'DESIGN_INVALID', 'not a design-binding request')
+          if (parsed.locale !== undefined) markerLocale = /^zh/i.test(parsed.locale) ? 'zh' : 'en'
           try {
             return await routeAction(parsed)
           } catch (error) {
@@ -1995,14 +2780,19 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       if (isSubagent(header)) return refuse(400, 'NOT_A_CONVERSATION', 'this Session is a helper of a conversation')
       await store.ensureBinding({ id, session: { header } })
       const caller: Caller = { id, header, root: id, workspace: workingDirectory(live, header) }
-      const mutating = request.action !== 'status' && request.action !== 'list'
+      // A new name or statement changes no binding: it is taken while the conversation works too.
+      const mutating = request.action !== 'status' && request.action !== 'list' && request.action !== 'rename'
       if (mutating && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
-        return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its design between turns')
+        return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns')
       }
+      const name = request.name ?? request.title
+      const statement = request.statement ?? request.spec
       const action: ActionRequest = request.action === 'status' ? { action: 'current' }
-        : request.action === 'variant' ? { action: 'variant', name: request.variant, base: request.base }
-          : request.action === 'derive' ? { action: 'derive', source: request.design, title: request.title, spec: request.spec, base: request.base }
-            : { action: request.action, design: request.design, title: request.title, spec: request.spec }
+        : request.action === 'variant' ? { action: 'variant', solution: request.variant ?? request.solution, from: request.from ?? request.base }
+          : request.action === 'solution' ? { action: 'solution', solution: request.solution ?? request.variant, from: request.from ?? request.base }
+            : request.action === 'derive' ? { action: 'derive', source: request.design, name, statement, base: request.base, solution: request.solution }
+              : request.action === 'rename' ? { action: 'rename', requirement: request.design, name, statement }
+                : { action: request.action, requirement: request.design, name, statement, solution: request.solution }
       const result = await runAction(deps, caller, action, 'user', true)
       if (!result.ok) {
         const status = result.error.code === 'DESIGN_NOT_FOUND' ? 404 : result.error.code === 'DESIGN_BUSY' || result.error.code === 'DESIGN_AMBIGUOUS' ? 409 : 400
@@ -2011,7 +2801,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       const binding = store.bindingFor(id)
       const design = binding === undefined ? undefined : summaryOf(binding.workspace, readDesign(binding.workspace, binding.design)
         ?? { schema: DESIGN_SCHEMA, v: 1, id: binding.design, title: binding.design, spec: '', created_at: binding.bound_at,
-             updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps)
+             updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps, true)
       const answer: DesignBindingAnswer = {
         schema: DESIGN_BINDING_SCHEMA, v: 1, kind: request.action, rootSessionId: id,
         ...(binding === undefined ? {} : { binding }), ...(design === undefined ? {} : { design }),

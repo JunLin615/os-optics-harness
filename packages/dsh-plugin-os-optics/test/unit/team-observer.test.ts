@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
-  PACKAGED_KIT_PREFIX, findOnPath, kitAnswer, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  PACKAGED_KIT_PREFIX, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
@@ -1426,8 +1426,8 @@ test('review scope (pure): a variant never inherits its baseline\'s reviews; its
   // The same reviews for variant aspheric: not covered, named as the baseline's.
   const aspheric = reviewCoverage(baseline, 'S-lead', new Set(), { design: DESIGN, variant: 'aspheric' })
   assert.deepEqual([...aspheric.covered], [])
-  assert.deepEqual(aspheric.gaps, ['optical review R1 reviewed the baseline, not variant aspheric: not counted',
-                                   'mission review R2 reviewed the baseline, not variant aspheric: not counted'])
+  assert.deepEqual(aspheric.gaps, ['optical review R1 reviewed solution main, not solution aspheric: not counted',
+                                   'mission review R2 reviewed solution main, not solution aspheric: not counted'])
   // Two distinct fresh reviewers of the variant itself: covered (beside the baseline's history, still listed for the baseline).
   const own = [...baseline, designReview('R3', 'optical', { branch: 'aspheric', node: 'bbb222', project_hash: 'osc1:v' }),
                designReview('R4', 'mission', { branch: 'aspheric', node: 'bbb222', project_hash: 'osc1:v' })]
@@ -1447,14 +1447,14 @@ test('review scope (pure): rows without basis are listed as unreviewed scope; ot
                              'S-lead', new Set(), { design: DESIGN })
   assert.deepEqual([...old.covered], [])
   assert.deepEqual(old.gaps, [
-    'optical review R1 records no review basis (recorded before review scopes): it is not counted for the baseline',
-    'mission review R2 started before the baseline had a committed version: commit it, then a new review can cover it; not counted'])
+    'optical review R1 records no review basis (recorded before review scopes): it is not counted for solution main',
+    'mission review R2 started before solution main had a committed version: commit it, then a new review can cover it; not counted'])
   const foreign = reviewCoverage([designReview('R1', 'optical', BASE_BASIS, 'S-lead', { started_by: { session: 'S-lead', root: 'S-lead', design: 'd-ffffffffffff' } }),
                                   designReview('R2', 'mission', BASE_BASIS, 'S-lead', { started_by: { session: 'S-lead', root: 'S-lead' } })],
                                  'S-lead', new Set(), { design: DESIGN })
   assert.deepEqual([...foreign.covered], [])
-  assert.deepEqual(foreign.gaps, ['optical review R1 belongs to another design; not counted',
-                                  'mission review R2 was started without an attested design; not counted'])
+  assert.deepEqual(foreign.gaps, ['optical review R1 belongs to another requirement; not counted',
+                                  'mission review R2 was started without an attested requirement; not counted'])
   // A review open at the conversation's last design work does not cover it, whoever started it.
   assert.deepEqual([...reviewCoverage([designReview('R1', 'optical', BASE_BASIS, 'S-first')], 'S-next', new Set(['R1']), { design: DESIGN }).covered], [])
   // Unbound: unchanged (this conversation's own rows, basis not needed).
@@ -1475,9 +1475,131 @@ test('runtime: a lead bound to variant aspheric of a design whose baseline was r
   })).join('\n') + '\n')
   const said = await stopTurn(f)
   assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
-  assert.match(said[0]!.content[0]!.text, /optical review R1 reviewed the baseline, not variant aspheric/)
-  assert.match(said[0]!.content[0]!.text, /mission review R2 reviewed the baseline, not variant aspheric/)
+  assert.match(said[0]!.content[0]!.text, /optical review R1 reviewed solution main, not solution aspheric/)
+  assert.match(said[0]!.content[0]!.text, /mission review R2 reviewed solution main, not solution aspheric/)
   assert.equal(f.starts.length, 0, 'no new dispatch: the scope is named')
   assert.equal(f.kitCalls[0]!.env.DSH_OSO_DESIGN_DIR, join(f.workspace, 'designs/x/variants/aspheric'))
   assert.deepEqual(await stopTurn(f), [], 'no retry')
+})
+
+// ---- P4.4: delivery marks the delivered node
+
+test('delivery target (pure): the last committed node the outcome lists for this solution, else the solution\'s newest node, else the Project to commit', () => {
+  const outcome = (extra: Record<string, unknown>): unknown => ({ schema_version: 2, status: 'DELIVERED', ...extra })
+  // Not delivered: nothing to mark.
+  for (const doc of [null, 'x', {}, { status: 'PARTIAL' }, { status: 'FAILED', nodes: [{ id: 'abcdef12', branch: 'b', status: 'COMMITTED' }] }]) {
+    assert.equal(deliveryTarget(doc, 'b', 'abcdef12'), undefined, JSON.stringify(doc))
+  }
+  // The solution's newest node (every finished run is one).
+  assert.deepEqual(deliveryTarget(outcome({}), 'b', 'abcdef12'), { node: 'abcdef12' })
+  // A node the outcome itself names for this solution wins; other solutions' nodes and pending ones do not count.
+  const nodes = [{ id: '111111aa', branch: 'b', status: 'COMMITTED' }, { id: '222222bb', branch: null, status: 'COMMITTED' },
+    { id: '333333cc', branch: 'other', status: 'COMMITTED' }, { id: null, branch: 'b', status: 'PENDING_KIT_NODE' }, { id: 'not a node', branch: 'b' }]
+  assert.deepEqual(deliveryTarget(outcome({ nodes }), 'b', 'abcdef12'), { node: '222222bb' })
+  assert.deepEqual(deliveryTarget(outcome({ nodes: nodes.slice(2) }), 'b', 'abcdef12'), { node: 'abcdef12' })
+  // A deliverable that has no node: its Project is committed with the mark.
+  assert.deepEqual(deliveryTarget(outcome({ project: { path: 'deliverable/project.json', hash: 'osc1:x' } }), 'b', undefined), { project: 'deliverable/project.json' })
+  assert.deepEqual(deliveryTarget(outcome({ project: { path: 'deliverable/project.json' } }), 'b', 'garbage'), { project: 'deliverable/project.json' })
+  assert.equal(deliveryTarget(outcome({}), 'b', undefined), undefined)
+  // An earlier Kit says so through its parser; any other refusal is a refusal.
+  assert.equal(kitLacksCommand({ code: 'ValueError', message: "argument {commit,log}: invalid choice: 'mark' (choose from commit, log)" }), true)
+  assert.equal(kitLacksCommand({ code: 'ValueError', message: 'unrecognized arguments: --mark delivery' }), true)
+  assert.equal(kitLacksCommand({ code: 'NODE_NOT_FOUND', message: 'no node abcdef12: invalid choice' }), false)
+  assert.equal(kitLacksCommand({ code: 'ValueError', message: 'invalid duration' }), false)
+})
+
+/** A lead bound to solution `solution` of a requirement whose tree has `head` on that solution (and its working folder). */
+function boundDelivery(opts: { solution?: string; head?: string; mode?: 'autonomous' | 'user-directed'; kit?: (args: readonly string[]) => KitRun } = {}) {
+  const solution = opts.solution ?? 'b2'
+  let ws = ''
+  const f = correctiveRuntime({
+    mode: opts.mode ?? 'autonomous', kit: opts.kit ?? (() => ({ exit: 0, stdout: '{"status":"COMPLETED","marked":true}\n', stderr: '' })),
+    options: { platform: 'linux', bindings: { bindingFor: (id: string) => (id === 'S-lead' ? {
+      workspace: ws, design: DESIGN, variant: solution, origin: 'agent', bound_at: 'x', dir: join(ws, 'designs/lens-0123ab', solution),
+    } satisfies DesignBinding : undefined) } },
+  })
+  ws = f.workspace
+  const dir = join(ws, 'designs/lens-0123ab', solution)
+  mkdirSync(join(dir, 'deliverable'), { recursive: true })
+  if (opts.head !== undefined) {
+    mkdirSync(join(ws, '.os-optics/designs', DESIGN, 'refs/heads'), { recursive: true })
+    writeFileSync(join(ws, '.os-optics/designs', DESIGN, 'refs/heads', solution), `${opts.head}\n`)
+  }
+  const write = async (doc: Record<string, unknown>): Promise<void> => {
+    writeFileSync(join(dir, 'deliverable/outcome.json'), JSON.stringify({ schema_version: 2, design: DESIGN, ...doc }))
+    await call(f, 'S-lead', 'python scripts/outcome.py write --status DELIVERED', '{"status":"WRITTEN"}')
+  }
+  const marks = (): typeof f.kitCalls => f.kitCalls.filter(c => c.args[0] === 'node')
+  return { f, dir, write, marks }
+}
+
+test('P4.4 runtime: a DELIVERED outcome of a bound solution marks its newest node as the delivery, once, as the lead would', async () => {
+  const b = boundDelivery({ head: 'abcdef12' })
+  // Not delivered: no mark.
+  await b.write({ status: 'PARTIAL', review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(b.marks(), [])
+  await b.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(b.marks().map(c => c.args), [['node', 'mark', 'abcdef12', 'delivery']])
+  const made = b.marks()[0]!
+  assert.equal(made.cwd, b.f.workspace)
+  assert.deepEqual([made.env.DSH_SESSION_ID, made.env.DSH_OSO_ROOT_SESSION_ID, made.env.DSH_OSO_DESIGN_ID, made.env.DSH_OSO_DESIGN_VARIANT, made.env.DSH_OSO_DESIGN_DIR],
+    ['S-lead', 'S-lead', DESIGN, 'b2', b.dir])
+  // The same delivery written again: not marked twice. A later node delivered: marked.
+  await b.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' }, summary: 'again' })
+  assert.equal(b.marks().length, 1)
+  writeFileSync(join(b.f.workspace, '.os-optics/designs', DESIGN, 'refs/heads/b2'), '123456ab\n')
+  await b.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(b.marks().map(c => c.args[2]), ['abcdef12', '123456ab'])
+  // A helper's outcome write is not the conversation's delivery.
+  b.f.agents.set('S-c', { id: 'S-c', status: 'running', session: { header: { id: 'S-c', origin: 'subagent', parentSession: 'S-lead' } }, ctx: {} })
+  writeFileSync(join(b.f.workspace, '.os-optics/designs', DESIGN, 'refs/heads/b2'), 'fedcba98\n')
+  await call(b.f, 'S-c', 'python scripts/outcome.py write --status DELIVERED', '{"status":"WRITTEN"}')
+  assert.equal(b.marks().length, 2)
+})
+
+test('P4.4 runtime: in User-Directed mode too; a deliverable without a node is committed with the mark; an unbound conversation marks nothing', async () => {
+  const b = boundDelivery({ mode: 'user-directed' })
+  await b.write({ status: 'DELIVERED', project: { path: 'deliverable/project.json', hash: 'osc1:x' }, review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(b.marks().map(c => [c.args, c.cwd]), [[['node', 'commit', 'deliverable/project.json', '--mark', 'delivery', '-m', 'Delivered'], b.dir]])
+  // Neither a node nor a Project: nothing to mark.
+  const bare = boundDelivery()
+  await bare.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(bare.marks(), [])
+  // Unbound (the workspace-wide records): as before, no mark.
+  const unbound = correctiveRuntime({ options: { platform: 'linux' } })
+  mkdirSync(join(unbound.workspace, 'deliverable'))
+  writeFileSync(join(unbound.workspace, 'deliverable/outcome.json'), JSON.stringify({ schema_version: 2, status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } }))
+  await call(unbound, 'S-lead', 'python scripts/outcome.py write --status DELIVERED', '{"status":"WRITTEN"}')
+  assert.deepEqual(unbound.kitCalls.filter(c => c.args[0] === 'node'), [])
+})
+
+test('P4.4 runtime: a Kit without the mark command is tolerated (no error, not asked again); another failure is logged and tried at the next outcome', async () => {
+  const warnings: string[] = []
+  const infos: string[] = []
+  const logged = (b: ReturnType<typeof boundDelivery>): void => {
+    (b.f.ctx as { logger?: unknown }).logger = { warn: (m: string) => warnings.push(m), info: (m: string) => infos.push(m) }
+  }
+  const earlier = boundDelivery({ head: 'abcdef12', kit: () => ({ exit: 4, stdout: '',
+    stderr: '{"error": {"code": "ValueError", "message": "argument {commit,log,show,diff,checkout,ref,gc,layout,schema}: invalid choice: \'mark\' (choose from commit, log, show)"}}\n' }) })
+  logged(earlier)
+  await earlier.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  await earlier.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' }, summary: 'again' })
+  assert.equal(earlier.marks().length, 1, 'asked once')
+  assert.deepEqual(warnings, [])
+  assert.ok(infos.some(m => /this Kit has no delivery mark \(node abcdef12 of requirement/.test(m)), infos.join('\n'))
+  // The review check of that outcome is not disturbed by the mark.
+  await earlier.write({ status: 'DELIVERED', review: { status: 'UNREVIEWED', unreviewed_scope: ['no optical review'] } })
+  assert.deepEqual((await step(earlier.f, 'S-lead')).map(m => m.source.kind), [REVIEW_CHECK_KIND])
+  // A real failure: logged, and the next outcome tries again.
+  let fail = true
+  const flaky = boundDelivery({ head: 'abcdef12', kit: () => (fail
+    ? { exit: 4, stdout: '', stderr: '{"error": {"code": "LOCK_TIMEOUT", "message": "the tree is locked"}}\n' }
+    : { exit: 0, stdout: '{"status":"COMPLETED"}\n', stderr: '' }) })
+  logged(flaky)
+  await flaky.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  assert.ok(warnings.some(m => /could not mark the delivery of requirement .*solution b2 \(node abcdef12\)/.test(m)), warnings.join('\n'))
+  fail = false
+  await flaky.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' }, summary: 'again' })
+  assert.equal(flaky.marks().length, 2)
+  assert.ok(infos.some(m => /marked node abcdef12/.test(m)))
 })
