@@ -435,7 +435,7 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
     const chain = (index: number): Promise<unknown> => (index < pre.length ? pre[index]!(exec, () => chain(index + 1)) : Promise.resolve({ kind: 'allow' }))
     assert.deepEqual(await chain(0), { kind: 'allow' })
     const dir = effectiveFolder(store, 'S-lead')!
-    assert.match(dir, /designs\/[^/]+\/main$/)
+    assert.match(dir, /designs\/[^/]+\/s1$/)
     writeRun(join(dir, 'r'))
     await post!(exec, { isError: false, value: { cwd: dir, exitCode: 0 } }, async () => ({ kind: 'accept' }))
     await publisher.idle()
