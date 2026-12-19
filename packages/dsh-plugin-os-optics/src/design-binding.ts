@@ -13,23 +13,28 @@
  *   `title` and `spec` kept in step for earlier readers), written here (atomically) for a bound conversation; the Kit
  *   writes one only outside a host, and such a record lists and binds like any other (it gets its working folder on its
  *   first binding). The Kit keeps the requirement's tree, solutions, marks and team store in the same folder.
- * - **The gate** (`tools/pre-execute`): a shell command may not set or clear a `DSH_OSO_DESIGN_*` variable itself; and
- *   right before the first write of a conversation that has no requirement (any shell command that is not a clearly
- *   read-only lookup, `readOnlyCommand`, or a file tool writing inside the workspace):
- *   - in a workspace without requirements the runtime registers a NEW requirement (fallback name and statement from the
- *     conversation's first user message) and binds the conversation to it, so the same call runs in its working folder;
+ * - **The gate** (`tools/pre-execute`, `tools/post-execute`): a shell command may not set or clear a `DSH_OSO_DESIGN_*`
+ *   variable itself; and for a conversation that has no requirement:
+ *   - in a workspace without requirements the runtime registers a NEW requirement right before the first write (any
+ *     shell command that is not a clearly read-only lookup, `readOnlyCommand`, or a file tool writing inside the
+ *     workspace; fallback name and statement from the conversation's first user message) and binds the conversation to
+ *     it, so the same call runs in its working folder. A wrong guess only registers a little early or late;
  *   - in a workspace that already has requirements the choice is the lead's (which requirement a conversation serves is
  *     a strategic decision, made from the user's words and the record; a task outlives the conversation that started
- *     it, so taking an existing requirement up again is the normal case). Writes are refused (`REQUIREMENT_CHOICE`)
- *     until the lead has chosen: the lead with the list, the two exact answers (continue one, or a new one with a name
- *     and a statement), what it may read first and how to decide in the design mode in force (ask the user and end
- *     the turn in User-Directed mode; decide from the user's words in Autonomous mode); a helper with the instruction
- *     to tell its lead and stop writing, while the lead is sent the choice as a notice (once). The route tells the
- *     workbench that a choice is pending (`DesignBindingAnswer.choice`), so the person can settle it there. The last
- *     resort: a lead that was refused in `CHOICE_REFUSALS_AUTONOMOUS` (3) or `CHOICE_REFUSALS_USER_DIRECTED` (6)
- *     separate model steps and writes again gets a new requirement started by the runtime (fallback fields), which
- *     never changes an existing one, and the lead and the person are told. The count is kept in memory: a restart
- *     starts it again.
+ *     it, so taking an existing requirement up again is the normal case). Until it has chosen, its Sessions run in the
+ *     runtime's read-only sandbox (`setSandboxMode`, switched only from Workspace Write, never over the person's own
+ *     Read Only or Full access, and not again once the person changed it; remembered in the bindings file with the mode
+ *     before, which every binding restores, the lead first): commands run and read as usual, and nothing is guessed. A
+ *     write the sandbox blocked gets the choice in its result instead of the runtime's escalation hint; a file tool's
+ *     write and a call that asks for escalation are refused before they run (`REQUIREMENT_CHOICE`). The lead gets the
+ *     list, the two exact answers (continue one, or a new one with a name and a statement), what it may read first and
+ *     how to decide in the design mode in force (ask the user and end the turn in User-Directed mode; decide from the
+ *     user's words in Autonomous mode); a helper the instruction to tell its lead and stop writing, while the lead is
+ *     sent the choice as a notice (once). The route tells the workbench that a choice is pending
+ *     (`DesignBindingAnswer.choice`), so the person can settle it there. The last resort: a lead whose writes were
+ *     refused or blocked in `CHOICE_REFUSALS_AUTONOMOUS` (3) or `CHOICE_REFUSALS_USER_DIRECTED` (6) separate model
+ *     steps and writes again gets a new requirement started by the runtime (fallback fields), which never changes an
+ *     existing one, and the lead and the person are told. The count is kept in memory: a restart starts it again.
  *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
  *   `KIT_TREE_COMMANDS`), never creates a requirement. A registration or working folder
  *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
@@ -912,6 +917,21 @@ interface StoreOptions {
 
 interface AgentRef { readonly id: string; readonly session: { readonly header: HeaderLike } }
 
+/** The runtime's file-sandbox modes (`dsh-sandbox`'s `SandboxMode`). */
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+const SANDBOX_MODES: ReadonlySet<string> = new Set(['read-only', 'workspace-write', 'danger-full-access'])
+const isSandboxMode = (value: unknown): value is SandboxMode => typeof value === 'string' && SANDBOX_MODES.has(value)
+
+/**
+ * A Session the plugin switched to `read-only` because its conversation has not chosen a requirement (in a workspace
+ * that has requirements): its conversation (`root`) and the override it had before (`null`: none), which a binding
+ * restores. Kept with the bindings file, so a restart restores it at the Session's next call.
+ */
+export interface SandboxHold {
+  readonly root: string
+  readonly before: SandboxMode | null
+}
+
 /** Whether two bindings name the same requirement (same workspace and id; the solution may differ). */
 function sameDesign(a: DesignBinding, b: DesignBinding): boolean {
   return a.workspace === b.workspace && a.design === b.design
@@ -986,6 +1006,10 @@ export class DesignBindings {
   /** The solution each Session last bound itself to, per requirement (`<workspace>\n<id>`), oldest first. */
   private readonly last = new Map<string, Map<string, string>>()
   private readonly preparing = new Map<string, Promise<Prepared>>()
+  /** Sessions the plugin holds read-only until their conversation chooses (`SandboxHold`, by Session id). */
+  private readonly holds = new Map<string, SandboxHold>()
+  /** Conversations (lead Session ids) whose person changed the mode the plugin had set: it is never switched again. */
+  private readonly ownMode = new Set<string>()
 
   /** How working folders are seeded and linked. */
   useWorkingCopies(options: WorkingCopyOptions): this { this.copies = options; return this }
@@ -1002,6 +1026,8 @@ export class DesignBindings {
     this.resolved.clear()
     this.sources.clear()
     this.last.clear()
+    this.holds.clear()
+    this.ownMode.clear()
     this.file = options.dataDir === undefined ? undefined : join(options.dataDir, ...BINDINGS_FILE)
     if (this.file !== undefined) this.load(this.file)
     return this
@@ -1036,6 +1062,43 @@ export class DesignBindings {
       }
     }
     for (const [id, binding] of this.own) if (binding.origin !== 'inherited') this.remember(id, binding)
+    // The Sessions held read-only and the conversations whose person chose their own mode (absent in earlier files).
+    const sandbox = (doc as { sandbox?: { holds?: unknown; own_mode?: unknown } }).sandbox
+    const holds = sandbox?.holds
+    for (const [id, hold] of Object.entries(holds !== null && typeof holds === 'object' && !Array.isArray(holds) ? holds as Record<string, unknown> : {})) {
+      const row = hold as { root?: unknown; before?: unknown } | null
+      if (row !== null && typeof row === 'object' && typeof row.root === 'string' && (row.before === null || isSandboxMode(row.before))) {
+        this.holds.set(id, { root: row.root, before: row.before })
+      }
+    }
+    for (const root of Array.isArray(sandbox?.own_mode) ? sandbox.own_mode : []) if (typeof root === 'string') this.ownMode.add(root)
+  }
+
+  /** The plugin's read-only hold of a Session, if it has one. */
+  holdOf(sessionId: string): SandboxHold | undefined { return this.holds.get(sessionId) }
+
+  /** Every hold (Session id, hold). */
+  heldSessions(): [string, SandboxHold][] { return [...this.holds] }
+
+  /** Record that the plugin switched a Session to read-only (persisted). */
+  hold(sessionId: string, hold: SandboxHold): void {
+    this.holds.set(sessionId, hold)
+    this.save()
+  }
+
+  /** Forget a Session's hold (restored, or its mode changed by the person); persisted. */
+  release(sessionId: string): void {
+    if (this.holds.delete(sessionId)) this.save()
+  }
+
+  /** Whether the person chose this conversation's mode over the plugin's read-only (it is not switched again). */
+  ownModeOf(root: string): boolean { return this.ownMode.has(root) }
+
+  /** Record that the person chose this conversation's mode (persisted). */
+  keepOwnMode(root: string): void {
+    if (this.ownMode.has(root)) return
+    this.ownMode.add(root)
+    this.save()
   }
 
   /** Note the solution a Session bound itself to (the newest per requirement; at most `MAX_LAST_SOLUTIONS` each). */
@@ -1063,7 +1126,9 @@ export class DesignBindings {
         const [workspace = '', design = ''] = slot.split('\n')
         return { workspace, design, solution }
       })]))
-      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last })
+      const sandbox = this.holds.size === 0 && this.ownMode.size === 0 ? {}
+        : { sandbox: { holds: Object.fromEntries(this.holds), own_mode: [...this.ownMode] } }
+      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last, ...sandbox })
     } catch (error) {
       this.options.warn?.(`os-optics design binding: could not write ${this.file}: ${errorText(error)}`)
     }
@@ -1176,6 +1241,16 @@ export class DesignBindings {
 
   /** The Session's effective folder ({@link effectiveFolder}). */
   effectiveFolder(sessionId: string): string | undefined { return effectiveFolder(this, sessionId) }
+
+  /** The Session a Session was made from (a helper's parent, a rewind or side child's source), when known. */
+  sourceOf(id: string): string | undefined {
+    const parent = this.parentOf(id)
+    if (parent !== undefined) return parent
+    let header: HeaderLike | undefined
+    try { header = this.options.header?.(id) } catch { header = undefined }
+    const source = header?.parentSession
+    return typeof source === 'string' && source !== '' && source !== id ? source : undefined
+  }
 
   /** The conversation (lead Session) a Session belongs to: up the subagent chain. */
   rootOf(sessionId: string): string {
@@ -1756,7 +1831,8 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
  * `2>&1` and `>/dev/null`, `>$null`, `>NUL`), no unquoted `(` (a PowerShell subexpression, a bash process substitution),
  * no unclosed quote (a comment is not looked at), no `$(`, no `${name=...}`, no backticks, no `Set-Content`/`Out-File`/
  * `Add-Content`/`tee`. Anything else, an unknown program included, is a write.
- * {@link READS_RULE} tells the model the same.
+ * It decides only in a workspace that has no requirement yet (whether a command registers the first one); it never
+ * refuses anything.
  * @param options - `pwsh`: PowerShell (program names are case-insensitive).
  */
 export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {}): boolean {
@@ -1825,6 +1901,38 @@ const ENV_OVERRIDE = new RegExp([
 ].join('|'), 'i')
 
 export function overridesBindingEnv(command: string): boolean { return ENV_OVERRIDE.test(command) }
+
+/**
+ * The denial words of the runtime's sandbox backends on stderr (bwrap, Landlock, Seatbelt, the Windows ACL runner):
+ * the runtime marks a denial only when the command also failed; a command that went on after a blocked write and
+ * exited 0 is found by these.
+ */
+export const SANDBOX_DENIAL_WORDS: readonly string[] = Object.freeze(['read-only file system', 'permission denied', 'operation not permitted',
+  'access is denied', 'access to the path'])
+/** The file tools' refusals by the file sandbox (and an escalation that could not be approved). */
+const SANDBOX_REFUSALS: ReadonlySet<string> = new Set(['FS_SANDBOX_DENIED', 'SANDBOX_ESCALATION_REJECTED'])
+
+/**
+ * Whether a shell command's result (`bash`, `pwsh`: `{exitCode, stderr, sandbox: {mode, denied}}`) shows a write the
+ * read-only sandbox blocked: the runtime's denial, or an exit 0 with a backend's denial words on stderr.
+ */
+export function blockedWrite(value: unknown): boolean {
+  const result = value as { exitCode?: unknown; stderr?: unknown; sandbox?: { mode?: unknown; denied?: unknown } } | null | undefined
+  if (result?.sandbox?.mode !== 'read-only') return false
+  if (result.sandbox.denied === true) return true
+  if (result.exitCode !== 0) return false
+  const stream = result.stderr
+  const text = typeof stream === 'string' ? stream : typeof (stream as { text?: unknown } | undefined)?.text === 'string' ? (stream as { text: string }).text : ''
+  const lower = text.toLowerCase()
+  return SANDBOX_DENIAL_WORDS.some(word => lower.includes(word))
+}
+
+/** The runtime's escalation hint (`[sandbox: escalation available — ...]`): nobody can approve one for a conversation that
+ *  has not chosen, so its result drops it (the choice is the way on). */
+export function withoutEscalationHint(content: readonly ContentBlockLike[]): ContentBlockLike[] {
+  return content.map(block => (typeof block.text !== 'string' ? block
+    : { ...block, text: block.text.split('\n').filter(line => !line.startsWith('[sandbox: escalation available')).join('\n') }))
+}
 
 export const ENV_DENIAL = 'The runtime binds this conversation to its requirement and solution and sets '
   + 'DSH_OSO_DESIGN_* for every command itself; a command may not set or clear them. Run the command without them; to '
@@ -2694,20 +2802,17 @@ export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessag
 export const CHOICE_ROWS = 12
 
 /**
- * What an unbound conversation may run without a requirement, as the refusals say it: the reads the gate never refuses
- * (`readOnlyCommand`, `isDesignWrite`), and that every other shell command is refused like a write.
+ * What an unbound conversation can do in a workspace that has requirements, as the refusals and notices say it: its
+ * commands run in the runtime's read-only sandbox until it has chosen.
  */
-export const READS_RULE = `Reads are never refused: the \`${REQUIREMENT_TOOL}\` tool's list and show, file reads with the read tool, and shell `
-  + 'commands made only of these lookups: ls, cat, head, tail, wc, grep, rg, cut, nl, diff, sort without -o, find without -exec, '
-  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String (a { } block '
-  + 'may only compare values such as $_.Length -gt 1: no command, alias, . or &), the read commands of os-optics-kit and os-optics '
-  + '(such as node log, node show, node status, requirement list), jq, `sed -n` without -i whose script only prints (p, =, l, q, '
-  + 's///p), awk with no option but -F and -v and a program without >, |, system or @, and `python -m json.tool` with at most one '
-  + 'file. Write out the arguments of jq, sed, awk, find, sort, git, python and the os-optics commands: no $variable in them, and '
-  + 'for jq, sed, awk and find each argument one plain or one quoted piece (no quoted text glued to other text, as in '
-  + '"p"\';w x\'). Their output may only go to the screen (2>&1 and >/dev/null are fine; no other >, no $(...), no backticks, '
-  + 'no tee), and no unquoted ( (quote a file name that has one). Any other shell command counts as a write and is refused like '
-  + 'one, python -c and scripts included.'
+export const READ_ONLY_RULE = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
+/** The same where the person chose the conversation's mode themselves (Workspace Write or Full access): the plugin
+ *  holds nothing read-only there, and only the file tools are refused. */
+export const OWN_MODE_RULE = 'Until it has chosen, this conversation\'s file writes are refused; its commands run in the permission mode the user chose.'
+/** The line an unbound conversation's shell result gets when the read-only sandbox blocked a write in it. */
+export const BLOCKED_LINE = '[os-optics: this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]'
+/** The same for a helper of such a conversation. */
+export const HELPER_BLOCKED_LINE = '[os-optics: the lead of this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]'
 const STATUS_WORDS: Readonly<Record<DesignSummary['status'], string>> = Object.freeze({
   active: 'in progress', idle: 'idle', delivered: 'delivered', historical: 'read-only',
 })
@@ -2730,9 +2835,11 @@ const requirementCount = (rows: readonly DesignSummary[]): string => {
 
 /**
  * What a lead needs to choose: the list (name, statement summary, status, last activity), the two exact answers, what
- * it may read first, and how to decide in the design mode in force.
+ * it may read first, what runs until it has chosen, and how to decide in the design mode in force.
+ * @param options - `short`: for a command's result (no reading advice and no rule: the result's own line says it);
+ *   `readOnly`: false where the person chose the conversation's mode (`OWN_MODE_RULE`).
  */
-function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined): string[] {
+function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined, options: { short?: boolean; readOnly?: boolean } = {}): string[] {
   const own = rows.filter(row => row.status !== 'historical')
   const shown = own.slice(0, CHOICE_ROWS)
   const lines = shown.map((row, index) => choiceRow(row, index, true))
@@ -2743,9 +2850,11 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
   lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
   lines.push('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.')
   lines.push(`To start a new requirement, call ${NEW_CALL}`)
-  lines.push(`You may read before you choose: \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
-    + 'solutions and newest node; for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.')
-  lines.push(READS_RULE)
+  if (options.short !== true) {
+    lines.push(`You may read before you choose: \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
+      + 'solutions and newest node; for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.')
+    lines.push(options.readOnly === false ? OWN_MODE_RULE : READ_ONLY_RULE)
+  }
   const decide = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
   lines.push(mode === 'user-directed'
     ? `${decide} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
@@ -2759,13 +2868,13 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
  * The refusal of a write of a conversation's lead that has not chosen a requirement, in a workspace that already has
  * requirements (`REQUIREMENT_CHOICE`). The same text at every refusal, until the lead chooses.
  * @param rows - the workspace's requirements, most recently changed first (the historical row included, if any).
- * @param options - `mode`: the design mode in force.
+ * @param options - `mode`: the design mode in force; `readOnly`: false where the person chose the conversation's mode.
  */
-export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined } = {}): string {
+export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined; readOnly?: boolean } = {}): string {
   return [
     `This conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed. `
       + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
-    ...choiceBody(rows, options.mode),
+    ...choiceBody(rows, options.mode, { readOnly: options.readOnly !== false }),
     'Then run this call again. Writes are refused until this conversation has a requirement.',
   ].join('\n')
 }
@@ -2774,13 +2883,39 @@ export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: 
  * The refusal of a helper's write in a conversation whose lead has not chosen a requirement (`REQUIREMENT_CHOICE`). A
  * helper can make neither answer, so the text holds no call: only what to tell its lead, and to stop writing.
  */
-export function helperChoiceMessage(rows: readonly DesignSummary[]): string {
+export function helperChoiceMessage(rows: readonly DesignSummary[], options: { readOnly?: boolean } = {}): string {
   return [
     `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed.`,
-    `You are a helper: you cannot make this choice, and the \`${REQUIREMENT_TOOL}\` tool refuses it for a helper. Tell your lead that it must choose a requirement before `
-      + 'anything can be written, and stop writing until it has. The runtime has given your lead the list.',
-    READS_RULE,
+    HELPER_TOLD,
+    options.readOnly === false ? OWN_MODE_RULE : READ_ONLY_RULE,
   ].join('\n')
+}
+
+/** What a helper is told to do about a conversation without a requirement: no call (it could make none of them). */
+const HELPER_TOLD = `You are a helper: you cannot make this choice, and the \`${REQUIREMENT_TOOL}\` tool refuses it for a helper. Tell your lead that it must choose a requirement before `
+  + 'anything can be written, and stop writing until it has. The runtime has given your lead the list.'
+
+/**
+ * What a shell command's result gets when the read-only sandbox of a conversation without a requirement blocked a
+ * write in it (after the command's own output, instead of the runtime's escalation hint): the lead the list and the
+ * two exact calls, shortened for a result; a helper what to tell its lead. `lastResort`: the runtime has just started a
+ * requirement for the conversation (its notice follows); `bound`: the conversation chose while the command ran.
+ */
+export function blockedWriteText(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined; helper?: boolean
+  outcome?: 'choose' | 'last-resort' | 'bound'; subject?: 'command' | 'call' } = {}): string {
+  const outcome = options.outcome ?? 'choose'
+  const subject = options.subject ?? 'command'
+  if (outcome === 'last-resort') {
+    return '[os-optics: this conversation had not chosen a requirement, so its commands ran read-only and the write above was blocked. '
+      + 'As the last resort the runtime has now started a new requirement for it, named from the user\'s first message (the notice that follows says '
+      + `how to correct that), and its commands can write again: run the ${subject} again]`
+  }
+  if (outcome === 'bound') {
+    return `[os-optics: this conversation had not chosen a requirement when this ${subject} ran, so it ran read-only and the write was blocked. `
+      + `It has a requirement now and its commands can write again: run the ${subject} again]`
+  }
+  if (options.helper === true) return [HELPER_BLOCKED_LINE, HELPER_TOLD].join('\n')
+  return [BLOCKED_LINE, ...choiceBody(rows, options.mode, { short: true }), 'Then run the command again.'].join('\n')
 }
 
 /**
@@ -2789,7 +2924,7 @@ export function helperChoiceMessage(rows: readonly DesignSummary[]): string {
  */
 export function choiceNotice(rows: readonly DesignSummary[], mode: DesignMode | undefined, locale: MarkerLocale): unknown {
   const text = [
-    `OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing ran. This workspace already has ${requirementCount(rows)}. `
+    `OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing was written. This workspace already has ${requirementCount(rows)}. `
       + 'Only you, its lead, can choose; your helpers cannot write until you have:',
     ...choiceBody(rows, mode),
     'Then tell your helpers to go on. Writes of this conversation, your helpers\' included, are refused until it has a requirement.',
@@ -2808,9 +2943,11 @@ export const FOLDER_CONTEXT_ORDER_AFTER = 'WORKING_DIRECTORY'
  * requirements (`rows`: id, name and statement summary; no status or time, so the text only changes when the list
  * does) and the rule to bind first.
  * @param rows - the workspace's requirements for an unbound agent (undefined: unknown, the short rule only).
+ * @param options - `helper`: a helper of the conversation; `readOnly`: false where the person chose the conversation's
+ *   mode (its commands do not run read-only).
  */
 export function folderContextText(store: DesignBindings, agentId: string | undefined, rows?: readonly DesignSummary[],
-                                  options: { helper?: boolean } = {}): string {
+                                  options: { helper?: boolean; readOnly?: boolean } = {}): string {
   if (agentId === undefined) return ''
   try {
     const binding = store.bindingFor(agentId)
@@ -2824,7 +2961,9 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
     if (binding !== undefined) return ''
     const folder = 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.'
     if (options.helper === true) {
-      return `This conversation has no requirement yet; its lead binds one with the \`${REQUIREMENT_TOOL}\` tool before design work is written. ${folder}`
+      const rule = rows !== undefined && rows.some(row => row.status !== 'historical') && options.readOnly !== false
+        ? ' Until then its commands run read-only: reading works as usual; nothing can be written.' : ''
+      return `This conversation has no requirement yet; its lead binds one with the \`${REQUIREMENT_TOOL}\` tool before design work is written.${rule} ${folder}`
     }
     const own = (rows ?? []).filter(row => row.status !== 'historical')
     if (rows === undefined || own.length === 0) {
@@ -2836,10 +2975,11 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
       `This conversation has no requirement yet. Requirements of this workspace (${own.length}):`,
       ...shown.map((row, index) => choiceRow(row, index, false)),
       ...(own.length > shown.length ? [`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`] : []),
-      `Before the first command or file write of design work, bind this conversation: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
-        + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
-        + 'Until you have chosen, writes of this conversation are refused with this list; file reads and the shell lookups the refusal '
-        + `names (ls, cat, grep, the read commands of os-optics-kit and the like) are not, and any other shell command counts as a write. ${folder}`,
+      (options.readOnly === false
+        ? 'Until this conversation has chosen, its file writes are refused. '
+        : 'Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit\'s read commands included; nothing can be written. ')
+        + `To write, choose with the \`${REQUIREMENT_TOOL}\` tool: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
+        + `When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. ${folder}`,
     ].join('\n')
   } catch {
     return ''
@@ -3062,6 +3202,23 @@ interface LiveAgent extends AgentRef { readonly status?: string; readonly ctx?: 
 interface ExecutionLike { readonly name: string; readonly arguments: unknown; readonly agent?: LiveAgent; readonly signal?: AbortSignal }
 type PreDecision = { kind: 'allow' } | { kind: 'deny'; reason: string; info?: { name: string; code: string } }
   | { kind: 'cancel' } | { kind: 'ask'; reason?: string }
+/** `tools/post-execute`'s decision, the part used here (dsh-tools `PostToolDecision`). */
+type ContentBlockLike = { type: string; text?: string; [key: string]: unknown }
+type PostDecision = { kind: 'accept'; content?: ContentBlockLike[]; value?: unknown; additionalContexts?: unknown[] }
+  | { kind: 'block'; feedback: ContentBlockLike[]; info?: { name: string; code: string }; additionalContexts?: unknown[] }
+/** A tool call's normalized result (dsh-tools `ToolExecutionResult`), the part used here. */
+interface ExecutionResultLike {
+  readonly isError: boolean
+  readonly value?: unknown
+  readonly content: readonly ContentBlockLike[]
+  readonly error?: { readonly message?: string; readonly info?: { readonly name?: string; readonly code?: string } }
+}
+/** The sandbox-policy service (`ctx.sandboxPolicy`, dsh-sandbox-policy), the part used here. */
+interface SandboxPolicyLike {
+  readonly defaultMode?: string
+  overrideOf?(session: unknown): string | undefined
+  registerWritableRoot?(session: unknown, directory: string): () => void
+}
 type StepDecision = { kind: 'reject' } | { kind: 'enter'; messages: unknown[]; [key: string]: unknown }
 interface FetchRoute {
   readonly path: string
@@ -3091,6 +3248,7 @@ export interface DesignBindingHostContext {
   readonly logger?: { warn(message: string, ...args: unknown[]): void; info?(message: string, ...args: unknown[]): void }
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<PreDecision>) => Promise<PreDecision>): unknown
+  on(event: 'tools/post-execute', listener: (exec: ExecutionLike, result: ExecutionResultLike, next: () => Promise<PostDecision>) => Promise<PostDecision>): unknown
   on(event: 'working-directory/access', listener: (request: DirectoryAccess, next: () => Promise<string>) => Promise<string>): unknown
   on(event: 'agent/pre-step', listener: (payload: { agent: AgentRef; signal?: AbortSignal },
                                         next: () => Promise<StepDecision>) => Promise<StepDecision>): unknown
@@ -3217,6 +3375,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   const notices = new Map<string, unknown[]>()
   /** A lead's change of requirement or solution becomes one notice of its next step (the chat's marker). */
   const onSwitch = (change: BindingChange): void => {
+    // The conversation is bound now: what the plugin held read-only gets its mode back, the lead first.
+    try { restoreHeld(change.sessionId) } catch (error) { ctx.logger?.warn(`os-optics design binding: mode of ${change.sessionId}: ${errorText(error)}`) }
     // The choice is made (by the lead, by the person, or by the last resort): nothing of it stays pending.
     const asked = choices.get(change.sessionId)
     choices.delete(change.sessionId)
@@ -3396,10 +3556,164 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     return effectiveFolder(store, request.agent.id) ?? current
   })
 
-  // The gate: no command sets the binding itself; the first write of an unbound conversation registers a requirement
-  // before it runs (in a workspace that already has requirements it is refused until the lead has chosen); a bound
-  // Session runs and writes inside its working folder only, and not at all in a solution taken over. A folder that
-  // cannot be registered or made refuses the call; nothing falls back to the workspace root.
+  // ---- the read-only hold: a conversation that has not chosen a requirement, in a workspace that has some, runs its
+  // commands in the runtime's read-only sandbox until it chooses (os-optics-harness#49). Reads work as usual; a write
+  // is blocked by the sandbox, and its result carries the choice. The Session's mode is the runtime's own override
+  // (`setSandboxMode`, one `sandbox/mode` event), so the person's permission control shows it as Read Only.
+  const sandboxPolicy = (): SandboxPolicyLike | undefined => service<SandboxPolicyLike>('sandboxPolicy')
+  /** A Session's override (undefined: none, or no sandbox policy to ask). */
+  const overrideOf = (session: unknown): SandboxMode | undefined => {
+    try {
+      const mode = sandboxPolicy()?.overrideOf?.(session)
+      return isSandboxMode(mode) ? mode : undefined
+    } catch { return undefined }
+  }
+  const defaultMode = (): SandboxMode | undefined => {
+    const mode = sandboxPolicy()?.defaultMode
+    return isSandboxMode(mode) ? mode : undefined
+  }
+  /** `setSandboxMode` of dsh-sandbox-policy: one `sandbox/mode` event on the Session's log (its next confined call). */
+  const setMode = (id: string, session: unknown, mode: SandboxMode): boolean => {
+    const append = (session as { append?: unknown } | null | undefined)?.append
+    if (typeof append !== 'function') return false
+    try {
+      append.call(session, 'sandbox/mode', { mode })
+      return true
+    } catch (error) {
+      ctx.logger?.warn(`os-optics design binding: could not switch ${id} to ${mode}: ${errorText(error)}`)
+      return false
+    }
+  }
+  /** A Session the plugin can switch: the live Agent's, else the loaded one's. */
+  const sessionOf = (id: string): unknown => {
+    let session: unknown
+    try { session = agents()?.get(id)?.session } catch { session = undefined }
+    if (session === undefined) {
+      try { session = service<{ get(id: string): unknown }>('sessions')?.get(id) } catch { session = undefined }
+    }
+    return typeof (session as { append?: unknown } | undefined)?.append === 'function' ? session : undefined
+  }
+  const canHold = (): boolean => typeof sandboxPolicy()?.overrideOf === 'function'
+  /**
+   * Hold an unbound Session read-only before its call runs: only from `workspace-write` (the person's Read Only and
+   * Full access stay theirs), never again in a conversation whose person changed the mode the plugin set, and a
+   * read-only copied from a held Session (a helper at its start, a rewind or side child) is held as that Session's.
+   * @returns whether the Session is held now.
+   */
+  const holdReadOnly = (agent: LiveAgent, root: string): boolean => {
+    if (!canHold()) return false
+    const id = agent.id
+    const current = overrideOf(agent.session)
+    if (store.holdOf(id) !== undefined) {
+      if (current === 'read-only') return true
+      // The person changed it (the composer's permission control): their choice stands for the conversation.
+      store.release(id)
+      store.keepOwnMode(root)
+      ctx.logger?.info?.(`os-optics design binding: the permission mode of ${id} was changed to ${current ?? 'the default'}; conversation ${root} is not held read-only again`)
+      return false
+    }
+    if (store.ownModeOf(root)) return false
+    if (current === 'read-only') {
+      const source = store.sourceOf(id)
+      const from = source === undefined ? undefined : store.holdOf(source)
+      if (from === undefined) return false
+      store.hold(id, { root, before: from.before })
+      return true
+    }
+    if ((current ?? defaultMode()) !== 'workspace-write') return false
+    if (!setMode(id, agent.session, 'read-only')) return false
+    store.hold(id, { root, before: current ?? null })
+    ctx.logger?.info?.(`os-optics design binding: ${id} runs read-only until conversation ${root} chooses a requirement`)
+    return true
+  }
+  /** Whether an unbound Session's commands run read-only (held now, or from its next call): what its texts say. */
+  const readOnlyFor = (agent: AgentRef, root: string): boolean => {
+    if (store.holdOf(agent.id) !== undefined) return true
+    if (!canHold() || store.ownModeOf(root)) return false
+    const mode = overrideOf(agent.session) ?? defaultMode()
+    return mode === 'workspace-write' || mode === 'read-only'
+  }
+  /** A held Session gets its earlier mode back, unless the person changed it meanwhile. One that cannot be reached now
+   *  keeps its hold until its next call. */
+  const restoreSession = (id: string, hold: SandboxHold, session: unknown): void => {
+    if (session === undefined) return
+    if (overrideOf(session) === 'read-only') {
+      const mode = hold.before ?? defaultMode() ?? 'workspace-write'
+      if (!setMode(id, session, mode)) return
+      ctx.logger?.info?.(`os-optics design binding: ${id} is back in ${mode}`)
+    }
+    store.release(id)
+  }
+  /** On binding (every path ends in `bindTo`): the lead first, so a helper started from now on copies its mode, then
+   *  every helper the plugin held and every live helper that copied the lead's read-only at its start. */
+  const restoreConversation = (root: string): void => {
+    const lead = store.holdOf(root)
+    const held = store.heldSessions().filter(([id, hold]) => hold.root === root && id !== root)
+    if (lead === undefined && held.length === 0) return
+    if (lead !== undefined) restoreSession(root, lead, sessionOf(root))
+    for (const [id, hold] of held) restoreSession(id, hold, sessionOf(id))
+    if (lead === undefined) return
+    let live: readonly LiveAgent[] = []
+    try { live = agents()?.list() ?? [] } catch { live = [] }
+    for (const agent of live) {
+      if (agent.id === root || store.rootOf(agent.id) !== root || held.some(([id]) => id === agent.id)) continue
+      if (overrideOf(agent.session) === 'read-only') restoreSession(agent.id, { root, before: lead.before }, agent.session)
+    }
+  }
+  const restoreHeld = (sessionId: string): void => {
+    const root = store.rootOf(sessionId)
+    if (store.bindingFor(root) !== undefined) restoreConversation(root)
+  }
+
+  /**
+   * One refused write of a conversation without a requirement, in a workspace that has some: a helper's (it is told to
+   * tell its lead; the lead is sent the choice once; it counts for nothing), or the lead's, counted per model step and
+   * per design mode. `last-resort`: the lead was refused in `choiceLimit` separate steps and writes again.
+   */
+  const refuseWrite = (agent: LiveAgent, caller: Caller, rows: readonly DesignSummary[], mode: DesignMode | undefined): 'helper' | 'lead' | 'last-resort' => {
+    const asked = choices.get(caller.root) ?? { refusals: 0, step: undefined }
+    choices.set(caller.root, asked)
+    if (caller.id !== caller.root) {
+      if (asked.notice === undefined) {
+        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title))
+        notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
+        ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
+      }
+      return 'helper'
+    }
+    // Refused under another mode: that text told the lead something else (ask the user, or decide alone), so the
+    // count starts again and the lead reads this mode's text at least once before the last resort.
+    if (asked.refusals > 0 && asked.mode !== mode) {
+      ctx.logger?.info?.(`os-optics design binding: the design mode of conversation ${caller.root} changed since its lead was refused; the count of refusals starts again`)
+      asked.refusals = 0
+      asked.step = undefined
+    }
+    const step = steps.get(agent.id)
+    const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
+    if (sameStep || asked.refusals < choiceLimit(mode)) {
+      if (!sameStep) {
+        asked.refusals++
+        asked.step = step
+        asked.mode = mode
+        ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
+      }
+      return 'lead'
+    }
+    ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} wrote again after ${asked.refusals} refusals without choosing; a new requirement is started for it`)
+    return 'last-resort'
+  }
+  const modeNow = async (): Promise<DesignMode | undefined> => { try { return await deps.mode() } catch { return undefined } }
+  /** Whether a conversation without a requirement must choose: its workspace has requirements (and no registration of
+   *  its own is under way). */
+  const mustChoose = (caller: Caller): boolean => caller.workspace !== undefined && registering.get(caller.root) === undefined
+    && listDesigns(caller.workspace).length > 0
+
+  // The gate: no command sets the binding itself. A conversation without a requirement in a workspace that has some
+  // runs read-only (above) until its lead chooses: its commands run, a file tool's write and a call that asks for
+  // escalation are refused with the choice, a write the sandbox blocked gets it in its result (`tools/post-execute`).
+  // In a workspace without requirements the first write registers one before it runs. A bound Session runs and writes
+  // inside its working folder only, and not at all in a solution taken over. A folder that cannot be registered or made
+  // refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
     if (typeof command === 'string' && overridesBindingEnv(command)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
@@ -3410,6 +3724,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     const shell = isShellCall(exec.name, exec.arguments)
     const bound = store.bindingFor(agent.id)
     if (bound !== undefined) {
+      // Held read-only before a restart, or bound while it could not be reached: its mode comes back first.
+      restoreHeld(agent.id)
       grantWorkspace(agent, bound)
       if (!shell && !writes) return next()
       if (shell || writtenPaths(exec.name, exec.arguments).length > 0) {
@@ -3422,67 +3738,59 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       }
       return outOfScope(exec, agent, bound, false) ?? next()
     }
-    const candidate = writes || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
-    if (!candidate) return next()
-    const decision = await next()
-    if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
-    let caller: Caller
+    let caller: Caller | undefined
     try {
       caller = callerOf(agent)
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: no conversation for ${agent.id}: ${errorText(error)}`)
-      return decision
     }
-    if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
-    let mode: DesignMode | undefined
-    try { mode = await deps.mode() } catch { mode = undefined }
-    // Bound meanwhile (another call of this conversation registered or chose while this one waited): as a bound call.
-    const late = store.bindingFor(agent.id)
-    if (late !== undefined) return await ready(late) ?? outOfScope(exec, agent, late, false) ?? decision
     // The choice of a requirement, in a workspace that already has some: it is the lead's, made from the user's words
-    // and the record, so writes are refused until the lead has chosen.
-    // - A helper cannot choose: its write is refused, it is told to tell its lead and to stop writing, and the first
-    //   time the lead is sent the choice as a notice of its next step. A helper's refusals count for nothing.
+    // and the record. Until then the conversation's commands run read-only, and its writes are refused:
+    // - A helper cannot choose: it is told to tell its lead and to stop writing, and the first time the lead is sent
+    //   the choice as a notice of its next step. A helper's refusals count for nothing.
     // - The lead gets the list and the exact answers at every refusal. Every write of one model step gets the same
     //   refusal (a model that wrote several calls at once); each further step that writes without choosing is one
     //   more refusal.
     // - The last resort: the lead was refused in `choiceLimit` separate steps and writes again without choosing. The
     //   runtime then starts a new requirement, which changes no existing one, and says so to the lead and the person.
-    let unanswered = false
-    if (caller.workspace !== undefined && registering.get(caller.root) === undefined && listDesigns(caller.workspace).length > 0) {
-      const asked = choices.get(caller.root) ?? { refusals: 0, step: undefined }
-      choices.set(caller.root, asked)
-      const rows = summaries(caller.workspace, deps)
-      if (caller.id !== caller.root) {
-        if (asked.notice === undefined) {
-          asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title))
-          notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
-          ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
-        }
-        return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows))
-      }
-      // Refused under another mode: that text told the lead something else (ask the user, or decide alone), so the
-      // count starts again and the lead reads this mode's text at least once before the last resort.
-      if (asked.refusals > 0 && asked.mode !== mode) {
-        ctx.logger?.info?.(`os-optics design binding: the design mode of conversation ${caller.root} changed since its lead was refused; the count of refusals starts again`)
-        asked.refusals = 0
-        asked.step = undefined
-      }
-      const step = steps.get(agent.id)
-      const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
-      if (sameStep || asked.refusals < choiceLimit(mode)) {
-        if (!sameStep) {
-          asked.refusals++
-          asked.step = step
-          asked.mode = mode
-          ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
-        }
-        return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode }))
-      }
-      ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} wrote again after ${asked.refusals} refusals without choosing; a new requirement is started for it`)
-      unanswered = true
+    if (caller !== undefined && mustChoose(caller)) {
+      // Switched before its first confined call (a command or a file write), so a conversation that only answers or
+      // chooses first is never switched at all.
+      const held = (shell || writes) && holdReadOnly(agent, caller.root)
+      const escalates = held && (exec.arguments as { sandbox_permissions?: unknown } | null)?.sandbox_permissions !== undefined
+      const fileWrite = writes && isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))
+      if (!escalates && !fileWrite) return next()
+      const decision = await next()
+      if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
+      const mode = await modeNow()
+      // Bound meanwhile (another call of this conversation chose while this one waited): as a bound call.
+      const late = store.bindingFor(agent.id)
+      if (late !== undefined) return await ready(late) ?? outOfScope(exec, agent, late, false) ?? decision
+      const rows = summaries(caller.workspace!, deps)
+      const readOnly = held || readOnlyFor(agent, caller.root)
+      const kind = refuseWrite(agent, caller, rows, mode)
+      if (kind === 'helper') return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows, { readOnly }))
+      if (kind === 'lead') return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode, readOnly }))
+      return lastResort(exec, agent, caller, decision)
     }
-    // The person is choosing in the workbench right now: that choice comes first, the runtime starts nothing over it.
+    // A workspace without requirements: nothing to choose, so nothing runs read-only. The first write registers a
+    // requirement before it runs (`readOnlyCommand` tells a shell command that only reads, which registers nothing).
+    const candidate = writes || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
+    if (!candidate || caller === undefined) return next()
+    const decision = await next()
+    if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
+    if (!isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))) return decision
+    const late = store.bindingFor(agent.id)
+    if (late !== undefined) return await ready(late) ?? outOfScope(exec, agent, late, false) ?? decision
+    return lastResort(exec, agent, caller, decision, false)
+  })
+
+  /**
+   * Register a requirement for a conversation before a call runs: the last resort (`unanswered`), or the first one of a
+   * workspace without requirements. The person choosing in the workbench right now comes first: the runtime starts
+   * nothing over it. The call is then checked against the new folder.
+   */
+  const lastResort = async (exec: ExecutionLike, agent: LiveAgent, caller: Caller, decision: PreDecision, unanswered = true): Promise<PreDecision> => {
     const choosing = routing.get(caller.root)
     if (choosing !== undefined) {
       await choosing
@@ -3499,10 +3807,49 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
         `no requirement could be registered for it (${errorText(error)})`))
     }
     if (registered === undefined) return decision
-    // The same call is checked against the new folder: with no workdir and relative paths it runs there (the effective
-    // folder); an explicit workdir or path outside it is denied, naming the folder.
+    // With no workdir and relative paths the call runs in the new folder (the effective folder); an explicit workdir or
+    // path outside it is denied, naming the folder.
     const now = store.bindingFor(agent.id) ?? registered
     return await ready(now) ?? outOfScope(exec, agent, now, now.origin === 'auto') ?? decision
+  }
+
+  // A held conversation's result: a shell command whose write the read-only sandbox blocked (`sandbox.denied`, or exit 0
+  // with the backends' denial words on stderr: a command that went on after the blocked write), or a file tool the
+  // file sandbox refused (a path outside the workspace). The runtime's escalation hint goes (nobody can approve it);
+  // the choice comes in its place, and the write counts as one refused step, as a refusal before the call does.
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next()
+    const agent = exec.agent
+    if (agent === undefined || store.holdOf(agent.id) === undefined) return decision
+    if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined) return decision
+    const shell = isShellCall(exec.name, exec.arguments)
+    const blocked = shell ? !result.isError && blockedWrite(result.value)
+      : result.isError && FILE_WRITE_TOOLS.has(exec.name) && SANDBOX_REFUSALS.has(String(result.error?.info?.code ?? ''))
+    if (!blocked) return decision
+    let caller: Caller
+    try { caller = callerOf(agent) } catch { return decision }
+    if (caller.workspace === undefined) return decision
+    const more = decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }
+    const subject = shell ? 'command' : 'call'
+    const answer = (text: string): PostDecision => (shell
+      ? { kind: 'accept', content: [...withoutEscalationHint(result.content), { type: 'text', text: `\n${text}` }], ...more }
+      : { kind: 'block', feedback: [{ type: 'text', text }], info: { name: DENIAL_INFO_NAME, code: 'REQUIREMENT_CHOICE' }, ...more })
+    if (store.bindingFor(agent.id) !== undefined) return answer(blockedWriteText([], { outcome: 'bound', subject }))
+    const mode = await modeNow()
+    const rows = summaries(caller.workspace, deps)
+    const kind = refuseWrite(agent, caller, rows, mode)
+    if (kind === 'helper') return answer(shell ? blockedWriteText(rows, { helper: true }) : helperChoiceMessage(rows))
+    if (kind === 'lead') return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode }))
+    // The last resort, after the write was blocked: the conversation gets a requirement now, and the call is run again.
+    const choosing = routing.get(caller.root)
+    if (choosing !== undefined) await choosing
+    if (store.bindingFor(agent.id) !== undefined) return answer(blockedWriteText([], { outcome: 'bound', subject }))
+    try {
+      if (await register(caller, true) !== undefined) return answer(blockedWriteText([], { outcome: 'last-resort', subject }))
+    } catch (error) {
+      ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
+    }
+    return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode }))
   })
 
   // Each step of an agent: its number (the choice above is asked within one step), and a lead's pending switch markers.
@@ -3538,7 +3885,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       if (store.bindingFor(agent.id) !== undefined) return folderContextText(store, agent.id)
       const caller = callerOf(agent as LiveAgent)
       const rows = caller.workspace === undefined ? undefined : rowsOf(caller.workspace)
-      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root })
+      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root, readOnly: readOnlyFor(agent, caller.root) })
     } catch {
       return folderContextText(store, agent.id)
     }

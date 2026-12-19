@@ -20,10 +20,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, choiceLimit, choiceMessage, defaultSolution, designCommand, designDir, folderContextText,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, designCommand, designDir, folderContextText,
   helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, readDesign, readOnlyCommand, renameDesign,
   solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
-  type DesignSeeder, type KitHostRunner,
+  withoutEscalationHint, type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
 import {
   BINDING_ENV, CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, DESIGN_BINDING_ACTIONS, parseDesignBindingRequest, solutionOf,
@@ -44,15 +44,33 @@ afterEach(() => { while (roots.length > 0) rmSync(roots.pop()!, { recursive: tru
 // ------------------------------------------------------------------------------------------------ fake runtime host
 
 type Listener = (exec: any, next: () => Promise<any>) => Promise<any>
-interface FakeAgent { id: string; status: string; session: { header: HeaderLike & { cwd?: string } } }
+type PostListener = (exec: any, result: any, next: () => Promise<any>) => Promise<any>
+/** A Session as the gate sees it: its header and its log (`append`, the runtime's `Session.append`). */
+interface FakeSession { header: HeaderLike & { cwd?: string }; events: { type: string; data: any }[]; append(type: string, data: unknown): unknown }
+interface FakeAgent { id: string; status: string; session: FakeSession }
 interface KitCall { args: readonly string[]; workspace: string; env: NodeJS.ProcessEnv }
+/** What one call came to: the gate before, the result the tool gave (undefined: it did not run), the gate after, and
+ *  the text the model reads. */
+interface Ran { pre: any; result: any; post: any; text: string }
+
+/** A Session's log: the runtime's `sandbox/mode` events (the last one is its override, as `overrideOf` folds it). */
+function fakeSession(header: FakeSession['header'], mode: string | null): FakeSession {
+  const events: FakeSession['events'] = mode === null ? [] : [{ type: 'sandbox/mode', data: { mode } }]
+  return { header, events, append(type, data) { events.push({ type, data }); return { type, data } } }
+}
+const overrideOf = (session: FakeSession): string | undefined => session.events.filter(e => e.type === 'sandbox/mode').at(-1)?.data.mode
+/** The runtime's escalation hint after a denial, as the bash tool renders it. */
+const HINT = '[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]'
 
 let clock = 0
 function host(options: { data?: string; mode?: DesignMode; firstMessage?: string; seed?: DesignSeeder
   /** Awaited before the session log is read (the first message): undefined goes on at once. */
   observe?: () => Promise<void> | undefined
+  /** The sandbox policy: its default mode (default `workspace-write`, as OS Optics deploys it); false: none composed. */
+  sandbox?: false | { defaultMode?: string }
   kit?: (call: KitCall) => { exit: number | string | null; stdout: string; stderr?: string } } = {}) {
   let preExecute: Listener | undefined
+  let postExecute: PostListener | undefined
   let preStep: ((payload: any, next: () => Promise<any>) => Promise<any>) | undefined
   let context: any
   let route: any
@@ -61,12 +79,14 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
   const store = new DesignBindings()
   const warnings: string[] = []
   const kitCalls: KitCall[] = []
+  const policy = options.sandbox === false ? undefined : { defaultMode: options.sandbox?.defaultMode ?? 'workspace-write', overrideOf }
   const ctx = {
     logger: { warn: (m: string) => warnings.push(m), info: () => {} },
     get: (name: string): unknown => {
       if (name === 'agents') return { get: (id: string) => agents.get(id), list: () => [...agents.values()] }
       if (name === 'sessions') return { get: (id: string) => (agents.has(id) ? { header: agents.get(id)!.session.header } : undefined) }
       if (name === 'workingDirectory') return { get: (session: { header: { cwd?: string } }) => session.header.cwd, set: async (_a: unknown, path: string) => path }
+      if (name === 'sandboxPolicy') return policy
       if (name === 'sessionQuery') {
         return { observeSession: async () => (await options.observe?.(), {
           events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: options.firstMessage ?? 'Design a 2x beam expander for 780 nm,\n3 mm input beam, shortest length' }] } }],
@@ -77,6 +97,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     },
     on: (event: string, listener: any) => {
       if (event === 'tools/pre-execute') preExecute = listener
+      if (event === 'tools/post-execute') postExecute = listener
       if (event === 'agent/pre-step') preStep = listener
     },
     inject: (_names: string[], callback: (child: any) => void) => {
@@ -100,13 +121,57 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     newId: () => `d-${(0xb00000 + ids++).toString(16).padStart(12, '0')}`,
     ...(kit === undefined ? {} : { kit }),
   })
-  const addAgent = (id: string, cwd: string, parent?: string, status = 'idle'): FakeAgent => {
-    const agent: FakeAgent = { id, status, session: { header: { id, cwd, ...(parent === undefined ? {} : { origin: 'subagent', parentSession: parent }) } } }
+  /**
+   * A live Agent. Its Session starts with the override the permission presets seed (`workspace-write`), or `mode`
+   * (null: none); a helper copies its parent's override at its start, as the runtime does.
+   */
+  const addAgent = (id: string, cwd: string, parent?: string, status = 'idle', mode?: string | null): FakeAgent => {
+    const header = { id, cwd, ...(parent === undefined ? {} : { origin: 'subagent', parentSession: parent }) }
+    const inherited = parent === undefined || agents.get(parent) === undefined ? undefined : overrideOf(agents.get(parent)!.session)
+    const agent: FakeAgent = { id, status, session: fakeSession(header, mode !== undefined ? mode : inherited ?? 'workspace-write') }
     agents.set(id, agent)
     return agent
   }
   const call = async (agent: FakeAgent, name: string, args: unknown, decision: any = { kind: 'allow' }): Promise<any> =>
     preExecute!({ name, arguments: Object.freeze(args), agent }, async () => decision)
+  /** The mode a Session's next confined call runs in. */
+  const modeOf = (agent: FakeAgent): string | undefined => overrideOf(agent.session) ?? policy?.defaultMode
+  /** The modes a Session's log was switched to, in order. */
+  const modes = (agent: FakeAgent): string[] => agent.session.events.filter(e => e.type === 'sandbox/mode').map(e => e.data.mode)
+  /**
+   * One call as the runtime runs it: the gate before; if it runs, the result the sandbox gives it (`writes`: it writes
+   * a file; in read-only that is blocked: a command's stderr has the denial and it exits 1, `sandbox.denied`; `quiet`:
+   * it went on after the blocked write and exited 0; a file tool fails with `FS_SANDBOX_DENIED`), then the gate after.
+   */
+  const run = async (agent: FakeAgent, name: string, args: Record<string, unknown>, behaviour: { writes?: boolean; quiet?: boolean; stdout?: string } = {}): Promise<Ran> => {
+    const pre = await call(agent, name, args)
+    if (pre.kind !== 'allow') return { pre, result: undefined, post: undefined, text: pre.reason }
+    const mode = modeOf(agent)!
+    const blocked = behaviour.writes === true && mode === 'read-only'
+    let result: any
+    if (name === 'bash' || name === 'pwsh') {
+      const stderr = blocked ? 'bash: line 1: project.json: Read-only file system\n' : ''
+      const exitCode = blocked && behaviour.quiet !== true ? 1 : 0
+      const denied = blocked && exitCode !== 0
+      const stdout = behaviour.stdout ?? (blocked && exitCode !== 0 ? '' : 'done\n')
+      let text = stdout
+      if (stderr !== '') text += `${text === '' || text.endsWith('\n') ? '' : '\n'}[stderr]\n${stderr}`
+      if (text === '') text = '(no output)'
+      const markers = [...(denied ? ['[sandbox: file access denied under read-only mode]', HINT] : []), ...(exitCode !== 0 ? [`[exit code: ${exitCode}]`] : [])]
+      if (markers.length > 0) text += `${text.endsWith('\n') ? '' : '\n'}${markers.join('\n')}`
+      result = { isError: false, value: { kind: 'foreground', exitCode, signal: null, timedOut: false, aborted: false, timeoutMs: 120000,
+        stdout: { text: stdout, truncated: false }, stderr: { text: stderr, truncated: false }, sandbox: { mode, denied } }, content: [{ type: 'text', text }] }
+    } else if (blocked) {
+      const message = `cannot write "${String(args.file_path)}": file access denied under read-only mode`
+      result = { isError: true, error: { message, info: { name: 'FsError', code: 'FS_SANDBOX_DENIED' } },
+        content: [{ type: 'text', text: `${message}\n[sandbox: file access denied under read-only mode]` }] }
+    } else {
+      result = { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] }
+    }
+    const post = await postExecute!({ name, arguments: Object.freeze(args), agent }, result, async () => ({ kind: 'accept' }))
+    const blocks = post.kind === 'block' ? post.feedback : post.content ?? result.content
+    return { pre, result, post, text: blocks.map((b: { text?: string }) => b.text ?? '').join('') }
+  }
   /** The tool as the model calls it: the result value and the text the model reads. */
   const tool = async (agent: FakeAgent, args: Record<string, string>, name = 'requirement'): Promise<{ value: any; read: any }> => {
     const def = tools.get(name)
@@ -119,7 +184,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     const response: Response = await route.fetch(new Request('http://x/', { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
   }
-  return { store, agents, tools, addAgent, call, tool, step, post, warnings, kitCalls, contextText: (agent?: FakeAgent): string => context.text({ agent }) }
+  return { store, agents, tools, addAgent, call, run, modeOf, modes, tool, step, post, warnings, kitCalls, contextText: (agent?: FakeAgent): string => context.text({ agent }) }
 }
 const allowed = (decision: any): void => assert.deepEqual(decision, { kind: 'allow' })
 const denied = (decision: any, code: string): string => {
@@ -314,97 +379,135 @@ test('P1.2: what the model reads of an answer names Requirement, Solution and No
 const DECIDE = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
 const DECIDE_AUTONOMOUS = `${DECIDE} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
 const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
-/** Which reads are free, exactly, and that every other shell command is refused like a write. */
-const READS = 'Reads are never refused: the `requirement` tool\'s list and show, file reads with the read tool, and shell '
-  + 'commands made only of these lookups: ls, cat, head, tail, wc, grep, rg, cut, nl, diff, sort without -o, find without -exec, '
-  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String (a { } block '
-  + 'may only compare values such as $_.Length -gt 1: no command, alias, . or &), the read commands of os-optics-kit and os-optics '
-  + '(such as node log, node show, node status, requirement list), jq, `sed -n` without -i whose script only prints (p, =, l, q, '
-  + 's///p), awk with no option but -F and -v and a program without >, |, system or @, and `python -m json.tool` with at most one '
-  + 'file. Write out the arguments of jq, sed, awk, find, sort, git, python and the os-optics commands: no $variable in them, and '
-  + 'for jq, sed, awk and find each argument one plain or one quoted piece (no quoted text glued to other text, as in '
-  + '"p"\';w x\'). Their output may only go to the screen (2>&1 and >/dev/null are fine; no other >, no $(...), no backticks, '
-  + 'no tee), and no unquoted ( (quote a file name that has one). Any other shell command counts as a write and is refused like '
-  + 'one, python -c and scripts included.'
-/** What a lead reads to choose, after the list: the two exact answers, what it may read first, how to decide. */
-const CHOICE_BODY = (decide: string): string[] => [
-  'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}',
-  'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.',
-  'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}',
+const READ_ONLY = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
+const OWN_MODE = 'Until it has chosen, this conversation\'s file writes are refused; its commands run in the permission mode the user chose.'
+const CONTINUE_LINE = 'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}'
+const SHARED_LINE = 'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.'
+const NEW_LINE = 'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}'
+/** What a lead reads to choose, after the list: the two exact answers, what it may read first, what runs until then, how to decide. */
+const CHOICE_BODY = (decide: string, rule = READ_ONLY): string[] => [
+  CONTINUE_LINE,
+  SHARED_LINE,
+  NEW_LINE,
   'You may read before you choose: `requirement` {"action":"show","requirement":"<id from the list>"} gives a requirement\'s statement, solutions and newest node; '
     + 'for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.',
-  READS,
+  rule,
   decide,
 ]
-const EXPECTED_CHOICE = (rows: string[], decide: string): string => [
+const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY): string => [
   `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. `
     + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
   ...rows,
-  ...CHOICE_BODY(decide),
+  ...CHOICE_BODY(decide, rule),
   'Then run this call again. Writes are refused until this conversation has a requirement.',
 ].join('\n')
-const EXPECTED_HELPER = (count: string): string => [
+const HELPER_TOLD = 'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
+  + 'and stop writing until it has. The runtime has given your lead the list.'
+const EXPECTED_HELPER = (count: string, rule = READ_ONLY): string => [
   `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${count}. Nothing ran and no file was changed.`,
-  'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
-    + 'and stop writing until it has. The runtime has given your lead the list.',
-  READS,
+  HELPER_TOLD,
+  rule,
 ].join('\n')
+/** What a command's result gets after its own output when the read-only sandbox blocked a write: the list and the calls. */
+const EXPECTED_BLOCKED = (rows: string[], decide: string): string => [
+  '[os-optics: this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]',
+  ...rows, CONTINUE_LINE, SHARED_LINE, NEW_LINE, decide, 'Then run the command again.',
+].join('\n')
+const EXPECTED_HELPER_BLOCKED = [
+  '[os-optics: the lead of this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]', HELPER_TOLD,
+].join('\n')
+const LAST_RESORT_LINE = '[os-optics: this conversation had not chosen a requirement, so its commands ran read-only and the write above was blocked. '
+  + 'As the last resort the runtime has now started a new requirement for it, named from the user\'s first message (the notice that follows says '
+  + 'how to correct that), and its commands can write again: run the command again]'
+/** The command's own result as the runtime rendered a blocked write, without the escalation hint. */
+const BLOCKED_OUTPUT = '[stderr]\nbash: line 1: project.json: Read-only file system\n[sandbox: file access denied under read-only mode]\n[exit code: 1]'
 const rowOf = (id: string, name: string, statement: string, updated: string, status = 'idle'): string =>
   `1. ${id} ${JSON.stringify(name)}: ${statement} [${status}; last activity ${updated.slice(0, 16).replace('T', ' ')} UTC]`
+const WRITE_FILE = { file_path: 'project.json', content: '{}' }
 
-test('P2.1 (points 2 and 6): the lead of a conversation without a requirement is refused every write until it chooses, with the list, the two exact answers and what it may read; reads are free', async () => {
+test('P2.1 (points 2 and 6), read-only until chosen: a lead without a requirement runs its commands read-only; a blocked write and a file tool\'s write carry the list and the two exact answers at every step until it chooses; reads are free', async () => {
   const ws = tmp()
   const data = tmp()
   const h = host({ data })
   const first = h.addAgent('S-first', ws)
   const made = (await h.tool(first, { action: 'new', name: '780 nm 2x beam expander', statement: 'Galilean, 3 mm input,\nshortest length' })).value
   const id: string = made.binding.design
+  assert.deepEqual(h.modes(first), ['workspace-write'], 'a conversation that chose before it ran anything is never switched')
   const second = h.addAgent('S-second', ws)
-  // Answer-only work and lookups are never refused, the ones the refusal names included.
+  // A call that is not a confined one (the requirement tool, a file read) switches nothing.
+  allowed(await h.call(second, 'requirement', { action: 'list' }))
+  allowed(await h.call(second, 'read', { file_path: join(ws, 'p.json') }))
+  assert.deepEqual(h.modes(second), ['workspace-write'])
+  // Answer-only work and lookups run as usual (the Kit's read commands among them); the first of them switched the
+  // conversation to read-only, before it ran.
   const lookups = [['bash', { command: 'ls' }], ['bash', { command: 'os-optics-kit node log' }], ['read', { file_path: join(ws, 'p.json') }],
     ['bash', { command: `os-optics-kit node status --requirement ${id}` }], ['bash', { command: 'os-optics-kit requirement list' }]] as const
-  for (const [name, args] of lookups) allowed(await h.call(second, name, args))
-  // Another listener's denial stands, and is no refusal of the choice.
-  assert.equal((await h.call(second, 'bash', WRITE, { kind: 'deny', reason: 'other' })).reason, 'other')
+  for (const [name, args] of lookups) {
+    const done = await h.run(second, name, args)
+    allowed(done.pre)
+    assert.equal(done.text, name === 'read' ? 'ok' : 'done\n', 'a read is untouched')
+  }
+  assert.deepEqual(h.modes(second), ['workspace-write', 'read-only'])
+  // No command is refused for what it might write, and nothing is pending before a write was blocked.
+  allowed(await h.call(second, 'bash', WRITE))
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, undefined, 'nothing is pending before a write')
+  // Another listener's denial stands, and is no refusal of the choice.
+  assert.equal((await h.call(second, 'write', WRITE_FILE, { kind: 'deny', reason: 'other' })).reason, 'other')
   await h.step(second)
-  const reason = denied(await h.call(second, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  const blocked = await h.run(second, 'bash', WRITE, { writes: true })
+  allowed(blocked.pre)
   const updated = (await h.tool(first, { action: 'list' })).value.designs[0].updated_at as string
-  const expected = EXPECTED_CHOICE([rowOf(id, '780 nm 2x beam expander', 'Galilean, 3 mm input, shortest length', updated)], DECIDE_AUTONOMOUS)
-  assert.equal(reason, expected)
+  const row = rowOf(id, '780 nm 2x beam expander', 'Galilean, 3 mm input, shortest length', updated)
+  // The command's own output, without the escalation hint nobody could approve, then the choice.
+  assert.equal(blocked.text, `${BLOCKED_OUTPUT}\n${EXPECTED_BLOCKED([row], DECIDE_AUTONOMOUS)}`)
+  assert.equal(blocked.post.kind, 'accept')
   assert.equal(h.store.bindingFor('S-second'), undefined)
   assert.equal(listDesigns(ws).length, 1, 'nothing was registered')
   assert.deepEqual(readdirSync(join(ws, 'designs')).length, 1, 'no folder was made')
-  // The read the refusal names works without a requirement and changes nothing; reads stay free after a refusal.
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, { refusals: 1, limit: CHOICE_REFUSALS_AUTONOMOUS })
+  // The read the texts name works without a requirement and changes nothing; reads stay free after a refusal.
   const shown = (await h.tool(second, { action: 'show', requirement: id })).read
   assert.deepEqual([shown.ok, shown.binding, shown.requirement.name, shown.requirement.statement], [true, null, '780 nm 2x beam expander', 'Galilean, 3 mm input,\nshortest length'])
-  for (const [name, args] of lookups) allowed(await h.call(second, name, args))
-  // Not once: the next step that writes without choosing is refused again, with the same text. The route says a
-  // choice is pending, and how far the last resort is.
+  for (const [name, args] of lookups) assert.doesNotMatch((await h.run(second, name, args)).text, /os-optics:/)
+  // Not once: the next step's file write is refused before it runs (its path is declared), with the same list.
   await h.step(second)
-  assert.equal(denied(await h.call(second, 'write', { file_path: 'project.json', content: '{}' }), 'REQUIREMENT_CHOICE'), expected)
+  assert.equal(denied(await h.call(second, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE'), EXPECTED_CHOICE([row], DECIDE_AUTONOMOUS))
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, { refusals: 2, limit: CHOICE_REFUSALS_AUTONOMOUS })
+  // A command that went on after its blocked write and exited 0 (the runtime marks no denial then) is found by its stderr.
+  await h.step(second)
+  const quiet = await h.run(second, 'bash', { command: 'printf x > project.json; echo done' }, { writes: true, quiet: true })
+  assert.equal(quiet.result.value.sandbox.denied, false)
+  assert.equal(quiet.text, `done\n[stderr]\nbash: line 1: project.json: Read-only file system\n\n${EXPECTED_BLOCKED([row], DECIDE_AUTONOMOUS)}`)
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, { refusals: 3, limit: CHOICE_REFUSALS_AUTONOMOUS })
   assert.equal(listDesigns(ws).length, 1)
-  // The answer "continue": bound to the same requirement and tree; the write runs; nothing is pending any more.
+  // The answer "continue": bound to the same requirement and tree, back in Workspace Write; the write runs.
   const chosen = (await h.tool(second, { action: 'continue', requirement: id })).value
   assert.deepEqual([chosen.binding.design, chosen.binding.variant], [id, 's1'])
-  allowed(await h.call(second, 'bash', WRITE))
+  assert.deepEqual(h.modes(second), ['workspace-write', 'read-only', 'workspace-write'])
+  const after = await h.run(second, 'bash', WRITE, { writes: true })
+  allowed(after.pre)
+  assert.equal(after.text, 'done\n')
   assert.equal(listDesigns(ws).length, 1)
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-second' })).body.choice, undefined)
+  assert.equal(h.store.holdOf('S-second'), undefined)
   // The answer "new": a requirement the assistant named.
   const third = h.addAgent('S-third', ws)
-  denied(await h.call(third, 'write', { file_path: 'project.json', content: '{}' }), 'REQUIREMENT_CHOICE')
+  denied(await h.call(third, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+  assert.equal(h.modeOf(third), 'read-only')
   const fresh = (await h.tool(third, { action: 'new', name: '1064 nm isolator', statement: 'Faraday isolator, 30 dB' })).value
-  allowed(await h.call(third, 'write', { file_path: 'project.json', content: '{}' }))
+  assert.equal(h.modeOf(third), 'workspace-write')
+  allowed(await h.call(third, 'write', WRITE_FILE))
   assert.deepEqual(listDesigns(ws).map(r => r.name), ['780 nm 2x beam expander', '1064 nm isolator'])
   assert.notEqual(fresh.binding.design, id)
   assert.deepEqual(await h.step(third), [], 'a first binding the assistant made is no switch: no marker')
-  // An empty workspace never asks: its first write registers its first requirement, as before. So does a workspace
-  // that only has History.
+  // An empty workspace never asks and never runs read-only: its first write registers its first requirement, as
+  // before. So does a workspace that only has History.
   const empty = tmp()
   const solo = h.addAgent('S-solo', empty)
+  allowed(await h.call(solo, 'bash', { command: 'ls' }))
   allowed(await h.call(solo, 'bash', WRITE))
   assert.equal(h.store.ownBinding('S-solo')?.origin, 'auto')
+  assert.deepEqual(h.modes(solo), ['workspace-write'])
   assert.deepEqual(await h.step(solo), [], 'the first requirement of an empty workspace needs no marker')
   const old = tmp()
   nodeTree(join(old, '.os-optics'), 'abcdef12')
@@ -417,7 +520,7 @@ test('P2.1 (points 2 and 6): the lead of a conversation without a requirement is
   assert.equal(h.store.ownBinding('S-bare')?.origin, 'auto')
 })
 
-test('P2.1 (points 4 and 5, Autonomous): every write of one step gets the same refusal; after three refused steps a further write starts a new requirement, and the lead is told how to correct it', async () => {
+test('P2.1 (points 4 and 5, Autonomous): every write of one step gets the same choice; after three refused steps a further write starts a new requirement, and the lead is told how to correct it', async () => {
   assert.deepEqual([CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, choiceLimit('autonomous'), choiceLimit('user-directed'), choiceLimit(undefined)], [3, 6, 3, 6, 6])
   const ws = tmp()
   const h = host({ firstMessage: 'Now a telescope objective, 200 mm F/8' })
@@ -426,34 +529,40 @@ test('P2.1 (points 4 and 5, Autonomous): every write of one step gets the same r
   const before = readFileSync(join(designDir(ws, id), 'design.json'), 'utf8')
   const lead = h.addAgent('S-lead', ws)
   const pending = async (): Promise<unknown> => (await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice
-  // One step of the model with three write calls at once: each of them is refused with the same text, and the step
-  // counts once.
+  const tail = (text: string): string => text.slice(text.indexOf('[os-optics:'))
+  // One step of the model with three write calls at once: the file tool's is refused, the commands' writes are blocked;
+  // all carry the same list, and the step counts once.
   assert.deepEqual(await h.step(lead), [])
-  const batch = await Promise.all([h.call(lead, 'bash', WRITE), h.call(lead, 'write', { file_path: 'a.json', content: '{}' }), h.call(lead, 'bash', { command: 'mkdir runs' })])
-  const reasons = batch.map(decision => denied(decision, 'REQUIREMENT_CHOICE'))
-  assert.equal(new Set(reasons).size, 1)
-  assert.match(reasons[0]!, /Nobody can be asked now: continue the requirement the user means, otherwise start a new one\.$/m)
+  const batch = await Promise.all([h.run(lead, 'bash', WRITE, { writes: true }), h.run(lead, 'write', { file_path: 'a.json', content: '{}' }),
+    h.run(lead, 'bash', { command: 'mkdir runs' }, { writes: true })])
+  denied(batch[1]!.pre, 'REQUIREMENT_CHOICE')
+  assert.equal(tail(batch[0]!.text), tail(batch[2]!.text))
+  assert.match(batch[0]!.text, /Nobody can be asked now: continue the requirement the user means, otherwise start a new one\.\nThen run the command again\.$/)
+  assert.match(batch[1]!.text, /Nobody can be asked now: continue the requirement the user means, otherwise start a new one\.$/m)
   assert.deepEqual(await pending(), { refusals: 1, limit: 3 })
-  // Two more steps write without choosing: refused, the same text; reads in between cost nothing.
+  // Two more steps write without choosing: the same text; reads in between cost nothing.
   for (const refusals of [2, 3]) {
     assert.deepEqual(await h.step(lead), [])
-    allowed(await h.call(lead, 'bash', { command: 'os-optics-kit requirement list' }))
-    assert.equal(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE'), reasons[0])
-    assert.equal(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE'), reasons[0], 'the same step again: not counted twice')
+    assert.equal((await h.run(lead, 'bash', { command: 'os-optics-kit requirement list' })).text, 'done\n')
+    assert.equal(tail((await h.run(lead, 'bash', WRITE, { writes: true })).text), tail(batch[0]!.text))
+    assert.equal(tail((await h.run(lead, 'bash', WRITE, { writes: true })).text), tail(batch[0]!.text), 'the same step again: not counted twice')
     assert.deepEqual(await pending(), { refusals, limit: 3 })
   }
   assert.equal(listDesigns(ws).length, 1, 'nothing was started while the refusals were under the limit')
-  // The last resort: the fourth step writes again. A new requirement (fallback name and statement from the first
-  // user message) on its first solution; the existing requirement is byte-identical.
+  // The last resort: the fourth step writes again. The sandbox blocked that write; then the runtime starts a new
+  // requirement (fallback name and statement from the first user message) on its first solution, gives the
+  // conversation its mode back and says to run the command again. The existing requirement is byte-identical.
   assert.deepEqual(await h.step(lead), [])
-  allowed(await h.call(lead, 'bash', WRITE))
+  const last = await h.run(lead, 'bash', WRITE, { writes: true })
+  assert.equal(last.text, `${BLOCKED_OUTPUT}\n${LAST_RESORT_LINE}`)
   const bound = h.store.bindingFor('S-lead')!
   assert.deepEqual([bound.origin, bound.variant], ['auto', 's1'])
   assert.notEqual(bound.design, id)
+  assert.equal(h.modeOf(lead), 'workspace-write')
   const record = readDesign(ws, bound.design)!
   assert.deepEqual([record.name, record.requirement], ['Now a telescope objective, 200 mm F/8', 'Now a telescope objective, 200 mm F/8'])
   assert.equal(readFileSync(join(designDir(ws, id), 'design.json'), 'utf8'), before)
-  allowed(await h.call(lead, 'bash', WRITE))
+  assert.equal((await h.run(lead, 'bash', WRITE, { writes: true })).text, 'done\n')
   assert.equal(listDesigns(ws).length, 2)
   assert.equal(await pending(), undefined)
   // The lead is told (one notice at its next step): what happened, that nobody chose it, and the two calls that correct it.
@@ -477,27 +586,30 @@ test('P2.1 (points 3 and 5, User-Directed): the lead is told to ask the user and
   const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
   const lead = h.addAgent('S-lead', ws)
-  const expected = EXPECTED_CHOICE([rowOf(id, 'Expander', '2x', updated)], DECIDE_USER_DIRECTED)
+  const expected = EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_USER_DIRECTED)
   for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) {
     await h.step(lead)
-    assert.equal(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE'), expected, `refusal ${refusal}`)
+    assert.equal((await h.run(lead, 'bash', WRITE, { writes: true })).text, `${BLOCKED_OUTPUT}\n${expected}`, `refusal ${refusal}`)
     assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: refusal, limit: 6 })
   }
   assert.equal(listDesigns(ws).length, 1, 'six refused steps start nothing')
+  // The seventh step's file write: the last resort registers before it runs, and it runs there.
   await h.step(lead)
-  allowed(await h.call(lead, 'bash', WRITE))
-  assert.deepEqual([listDesigns(ws).length, h.store.ownBinding('S-lead')?.origin], [2, 'auto'])
+  const written = await h.run(lead, 'write', WRITE_FILE, { writes: true })
+  allowed(written.pre)
+  assert.equal(written.text, 'ok')
+  assert.deepEqual([listDesigns(ws).length, h.store.ownBinding('S-lead')?.origin, h.modeOf(lead)], [2, 'auto', 'workspace-write'])
   // A runtime that reports no steps: each refused call is one refusal, so the last resort still comes.
   const blind = h.addAgent('S-blind', ws)
-  for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) denied(await h.call(blind, 'bash', WRITE), 'REQUIREMENT_CHOICE')
-  allowed(await h.call(blind, 'bash', WRITE))
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) assert.match((await h.run(blind, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
+  assert.ok((await h.run(blind, 'bash', WRITE, { writes: true })).text.endsWith(LAST_RESORT_LINE))
   assert.equal(h.store.ownBinding('S-blind')?.origin, 'auto')
   // A mode that cannot be read: both ways are named, and the longer limit holds.
   assert.match(choiceMessage([{ id, title: 'Expander', spec: '2x', status: 'idle', updated_at: updated, source: null }]),
     /If the user's message does not settle which one: in User-Directed mode ask the user one short question and end your turn with it; in Autonomous mode continue the requirement the user means, otherwise start a new one\.$/m)
 })
 
-test('P2.1 (point 1): a helper cannot choose: its write is refused without counting or starting anything, and the lead is sent the choice once', async () => {
+test('P2.1 (point 1): a helper cannot choose: its blocked writes carry the helper\'s text without counting or starting anything, and the lead is sent the choice once', async () => {
   const ws = tmp()
   const h = host()
   const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
@@ -505,19 +617,21 @@ test('P2.1 (point 1): a helper cannot choose: its write is refused without count
   const lead = h.addAgent('S-lead', ws, undefined, 'running')
   const one = h.addAgent('S-helper-1', ws, 'S-lead', 'running')
   const two = h.addAgent('S-helper-2', ws, 'S-lead', 'running')
-  // Both helpers write, again and again, in many steps: every write is refused with the helper's text; no requirement
-  // is started (the reviewers' case: the second helper's write was the escape), and none of it counts for the lead.
+  // Both helpers write, again and again, in many steps: every write is blocked and carries the helper's text; a file
+  // tool's write is refused with it; no requirement is started, and none of it counts for the lead.
   const texts = new Set<string>()
   for (let round = 0; round < 8; round++) {
     for (const helper of [one, two]) {
       await h.step(helper)
-      texts.add(denied(await h.call(helper, 'bash', WRITE), 'REQUIREMENT_CHOICE'))
-      allowed(await h.call(helper, 'bash', { command: 'os-optics-kit node log' }))
+      texts.add((await h.run(helper, 'bash', WRITE, { writes: true })).text)
+      assert.equal((await h.run(helper, 'bash', { command: 'os-optics-kit node log' })).text, 'done\n')
     }
   }
-  assert.deepEqual([...texts], [EXPECTED_HELPER('one')])
-  // The helper's text names no call (it could make none of them) and does not tell it to ask the user.
-  assert.doesNotMatch([...texts][0]!, /\{"action"|run this call again|ask the user/)
+  assert.deepEqual([...texts], [`${BLOCKED_OUTPUT}\n${EXPECTED_HELPER_BLOCKED}`])
+  assert.equal(denied(await h.call(one, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE'), EXPECTED_HELPER('one'))
+  assert.deepEqual([h.modeOf(one), h.modeOf(two), h.modeOf(lead)], ['read-only', 'read-only', 'workspace-write'], 'the helpers ran, the lead did not yet')
+  // The helper's texts name no call (it could make none of them) and do not tell it to ask the user.
+  for (const text of [...texts, EXPECTED_HELPER('one')]) assert.doesNotMatch(text, /\{"action"|run this call again|run the command again|ask the user/)
   assert.deepEqual([listDesigns(ws).length, h.store.bindingFor('S-lead'), h.store.bindingFor('S-helper-1')], [1, undefined, undefined])
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 0, limit: 3 }, 'pending, and the lead has used none of its refusals')
   // The lead is sent the choice, once, at its next step: the list, the exact calls, how to decide.
@@ -525,23 +639,32 @@ test('P2.1 (point 1): a helper cannot choose: its write is refused without count
   assert.equal(said.length, 1)
   assert.deepEqual([said[0].role, said[0].source.kind, said[0].source.form, said[0].source.summary], ['user', SWITCH_KIND, 'notice', 'A requirement must be chosen before this conversation can write'])
   assert.equal(said[0].content[0].text, [
-    'OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing ran. This workspace already has one. '
+    'OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing was written. This workspace already has one. '
       + 'Only you, its lead, can choose; your helpers cannot write until you have:',
     rowOf(id, 'Expander', '2x', updated),
     ...CHOICE_BODY(DECIDE_AUTONOMOUS),
     'Then tell your helpers to go on. Writes of this conversation, your helpers\' included, are refused until it has a requirement.',
   ].join('\n'))
-  denied(await h.call(one, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  await h.run(one, 'bash', WRITE, { writes: true })
   assert.deepEqual(await h.step(lead), [], 'once')
-  // The lead's own writes then count from one, as if no helper had written.
-  denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  // The lead's own writes then count from one, as if no helper had written. A helper started now copies the lead's
+  // read-only, and is held as the lead's.
+  assert.match((await h.run(lead, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: 3 })
+  const late = h.addAgent('S-helper-3', ws, 'S-lead', 'running')
+  const idle = h.addAgent('S-helper-4', ws, 'S-lead', 'running')
+  assert.deepEqual([h.modes(late), h.modes(idle)], [['read-only'], ['read-only']])
+  assert.equal((await h.run(late, 'bash', WRITE, { writes: true })).text, `${BLOCKED_OUTPUT}\n${EXPECTED_HELPER_BLOCKED}`)
+  assert.deepEqual(h.store.holdOf('S-helper-3'), { root: 'S-lead', before: 'workspace-write' })
   // The lead chooses while its helpers are still running (nothing is rebound under them: they had no requirement):
-  // the helpers write the lead's requirement from then on.
+  // every Session of the conversation is back in Workspace Write, the lead first, also the helper that has not run
+  // anything yet; the helpers write the lead's requirement from then on.
   const chosen = (await h.tool(lead, { action: 'continue', requirement: id })).value
   assert.equal(chosen.ok, true, JSON.stringify(chosen))
-  allowed(await h.call(one, 'bash', WRITE))
-  allowed(await h.call(two, 'bash', WRITE))
+  assert.deepEqual([one, two, late, idle, lead].map(agent => h.modeOf(agent)), ['workspace-write', 'workspace-write', 'workspace-write', 'workspace-write', 'workspace-write'])
+  assert.deepEqual(h.store.heldSessions(), [])
+  assert.equal((await h.run(one, 'bash', WRITE, { writes: true })).text, 'done\n')
+  assert.equal((await h.run(two, 'bash', WRITE, { writes: true })).text, 'done\n')
   assert.deepEqual([h.store.bindingFor('S-helper-1')?.design, listDesigns(ws).length], [id, 1])
   // A lead that chooses before it read the notice is not told to choose afterwards; the Chinese workbench reads Chinese.
   const ws2 = tmp()
@@ -549,11 +672,11 @@ test('P2.1 (point 1): a helper cannot choose: its write is refused without count
   const other: string = (await zh.tool(zh.addAgent('S-first', ws2), { action: 'new', name: '扩束镜', statement: '2 倍' })).value.binding.design
   const lead2 = zh.addAgent('S-lead', ws2)
   const helper2 = zh.addAgent('S-helper', ws2, 'S-lead')
-  denied(await zh.call(helper2, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  await zh.run(helper2, 'bash', WRITE, { writes: true })
   await zh.tool(lead2, { action: 'continue', requirement: other })
   assert.deepEqual(await zh.step(lead2), [])
   const lead3 = zh.addAgent('S-lead-3', ws2)
-  denied(await zh.call(zh.addAgent('S-helper-3', ws2, 'S-lead-3'), 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  await zh.run(zh.addAgent('S-helper-3', ws2, 'S-lead-3'), 'bash', WRITE, { writes: true })
   assert.equal((await zh.step(lead3))[0].source.summary, '此对话需要先选定需求才能写入')
 })
 
@@ -563,13 +686,14 @@ test('P2.1 (point 3): the person settles a pending choice in the workbench: one 
   const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   const lead = h.addAgent('S-lead', ws, undefined, 'running')
   await h.step(lead)
-  denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  assert.match((await h.run(lead, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
   const status = (await h.post({ action: 'status', rootSessionId: 'S-lead', locale: 'en' })).body
   assert.deepEqual([status.binding, status.choice], [undefined, { refusals: 1, limit: 6 }])
   // "Continue" in the line over the chat: the existing route, although the conversation is working (it has no
-  // requirement that could change under running work).
+  // requirement that could change under running work). The conversation is back in Workspace Write at once.
   const picked = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
   assert.deepEqual([picked.status, picked.body.binding.design, picked.body.binding.origin, picked.body.choice], [200, id, 'user', undefined], JSON.stringify(picked.body))
+  assert.equal(h.modeOf(lead), 'workspace-write')
   // The lead is told at its next step (a first binding is otherwise no switch), and its write runs.
   const said = await h.step(lead)
   assert.equal(said.length, 1)
@@ -579,16 +703,17 @@ test('P2.1 (point 3): the person settles a pending choice in the workbench: one 
     + 'Its statement is the user\'s requirement and is changed only when the user asks.')
   // An existing requirement the person picked: its statement is the user's, the lead is not invited to rewrite it.
   assert.doesNotMatch(said[0].content[0].text, /rename|correct them/)
-  allowed(await h.call(lead, 'bash', WRITE))
+  assert.equal((await h.run(lead, 'bash', WRITE, { writes: true })).text, 'done\n')
   // Bound now: the route's rule for a working conversation is the old one.
   assert.equal((await h.post({ action: 'new', rootSessionId: 'S-lead', name: 'Other' })).status, 409)
   // "Start a new requirement" in the line: one click, named from the user's first message for the lead to correct.
   const lead2 = h.addAgent('S-lead-2', ws, undefined, 'running')
-  denied(await h.call(lead2, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  denied(await h.call(lead2, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
   const started = await h.post({ action: 'new', rootSessionId: 'S-lead-2', locale: 'en' })
   assert.deepEqual([started.status, started.body.binding.origin, started.body.design.title, started.body.design.statement],
     [200, 'user', 'Continue the beam expander with an asphere', 'Continue the beam expander with an asphere'], JSON.stringify(started.body))
   assert.notEqual(started.body.binding.design, id)
+  assert.deepEqual(h.modes(lead2), ['workspace-write', 'read-only', 'workspace-write'])
   const told = await h.step(lead2)
   // Only a requirement just started from the line has a placeholder name and statement for the lead to correct.
   assert.equal(told[0].content[0].text, `OS Optics requirement switch: this conversation now works on requirement ${started.body.binding.design} ("Continue the beam expander with an asphere"), solution s1. `
@@ -616,6 +741,7 @@ test('gate-intent: a first binding the person makes while the lead runs, before 
   // The person continues "Expander" from the header menu.
   const picked = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
   assert.deepEqual([picked.status, picked.body.binding.design, picked.body.binding.origin], [200, id, 'user'], JSON.stringify(picked.body))
+  assert.deepEqual(h.modes(lead), ['workspace-write', 'read-only', 'workspace-write'])
   const said = await h.step(lead)
   assert.equal(said.length, 1, 'the lead is told the user chose')
   assert.equal(said[0].source.summary, 'Now working on requirement "Expander", solution s1')
@@ -641,7 +767,7 @@ test('gate-intent: the count of refusals is per design mode: after User-Directed
   const lead = h.addAgent('S-lead', ws)
   for (let refusal = 1; refusal <= 4; refusal++) {
     await h.step(lead)
-    assert.ok(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE').endsWith(`${DECIDE_USER_DIRECTED}\nThen run this call again. Writes are refused until this conversation has a requirement.`))
+    assert.ok((await h.run(lead, 'bash', WRITE, { writes: true })).text.endsWith(`${DECIDE_USER_DIRECTED}\nThen run the command again.`))
   }
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 4, limit: 6 })
   // The user switches to Autonomous mode (4 refusals are more than its limit of 3): the count starts again.
@@ -649,13 +775,13 @@ test('gate-intent: the count of refusals is per design mode: after User-Directed
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 0, limit: 3 })
   for (let refusal = 1; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) {
     await h.step(lead)
-    const reason = denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
-    assert.ok(reason.endsWith(`${DECIDE_AUTONOMOUS}\nThen run this call again. Writes are refused until this conversation has a requirement.`), reason)
+    const reason = refusal === 2 ? denied(await h.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE') : (await h.run(lead, 'bash', WRITE, { writes: true })).text
+    assert.ok(reason.endsWith(refusal === 2 ? `${DECIDE_AUTONOMOUS}\nThen run this call again. Writes are refused until this conversation has a requirement.` : `${DECIDE_AUTONOMOUS}\nThen run the command again.`), reason)
     assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: refusal, limit: 3 })
   }
   assert.equal(listDesigns(ws).length, 1, 'nothing was started while the lead was refused')
   await h.step(lead)
-  allowed(await h.call(lead, 'bash', WRITE))
+  assert.ok((await h.run(lead, 'bash', WRITE, { writes: true })).text.endsWith(LAST_RESORT_LINE))
   assert.equal(h.store.ownBinding('S-lead')?.origin, 'auto')
   assert.notEqual(h.store.bindingFor('S-lead')?.design, id)
 })
@@ -671,13 +797,13 @@ test('gate-intent race: the person\'s click while the last resort registers wait
   const lead = h.addAgent('S-lead', ws, undefined, 'running')
   for (let refusal = 1; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) {
     await h.step(lead)
-    denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+    denied(await h.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
   }
   // The last resort starts (it reads the first message) and the person clicks "Continue Expander" in the same instant.
   let release!: () => void
   hold = new Promise(resolve => { release = resolve })
   await h.step(lead)
-  const write = h.call(lead, 'bash', WRITE)
+  const write = h.call(lead, 'write', WRITE_FILE)
   await settle()
   const click = h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
   await settle()
@@ -691,6 +817,7 @@ test('gate-intent race: the person\'s click while the last resort registers wait
   assert.equal(bound.origin, 'auto')
   assert.notEqual(bound.design, id)
   assert.equal(listDesigns(ws).length, 2)
+  assert.equal(h.modeOf(lead), 'workspace-write')
   assert.deepEqual((await h.step(lead)).map(m => m.source.summary), [`No requirement was chosen: started the new requirement "${nameOf(readDesign(ws, bound.design)!)}", solution s1`])
 })
 
@@ -702,7 +829,7 @@ test('gate-intent race: the last resort waits for the person\'s click in flight;
   const lead = h.addAgent('S-lead', ws, undefined, 'running')
   for (let refusal = 1; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) {
     await h.step(lead)
-    denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+    denied(await h.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
   }
   // The person's continue is slow (its working folder is being prepared) when the lead writes once more.
   const prepare = h.store.prepare.bind(h.store)
@@ -715,7 +842,7 @@ test('gate-intent race: the last resort waits for the person\'s click in flight;
   await h.step(lead)
   const click = h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
   await settle()
-  const write = h.call(lead, 'bash', WRITE)
+  const write = h.call(lead, 'write', WRITE_FILE)
   await settle()
   release()
   const answer = await click
@@ -729,7 +856,173 @@ test('gate-intent race: the last resort waits for the person\'s click in flight;
   assert.match(said[0].content[0].text, /The user chose this in the workbench\./)
 })
 
-test('gate-intent: the reads the refusal names are reads at the gate (jq, a printing sed -n, a quiet awk, json.tool with one file); every other command is a write', async () => {
+// ------------------------------------------------------------------------------------------------ read-only until chosen
+
+test('read-only until chosen: the person\'s own mode stands: Read Only and Full access are never switched, and a change of the mode the plugin set is never switched back', async () => {
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  // The person had chosen Read Only: nothing is switched, nothing is held; a blocked write keeps the runtime's own
+  // words (the plugin's choice text is for what the plugin holds); a file write is still refused with the choice.
+  const careful = h.addAgent('S-careful', ws, undefined, 'idle', 'read-only')
+  const ownBlocked = await h.run(careful, 'bash', WRITE, { writes: true })
+  assert.equal(ownBlocked.text, `${'[stderr]\nbash: line 1: project.json: Read-only file system\n[sandbox: file access denied under read-only mode]\n'}${HINT}\n[exit code: 1]`)
+  assert.deepEqual([h.modes(careful), h.store.holdOf('S-careful')], [['read-only'], undefined])
+  assert.ok(denied(await h.call(careful, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE').includes(READ_ONLY))
+  await h.tool(careful, { action: 'continue', requirement: id })
+  assert.deepEqual(h.modes(careful), ['read-only'], 'a binding never changes the person\'s own mode')
+  // Full access: never downgraded. Commands run in it; only file tools are refused, and the texts say so.
+  const trusted = h.addAgent('S-trusted', ws, undefined, 'idle', 'danger-full-access')
+  assert.equal((await h.run(trusted, 'bash', WRITE, { writes: true })).text, 'done\n')
+  assert.ok(denied(await h.call(trusted, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE').includes(OWN_MODE))
+  assert.deepEqual(h.modes(trusted), ['danger-full-access'])
+  assert.match(h.contextText(trusted), /Until this conversation has chosen, its file writes are refused\. To write, choose with the `requirement` tool:/)
+  // Held, then the person picks Workspace Write in the composer: their choice stands for the conversation. Its
+  // commands write again, no refusal is counted for them, file tools are still refused until it chooses, and the
+  // context still asks the lead to choose first; the binding then changes nothing.
+  const lead = h.addAgent('S-lead', ws)
+  const helper = h.addAgent('S-lead-helper', ws, 'S-lead')
+  allowed(await h.call(lead, 'bash', { command: 'ls' }))
+  assert.equal(h.modeOf(lead), 'read-only')
+  assert.match(h.contextText(lead), /Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written\./)
+  lead.session.append('sandbox/mode', { mode: 'workspace-write' })
+  assert.equal((await h.run(lead, 'bash', WRITE, { writes: true })).text, 'done\n')
+  assert.deepEqual(h.modes(lead), ['workspace-write', 'read-only', 'workspace-write'], 'not switched again')
+  assert.equal(h.store.ownModeOf('S-lead'), true)
+  assert.equal(denied(await h.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE'),
+    EXPECTED_CHOICE([rowOf(id, 'Expander', '2x', (await h.tool(lead, { action: 'list' })).value.designs[0].updated_at)], DECIDE_AUTONOMOUS, OWN_MODE))
+  assert.match(h.contextText(lead), /Until this conversation has chosen, its file writes are refused\./)
+  // Its helpers are not held either now (the person decided for the conversation).
+  assert.equal((await h.run(helper, 'bash', WRITE, { writes: true })).text, 'done\n')
+  assert.deepEqual(h.modes(helper), ['workspace-write'])
+  await h.tool(lead, { action: 'continue', requirement: id })
+  assert.deepEqual(h.modes(lead), ['workspace-write', 'read-only', 'workspace-write'])
+  // Held, then the person picks Full access: the same.
+  const other = h.addAgent('S-other', ws)
+  allowed(await h.call(other, 'bash', { command: 'ls' }))
+  other.session.append('sandbox/mode', { mode: 'danger-full-access' })
+  allowed(await h.call(other, 'bash', { command: 'ls' }))
+  await h.tool(other, { action: 'continue', requirement: id })
+  assert.deepEqual(h.modes(other), ['workspace-write', 'read-only', 'danger-full-access'])
+  // A session without an override takes the deployment default: Workspace Write is held and restored to it (no
+  // override to give back: the default again), a default of Read Only is the deployment's own.
+  const bare = h.addAgent('S-bare', ws, undefined, 'idle', null)
+  allowed(await h.call(bare, 'bash', { command: 'ls' }))
+  assert.deepEqual([h.modes(bare), h.store.holdOf('S-bare')], [['read-only'], { root: 'S-bare', before: null }])
+  await h.tool(bare, { action: 'continue', requirement: id })
+  assert.deepEqual(h.modes(bare), ['read-only', 'workspace-write'])
+  const strict = host({ sandbox: { defaultMode: 'read-only' } })
+  await strict.tool(strict.addAgent('S-first', ws), { action: 'continue', requirement: id })
+  const plain = strict.addAgent('S-plain', ws, undefined, 'idle', null)
+  allowed(await strict.call(plain, 'bash', { command: 'ls' }))
+  assert.deepEqual([strict.modes(plain), strict.store.holdOf('S-plain')], [[], undefined])
+  // No sandbox policy composed: nothing can be held; file tools are refused, and the texts do not claim read-only.
+  const none = host({ sandbox: false })
+  const alone = none.addAgent('S-alone', ws)
+  allowed(await none.call(alone, 'bash', WRITE))
+  assert.ok(denied(await none.call(alone, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE').includes(OWN_MODE))
+})
+
+test('read-only until chosen: a call that asks for escalation is refused before it runs, with the choice; a file tool the file sandbox refused carries the choice too', async () => {
+  const ws = tmp()
+  const outside = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
+  const row = rowOf(id, 'Expander', '2x', updated)
+  const lead = h.addAgent('S-lead', ws)
+  const escalate = { ...WRITE, sandbox_permissions: 'workspace-write', justification: 'write the project' }
+  // The escalation would be refused by the runtime with "the user rejected escalating" (nobody was asked): the choice instead.
+  await h.step(lead)
+  assert.equal(denied(await h.call(lead, 'bash', escalate), 'REQUIREMENT_CHOICE'), EXPECTED_CHOICE([row], DECIDE_AUTONOMOUS))
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: 3 })
+  // A file write outside the workspace is not the gate's to refuse before it runs; the file sandbox refuses it in
+  // read-only (FS_SANDBOX_DENIED): the result is the choice, and it is one more refused step.
+  await h.step(lead)
+  const away = await h.run(lead, 'write', { file_path: join(outside, 'notes.md'), content: 'x' }, { writes: true })
+  allowed(away.pre)
+  assert.deepEqual([away.post.kind, away.post.info], ['block', { name: DENIAL_INFO_NAME, code: 'REQUIREMENT_CHOICE' }])
+  assert.equal(away.text, EXPECTED_CHOICE([row], DECIDE_AUTONOMOUS))
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: 3 })
+  // A helper: its own text, and nothing counted.
+  const helper = h.addAgent('S-helper', ws, 'S-lead')
+  assert.equal(denied(await h.call(helper, 'bash', escalate), 'REQUIREMENT_CHOICE'), EXPECTED_HELPER('one'))
+  assert.equal((await h.run(helper, 'write', { file_path: join(outside, 'h.md'), content: 'x' }, { writes: true })).text, EXPECTED_HELPER('one'))
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: 3 })
+  // Where the person chose the mode (not held), an escalation is the runtime's to answer.
+  const own = h.addAgent('S-own', ws, undefined, 'idle', 'read-only')
+  allowed(await h.call(own, 'bash', escalate))
+  // Bound: an escalation is nothing of the gate's.
+  await h.tool(lead, { action: 'continue', requirement: id })
+  allowed(await h.call(lead, 'bash', escalate))
+})
+
+test('read-only until chosen: every binding path gives the conversation its mode back (continue, new, derive, the workbench, the last resort), and a bound Session held before a restart is restored at its next call', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const h = host({ data })
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const paths: [string, (agent: FakeAgent) => Promise<unknown>][] = [
+    ['continue', agent => h.tool(agent, { action: 'continue', requirement: id })],
+    ['new', agent => h.tool(agent, { action: 'new', name: 'Isolator', statement: 'Faraday, 30 dB' })],
+    ['derive', agent => h.tool(agent, { action: 'derive', source: id, name: 'Expander, shorter', statement: '2x, shorter' })],
+    ['workbench continue', agent => h.post({ action: 'continue', rootSessionId: agent.id, design: id })],
+    ['workbench new', agent => h.post({ action: 'new', rootSessionId: agent.id, name: 'Relay', statement: '1:1 relay' })],
+  ]
+  for (const [path, bind] of paths) {
+    const lead = h.addAgent(`S-${path.replace(' ', '-')}`, ws)
+    const helper = h.addAgent(`S-${path.replace(' ', '-')}-helper`, ws, lead.id)
+    await h.run(lead, 'bash', { command: 'ls' })
+    await h.run(helper, 'bash', { command: 'ls' })
+    assert.deepEqual([h.modeOf(lead), h.modeOf(helper)], ['read-only', 'read-only'], path)
+    await bind(lead)
+    assert.ok(h.store.bindingFor(lead.id) !== undefined, path)
+    assert.deepEqual([h.modes(lead), h.modes(helper)], [['workspace-write', 'read-only', 'workspace-write'], ['workspace-write', 'read-only', 'workspace-write']], path)
+  }
+  // The last resort, from a file write before it runs: restored before that write runs.
+  const pushy = h.addAgent('S-pushy', ws)
+  for (let refusal = 0; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) await h.run(pushy, 'write', WRITE_FILE, { writes: true })
+  assert.deepEqual([h.store.bindingFor('S-pushy')?.origin, h.modes(pushy)], ['auto', ['workspace-write', 'read-only', 'workspace-write']])
+  assert.deepEqual(h.store.heldSessions(), [])
+  // The hold is kept with the bindings file: after a restart the conversation is still held, and a Session that is
+  // bound while its mode cannot be given back (not loaded) gets it at its next call, before that call runs.
+  const lead = h.addAgent('S-restart', ws)
+  await h.run(lead, 'bash', { command: 'ls' })
+  assert.deepEqual(JSON.parse(readFileSync(join(data, ...BINDINGS_FILE), 'utf8')).sandbox, { holds: { 'S-restart': { root: 'S-restart', before: 'workspace-write' } }, own_mode: [] })
+  const again = host({ data })
+  const back = again.addAgent('S-restart', ws)
+  back.session.events.splice(0, back.session.events.length, ...lead.session.events)
+  assert.match((await again.run(back, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/, 'still held')
+  const append = back.session.append
+  delete (back.session as Partial<FakeSession>).append
+  assert.equal((await again.post({ action: 'continue', rootSessionId: 'S-restart', design: id })).status, 200)
+  assert.deepEqual([again.modeOf(back), again.store.holdOf('S-restart')], ['read-only', { root: 'S-restart', before: 'workspace-write' }])
+  back.session.append = append
+  allowed(await again.call(back, 'bash', WRITE))
+  assert.equal(again.modeOf(back), 'workspace-write')
+  assert.equal(again.store.holdOf('S-restart'), undefined)
+  assert.equal(JSON.parse(readFileSync(join(data, ...BINDINGS_FILE), 'utf8')).sandbox, undefined)
+})
+
+test('read-only until chosen: what tells a blocked write, and what the result keeps', () => {
+  const value = (fields: Record<string, unknown>): unknown => ({ exitCode: 1, stderr: { text: '', truncated: false }, sandbox: { mode: 'read-only', denied: false }, ...fields })
+  assert.equal(blockedWrite(value({ sandbox: { mode: 'read-only', denied: true } })), true)
+  for (const text of ['x: Read-only file system', 'Permission denied', 'Access to the path \'C:\\w\\a.txt\' is denied.', 'Access is denied.', 'EPERM: operation not permitted']) {
+    assert.equal(blockedWrite(value({ exitCode: 0, stderr: { text, truncated: false } })), true, text)
+    assert.equal(blockedWrite(value({ exitCode: 0, stderr: text })), true, text)
+  }
+  assert.equal(blockedWrite(value({ exitCode: 0, stderr: { text: 'warning: nothing', truncated: false } })), false)
+  assert.equal(blockedWrite(value({ exitCode: 2, stderr: { text: 'Permission denied', truncated: false } })), false, 'a failure the runtime did not call a denial')
+  assert.equal(blockedWrite(value({ sandbox: { mode: 'workspace-write', denied: true } })), false, 'only the read-only sandbox')
+  assert.equal(blockedWrite({ exitCode: 0, stderr: 'Permission denied' }), false, 'unconfined')
+  assert.equal(blockedWrite(undefined), false)
+  assert.deepEqual(withoutEscalationHint([{ type: 'text', text: `out\n[sandbox: file access denied under read-only mode]\n${HINT}\n[exit code: 1]` }, { type: 'image' }]),
+    [{ type: 'text', text: 'out\n[sandbox: file access denied under read-only mode]\n[exit code: 1]' }, { type: 'image' }])
+  assert.equal(blockedWriteText([], { outcome: 'bound', subject: 'call' }), '[os-optics: this conversation had not chosen a requirement when this call ran, so it ran read-only and the write was blocked. '
+    + 'It has a requirement now and its commands can write again: run the call again]')
+})
+
+test('gate-intent: readOnlyCommand (which decides only in a workspace without requirements whether a command registers the first one) reads jq, a printing sed -n, a quiet awk, json.tool with one file; every other command is a write', async () => {
   for (const command of [
     'jq .requirement .os-optics/designs/d-000000000001/design.json', 'jq \'.solutions | length\' design.json',
     'os-optics-kit node status --requirement d-000000000001 | jq \'.solutions[] | {name, status}\'', 'jq -r ".name" design.json 2>/dev/null',
@@ -755,7 +1048,7 @@ test('gate-intent: the reads the refusal names are reads at the gate (jq, a prin
   for (const command of ['Get-Content (Remove-Item x)', 'Get-Content $x.Delete()', 'Get-Content "a (1).json" | ConvertFrom-Json']) {
     assert.equal(readOnlyCommand(command, { pwsh: true }), command.startsWith('Get-Content "a'), command)
   }
-  // At the gate: such reads run in an unbound conversation and cost no refusal.
+  // At the gate, in a workspace with requirements: every command runs (read-only), and a read costs no refusal.
   const ws = tmp()
   const h = host()
   const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
@@ -864,18 +1157,17 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
     'This conversation has no requirement yet. Requirements of this workspace (2):',
     `1. ${second} "望远物镜": 200 mm F/8`,
     `2. ${first} "Expander": 2x, 780 nm`,
-    'Before the first command or file write of design work, bind this conversation: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
+    'Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit\'s read commands included; nothing can be written. '
+      + 'To write, choose with the `requirement` tool: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
       + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"} for a new one. '
       + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
-      + 'Until you have chosen, writes of this conversation are refused with this list; file reads and the shell lookups the refusal '
-      + 'names (ls, cat, grep, the read commands of os-optics-kit and the like) are not, and any other shell command counts as a write. '
       + 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.',
   ].join('\n'))
   assert.equal(h2.contextText(reader), text, 'no status and no time: the text only changes when the list does')
   // A helper of an unbound conversation cannot choose: it is told who does.
   h2.addAgent('S-lead', ws)
   const helper = h2.addAgent('S-helper', ws, 'S-lead')
-  assert.match(h2.contextText(helper), /^This conversation has no requirement yet; its lead binds one with the `requirement` tool before design work is written\./)
+  assert.match(h2.contextText(helper), /^This conversation has no requirement yet; its lead binds one with the `requirement` tool before design work is written\. Until then its commands run read-only: reading works as usual; nothing can be written\. /)
   // Bound: the requirement by id and name, the solution and the folder.
   const bound = h.store.bindingFor('S-a')!
   assert.equal(h.contextText(a), `Requirement: ${first} ("Expander"), solution s1. Working folder: ${bound.dir}. Shell commands without a workdir and relative file paths run there; the workspace ${ws} stays readable by absolute path.`)
@@ -1234,7 +1526,7 @@ test('gate-and-binding-1: a binding stored before solutions carries the solution
   assert.equal(h.contextText(a), `Requirement: ${id} ("Expander"), solution main. Working folder: ${main}. Shell commands without a workdir and relative file paths run there; the workspace ${ws} stays readable by absolute path.`)
   // A second conversation continues the requirement: the most recently changed solution, which is not A's.
   const b = h.addAgent('S-b', ws)
-  denied(await h.call(b, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  denied(await h.call(b, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
   const continued = (await h.tool(b, { action: 'continue', requirement: id })).value
   assert.equal(continued.binding.variant, 'custom-asphere')
   assert.equal(envOf('S-b')[BINDING_ENV.variant], 'custom-asphere')
@@ -1265,7 +1557,7 @@ test('gate-and-binding-2: continue without a solution never takes a solution fro
   allowed(await h.call(a, 'bash', WRITE))
   // The second conversation is refused until it chooses; the text says what continuing a requirement in use gives it.
   const b = h.addAgent('S-b', ws, undefined, 'running')
-  const choice = denied(await h.call(b, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  const choice = denied(await h.call(b, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
   assert.match(choice, /^1\. d-\w+ "780 nm 2x beam expander": 2x, 780 nm \[in progress; /m)
   assert.match(choice, /^Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution\.$/m)
   const kitBefore = h.kitCalls.length
@@ -1458,8 +1750,8 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
   allowed(await h.call(alone, 'bash', { command: 'os-optics-kit requirement list' }))
   allowed(await h.call(alone, 'bash', { command: 'os-optics-kit node status' }))
   assert.equal(listDesigns(empty).length, 0)
-  // The first real write is still the first write.
-  denied(await h.call(looker, 'bash', { command: 'os-optics-kit node commit project.json -m first' }), 'REQUIREMENT_CHOICE')
+  // A real write runs read-only too: the sandbox blocks it, and its result carries the choice.
+  assert.match((await h.run(looker, 'bash', { command: 'os-optics-kit node commit project.json -m first' }, { writes: true })).text, /the write above was blocked\]\n1\. d-/)
 })
 
 test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement` tools is classified (the Kit source, when it is on this machine)', { skip: !existsSync(join(KIT_SOURCE, 'node_tool.py')) }, () => {

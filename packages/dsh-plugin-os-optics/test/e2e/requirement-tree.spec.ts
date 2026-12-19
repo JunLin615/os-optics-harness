@@ -7,9 +7,9 @@
  * |---|---|
  * | 1. One conversation, one requirement | nothing to choose in an empty workspace; after the first change the header names the requirement the assistant named, on solution s1, and the Viewer is told it |
  * | 4. One conversation, several requirements | the assistant starts another requirement: the chat shows one marker line, the header follows, the Viewer's select names the new requirement |
- * | 2. Several conversations, one requirement | a second conversation's first write is refused with the choice; it continues the requirement on its own solution: the header shows the same requirement and that solution |
+ * | 2. Several conversations, one requirement | a second conversation runs read-only until it chooses: its first write is blocked and the result carries the choice; it continues the requirement on its own solution: the header shows the same requirement and that solution |
  * | 3. Several conversations, several requirements | an unbound conversation shows "Choose requirement"; the user starts a new one there, and the assistant's first write lands in it without a refusal |
- * | The person settles the choice | the assistant is refused until a requirement is chosen; the line over the chat offers the requirements by name; one click binds the conversation while it works, the assistant is told, and its next write lands there |
+ * | The person settles the choice | the assistant's writes are blocked (read-only) until a requirement is chosen; the line over the chat offers the requirements by name; one click binds the conversation while it works, the assistant is told, and its next write lands there |
  *
  * The scripted assistant is the mock model's per-conversation script (`scriptMarker`). Files are read from the
  * runtime's workspace; nothing outside the run root is touched.
@@ -45,6 +45,8 @@ const selects = () => rt.viewer.reports()
   .map(r => r.message as { session?: string; design?: string | null; scope?: string })
 const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
 const requirement = (args: Record<string, string>) => ({ tool: 'requirement', args })
+/** What a command's result gets when the read-only sandbox blocked a write of a conversation that has not chosen. */
+const BLOCKED = '[os-optics: this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]'
 const WRITE = sh('printf \'{"v":1}\\n\' > project.json && echo "WROTE:$DSH_OSO_DESIGN_ID:$DSH_OSO_DESIGN_VARIANT:"')
 
 interface Bound { design: string | undefined; solution: string | undefined; name: string | undefined }
@@ -165,7 +167,10 @@ test('scenario 2: a second conversation is refused until it chooses, continues t
   ], 'S2 DONE.')
   const ran = results(other, 'bash')
   expect(ran).toHaveLength(2)
-  expect(ran[0]).toContain('This conversation has not chosen a requirement yet, and this workspace already has 2.')
+  expect(ran[0]).toContain('[sandbox: file access denied under read-only mode]')
+  expect(ran[0]).toContain(BLOCKED)
+  expect(ran[0]).not.toContain('WROTE:')
+  expect(ran[0]).not.toContain('escalation available')
   expect(ran[0]).toContain(`${firstRequirement} "780 nm 2x beam expander": 2x beam expander, 780 nm, 3 mm input beam [`)
   expect(ran[0]).toContain('`requirement` {"action":"continue","requirement":"<id from the list>"}')
   expect(ran[1]).toContain(`WROTE:${firstRequirement}:asphere:`)
@@ -226,7 +231,7 @@ test('the choice in the line over the chat: the assistant is refused until a req
   const line = page.locator('[data-os-optics-requirement-choice]')
   // Nobody was refused yet: no line.
   await expect(line).toHaveCount(0)
-  // The assistant writes without choosing (refused), then thinks for a while; meanwhile the person answers in the line.
+  // The assistant writes without choosing (blocked: it runs read-only), then thinks for a while; meanwhile the person answers in the line.
   await submitBrief(page, `Continue the beam expander with a second solution. ${scriptMarker({ steps: [
     [WRITE],
     [{ ...requirement({ action: 'current' }), delayMs: 30_000 }],
@@ -247,7 +252,8 @@ test('the choice in the line over the chat: the assistant is refused until a req
   await expect(chat(page).getByText('S5 DONE.')).toBeVisible({ timeout: 120_000 })
   const ran = results(fresh, 'bash')
   expect(ran).toHaveLength(2)
-  expect(ran[0]).toContain('This conversation has not chosen a requirement yet, and this workspace already has 3.')
+  expect(ran[0]).toContain(BLOCKED)
+  expect(ran[0]).not.toContain('WROTE:')
   expect(ran[1]).toContain(`WROTE:${firstRequirement}:${chosen.solution}:`)
   expect(markers(fresh)).toEqual([`Now working on requirement "780 nm 2x beam expander", solution ${chosen.solution}`])
   const notice = (rt.sessionTrace(fresh) as { type: string; data?: any }[]).find(r => r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND)

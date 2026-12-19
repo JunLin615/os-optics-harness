@@ -56,9 +56,10 @@ export const REVISIONS_MAX = 20
 /** The first solution of a new requirement when nobody names it. */
 export const FIRST_SOLUTION = 's1'
 /**
- * The choice of a requirement is the lead's: in a workspace that has requirements, the writes of a conversation that
- * has not chosen are refused until its lead chooses. The last resort, when the lead itself was refused in this many
- * separate model steps and writes again without choosing: the runtime starts a new requirement for the conversation
+ * The choice of a requirement is the lead's: in a workspace that has requirements, a conversation that has not chosen
+ * runs its commands read-only, and its writes are refused (a file tool's) or blocked (a command's) until its lead
+ * chooses. The last resort, when the lead itself was refused in this many separate model steps and writes again without
+ * choosing: the runtime starts a new requirement for the conversation
  * (never touching an existing one) and says so. Fewer steps when nobody can be asked (Autonomous mode), more while a
  * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted in memory per
  * conversation: an app restart starts the count again.
@@ -283,9 +284,10 @@ export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIG
  * the folder). `DESIGN_TAKEN_OVER`: another conversation bound the same solution later (an explicit `continue` or
  * `solution`); this one writes again only after its own explicit `continue` or `solution`. `DESIGN_UNAVAILABLE`: the
  * working folder a write needs could not be registered, made or prepared (a file in the way, an unwritable store);
- * nothing ran. `REQUIREMENT_CHOICE`: a write of an unbound conversation in a workspace that already has requirements,
- * refused until the conversation's lead chooses: the lead with the list and the two answers (continue one, or a new
- * one), a helper with the instruction to tell its lead.
+ * nothing ran. `REQUIREMENT_CHOICE`: a file tool's write (or a call that asks for sandbox escalation) of an unbound
+ * conversation in a workspace that already has requirements, refused until the conversation's lead chooses: the lead with
+ * the list and the two answers (continue one, or a new one), a helper with the instruction to tell its lead. (Its shell
+ * commands run read-only meanwhile; a write the sandbox blocked carries the same choice in its result.)
  */
 export type DesignGateCode = 'DESIGN_SCOPE' | 'DESIGN_TAKEN_OVER' | 'DESIGN_UNAVAILABLE' | 'REQUIREMENT_CHOICE'
 

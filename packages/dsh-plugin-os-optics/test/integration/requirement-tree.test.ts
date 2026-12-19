@@ -7,13 +7,15 @@
  * | Scenario | What is checked |
  * |---|---|
  * | 1. One conversation, one requirement | the first write creates the requirement; the assistant names it and records the statement |
- * | 2. Several conversations, one requirement | the second conversation's first write is refused with the list; it continues the requirement on its own solution; both write the same tree at once |
+ * | 2. Several conversations, one requirement | the second conversation runs read-only until it chooses: its first write is blocked by the sandbox and the result carries the list; it continues the requirement on its own solution; both write the same tree at once |
  * | 3. Several conversations, several requirements | the refused conversation starts a new requirement with a name and a statement |
- * | The choice is the lead's | a lead that writes on without choosing is refused in three steps (Autonomous) before the runtime starts a requirement as the last resort; a helper's write is refused without starting anything, and its lead is sent the choice |
+ * | The choice is the lead's | a lead that writes on without choosing is refused in three steps (Autonomous) before the runtime starts a requirement as the last resort; a helper's write is blocked without starting anything, and its lead is sent the choice |
+ * | Read-only until chosen | the runtime's own sandbox: an unbound lead's `ls` and `cat` run, a shell write is blocked and its result carries the choice, an escalation is refused with it; `continue` gives the conversation Workspace Write back and the same write works |
  * | 4. One conversation, several requirements | the assistant switches (new, then back); the chat gets a marker each time and the route answers the new binding (what the Viewer's select follows) |
  *
- * The stand-in `bin/os-optics-kit` records the binding every command carries (`DSH_OSO_DESIGN_ID`,
- * `DSH_OSO_DESIGN_VARIANT`), the folder it ran in and its arguments. The Host finds no Kit of its own here (none on its
+ * The stand-in `bin/os-optics-kit` prints the binding every command carries (`DSH_OSO_DESIGN_ID`,
+ * `DSH_OSO_DESIGN_VARIANT`), the folder it ran in and its arguments, and a command that writes in the Kit (anything but
+ * the read commands) also records them in `bin/kit-calls.log`, failing as the Kit does when it cannot write. The Host finds no Kit of its own here (none on its
  * PATH), so a solution is registered by the Host's fallback, as with a Kit that has no `node solution start`.
  *
  * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it.
@@ -61,12 +63,17 @@ const ended = (trace: Rec[]) => trace.filter(r => r.type === 'turn/start').lengt
 /** One call of the stand-in Kit, as it recorded it. */
 interface KitCall { id: string; solution: string; workspace: string; cwd: string; args: string }
 
-/** A stand-in Kit in the workspace: records the binding it was given, the folder it ran in and its argv. */
+/**
+ * A stand-in Kit in the workspace: prints the binding it was given, the folder it ran in and its argv (`KITCALL|...`);
+ * a write (anything but the Kit's read commands) also records them in `kit-calls.log` and fails when it cannot.
+ */
 function kitShim(ws: Workspace): { bin: string; calls(): KitCall[] } {
   const bin = join(ws.path, 'bin')
   mkdirSync(bin, { recursive: true })
   const file = join(bin, 'os-optics-kit')
-  writeFileSync(file, '#!/bin/sh\nprintf \'%s|%s|%s|%s|%s\\n\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_VARIANT" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*" >> "$(dirname "$0")/kit-calls.log"\n'
+  writeFileSync(file, '#!/bin/sh\nline=$(printf \'%s|%s|%s|%s|%s\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_VARIANT" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*")\n'
+    + 'echo "KITCALL|$line"\n'
+    + 'case "$*" in "node status"*|"node log"*|"node show"*|"requirement list"*) ;; *) echo "$line" >> "$(dirname "$0")/kit-calls.log" || exit 1 ;; esac\n'
     + 'echo \'{"status":"COMPLETED"}\'\n')
   chmodSync(file, 0o755)
   const log = join(bin, 'kit-calls.log')
@@ -93,6 +100,11 @@ function results(trace: Rec[], name?: string): string[] {
   return trace.filter(r => r.type === 'tool/result' && (name === undefined || calls.get(r.data?.message?.toolCallId) === name))
     .map(r => (r.data?.message?.content ?? []).map((c: { text?: string }) => c.text ?? '').join(''))
 }
+/** What a command's result gets when the read-only sandbox blocked a write of a conversation that has not chosen. */
+const BLOCKED = '[os-optics: this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]'
+const HELPER_BLOCKED = '[os-optics: the lead of this conversation has not chosen a requirement, so its commands run read-only; the write above was blocked]'
+/** The modes a Session's log was switched to (`sandbox/mode`), in order. */
+const modesOf = (trace: Rec[]): string[] => trace.filter(r => r.type === 'sandbox/mode').map(r => String(r.data?.mode))
 const answersOf = (trace: Rec[]): any[] => results(trace, 'requirement').map(text => JSON.parse(text))
 /** The chat's switch markers of a conversation: the notice messages the Host steered into it. */
 const markers = (trace: Rec[]): { summary: string; text: string }[] => trace
@@ -194,16 +206,16 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       [requirement({ action: 'solution', solution: 'b', from: 'requirement' })],
       [sh(`"${kit.bin}" node commit project.json -m b-first`)],
     ], 'B DONE.')
+    // B's command ran read-only: the sandbox blocked the Kit's write (the runtime's own denial), and the result carries
+    // the list and the two calls instead of the escalation hint.
     const refusal = results(b.trace, 'bash')[0] ?? ''
-    assert.ok(refusal.includes('This conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), refusal)
-    assert.ok(refusal.includes(`1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4, full frame [`), refusal)
+    assert.ok(refusal.includes('Read-only file system') && refusal.includes('[sandbox: file access denied under read-only mode]'), refusal)
+    assert.ok(refusal.includes(`\n${BLOCKED}\n1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4, full frame [`), refusal)
     assert.ok(refusal.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}') && refusal.includes('`requirement` {"action":"new","name":"<short name, at most 60 characters>"'), refusal)
-    assert.ok(refusal.includes('Which requirement this conversation serves is your decision as its lead; choose before writing:'), refusal)
-    assert.ok(refusal.includes('You may read before you choose: `requirement` {"action":"show","requirement":"<id from the list>"}'), refusal)
-    assert.ok(refusal.includes('Any other shell command counts as a write and is refused like one, python -c and scripts included.'), refusal)
     assert.ok(refusal.includes('Nobody can be asked now: continue the requirement the user means, otherwise start a new one.'), refusal)
-    assert.ok(refusal.endsWith('Then run this call again. Writes are refused until this conversation has a requirement.'), refusal)
-    assert.equal(kit.calls().some(c => c.args.includes('b-refused')), false, 'the refused command did not run')
+    assert.ok(refusal.endsWith('Then run the command again.') && !refusal.includes('escalation available'), refusal)
+    assert.equal(kit.calls().some(c => c.args.includes('b-refused')), false, 'the blocked write wrote nothing')
+    assert.deepEqual(modesOf(b.trace).slice(-2), ['read-only', 'workspace-write'], 'read-only until it chose, then Workspace Write again')
     assert.equal(contextAtStart(fromB), 'list:1', 'the session context had listed the requirement before the write')
     const [continued, started] = answersOf(b.trace)
     assert.deepEqual([continued.binding.requirement, continued.binding.solution], [first.id, 'a'], 'continue lands on the requirement\'s solution')
@@ -248,17 +260,20 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     ], 'D DONE.')
     const ran = results(d.trace, 'bash')
     assert.equal(ran.length, 7)
-    const refusedD = ran.filter(text => text.includes('has not chosen a requirement yet'))
+    const refusedD = ran.filter(text => text.includes(BLOCKED))
     assert.equal(refusedD.length, 4, 'three steps were refused (one of them with two calls)')
     assert.equal(new Set(refusedD).size, 1, 'the same text every time')
-    assert.ok(ran[1]!.includes('COMPLETED') && !ran[5]!.includes('has not chosen') && !ran[6]!.includes('has not chosen'), JSON.stringify(ran))
+    assert.ok(ran[1]!.includes('COMPLETED') && !ran[1]!.includes('[os-optics:'), ran[1])
+    // The fourth step's write was blocked as well; then the runtime started the requirement, and said to run it again.
+    assert.ok(ran[5]!.includes('As the last resort the runtime has now started a new requirement for it') && ran[5]!.endsWith('run the command again]'), ran[5])
+    assert.ok(!ran[6]!.includes('[os-optics:') && ran[6]!.includes('COMPLETED'), ran[6])
     const three = requirementsOf(ws)
     assert.equal(three.length, 3)
     const escaped = three[2]
     assert.ok(escaped.name.startsWith('Sketch a relay lens for the bench.'), escaped.name)
-    assert.equal(kit.calls().some(c2 => /d-first|d-second|d-third/.test(c2.args)), false, 'no refused command ran')
-    assert.deepEqual(kit.calls().slice(-2).map(c2 => [c2.id, c2.solution, c2.args]),
-      [[escaped.id, 's1', 'node commit project.json -m d-fourth'], [escaped.id, 's1', 'node commit project.json -m d-fifth']])
+    assert.equal(kit.calls().some(c2 => /d-first|d-second|d-third|d-fourth/.test(c2.args)), false, 'no blocked write wrote anything')
+    assert.deepEqual(kit.calls().slice(-1).map(c2 => [c2.id, c2.solution, c2.args]), [[escaped.id, 's1', 'node commit project.json -m d-fifth']])
+    assert.deepEqual(modesOf(d.trace).slice(-2), ['read-only', 'workspace-write'])
     const told = markers(d.trace)
     assert.equal(told.length, 1)
     assert.ok(told[0]!.summary.startsWith('No requirement was chosen: started the new requirement "Sketch a relay lens for the bench.'), told[0]!.summary)
@@ -300,9 +315,10 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       const ran = results(b.trace, 'bash')
       assert.equal(ran.length, 5)
       assert.ok(ran[0]!.includes('COMPLETED') && ran[1]!.includes('COMPLETED'), JSON.stringify(ran.slice(0, 2)))
-      assert.deepEqual(kit.calls().filter(c => c.args === 'node status' || c.args === 'requirement list').map(c => [c.id, c.solution]), [['', ''], ['', '']],
-        'the lookups ran without a requirement')
-      assert.ok(ran[2]!.includes('This conversation has not chosen a requirement yet, and this workspace already has one.'), ran[2])
+      assert.match(ran[0]!, /^KITCALL\|\|\|\|[^|\n]*\|node status$/m, 'the lookups ran without a requirement')
+      assert.match(ran[1]!, /^KITCALL\|\|\|\|[^|\n]*\|requirement list$/m)
+      assert.ok(!ran[0]!.includes('[os-optics:') && !ran[1]!.includes('[os-optics:'), JSON.stringify(ran.slice(0, 2)))
+      assert.ok(ran[2]!.includes(BLOCKED), ran[2])
       assert.ok(ran[2]!.includes('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.'), ran[2])
       assert.equal(requirementsOf(ws).length, 1, 'neither the lookups nor the refused write registered a requirement')
       // The answer of continue: its own solution, and the words that say so.
@@ -313,7 +329,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       assert.ok(continued.note.includes(`This conversation now works on its own new solution s2 of the same requirement`) && continued.note.includes(join(folder, 's2')), continued.note)
       // B's write ran on its solution, in its folder; nothing of B was refused after the one question.
       assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's2', workspace: ws.path, cwd: join(folder, 's2'), args: 'node commit project.json -m b-first' })
-      assert.ok(ran.slice(3).every(text => !/took over|has not chosen|did not run|nothing ran/i.test(text)), JSON.stringify(ran.slice(3)))
+      assert.ok(ran.slice(3).every(text => !/took over|has not chosen|did not run|nothing ran|\[os-optics:/i.test(text)), JSON.stringify(ran.slice(3)))
       assert.equal(kit.calls().some(c => c.args.includes('b-refused')), false)
       assert.deepEqual(markers(b.trace), [], 'its first binding is no switch')
     } finally {
@@ -361,15 +377,19 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.equal(children.length, 2, JSON.stringify(children.map(c => c.sessionId)))
     const one = children.find(c => JSON.stringify(c.trace).includes('HELPER STOPPED'))!
     const two = children.find(c => JSON.stringify(c.trace).includes('HELPER WORKED'))!
-    // The first helper: its lookup ran; each of its writes was refused with the helper's text, which holds no call.
+    // The first helper: its lookup ran; its commands' writes were blocked by the read-only sandbox (it copied the lead's
+    // mode at its start) and its file write was refused, each with the helper's text, which holds no call.
     const helperRan = results(one.trace, 'bash')
     assert.equal(helperRan.length, 3)
-    assert.ok(helperRan[0]!.includes('COMPLETED'), helperRan[0])
-    for (const text of [helperRan[1]!, helperRan[2]!, results(one.trace, 'write')[0] ?? '']) {
-      assert.ok(text.includes('The lead of this conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), text)
+    assert.ok(helperRan[0]!.includes('COMPLETED') && !helperRan[0]!.includes('[os-optics:'), helperRan[0])
+    const fileRefusal = results(one.trace, 'write')[0] ?? ''
+    assert.ok(fileRefusal.includes('The lead of this conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), fileRefusal)
+    for (const text of [helperRan[1]!, helperRan[2]!, fileRefusal]) {
+      if (text !== fileRefusal) assert.ok(text.includes(`\n${HELPER_BLOCKED}\n`) && !text.includes('escalation available'), text)
       assert.ok(text.includes('You are a helper: you cannot make this choice') && text.includes('Tell your lead that it must choose a requirement before anything can be written, and stop writing until it has'), text)
       assert.ok(!text.includes('{"action"'), text)
     }
+    assert.ok(modesOf(one.trace).includes('read-only'), 'the helper ran read-only')
     assert.equal(kit.calls().some(c => /helper-first|helper-second/.test(c.args)), false, 'no refused command ran')
     assert.equal(existsSync(join(ws.path, 'notes.md')), false)
     // The tool refuses a helper the choice too, without sending it to another call.
@@ -381,7 +401,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     // The lead was sent the choice once, before its next step: the list and the exact calls.
     const sent = markers(lead.trace)
     assert.deepEqual(sent.map(m => m.summary), ['A requirement must be chosen before this conversation can write'])
-    assert.ok(sent[0]!.text.startsWith('OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing ran.'), sent[0]!.text)
+    assert.ok(sent[0]!.text.startsWith('OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing was written.'), sent[0]!.text)
     assert.ok(sent[0]!.text.includes(`1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4 [`) && sent[0]!.text.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}'), sent[0]!.text)
     const order = lead.trace.filter(r => (r.type === 'tool/call' && (r.data?.name === 'requirement' || r.data?.name === 'subagent')) || (r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND))
       .map(r => (r.type === 'tool/call' ? r.data.name : 'notice'))
@@ -391,9 +411,54 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.deepEqual([listed.ok, listed.binding, listed.requirements.length], [true, null, 1])
     assert.deepEqual([continued.ok, continued.binding.requirement, continued.binding.solution, continued.binding.bound_by], [true, first.id, 's1', 'agent'])
     assert.deepEqual([current.binding.requirement, current.binding.solution], [first.id, 's1'])
-    assert.ok(results(two.trace, 'bash').every(text => !/has not chosen|did not run|nothing ran/i.test(text)), JSON.stringify(results(two.trace, 'bash')))
+    assert.ok(results(two.trace, 'bash').every(text => !/has not chosen|did not run|nothing ran|\[os-optics:/i.test(text)), JSON.stringify(results(two.trace, 'bash')))
+    assert.ok(!modesOf(two.trace).includes('read-only'), 'a helper started after the choice copies Workspace Write')
     assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's1', workspace: ws.path, cwd: join(folder, 's1'), args: 'node commit project.json -m helper-after' })
     assert.equal(requirementsOf(ws).length, 1)
+  })
+
+  test('read-only until chosen, on the real runtime: an unbound lead\'s ls and cat run; a shell write is blocked by the sandbox and its result carries the choice; an escalation is refused with it; continue gives Workspace Write back and the same write works', async () => {
+    const ws = await rt.addWorkspace({ name: 'read-only-until-chosen' })
+    await converse(ws, 'Design a 50 mm F/1.4 portrait lens.', [
+      [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4' })],
+    ], 'RO FIRST DONE.')
+    const [first] = requirementsOf(ws)
+    const folder = join(ws.path, ...first.workdir.split('/'), 's1')
+    const write = sh('printf \'probe\\n\' > probe.txt && echo WROTE-PROBE')
+    const lead = await converse(ws, 'Continue the portrait lens.', [
+      [sh('ls -a')],
+      [sh(`cat .os-optics/designs/${first.id}/design.json`)],
+      [write],
+      [{ tool: 'bash', args: { description: 'OS Optics design step', command: 'printf x > escalated.txt', sandbox_permissions: 'workspace-write', justification: 'write the project file' } }],
+      [requirement({ action: 'continue', requirement: first.id })],
+      [write],
+    ], 'RO DONE.')
+    const ran = results(lead.trace, 'bash')
+    assert.equal(ran.length, 5, JSON.stringify(ran))
+    // Reads work as usual.
+    assert.ok(ran[0]!.includes('.os-optics') && !ran[0]!.includes('[os-optics:') && !ran[0]!.includes('[sandbox:'), ran[0])
+    assert.ok(ran[1]!.includes('"50 mm portrait lens"') && !ran[1]!.includes('[os-optics:'), ran[1])
+    // The write: blocked by the runtime's sandbox (nothing was written), the result says why and gives the choice.
+    assert.ok(ran[2]!.includes('[sandbox: file access denied under read-only mode]') && !ran[2]!.includes('WROTE-PROBE'), ran[2])
+    assert.ok(ran[2]!.includes(`\n${BLOCKED}\n1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4 [`) && ran[2]!.endsWith('Then run the command again.'), ran[2])
+    assert.ok(!ran[2]!.includes('escalation available'), 'the escalation hint nobody could approve is gone')
+    assert.equal(existsSync(join(ws.path, 'probe.txt')), false)
+    // The escalation: refused before it ran, with the choice (not the runtime's "the user rejected escalating").
+    assert.ok(ran[3]!.includes('This conversation has not chosen a requirement yet, and this workspace already has one. Nothing ran and no file was changed.'), ran[3])
+    assert.ok(!/rejected escalating/.test(ran[3]!), ran[3])
+    assert.equal(existsSync(join(ws.path, 'escalated.txt')), false)
+    // continue: Workspace Write again (the Session's own log says so), and the same write works in the working folder.
+    assert.ok(ran[4]!.includes('WROTE-PROBE') && !ran[4]!.includes('[sandbox:') && !ran[4]!.includes('[os-optics:'), ran[4])
+    assert.equal(readFileSync(join(folder, 'probe.txt'), 'utf8'), 'probe\n')
+    const switched = modesOf(lead.trace)
+    assert.deepEqual(switched.slice(-2), ['read-only', 'workspace-write'], JSON.stringify(switched))
+    const order = lead.trace.filter(r => r.type === 'sandbox/mode' || (r.type === 'tool/call' && (r.data?.name === 'bash' || r.data?.name === 'requirement')))
+      .map(r => (r.type === 'sandbox/mode' ? r.data.mode : r.data.name))
+    // Switched before the first write ran, and back between the choice and the write after it.
+    const bashAt = order.flatMap((name, index) => (name === 'bash' ? [index] : []))
+    assert.ok(order.lastIndexOf('read-only') < bashAt[2]!, JSON.stringify(order))
+    assert.ok(order.lastIndexOf('requirement') < order.lastIndexOf('workspace-write') && order.lastIndexOf('workspace-write') < bashAt[4]!, JSON.stringify(order))
+    assert.equal((await status(lead.id)).binding.design, first.id)
   })
 
   test('scenario 4: one conversation, several requirements: the assistant switches, the chat shows it and the binding the Viewer follows changes', async () => {
