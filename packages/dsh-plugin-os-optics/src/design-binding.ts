@@ -2010,14 +2010,16 @@ function kitRefusal(line: string): { readonly path: string } | { readonly messag
  * or in its details (`UnauthorizedAccessException`), and in its message only its path: where the quotes were garbled
  * (a zh-CN console's GBK read as UTF-8), the absolute path in the message.
  */
-export function denials(stderr: string): string[][] {
+export function denials(stderr: string, options: { readonly trusted?: boolean } = {}): string[][] {
   const lines = stderr.split(/\r?\n/)
   const found: string[][] = []
   const plain = (path: string): string => (path.includes('\\\\') ? path.replace(/\\\\/g, '\\') : path)
-  const unit = (paths: readonly string[]): void => {
+  const unit = (paths: readonly string[], garbled = false): void => {
     const named: string[] = []
     for (const path of paths.map(plain)) if (path.trim() !== '' && !named.includes(path)) named.push(path)
-    found.push(named)
+    // `trusted`: a path that came through garbled (GBK read as UTF-8: a CJK folder in it, or quotes that were lost)
+    // may be cut short or point elsewhere, so the denial counts as naming no path.
+    found.push(options.trusted === true && (garbled || named.some(path => path.includes('\uFFFD'))) ? [] : named)
   }
   const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
   const inRecord = new Set<number>()
@@ -2027,7 +2029,8 @@ export function denials(stderr: string): string[][] {
     if (!namesDenial(message.join('\n')) && !namesDenial(lines.slice(record.position + 1, record.last + 1).join('\n'))) continue
     const joined = message.join('')
     const quoted = quotes(joined)
-    unit(quoted.length > 0 || !joined.includes('\uFFFD') ? quoted : [...joined.matchAll(ABSOLUTE_PATH)].map(match => match[0].trimEnd()))
+    if (quoted.length > 0 || !joined.includes('\uFFFD')) unit(quoted)
+    else unit([...joined.matchAll(ABSOLUTE_PATH)].map(match => match[0].trimEnd()), true)
   }
   for (let i = 0; i < lines.length; i++) {
     if (inRecord.has(i)) continue
@@ -2099,7 +2102,7 @@ export type ShellDenial = 'blocked' | 'outside' | 'none'
  *   the English words only), is `blocked`; it is `outside` when every denial names a path (`denials`: a quoted path,
  *   a PowerShell record's, a Kit refusal's `path`) and each lies outside the workspace and outside temp (`place`),
  *   such as the Kit's settings file for `mode set`: that stays refused after choosing too. A denial that names no
- *   path, one inside the workspace or temp, or a program that says it could not make a temporary folder either
+ *   path (or only a garbled one: GBK read as UTF-8), one inside the workspace or temp, or a program that says it could not make a temporary folder either
  *   (Matplotlib for a fresh user: its config folder, then temp), is `blocked`, as without `place`;
  * - a command that exited 0 (it went on after the blocked write): `blocked` only when a path its denial names lies
  *   inside the workspace (`place`). A warning about a cache outside it (Matplotlib's font cache) is a read that went
@@ -2117,7 +2120,9 @@ export function shellDenial(value: unknown, place?: DenialPlace): ShellDenial {
   if (result.exitCode === 0) return deniedPaths(text).some(inWorkspace) ? 'blocked' : 'none'
   if (result.sandbox.denied !== true && !namesDenial(text)) return 'none'
   if (TEMP_UNAVAILABLE.test(text.replace(/\s+/g, ' '))) return 'blocked'
-  const found = denials(text)
+  // Only paths that came through intact decide `outside`: a garbled one (a CJK workspace on a zh-CN console) may be
+  // cut at its first CJK folder, which would put a workspace write outside.
+  const found = denials(text, { trusted: true })
   const temp = place.temp
   const outside = (path: string): boolean => !inWorkspace(path) && (temp === undefined || !insideFolder(temp, api.resolve(cwd, path), platform))
   return found.length > 0 && found.every(paths => paths.length > 0 && paths.every(outside)) ? 'outside' : 'blocked'
