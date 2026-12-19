@@ -20,9 +20,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, designCommand, designDir, folderContextText,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, denials, designCommand, designDir, folderContextText,
   helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
-  solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
+  shellDenial, solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
   withoutEscalationHint, withoutPreambleErrors, withoutPreambleText, type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
 import {
@@ -97,6 +97,8 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
   observe?: () => Promise<void> | undefined
   /** The sandbox policy: its default mode (default `workspace-write`, as OS Optics deploys it); false: none composed. */
   sandbox?: false | { defaultMode?: string }
+  /** The commands' temp folder (default: the plugin's, `os.tmpdir()`, which holds every `tmp()` folder). */
+  temp?: string
   kit?: (call: KitCall) => { exit: number | string | null; stdout: string; stderr?: string } } = {}) {
   let preExecute: Listener | undefined
   let postExecute: PostListener | undefined
@@ -148,7 +150,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     store, mode: async () => options.mode ?? 'autonomous', seed: options.seed ?? fakeSeeder(),
     now: () => new Date(Date.UTC(2026, 11, 18, 9, 0, 0, clock++)),
     newId: () => `d-${(0xb00000 + ids++).toString(16).padStart(12, '0')}`,
-    ...(kit === undefined ? {} : { kit }),
+    ...(kit === undefined ? {} : { kit }), ...(options.temp === undefined ? {} : { temp: options.temp }),
   })
   /**
    * A live Agent. Its Session starts with the override the permission presets seed (`workspace-write`), or `mode`
@@ -2351,6 +2353,75 @@ test('read-only (R4): a file tool\'s write outside the workspace whose conversat
   assert.equal(text, `'${file}' is outside this conversation's workspace ${ws}; nothing was written. `
     + `This conversation's file tools may not write outside its working folder ${dir}: write the file inside it, or leave it out.`)
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted')
+})
+
+/** `os-optics-kit mode set autonomous` under the real ACL runner, read-only, with an OS Optics host's settings file in
+ *  its data folder (ro-check6-kit\out-mode-data-ro.json): exit 4 and this on stderr. */
+const KIT_CHECK = 'D:/cache/claude-tmp/claude/s/015157828980/scratchpad/reqtree/ro-check6-kit'
+const KIT_MODE_SET_STDERR = `{"error": {"code": "WRITE_DENIED", "message": "cannot write ${KIT_CHECK}/data/oso/settings.json: the design mode is the person's setting and this process may not write it here; in OS Optics Agent the person changes it with Design mode in the workbench header (Autonomous or User-Directed). Tell the person; do not retry", "path": "${KIT_CHECK}/data/oso/settings.json", "control": "Design mode in the workbench header"}}`
+const kitRefusing = (path: string): string => KIT_MODE_SET_STDERR.replaceAll(`${KIT_CHECK}/data/oso/settings.json`, path.replace(/\\/g, '/'))
+
+test('read-only (T1): a failed command refused only outside the workspace and temp (the Kit\'s `mode set` and the person\'s settings file) keeps its own text and counts for nothing; inside the workspace or temp, or naming no path, it gets the choice', async () => {
+  const held = (stderr: string, exitCode = 4, denied = false): unknown => ({ exitCode, stderr: { text: stderr, truncated: false }, sandbox: { mode: 'read-only', denied } })
+  // As in the app: the workspace and the commands' temp are sibling folders, the settings file in the data folder.
+  const app = { workspace: 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check6-kit\\wsW', platform: 'win32' as const,
+    temp: 'C:\\Users\\a\\AppData\\Local\\OS Optics\\tmp' }
+  assert.deepEqual(denials(KIT_MODE_SET_STDERR), [[`${KIT_CHECK}/data/oso/settings.json`]], 'the Kit refusal names its `path`, once')
+  assert.equal(shellDenial(held(KIT_MODE_SET_STDERR), app), 'outside')
+  assert.equal(blockedWrite(held(KIT_MODE_SET_STDERR), app), false)
+  assert.equal(shellDenial(held(`${PREAMBLE_EN}${KIT_MODE_SET_STDERR}\r\n`), app), 'outside', 'in PowerShell, after the preamble\'s records')
+  const python = "PermissionError: [Errno 13] Permission denied: 'C:\\\\Users\\\\a\\\\.os-optics\\\\settings.json'\n"
+  assert.equal(shellDenial(held(`Traceback (most recent call last):\n  File "x.py", line 1, in <module>\n${python}`, 1, true), app), 'outside', 'any refusal that names the path')
+  assert.equal(shellDenial(held('{"error": {"code": "PermissionError", "message": "[WinError 5] Access is denied: \'C:\\\\\\\\Users\\\\\\\\a\\\\\\\\mro\'"}}', 4), app), 'outside',
+    'a Kit refusal without `path`: the path its message quotes')
+  // A path in the commands' temp: choosing a requirement makes temp writable, so the choice stands.
+  assert.equal(shellDenial(held(KIT_MODE_SET_STDERR), { ...app, temp: 'D:\\cache\\claude-tmp' }), 'blocked')
+  // A refusal inside the workspace (absolute or relative), one that names no path, or one more denial without one.
+  for (const stderr of [kitRefusing(`${app.workspace}\\.os-optics\\tree\\HEAD`),
+    '{"error": {"code": "WRITE_DENIED", "message": "cannot write .os-optics/tree/x (Permission denied): this process may not write there", "path": ".os-optics/tree/x"}}',
+    '{"error": {"code": "WRITE_DENIED", "message": "cannot write a file (Access is denied): this process may not write there", "path": "a file"}}',
+    '{"error": {"code": "WRITE_DENIED", "message": "cannot write .os-optics/tree/x (只读文件系统)"}}', 'Access is denied.', `${python}Access is denied.\n`]) {
+    assert.equal(shellDenial(held(stderr, 1), app), 'blocked', stderr)
+  }
+  // Without a place, and at exit 0, as before: a failure is blocked; an outside path the command went past is nothing.
+  assert.equal(shellDenial(held(KIT_MODE_SET_STDERR)), 'blocked')
+  assert.equal(shellDenial(held(KIT_MODE_SET_STDERR, 0), app), 'none')
+  assert.equal(shellDenial(held(kitRefusing(`${app.workspace}\\x.json`), 0), app), 'blocked')
+
+  // A held lead: `mode set` keeps the Kit's text (tell the person, do not retry), counts for nothing, starts nothing.
+  const ws = tmp()
+  const data = tmp()
+  const temp = tmp()
+  const h = host({ temp })
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
+  const lead = h.addAgent('S-lead', ws)
+  const settings = join(data, 'oso', 'settings.json')
+  const refusal = kitRefusing(settings)
+  for (let i = 0; i <= CHOICE_REFUSALS_AUTONOMOUS; i++) {
+    await h.step(lead)
+    for (const tool of ['bash', 'pwsh']) {
+      const r = await h.run(lead, tool, { command: 'os-optics-kit mode set user-directed' }, { stdout: '', stderr: `${refusal}\n`, exitCode: 4 })
+      assert.equal(r.text, `[stderr]\n${refusal}\n[exit code: 4]`, tool)
+      assert.deepEqual(r.post, { kind: 'accept' }, 'untouched')
+    }
+  }
+  // Python's refusal of the same file, which the runtime calls a denial: its escalation hint goes, the rest stays.
+  await h.step(lead)
+  const denial = `PermissionError: [Errno 13] Permission denied: '${settings.replace(/\\/g, '\\\\')}'\n`
+  const py = await h.run(lead, 'bash', { command: 'python set_mode.py' }, { stdout: '', stderr: denial, exitCode: 1 })
+  assert.equal(py.result.value.sandbox.denied, true)
+  assert.equal(py.text, `[stderr]\n${denial}[sandbox: file access denied under read-only mode]\n[exit code: 1]`)
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted')
+  assert.equal(h.store.bindingFor('S-lead'), undefined, 'no requirement was started')
+  // The Kit's refusal of a path in the workspace, or in the commands' temp: the choice, and it counts.
+  for (const path of [join(ws, '.os-optics', 'tree', 'HEAD'), join(temp, 'x.json')]) {
+    await h.step(lead)
+    const stderr = kitRefusing(path)
+    const r = await h.run(lead, 'bash', { command: 'os-optics-kit node mark n1 --message x' }, { stdout: '', stderr: `${stderr}\n`, exitCode: 4 })
+    assert.equal(r.text, `[stderr]\n${stderr}\n[exit code: 4]\n${EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_AUTONOMOUS)}`, path)
+  }
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: CHOICE_REFUSALS_AUTONOMOUS })
 })
 
 const ACL_RUNNER = join(import.meta.dirname, '..', '..', 'node_modules', '@deepseek-ai', 'dsh-sandbox-windows-acl', 'lib', 'runner.js')

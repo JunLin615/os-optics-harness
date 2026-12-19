@@ -80,6 +80,7 @@ import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
   statSync, symlinkSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
 import { writeJsonAtomic } from './import-files.ts'
 import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
@@ -1984,10 +1985,24 @@ function errorRecords(lines: readonly string[]): ErrorRecord[] {
   return records
 }
 
+/** A Kit refusal line (`{"error": {"code": ..., "message": ..., "path": ...}}`, one line on stderr): the `path` it names,
+ *  else its message (read as any other denial line); undefined for a line that is not one. */
+function kitRefusal(line: string): { readonly path: string } | { readonly message: string } | undefined {
+  const text = line.trim()
+  if (!/^\{\s*"error"\s*:/.test(text) || !text.endsWith('}')) return undefined
+  let error: unknown
+  try { error = (JSON.parse(text) as { error?: unknown } | null)?.error } catch { return undefined }
+  if (error === null || typeof error !== 'object' || typeof (error as { code?: unknown }).code !== 'string') return undefined
+  const { path, message } = error as { path?: unknown; message?: unknown }
+  if (typeof path === 'string' && path.trim() !== '' && path !== 'a file') return { path }
+  return { message: typeof message === 'string' ? message : '' }
+}
+
 /**
- * The paths the denial lines of a stderr name: quoted ones (Python, PowerShell, Node, coreutils: `'x'`, `"x"`, `“x”`)
- * and otherwise the one a shell puts before the denial (`bash: line 1: x: Read-only file system`). A line without a
- * path names none. Python's doubled backslashes are undone.
+ * The denials of a stderr, each with the paths it names (none: it names no path): a Windows PowerShell error record, a
+ * Kit refusal (its `path`), or another denial line. Quoted paths (Python, PowerShell, Node, coreutils: `'x'`, `"x"`,
+ * `“x”`) and otherwise the one a shell puts before the denial (`bash: line 1: x: Read-only file system`). Python's
+ * doubled backslashes are undone.
  *
  * A Windows PowerShell error record is read as one message: PowerShell wraps it at the console width, so its quoted
  * path often starts on the next line or runs over several (`Access to the path \r\n'C:\...\des\r\nigns\...' is
@@ -1995,12 +2010,14 @@ function errorRecords(lines: readonly string[]): ErrorRecord[] {
  * or in its details (`UnauthorizedAccessException`), and in its message only its path: where the quotes were garbled
  * (a zh-CN console's GBK read as UTF-8), the absolute path in the message.
  */
-export function deniedPaths(stderr: string): string[] {
+export function denials(stderr: string): string[][] {
   const lines = stderr.split(/\r?\n/)
-  const paths: string[] = []
-  const add = (path: string): void => {
-    const plain = path.includes('\\\\') ? path.replace(/\\\\/g, '\\') : path
-    if (plain.trim() !== '' && !paths.includes(plain)) paths.push(plain)
+  const found: string[][] = []
+  const plain = (path: string): string => (path.includes('\\\\') ? path.replace(/\\\\/g, '\\') : path)
+  const unit = (paths: readonly string[]): void => {
+    const named: string[] = []
+    for (const path of paths.map(plain)) if (path.trim() !== '' && !named.includes(path)) named.push(path)
+    found.push(named)
   }
   const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
   const inRecord = new Set<number>()
@@ -2010,33 +2027,50 @@ export function deniedPaths(stderr: string): string[] {
     if (!namesDenial(message.join('\n')) && !namesDenial(lines.slice(record.position + 1, record.last + 1).join('\n'))) continue
     const joined = message.join('')
     const quoted = quotes(joined)
-    if (quoted.length > 0) quoted.forEach(add)
-    else if (joined.includes('\uFFFD')) for (const match of joined.matchAll(ABSOLUTE_PATH)) add(match[0].trimEnd())
+    unit(quoted.length > 0 || !joined.includes('\uFFFD') ? quoted : [...joined.matchAll(ABSOLUTE_PATH)].map(match => match[0].trimEnd()))
   }
   for (let i = 0; i < lines.length; i++) {
     if (inRecord.has(i)) continue
-    const line = lines[i]!
+    let line = lines[i]!
     const next = lines[i + 1] ?? ''
     // A wrapped Chinese phrase ends on the next line: that pair is one denial line.
     if (!namesDenial(line) && !(namesDenial(`${line}\n${next}`) && !namesDenial(next))) continue
+    const kit = kitRefusal(line)
+    if (kit !== undefined && 'path' in kit) {
+      unit([kit.path])
+      continue
+    }
+    if (kit !== undefined) line = kit.message
     const opens = /['"“‘]/.test(line)
     // A quoted path the console wrapped onto the next line is joined again (a console breaks at the width, no indent).
-    const quoted = quotes(line).length > 0 || !opens ? quotes(line) : quotes(`${line}${next}`)
+    const quoted = quotes(line).length > 0 || !opens || kit !== undefined ? quotes(line) : quotes(`${line}${next}`)
     if (quoted.length > 0) {
-      quoted.forEach(add)
+      unit(quoted)
       continue
     }
     // A quote that does not close, or a detail line of a PowerShell error record (`+ CategoryInfo : ...`): no guess.
-    if (opens || /^\s*\+ /.test(line)) continue
+    if (opens || /^\s*\+ /.test(line)) {
+      unit([])
+      continue
+    }
     // `<shell>: [line N: ]<path>: <denial>`: the part before the one that starts with the denial.
     const parts = line.split(': ')
     const at = parts.findIndex((part, index) => index > 0 && SHELL_DENIAL_START.test(part) && !namesDenial(parts.slice(0, index).join(': ')))
-    if (at <= 0) continue
-    const before = parts[at - 1]!.trim()
-    if (before === '' || /^line \d+$/.test(before) || /^\d+$/.test(before)) continue
+    const before = at > 0 ? parts[at - 1]!.trim() : ''
+    if (before === '' || /^line \d+$/.test(before) || /^\d+$/.test(before)) {
+      unit([])
+      continue
+    }
     // `cannot create x` (dash): the path is the last word, unless the part is a path itself.
-    add(/^(?:[/~.]|[A-Za-z]:[\\/]|\\\\)/.test(before) ? before : before.split(/\s+/).at(-1)!)
+    unit([/^(?:[/~.]|[A-Za-z]:[\\/]|\\\\)/.test(before) ? before : before.split(/\s+/).at(-1)!])
   }
+  return found
+}
+
+/** The paths the denials of a stderr name (`denials`), each once. */
+export function deniedPaths(stderr: string): string[] {
+  const paths: string[] = []
+  for (const path of denials(stderr).flat()) if (!paths.includes(path)) paths.push(path)
   return paths
 }
 
@@ -2046,26 +2080,46 @@ export interface DenialPlace {
   /** The command's folder (relative paths resolve against it); default: the workspace. */
   readonly cwd?: string | undefined
   readonly platform?: NodeJS.Platform
+  /** The temp folder the conversation's commands write to (`os.tmpdir()`): choosing a requirement makes it writable. */
+  readonly temp?: string | undefined
 }
 
+/** How a read-only shell result stands: `blocked` (a write that choosing a requirement lets through), `outside` (a
+ *  failed command whose every denial names paths, all outside the workspace and temp: choosing would not help), `none`. */
+export type ShellDenial = 'blocked' | 'outside' | 'none'
+
 /**
- * Whether a shell command's result (`bash`, `pwsh`: `{exitCode, stderr, sandbox: {mode, denied}}`) shows a write the
+ * What a shell command's result (`bash`, `pwsh`: `{exitCode, stderr, sandbox: {mode, denied}}`) shows of a write the
  * read-only sandbox blocked:
  * - a failed command: the runtime's denial, or a denial on stderr in any language (`namesDenial`: the runtime knows
- *   the English words only);
- * - a command that exited 0 (it went on after the blocked write): only when a path its denial names lies inside the
- *   workspace (`place`). A warning about a cache outside it (Matplotlib's font cache) is a read that went well.
+ *   the English words only), is `blocked`; it is `outside` when every denial names a path (`denials`: a quoted path,
+ *   a PowerShell record's, a Kit refusal's `path`) and each lies outside the workspace and outside temp (`place`),
+ *   such as the Kit's settings file for `mode set`: that stays refused after choosing too. A denial that names no
+ *   path, or one inside the workspace or temp, is `blocked`, as without `place`;
+ * - a command that exited 0 (it went on after the blocked write): `blocked` only when a path its denial names lies
+ *   inside the workspace (`place`). A warning about a cache outside it (Matplotlib's font cache) is a read that went
+ *   well (`none`).
  */
-export function blockedWrite(value: unknown, place?: DenialPlace): boolean {
+export function shellDenial(value: unknown, place?: DenialPlace): ShellDenial {
   const result = value as { exitCode?: unknown; stderr?: unknown; sandbox?: { mode?: unknown; denied?: unknown } } | null | undefined
-  if (result?.sandbox?.mode !== 'read-only') return false
+  if (result?.sandbox?.mode !== 'read-only') return 'none'
   const text = streamText(result.stderr)
-  if (result.exitCode !== 0) return result.sandbox.denied === true || namesDenial(text)
-  if (place === undefined) return false
+  if (place === undefined) return result.exitCode !== 0 && (result.sandbox.denied === true || namesDenial(text)) ? 'blocked' : 'none'
   const platform = place.platform ?? process.platform
   const api = pathApi(platform)
   const cwd = api.resolve(place.workspace, place.cwd ?? place.workspace)
-  return deniedPaths(text).some(path => insideFolder(place.workspace, api.resolve(cwd, path), platform))
+  const inWorkspace = (path: string): boolean => insideFolder(place.workspace, api.resolve(cwd, path), platform)
+  if (result.exitCode === 0) return deniedPaths(text).some(inWorkspace) ? 'blocked' : 'none'
+  if (result.sandbox.denied !== true && !namesDenial(text)) return 'none'
+  const found = denials(text)
+  const temp = place.temp
+  const outside = (path: string): boolean => !inWorkspace(path) && (temp === undefined || !insideFolder(temp, api.resolve(cwd, path), platform))
+  return found.length > 0 && found.every(paths => paths.length > 0 && paths.every(outside)) ? 'outside' : 'blocked'
+}
+
+/** Whether a shell command's result shows a write that choosing a requirement lets through (`shellDenial`). */
+export function blockedWrite(value: unknown, place?: DenialPlace): boolean {
+  return shellDenial(value, place) === 'blocked'
 }
 
 /**
@@ -3534,6 +3588,8 @@ export interface DesignBindingOptions {
   readonly platform?: NodeJS.Platform
   /** Makes the managed links (default: `fs.symlinkSync`). */
   readonly link?: LinkMaker
+  /** The temp folder of the conversations' commands (default: `os.tmpdir()`, which the runtime gives them). */
+  readonly temp?: string
 }
 
 interface SessionEventLike { readonly type: string; readonly data?: unknown }
@@ -3581,6 +3637,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     warn: message => ctx.logger?.warn(message),
   })
   const platform = options.platform ?? process.platform
+  const temp = options.temp ?? tmpdir()
   // The Windows texts say what read-only changes there besides writing (PowerShell's constrained language).
   const windows = platform === 'win32'
   const seed = options.seed ?? kitSeeder(env, { platform })
@@ -4076,6 +4133,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   //   escalation hint goes (nobody can approve it), the choice comes in its place, and the write counts as one refused
   //   step, as a refusal before the call does. A file write outside the workspace (temp) is refused after choosing too:
   //   its own text, and it counts for nothing.
+  // - A failed shell command whose every denial names paths outside the workspace and temp (`shellDenial`: the Kit's
+  //   `mode set` refused the person's settings file) would be refused after choosing too: the command's own text stays
+  //   (only the escalation hint goes), and it counts for nothing.
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     const agent = exec.agent
@@ -4098,7 +4158,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     if (shell) {
       const workdir = (exec.arguments as { workdir?: unknown } | null)?.workdir
       const cwd = typeof workdir === 'string' && workdir.trim() !== '' ? api.resolve(own, workdir) : own
-      blocked = confined && blockedWrite(result.value, { workspace, cwd, platform })
+      const denial = confined ? shellDenial(result.value, { workspace, cwd, platform, temp }) : 'none'
+      if (denial === 'outside') {
+        const kept = withoutEscalationHint(content)
+        return kept.some((block, index) => block.text !== content[index]?.text) ? { kind: 'accept', content: kept, ...more } : clean
+      }
+      blocked = denial === 'blocked'
     } else if (result.isError && FILE_WRITE_TOOLS.has(exec.name) && SANDBOX_REFUSALS.has(String(result.error?.info?.code ?? ''))) {
       blocked = true
       const paths = writtenPaths(exec.name, exec.arguments)
