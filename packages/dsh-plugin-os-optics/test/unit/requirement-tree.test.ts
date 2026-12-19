@@ -2359,6 +2359,10 @@ test('read-only (R4): a file tool\'s write outside the workspace whose conversat
  *  its data folder (ro-check6-kit\out-mode-data-ro.json): exit 4 and this on stderr. */
 const KIT_CHECK = 'D:/cache/claude-tmp/claude/s/015157828980/scratchpad/reqtree/ro-check6-kit'
 const KIT_MODE_SET_STDERR = `{"error": {"code": "WRITE_DENIED", "message": "cannot write ${KIT_CHECK}/data/oso/settings.json: the design mode is the person's setting and this process may not write it here; in OS Optics Agent the person changes it with Design mode in the workbench header (Autonomous or User-Directed). Tell the person; do not retry", "path": "${KIT_CHECK}/data/oso/settings.json", "control": "Design mode in the workbench header"}}`
+/** A Kit figure command for a fresh user (no Matplotlib config folder yet), held read-only under the real ACL runner
+ *  (ro-check6-kit\out-roH-unbound.json): Matplotlib's config folder is refused, then temp. */
+const MPL_FRESH_HELD_STDERR = "mkdir -p failed for path D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check6-kit\\fresh\\home\\AppData\\Local\\matplotlib: [WinError 5] Access is denied: 'D:\\\\cache\\\\claude-tmp\\\\claude\\\\s\\\\015157828980\\\\scratchpad\\\\reqtree\\\\ro-check6-kit\\\\fresh\\\\home'\r\n"
+  + '{"error": {"code": "OSError", "message": "Matplotlib requires access to a writable cache directory, but there was an issue with the default path (D:\\\\cache\\\\claude-tmp\\\\claude\\\\s\\\\015157828980\\\\scratchpad\\\\reqtree\\\\ro-check6-kit\\\\fresh\\\\home\\\\AppData\\\\Local\\\\matplotlib), and a temporary directory could not be created; set the MPLCONFIGDIR environment variable to a writable directory"}}'
 const kitRefusing = (path: string): string => KIT_MODE_SET_STDERR.replaceAll(`${KIT_CHECK}/data/oso/settings.json`, path.replace(/\\/g, '/'))
 
 test('read-only (T1): a failed command refused only outside the workspace and temp (the Kit\'s `mode set` and the person\'s settings file) keeps its own text and counts for nothing; inside the workspace or temp, or naming no path, it gets the choice', async () => {
@@ -2374,8 +2378,12 @@ test('read-only (T1): a failed command refused only outside the workspace and te
   assert.equal(shellDenial(held(`Traceback (most recent call last):\n  File "x.py", line 1, in <module>\n${python}`, 1, true), app), 'outside', 'any refusal that names the path')
   assert.equal(shellDenial(held('{"error": {"code": "PermissionError", "message": "[WinError 5] Access is denied: \'C:\\\\\\\\Users\\\\\\\\a\\\\\\\\mro\'"}}', 4), app), 'outside',
     'a Kit refusal without `path`: the path its message quotes')
-  // A path in the commands' temp: choosing a requirement makes temp writable, so the choice stands.
+  // A path in the commands' temp: choosing a requirement makes temp writable, so the choice stands; so it does where
+  // the program says it could not make a temporary folder either (Matplotlib's fallback for a fresh user).
   assert.equal(shellDenial(held(KIT_MODE_SET_STDERR), { ...app, temp: 'D:\\cache\\claude-tmp' }), 'blocked')
+  assert.deepEqual(deniedPaths(MPL_FRESH_HELD_STDERR), ['D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check6-kit\\fresh\\home'])
+  assert.equal(shellDenial(held(MPL_FRESH_HELD_STDERR), app), 'blocked')
+  assert.equal(shellDenial(held(MPL_FRESH_HELD_STDERR.replace('and a temporary directory could not be created; ', '')), app), 'outside')
   // A refusal inside the workspace (absolute or relative), one that names no path, or one more denial without one.
   for (const stderr of [kitRefusing(`${app.workspace}\\.os-optics\\tree\\HEAD`),
     '{"error": {"code": "WRITE_DENIED", "message": "cannot write .os-optics/tree/x (Permission denied): this process may not write there", "path": ".os-optics/tree/x"}}',

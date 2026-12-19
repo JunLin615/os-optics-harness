@@ -2084,6 +2084,10 @@ export interface DenialPlace {
   readonly temp?: string | undefined
 }
 
+/** A program's own words that it could not make a temporary folder (Matplotlib's config fallback, Python's `tempfile`):
+ *  the denial it names before (the user's config folder) is then not the whole story, temp is refused too. */
+const TEMP_UNAVAILABLE = /temporary (?:directory|folder) could not be created|no usable temporary directory|no temporary directory can be written/i
+
 /** How a read-only shell result stands: `blocked` (a write that choosing a requirement lets through), `outside` (a
  *  failed command whose every denial names paths, all outside the workspace and temp: choosing would not help), `none`. */
 export type ShellDenial = 'blocked' | 'outside' | 'none'
@@ -2095,7 +2099,8 @@ export type ShellDenial = 'blocked' | 'outside' | 'none'
  *   the English words only), is `blocked`; it is `outside` when every denial names a path (`denials`: a quoted path,
  *   a PowerShell record's, a Kit refusal's `path`) and each lies outside the workspace and outside temp (`place`),
  *   such as the Kit's settings file for `mode set`: that stays refused after choosing too. A denial that names no
- *   path, or one inside the workspace or temp, is `blocked`, as without `place`;
+ *   path, one inside the workspace or temp, or a program that says it could not make a temporary folder either
+ *   (Matplotlib for a fresh user: its config folder, then temp), is `blocked`, as without `place`;
  * - a command that exited 0 (it went on after the blocked write): `blocked` only when a path its denial names lies
  *   inside the workspace (`place`). A warning about a cache outside it (Matplotlib's font cache) is a read that went
  *   well (`none`).
@@ -2111,6 +2116,7 @@ export function shellDenial(value: unknown, place?: DenialPlace): ShellDenial {
   const inWorkspace = (path: string): boolean => insideFolder(place.workspace, api.resolve(cwd, path), platform)
   if (result.exitCode === 0) return deniedPaths(text).some(inWorkspace) ? 'blocked' : 'none'
   if (result.sandbox.denied !== true && !namesDenial(text)) return 'none'
+  if (TEMP_UNAVAILABLE.test(text.replace(/\s+/g, ' '))) return 'blocked'
   const found = denials(text)
   const temp = place.temp
   const outside = (path: string): boolean => !inWorkspace(path) && (temp === undefined || !insideFolder(temp, api.resolve(cwd, path), platform))
