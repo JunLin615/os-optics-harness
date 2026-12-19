@@ -793,6 +793,8 @@ test('gate-intent: words are what the shell glues them into; a value the line do
     'os-optics-kit node status | python -m json.tool', 'echo ">" out', 'cat f 2>&1', 'cat f >/dev/null', 'cat "f" ">"/tmp/x',
     'git log --oneline | head', 'git log --format=\'%h %s\' -5', 'ls # don\'t', 'cat a.json # (the notes) > there', 'cat $HOME/notes.md',
     'head -n 5 "a b.json"', 'find . -name \'*.json\' -type f',
+    // A `$` that starts no expansion is a plain character (an anchor in a pattern).
+    'rg "error$" .', 'sed -n "/x$/p" f', 'grep "a$" f', 'jq -r ".a" "f$"',
   ]
   for (const command of writes) assert.equal(readOnlyCommand(command), false, command)
   for (const command of reads) assert.equal(readOnlyCommand(command), true, command)

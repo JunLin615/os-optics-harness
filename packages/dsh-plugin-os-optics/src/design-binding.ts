@@ -1443,7 +1443,14 @@ function shellWords(text: string, pwsh: boolean): ShellWord[] {
     if (active) out.push({ text: word, glued: quoted && pieces > 1, quoteFirst: firstQuoted && pieces > 1, expands })
     word = ''; active = false; quoted = false; firstQuoted = false; pieces = 0; plain = false; expands = false
   }
-  const dollar = (i: number): boolean => text[i] === '$' && i + 1 < text.length && !/[ \t\r\n]/.test(text[i + 1]!)
+  // A `$` the shell expands: one that starts a name, a digit, a special parameter, `${`, `$(` (bash and PowerShell
+  // alike, `$_` and `$^` included), or, outside quotes, bash's `$'...'` / `$"..."`. A `$` before a closing quote, a
+  // `/`, a `)` or the end of the word is a plain character (`rg "error$"`, `sed -n "/x$/p"`).
+  const dollar = (i: number, inQuotes = false): boolean => {
+    if (text[i] !== '$' || i + 1 >= text.length) return false
+    const n = text[i + 1]!
+    return /[A-Za-z0-9_{(@*#?!$^-]/.test(n) || (!inQuotes && !pwsh && (n === '\'' || n === '"'))
+  }
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!
     if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { end(); continue }
@@ -1456,7 +1463,7 @@ function shellWords(text: string, pwsh: boolean): ShellWord[] {
           if (pwsh && text[i + 1] === c) { word += c; i++; continue } // PowerShell: a doubled quote is one quote
           break
         }
-        if (c === '"' && dollar(i)) expands = true
+        if (c === '"' && dollar(i, true)) expands = true
         if (c === '"' && d === '\\' && !pwsh && i + 1 < text.length && '$`"\\\n'.includes(text[i + 1]!)) {
           i++
           if (text[i] !== '\n') word += text[i]
