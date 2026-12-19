@@ -1427,8 +1427,167 @@ function shellWords(text: string): string[] {
   return out
 }
 
+/**
+ * The command line with the text of every quoted string (and, outside PowerShell, every backslash-escaped character)
+ * replaced by `_`, the same length: what is left is what the shell itself reads as separators, redirections and
+ * blocks. Undefined when a quote is not closed (the line is then no lookup).
+ */
+function unquoted(command: string, pwsh: boolean): string | undefined {
+  let out = ''
+  let quote: '"' | '\'' | undefined
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!
+    if (quote === undefined) {
+      if (c === '\\' && !pwsh && i + 1 < command.length) { out += '__'; i++; continue }
+      if (c === '"' || c === '\'') quote = c
+      out += c
+      continue
+    }
+    if (c === quote) { quote = undefined; out += c; continue }
+    // Bash: a backslash escapes the next character inside double quotes (PowerShell's escape, the backtick, is refused).
+    if (c === '\\' && quote === '"' && !pwsh && i + 1 < command.length) { out += '__'; i++; continue }
+    out += '_'
+  }
+  return quote === undefined ? out : undefined
+}
+
+/** Shell words without input redirections (`< file`, `<file`, `<<< text`): what a program reads, not what it is given. */
+function withoutInput(args: readonly string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (/^<+$/.test(arg)) { i++; continue }
+    if (arg.startsWith('<')) continue
+    out.push(arg)
+  }
+  return out
+}
+
+/** A `sed` script that only prints: commands p, P, =, l, q, Q, d, n, N and s///[gpiImM0-9] (no w, W, e, r, R, {}). */
+function printingSedScript(script: string): boolean {
+  let i = 0
+  const n = script.length
+  const regex = (delimiter: string): boolean => {
+    // At the opening delimiter: skip to the closing one (backslash escapes), true when found.
+    for (i++; i < n; i++) {
+      if (script[i] === '\\') { i++; continue }
+      if (script[i] === '\n') return false
+      if (script[i] === delimiter) { i++; return true }
+    }
+    return false
+  }
+  const address = (): boolean => {
+    if (/\d/.test(script[i] ?? '')) {
+      while (/\d/.test(script[i] ?? '')) i++
+      if (script[i] === '~') { i++; while (/\d/.test(script[i] ?? '')) i++ }
+      return true
+    }
+    if (script[i] === '$') { i++; return true }
+    if (script[i] === '/') {
+      if (!regex('/')) return false
+      while (script[i] === 'I' || script[i] === 'M') i++
+      return true
+    }
+    return true // no address
+  }
+  while (i < n) {
+    while (i < n && /[\s;]/.test(script[i]!)) i++
+    if (i >= n) break
+    if (!address()) return false
+    if (script[i] === ',') {
+      i++
+      if (script[i] === '+' || script[i] === '~') { i++; if (!/\d/.test(script[i] ?? '')) return false; while (/\d/.test(script[i] ?? '')) i++ }
+      else if (!address()) return false
+    }
+    while (script[i] === ' ' || script[i] === '\t') i++
+    if (script[i] === '!') { i++; while (script[i] === ' ' || script[i] === '\t') i++ }
+    const command = script[i]
+    i++
+    if (command === undefined) return false
+    if (command === 's') {
+      const delimiter = script[i]
+      if (delimiter === undefined || /[\w\s\\]/.test(delimiter)) return false
+      if (!regex(delimiter)) return false
+      i-- // the closing delimiter of the pattern opens the replacement
+      if (!regex(delimiter)) return false
+      while (i < n && /[gpiImM0-9]/.test(script[i]!)) i++
+    } else if (command === 'q' || command === 'Q') {
+      while (/\d/.test(script[i] ?? '')) i++
+    } else if (!'pP=ldnN'.includes(command)) {
+      return false
+    }
+    while (script[i] === ' ' || script[i] === '\t') i++
+    if (i < n && script[i] !== ';' && script[i] !== '\n') return false
+  }
+  return true
+}
+
+/** GNU/POSIX `sed` options that change nothing but how the input is read or the output printed. */
+const SED_FLAGS = /^-[nErsuz]+$/
+const SED_LONG: ReadonlySet<string> = new Set(['--quiet', '--silent', '--regexp-extended', '--separate', '--null-data',
+  '--unbuffered', '--posix', '--sandbox', '--debug'])
+
+/** `sed -n` that prints only: no -i/--in-place, no -f, every script printing-only (`printingSedScript`). */
+function printingSed(args: readonly string[]): boolean {
+  const scripts: string[] = []
+  const files: string[] = []
+  let quiet = false
+  let options = true
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (!options || arg === '-' || !arg.startsWith('-')) { files.push(arg); continue }
+    if (arg === '--') { options = false; continue }
+    if (arg === '-e') { if (i + 1 >= args.length) return false; scripts.push(args[++i]!); continue }
+    if (arg.startsWith('--expression=')) { scripts.push(arg.slice('--expression='.length)); continue }
+    if (SED_FLAGS.test(arg)) { if (arg.includes('n')) quiet = true; continue }
+    if (SED_LONG.has(arg)) { if (arg === '--quiet' || arg === '--silent') quiet = true; continue }
+    return false // -i, --in-place, -f, --file, -l, and anything unknown
+  }
+  if (scripts.length === 0) {
+    const script = files.shift()
+    if (script === undefined) return false
+    scripts.push(script)
+  }
+  return quiet && scripts.every(printingSedScript)
+}
+
+/**
+ * `awk` that cannot write or run anything: options -F and -v only (no -f, -i, -l, -E or long options), and a program
+ * without `>` (no output to a file, and so no comparisons with `>` either), `|` (no pipe to or from a command), `system`
+ * and `@` (gawk's `@load` and `@include`).
+ */
+function quietAwk(args: readonly string[]): boolean {
+  let i = 0
+  for (; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--') { i++; break }
+    if (arg === '-F' || arg === '-v') { i++; continue }
+    if (/^-[Fv]./.test(arg)) continue
+    if (arg.startsWith('-')) return false
+    break
+  }
+  const program = args[i]
+  return program !== undefined && !/[>|@]|system/.test(program)
+}
+
+/** `python -m json.tool` options; `--indent` takes a value. */
+const JSON_TOOL_FLAGS: ReadonlySet<string> = new Set(['--sort-keys', '--no-ensure-ascii', '--json-lines', '--tab', '--no-indent', '--compact'])
+
+/** `python -m json.tool` with at most one file (a second one is the file it writes). */
+function jsonToolRead(args: readonly string[]): boolean {
+  const files: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--indent') { i++; continue }
+    if (arg.startsWith('--indent=') || JSON_TOOL_FLAGS.has(arg)) continue
+    if (arg.startsWith('-') && arg !== '-') return false
+    files.push(arg)
+  }
+  return files.length <= 1
+}
+
 /** Whether one segment of a command line (no `;`, `&&`, `||`, `|`, `&` or newline inside) is a read-only lookup. */
-function lookupSegment(segment: string, pwsh: boolean): boolean {
+function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
   const all = shellWords(segment)
   if (all.length === 0) return true
   const [first = '', ...rest] = all
@@ -1436,8 +1595,8 @@ function lookupSegment(segment: string, pwsh: boolean): boolean {
   const lower = base.toLowerCase()
   const plain = lower.replace(/\.(?:exe|cmd|bat|ps1|com)$/, '')
   const bare = !/[\\/]/.test(first)
-  // A PowerShell script block may hold anything: only plain comparisons count as a lookup.
-  for (const block of segment.matchAll(/\{([^}]*)\}?/g)) {
+  // A PowerShell script block may hold anything: only plain comparisons count as a lookup (a quoted `{` is text).
+  for (const block of mask.matchAll(/\{([^}]*)\}?/g)) {
     const body = block[1] ?? ''
     if (/[(=]/.test(body)) return false
     if ([...body.matchAll(CMDLET_NAME)].some(name => !LOOKUP_CMDLETS.has(name[0].toLowerCase()) && !/^format-/i.test(name[0]))) return false
@@ -1457,8 +1616,12 @@ function lookupSegment(segment: string, pwsh: boolean): boolean {
     return HELP.test(rest.slice(1).join(' ')) || words(rest.slice(1).join(' '))[0] !== 'write'
   }
   if (!bare) return false
+  if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'json.tool') return jsonToolRead(withoutInput(rest.slice(2)))
   if (LOOKUP_CMDLETS.has(lower) || /^format-[a-z]+$/.test(lower)) return true
   const name = pwsh ? lower : base
+  if (name === 'jq') return true
+  if (name === 'sed') return printingSed(withoutInput(rest))
+  if (name === 'awk' || name === 'gawk' || name === 'mawk') return quietAwk(withoutInput(rest))
   if (name === 'find') return !rest.some(arg => FIND_WRITES.test(arg))
   if (name === 'sort') return !rest.some(arg => /^-[^-]*o/.test(arg) || arg.startsWith('--output'))
   if (name === 'git') {
@@ -1471,18 +1634,36 @@ function lookupSegment(segment: string, pwsh: boolean): boolean {
 
 /**
  * Whether a shell command is clearly a read-only lookup: an unbound conversation runs it without a design. Conservative:
- * every segment (split on `;`, `&&`, `||`, `|`, `&` and newlines) must be a lookup (`lookupSegment`: simple lookups such
- * as ls/cat/grep/find without actions, PowerShell `Get-*`/`Select-*`/`Format-*` lookups, `git status|log|diff|show|
- * rev-parse|ls-files` and a listing `git branch`, `<program> --help|-h|--version`, the read-only Kit and Engine verbs,
- * `scripts/outcome.py` without `write`); no output redirection (but `2>&1` and `>/dev/null`, `>$null`, `>NUL`), no `$(`,
- * no backticks, no `Set-Content`/`Out-File`/`Add-Content`/`tee`. Anything else, an unknown program included, is a write.
+ * every segment (split on unquoted `;`, `&&`, `||`, `|`, `&` and newlines) must be a lookup (`lookupSegment`: simple
+ * lookups such as ls/cat/grep/find without actions, PowerShell `Get-*`/`Select-*`/`Format-*` lookups, `git status|log|
+ * diff|show|rev-parse|ls-files` and a listing `git branch`, `<program> --help|-h|--version`, the read-only Kit and Engine
+ * verbs, `scripts/outcome.py` without `write`, `jq`, a printing `sed -n`, an `awk` that cannot write or run anything,
+ * `python -m json.tool` with at most one file); no unquoted output redirection (but `2>&1` and `>/dev/null`, `>$null`,
+ * `>NUL`), no unquoted `(` (a PowerShell subexpression, a bash process substitution), no unclosed quote, no `$(`, no
+ * backticks, no `Set-Content`/`Out-File`/`Add-Content`/`tee`. Anything else, an unknown program included, is a write.
+ * {@link READS_RULE} tells the model the same.
  * @param options - `pwsh`: PowerShell (program names are case-insensitive).
  */
 export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {}): boolean {
+  const pwsh = options.pwsh === true
   if (command.includes('$(') || command.includes('`') || WRITERS.test(command)) return false
-  const rest = command.replace(HARMLESS_REDIRECT, ' ')
-  if (rest.includes('>')) return false
-  return rest.split(/&&|\|\||[;|&\n\r]/).every(segment => lookupSegment(segment, options.pwsh === true))
+  const mask = unquoted(command, pwsh)
+  if (mask === undefined) return false
+  // Harmless redirections blanked, in the mask and in the text alike (the same length: positions stay).
+  const cleaned = mask.replace(HARMLESS_REDIRECT, found => ' '.repeat(found.length))
+  // Unquoted: an output redirection, or a subexpression / process substitution (`(...)` runs what it holds in
+  // PowerShell arguments, `<(...)` in bash).
+  if (cleaned.includes('>') || cleaned.includes('(')) return false
+  let text = ''
+  for (let i = 0; i < command.length; i++) text += cleaned[i] === ' ' && mask[i] !== ' ' ? ' ' : command[i]
+  const segments: [string, string][] = []
+  let start = 0
+  for (const separator of cleaned.matchAll(/&&|\|\||[;|&\n\r]/g)) {
+    segments.push([text.slice(start, separator.index), cleaned.slice(start, separator.index)])
+    start = separator.index + separator[0].length
+  }
+  segments.push([text.slice(start), cleaned.slice(start)])
+  return segments.every(([segment, segmentMask]) => lookupSegment(segment, segmentMask, pwsh))
 }
 
 const FILE_WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
@@ -1592,7 +1773,7 @@ export interface SolutionOutcome {
 export type ActionResult =
   | { readonly ok: true; readonly action: ToolAction; readonly binding: DesignBinding | null; readonly design?: DesignSummary
       readonly designs?: readonly DesignSummary[]; readonly head?: HeadNode | null; readonly reused?: boolean
-      readonly suggestions?: readonly DesignSummary[]; readonly note?: string
+      readonly note?: string
       readonly solutions?: readonly SolutionRow[]; readonly solution?: SolutionOutcome }
   | { readonly ok: false; readonly action: ToolAction; readonly error: { readonly code: DesignBindingErrorCode; readonly message: string }
       readonly candidates?: readonly DesignSummary[]; readonly choices?: readonly string[]; readonly solutions?: readonly SolutionRow[] }
@@ -1621,6 +1802,12 @@ export interface BindingChange {
   readonly origin: BindingOrigin
   /** The runtime started this requirement itself after the conversation was asked to choose and chose nothing. */
   readonly unanswered: boolean
+  /**
+   * The requirement was started by this very binding with a name and statement taken from the conversation's first
+   * message (the person's "Start a new requirement" in the line over the chat): a placeholder for the lead to correct.
+   * Absent or false: its name and statement are what somebody wrote, the user's requirement.
+   */
+  readonly placeholder?: boolean
 }
 
 /** What the actions need from the runtime (fakes in unit tests). */
@@ -1805,11 +1992,14 @@ function busy(deps: ActionDeps, caller: Caller, scope: 'conversation' | 'self'):
  * A solution that is registered and has no node yet is bound with the node its record names as `base`
  * ({@link solutionStart}), so a folder made now is seeded from it.
  * @param options - `strict`: a solution that must start from a node is refused when seeding fails; `plan`: the first
- *   contents of a new folder when the caller decides them; `unanswered`: see {@link BindingChange}.
+ *   contents of a new folder when the caller decides them; `unanswered`, `placeholder`: see {@link BindingChange}.
+ * @throws BoundMeanwhile - the Session had no binding when this began and got one while its folder was prepared (the
+ *   person in the workbench, the last resort or another call of its conversation): that binding is never overwritten.
+ *   A folder made for this one is removed again and a `write` registration is not written.
  */
 async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, design: string | DesignRecord, origin: BindingOrigin,
                       extra: { variant?: string; base?: string } = {},
-                      options: { strict?: boolean; write?: boolean; plan?: SeedPlan; unanswered?: boolean } = {}): Promise<DesignBinding> {
+                      options: { strict?: boolean; write?: boolean; plan?: SeedPlan; unanswered?: boolean; placeholder?: boolean } = {}): Promise<DesignBinding> {
   const record = typeof design === 'string' ? undefined : design
   const id = record?.id ?? (design as string)
   const workdir = record?.workdir ?? ensureWorkdir(workspace, id)
@@ -1825,21 +2015,43 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
   }
   const prepared = await deps.store.prepare(binding, { strict: options.strict === true, ...(record === undefined ? {} : { record }),
                                                        seed: deps.seed, plan: options.plan })
+  /** The folder made for this binding now, removed again (never one another binding uses). */
+  const drop = (keep?: DesignBinding): void => {
+    if (!prepared.created || binding.dir === undefined || binding.dir === keep?.dir) return
+    for (const [, other] of deps.store.entries()) if (other.dir === binding.dir) return
+    rmSync(binding.dir, { recursive: true, force: true })
+    try { rmdirSync(dirname(binding.dir)) } catch { /* not empty */ }
+  }
+  const appeared = before === undefined ? deps.store.bindingFor(sessionId) : undefined
+  if (appeared !== undefined) {
+    drop(appeared)
+    throw new BoundMeanwhile(appeared)
+  }
   if (record !== undefined && options.write === true) {
     try {
       writeRecord(workspace, record)
     } catch (error) {
       // No registration: the folder made for it now does not stay either.
-      if (prepared.created && binding.dir !== undefined) {
-        rmSync(binding.dir, { recursive: true, force: true })
-        try { rmdirSync(dirname(binding.dir)) } catch { /* not empty */ }
-      }
+      drop()
       throw error
     }
   }
   deps.store.bind(sessionId, binding)
-  try { deps.switched?.({ sessionId, before, after: binding, origin, unanswered: options.unanswered === true }) } catch { /* a marker only */ }
+  try {
+    deps.switched?.({ sessionId, before, after: binding, origin, unanswered: options.unanswered === true,
+                      ...(options.placeholder === true ? { placeholder: true } : {}) })
+  } catch { /* a marker only */ }
   return binding
+}
+
+/** A Session that had no binding got one while another was being prepared for it (`bindTo`): the first one stays. */
+export class BoundMeanwhile extends Error {
+  readonly binding: DesignBinding
+  constructor(binding: DesignBinding) {
+    super(`this conversation was bound to requirement ${binding.design}, solution ${solutionOf(binding)} meanwhile`)
+    this.name = 'BoundMeanwhile'
+    this.binding = binding
+  }
 }
 
 /**
@@ -1847,6 +2059,11 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
  * in the workspace, not in the call, so the text says not to repeat the call as it is.
  */
 function unavailable(action: ToolAction, error: unknown): Fail {
+  if (error instanceof BoundMeanwhile) {
+    const by = error.binding.origin === 'user' ? 'the user, in the workbench' : error.binding.origin === 'auto' ? 'the runtime' : 'another call of this conversation'
+    return fail(action, 'DESIGN_BUSY', `while this call ran, ${by} bound this conversation to requirement ${error.binding.design}, solution ${solutionOf(error.binding)}; `
+      + 'this call changed nothing. Work there, or call again to move the conversation')
+  }
   return fail(action, 'UNAVAILABLE', `${errorText(error)}; nothing changed. The same call would fail the same way: tell the user what could not be made, or choose another start point or name`)
 }
 
@@ -1984,6 +2201,7 @@ async function ownSolution(deps: ActionDeps, caller: Caller, action: ToolAction,
         + `(Only when the user asks to take solution ${held} itself from the other conversation: ${takeOver}.)`,
     })
   } catch (error) {
+    if (error instanceof BoundMeanwhile) return unavailable(action, error)
     if (started.via !== 'kit') {
       return fail(action, 'UNAVAILABLE', `s${inUse}, and the working folder of a solution of this conversation's own could not be made: ${errorText(error)}; nothing changed. ${instead}`, { solutions: rows })
     }
@@ -1998,9 +2216,9 @@ async function ownSolution(deps: ActionDeps, caller: Caller, action: ToolAction,
 /**
  * Run one action for a caller.
  * @param origin - `agent` (the model tool) or `user` (the workbench route).
- * @param interactive - for `continue` with several matches: true asks (`DESIGN_AMBIGUOUS` with candidates and a
- *   `new` choice), false starts a new requirement and returns the matches as `suggestions` (the originals are
- *   untouched).
+ * @param interactive - for `continue` with several matches (always `DESIGN_AMBIGUOUS` with the candidates and a `new`
+ *   choice, nothing bound): true says to ask (the person in the workbench), false that nobody can be asked; undefined
+ *   follows the design mode.
  */
 export async function runAction(deps: ActionDeps, caller: Caller, request: ActionRequest, origin: BindingOrigin,
                                 interactive?: boolean): Promise<ActionResult> {
@@ -2163,7 +2381,9 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   if (action === 'new') {
     let name = clip(givenName, NAME_MAX)
     let statement = statementText(givenStatement)
-    if (name === '' && request.fallbackName === true) {
+    // The person's "Start a new requirement" in the line: named from the first message, a placeholder for the lead.
+    const placeholder = name === '' && request.fallbackName === true
+    if (placeholder) {
       let first: string | undefined
       try { first = await deps.firstMessage?.(caller.root) } catch { first = undefined }
       const fields = autoFields(first, deps.now())
@@ -2182,11 +2402,11 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       if (same !== undefined) {
         const solution = firstSolution ?? (current?.design === same.id ? solutionOf(current) : defaultSolution(workspace, same))
         const binding = current?.design === same.id && current.workspace === workspace && solutionOf(current) === solution
-          ? current : await bindTo(deps, caller.id, workspace, same, origin, { variant: solution })
+          ? current : await bindTo(deps, caller.id, workspace, same, origin, { variant: solution }, { placeholder })
         return done(binding, { reused: true })
       }
       const record = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
-      return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }))
+      return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { placeholder }))
     } catch (error) {
       return unavailable(action, error)
     }
@@ -2269,28 +2489,23 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       return unavailable(action, error)
     }
   }
+  // Several match: which one the user means is the lead's (or the person's) decision, never the runtime's. Nothing is
+  // created or bound, and a bound conversation stays where it is; the candidates and the exact calls come back.
   const candidates = matches.map(r => summaryOf(workspace, r, deps)).slice(0, MAX_ROWS)
   const ask = interactive ?? (await deps.mode()) === 'user-directed'
-  if (ask) {
-    return fail(action, 'DESIGN_AMBIGUOUS', `${matches.length} requirements match; ask the user which one to continue, or whether to start a new requirement, then call ${CONTINUE_CALL} or ${NEW_CALL}`,
-      { candidates, choices: [...candidates.map(c => c.id), NEW_CHOICE] })
-  }
-  // Autonomous: nobody answers now. A new requirement keeps every original untouched; the matches are suggestions.
-  const name = clip(givenName ?? query ?? wanted, NAME_MAX)
-  let statement = statementText(givenStatement)
-  if (statement === '') {
-    try { statement = statementText(await deps.firstMessage?.(caller.root)) } catch { statement = '' }
-  }
-  const record = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
-  try {
-    return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: FIRST_SOLUTION }), {
-      suggestions: candidates,
-      note: 'several requirements matched and nobody can be asked now, so this conversation works on a new requirement; the matching ones are untouched '
-        + `(to work on one of them instead: ${CONTINUE_CALL}; to give the new one a better name or statement: \`${REQUIREMENT_TOOL}\` {"action":"rename","name":"...","statement":"..."})`,
-    })
-  } catch (error) {
-    return unavailable(action, error)
-  }
+  return fail(action, 'DESIGN_AMBIGUOUS', ambiguousMessage(matches.length, ask), { candidates, choices: [...candidates.map(c => c.id), NEW_CHOICE] })
+}
+
+/**
+ * The refusal of a `continue` whose query matches several requirements (`DESIGN_AMBIGUOUS`; the candidates come with
+ * it). Nothing changed.
+ * @param ask - somebody can be asked (User-Directed mode, or the person in the workbench).
+ */
+export function ambiguousMessage(count: number, ask: boolean): string {
+  return ask
+    ? `${count} requirements match; nothing was bound or changed. Ask the user which one to continue, or whether to start a new requirement, then call ${CONTINUE_CALL} or ${NEW_CALL}`
+    : `${count} requirements match; nothing was bound or changed. Nobody can be asked now: pick the one the user means from the candidates by its id and call ${CONTINUE_CALL}, `
+      + `or, if the user means none of them, start a new one: ${NEW_CALL}`
 }
 
 async function head(deps: ActionDeps, workspace: string, binding: DesignBinding | undefined, caller: Caller): Promise<HeadNode | null> {
@@ -2341,15 +2556,36 @@ export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessag
   if (existing !== undefined) return existing
   if (caller.workspace === undefined || !isAbsolute(caller.workspace)) return undefined
   const fields = autoFields(await firstMessage(), deps.now())
-  // Registered only once its working folder is ready: a folder that cannot be made leaves no registration behind.
+  // Bound while the first message was read (the person chose in the workbench, or the lead did): that choice stands.
+  const chosen = deps.store.bindingFor(caller.id)
+  if (chosen !== undefined) return chosen
+  // Registered only once its working folder is ready: a folder that cannot be made leaves no registration behind; nor
+  // does a binding that appears while it is made (then that one stands, and nothing of this one is left).
   const record = createDesign(deps, caller.workspace, { name: fields.name, statement: fields.statement, root: caller.root, source: null }, false)
-  return bindTo(deps, caller.root, caller.workspace, record, 'auto', { variant: FIRST_SOLUTION }, { write: true, unanswered })
+  try {
+    return await bindTo(deps, caller.root, caller.workspace, record, 'auto', { variant: FIRST_SOLUTION }, { write: true, unanswered })
+  } catch (error) {
+    if (error instanceof BoundMeanwhile) return error.binding
+    throw error
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ the choice before the first write
 
 /** Most requirements a refusal or the session context lists. */
 export const CHOICE_ROWS = 12
+
+/**
+ * What an unbound conversation may run without a requirement, as the refusals say it: the reads the gate never refuses
+ * (`readOnlyCommand`, `isDesignWrite`), and that every other shell command is refused like a write.
+ */
+export const READS_RULE = `Reads are never refused: the \`${REQUIREMENT_TOOL}\` tool's list and show, file reads with the read tool, and shell `
+  + 'commands made only of these lookups: ls, cat, head, tail, wc, grep, rg, cut, nl, diff, sort without -o, find without -exec, '
+  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String, the read '
+  + 'commands of os-optics-kit and os-optics (such as node log, node show, node status, requirement list), jq, `sed -n` without -i '
+  + 'whose script only prints (p, =, l, q, s///p), awk with no option but -F and -v and a program without >, |, system or @, and '
+  + '`python -m json.tool` with at most one file. Their output may only go to the screen (2>&1 and >/dev/null are fine; no other '
+  + '>, no $(...), no backticks, no tee). Any other shell command counts as a write and is refused like one, python -c and scripts included.'
 const STATUS_WORDS: Readonly<Record<DesignSummary['status'], string>> = Object.freeze({
   active: 'in progress', idle: 'idle', delivered: 'delivered', historical: 'read-only',
 })
@@ -2385,8 +2621,9 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
   lines.push(`To continue one of them, call ${CONTINUE_CALL}`)
   lines.push('Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.')
   lines.push(`To start a new requirement, call ${NEW_CALL}`)
-  lines.push(`You may read before you choose (reads are never refused): \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
+  lines.push(`You may read before you choose: \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
     + 'solutions and newest node; for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.')
+  lines.push(READS_RULE)
   const decide = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
   lines.push(mode === 'user-directed'
     ? `${decide} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
@@ -2419,7 +2656,8 @@ export function helperChoiceMessage(rows: readonly DesignSummary[]): string {
   return [
     `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed.`,
     `You are a helper: you cannot make this choice, and the \`${REQUIREMENT_TOOL}\` tool refuses it for a helper. Tell your lead that it must choose a requirement before `
-      + 'anything can be written, and stop writing until it has; reads are never refused. The runtime has given your lead the list.',
+      + 'anything can be written, and stop writing until it has. The runtime has given your lead the list.',
+    READS_RULE,
   ].join('\n')
 }
 
@@ -2538,8 +2776,8 @@ export function switchKind(change: Pick<BindingChange, 'before' | 'after' | 'una
  * The switch marker of a binding change, or undefined when it is none (a first binding the assistant made itself, or
  * the same solution bound again).
  * @param names - the names of the requirements before and after (their ids when unknown).
- * @param options - `answered`: the person chose in the workbench for a conversation that was asked to choose and had
- *   no requirement: the lead is told, although a first binding is otherwise no switch.
+ * @param options - `answered`: the person chose in the workbench for a conversation that had no requirement and was
+ *   asked to choose or is inside its turn: the lead is told, although a first binding is otherwise no switch.
  */
 export function switchNotice(change: BindingChange, names: { before?: string | undefined; after?: string | undefined }, locale: MarkerLocale,
                              options: { answered?: boolean } = {}): unknown {
@@ -2562,7 +2800,11 @@ export function switchNotice(change: BindingChange, names: { before?: string | u
       + `If it is new, give it a proper name and statement: ${rename}.`
   } else {
     const was = before === undefined ? '' : ` Before, it worked on requirement ${before.design}${names.before === undefined ? '' : ` (${JSON.stringify(names.before)})`}, solution ${solutionOf(before)}, which stays as it is.`
-    const correct = answered ? ` If its name or statement does not say what is to be designed, correct them: ${rename}.` : ''
+    // A requirement the person just started from the line has a placeholder name and statement (the first message);
+    // one the person picked or wrote is the user's requirement, and no notice invites the lead to rewrite it.
+    const correct = !answered ? ''
+      : change.placeholder === true ? ` It was started with the user's first message as its name and statement: if they do not say what is to be designed, correct them: ${rename}.`
+        : ' Its statement is the user\'s requirement and is changed only when the user asks.'
     text = `OS Optics requirement switch: this conversation now works on ${now}.${who}${folder} Every command and file write from here on belongs to it.${was}${correct}`
   }
   return noticeOf(text, summary)
@@ -2593,18 +2835,20 @@ export const TOOL_DESCRIPTION = 'The requirement this conversation works on, and
   + 'sets DSH_OSO_DESIGN_*; never set them yourself) and runs in the solution\'s working folder (binding.working_folder, '
   + 'also DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that '
   + 'folder. Reading the tree: a bare `os-optics-kit node log`, `HEAD` and `HEAD~n` mean your bound solution\'s own '
-  + 'line (an empty log before its first node); name another solution to read it (`node log <solution>`). '
+  + 'line (before its first node: the node it starts from and that node\'s ancestors, which belong to the solution it was '
+  + 'started from; nothing when it starts from the requirement); name another solution to read it (`node log <solution>`). '
   + 'Bind before the first write: in a workspace that already has requirements the writes of an unbound '
-  + 'conversation are refused with the list until its lead has chosen (reads are not); in an empty workspace the first '
+  + 'conversation are refused with the list until its lead has chosen (file reads and the lookups the refusal names are '
+  + 'not; any other shell command counts as a write); in an empty workspace the first '
   + 'write registers a requirement named from the user\'s first message. Answering a question needs no requirement. '
   + 'Actions: current; list (the workspace\'s '
   + 'requirements: name, statement, status); new {name, statement, solution?} (always a new requirement, even for a '
   + 'familiar statement; you name it and record the statement in full); continue {requirement | query, solution?} (an '
   + 'existing requirement the user means; without "solution" you get the solution you last worked on there, else the '
   + 'chosen or most recently changed one, and when another conversation is working on that solution right now you get a '
-  + 'new solution of your own started from its newest node, as the answer says; when several requirements match you get '
-  + 'candidates: in User-Directed mode ask the user one '
-  + 'short question, in Autonomous mode a new requirement is started and the originals stay untouched); solution '
+  + 'new solution of your own started from its newest node, as the answer says; when several requirements match nothing '
+  + 'is bound and you get the candidates: in User-Directed mode ask the user one short question, in Autonomous mode '
+  + 'continue the one the user means by its id, or start a new one when the user means none of them); solution '
   + '{solution?, from?} (start a new solution of the bound requirement from "requirement", from "current" or from a node '
   + 'id, or return to an existing one by its name; a taken name comes back with a suffix; one solution has one writer at a '
   + 'time); derive {source, name, statement?} (a new requirement built on another one or on "legacy", the workspace\'s '
@@ -2685,7 +2929,6 @@ export function toolDocument(value: unknown): unknown {
     } }),
     ...(result.solution === undefined ? {} : { started: result.solution.started, ...(result.solution.requested === undefined ? {} : { requested_solution: result.solution.requested }) }),
     ...(result.reused === true ? { reused: true } : {}),
-    ...(result.suggestions === undefined ? {} : { suggestions: result.suggestions.map(row) }),
     ...(result.note === undefined ? {} : { note: result.note }),
   }
 }
@@ -2859,8 +3102,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       if (left.length > 0) notices.set(change.sessionId, left)
       else notices.delete(change.sessionId)
     }
-    // The person answered a pending choice in the workbench: the lead is told, although a first binding is no switch.
-    const answered = asked !== undefined && change.before === undefined && change.origin === 'user'
+    // The person chose in the workbench for a conversation without a requirement that was asked to choose, or whose lead
+    // is inside its turn now (its plan may be another choice): the lead is told, although a first binding is no switch.
+    const answered = change.before === undefined && change.origin === 'user'
+      && (asked !== undefined || deps.running().includes(change.sessionId))
     if (store.rootOf(change.sessionId) !== change.sessionId || (switchKind(change) === undefined && !answered)) return
     const nameIn = (binding: DesignBinding | undefined): string | undefined => {
       if (binding === undefined) return undefined
@@ -2878,10 +3123,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
    * Conversations (by their lead's Session id) that have no requirement and were refused a write until the lead
    * chooses: `refusals` counts the separate steps of the lead that were refused, `step` is the last of them (every
    * write of that step gets the same refusal), `notice` is the choice sent to the lead when a helper was refused
-   * (once). Removed when the conversation is bound. In memory only: after a restart the count starts again, so the
-   * last resort comes that much later; nothing else is lost.
+   * (once), `mode` the design mode of the last refusal: the count is per mode, so a change of mode starts it again and
+   * the lead reads the text of the mode in force before the last resort comes. Removed when the conversation is bound.
+   * In memory only: after a restart the count starts again, so the last resort comes that much later; nothing else is
+   * lost.
    */
-  const choices = new Map<string, { refusals: number; step: number | undefined; notice?: unknown }>()
+  const choices = new Map<string, { refusals: number; step: number | undefined; mode?: DesignMode | undefined; notice?: unknown }>()
   const steps = new Map<string, number>()
   /** The pending choice of a conversation without a requirement, as the route tells the workbench. */
   const pendingChoice = async (root: string): Promise<RequirementChoice | undefined> => {
@@ -2889,7 +3136,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     if (asked === undefined || store.bindingFor(root) !== undefined) return undefined
     let mode: DesignMode | undefined
     try { mode = await deps.mode() } catch { mode = undefined }
-    return { refusals: asked.refusals, limit: choiceLimit(mode) }
+    return { refusals: asked.refusals > 0 && asked.mode !== mode ? 0 : asked.refusals, limit: choiceLimit(mode) }
   }
   const workingDirectory = (agent: LiveAgent | undefined, header: HeaderLike & { cwd?: unknown }): string | undefined => {
     let dir: unknown
@@ -2928,6 +3175,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     return undefined
   }
   const registering = new Map<string, Promise<DesignBinding | undefined>>()
+  /**
+   * Conversations without a requirement whose binding the person is changing in the workbench right now (the route's
+   * action, settled either way): the last resort waits for it, and the route waits for a registration in flight, so
+   * neither overwrites the other.
+   */
+  const routing = new Map<string, Promise<void>>()
   // One registration per conversation, even when two of its agents (or the Host) write at once.
   const register = async (caller: Caller, unanswered = false): Promise<DesignBinding | undefined> => {
     let pending = registering.get(caller.root)
@@ -3085,18 +3338,33 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
         }
         return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows))
       }
+      // Refused under another mode: that text told the lead something else (ask the user, or decide alone), so the
+      // count starts again and the lead reads this mode's text at least once before the last resort.
+      if (asked.refusals > 0 && asked.mode !== mode) {
+        ctx.logger?.info?.(`os-optics design binding: the design mode of conversation ${caller.root} changed since its lead was refused; the count of refusals starts again`)
+        asked.refusals = 0
+        asked.step = undefined
+      }
       const step = steps.get(agent.id)
       const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
       if (sameStep || asked.refusals < choiceLimit(mode)) {
         if (!sameStep) {
           asked.refusals++
           asked.step = step
+          asked.mode = mode
           ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
         }
         return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode }))
       }
       ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} wrote again after ${asked.refusals} refusals without choosing; a new requirement is started for it`)
       unanswered = true
+    }
+    // The person is choosing in the workbench right now: that choice comes first, the runtime starts nothing over it.
+    const choosing = routing.get(caller.root)
+    if (choosing !== undefined) {
+      await choosing
+      const chosen = store.bindingFor(agent.id)
+      if (chosen !== undefined) return await ready(chosen) ?? outOfScope(exec, agent, chosen, false) ?? decision
     }
     let registered: DesignBinding | undefined
     try {
@@ -3111,7 +3379,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     // The same call is checked against the new folder: with no workdir and relative paths it runs there (the effective
     // folder); an explicit workdir or path outside it is denied, naming the folder.
     const now = store.bindingFor(agent.id) ?? registered
-    return await ready(now) ?? outOfScope(exec, agent, now, true) ?? decision
+    return await ready(now) ?? outOfScope(exec, agent, now, now.origin === 'auto') ?? decision
   })
 
   // Each step of an agent: its number (the choice above is asked within one step), and a lead's pending switch markers.
@@ -3222,6 +3490,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       // requirement of a conversation that has none: nothing changes under running work, and a person who answers
       // the pending choice must not have to wait for the turn to end.
       const mutating = request.action !== 'status' && request.action !== 'list' && request.action !== 'rename'
+      // The last resort is registering a requirement for this conversation right now: the request is answered against
+      // the binding that registration leaves (a click never overwrites it, nor it the click).
+      const inFlight = mutating ? registering.get(id) : undefined
+      if (inFlight !== undefined) {
+        try { await inFlight } catch { /* the registration failed: the conversation is still unbound */ }
+      }
       const unbound = store.bindingFor(id) === undefined
       if (mutating && !unbound && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
         return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns')
@@ -3236,7 +3510,13 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
                 : { action: request.action, requirement: request.design, name, statement, solution: request.solution,
                     // "Start a new requirement" as the person's answer to a pending choice: named from the first message.
                     ...(request.action === 'new' && name === undefined && unbound && choices.has(id) ? { fallbackName: true } : {}) }
-      const result = await runAction(deps, caller, action, 'user', true)
+      // While an unbound conversation's binding is chosen here, its last resort waits (see `routing`).
+      const pending = mutating && unbound ? runAction(deps, caller, action, 'user', true) : undefined
+      if (pending !== undefined) {
+        const settled = pending.then(() => undefined, () => undefined).finally(() => { if (routing.get(id) === settled) routing.delete(id) })
+        routing.set(id, settled)
+      }
+      const result = await (pending ?? runAction(deps, caller, action, 'user', true))
       if (!result.ok) {
         const status = result.error.code === 'DESIGN_NOT_FOUND' ? 404 : result.error.code === 'DESIGN_BUSY' || result.error.code === 'DESIGN_AMBIGUOUS' ? 409 : 400
         return refuse(status, result.error.code, result.error.message, result.candidates)

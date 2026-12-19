@@ -49,6 +49,8 @@ interface KitCall { args: readonly string[]; workspace: string; env: NodeJS.Proc
 
 let clock = 0
 function host(options: { data?: string; mode?: DesignMode; firstMessage?: string; seed?: DesignSeeder
+  /** Awaited before the session log is read (the first message): undefined goes on at once. */
+  observe?: () => Promise<void> | undefined
   kit?: (call: KitCall) => { exit: number | string | null; stdout: string; stderr?: string } } = {}) {
   let preExecute: Listener | undefined
   let preStep: ((payload: any, next: () => Promise<any>) => Promise<any>) | undefined
@@ -66,7 +68,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
       if (name === 'sessions') return { get: (id: string) => (agents.has(id) ? { header: agents.get(id)!.session.header } : undefined) }
       if (name === 'workingDirectory') return { get: (session: { header: { cwd?: string } }) => session.header.cwd, set: async (_a: unknown, path: string) => path }
       if (name === 'sessionQuery') {
-        return { observeSession: async () => ({
+        return { observeSession: async () => (await options.observe?.(), {
           events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: options.firstMessage ?? 'Design a 2x beam expander for 780 nm,\n3 mm input beam, shortest length' }] } }],
           [Symbol.dispose]() {},
         }) }
@@ -312,13 +314,22 @@ test('P1.2: what the model reads of an answer names Requirement, Solution and No
 const DECIDE = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
 const DECIDE_AUTONOMOUS = `${DECIDE} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
 const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
+/** Which reads are free, exactly, and that every other shell command is refused like a write. */
+const READS = 'Reads are never refused: the `requirement` tool\'s list and show, file reads with the read tool, and shell '
+  + 'commands made only of these lookups: ls, cat, head, tail, wc, grep, rg, cut, nl, diff, sort without -o, find without -exec, '
+  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String, the read '
+  + 'commands of os-optics-kit and os-optics (such as node log, node show, node status, requirement list), jq, `sed -n` without -i '
+  + 'whose script only prints (p, =, l, q, s///p), awk with no option but -F and -v and a program without >, |, system or @, and '
+  + '`python -m json.tool` with at most one file. Their output may only go to the screen (2>&1 and >/dev/null are fine; no other '
+  + '>, no $(...), no backticks, no tee). Any other shell command counts as a write and is refused like one, python -c and scripts included.'
 /** What a lead reads to choose, after the list: the two exact answers, what it may read first, how to decide. */
 const CHOICE_BODY = (decide: string): string[] => [
   'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}',
   'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.',
   'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}',
-  'You may read before you choose (reads are never refused): `requirement` {"action":"show","requirement":"<id from the list>"} gives a requirement\'s statement, solutions and newest node; '
+  'You may read before you choose: `requirement` {"action":"show","requirement":"<id from the list>"} gives a requirement\'s statement, solutions and newest node; '
     + 'for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.',
+  READS,
   decide,
 ]
 const EXPECTED_CHOICE = (rows: string[], decide: string): string => [
@@ -331,7 +342,8 @@ const EXPECTED_CHOICE = (rows: string[], decide: string): string => [
 const EXPECTED_HELPER = (count: string): string => [
   `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${count}. Nothing ran and no file was changed.`,
   'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
-    + 'and stop writing until it has; reads are never refused. The runtime has given your lead the list.',
+    + 'and stop writing until it has. The runtime has given your lead the list.',
+  READS,
 ].join('\n')
 const rowOf = (id: string, name: string, statement: string, updated: string, status = 'idle'): string =>
   `1. ${id} ${JSON.stringify(name)}: ${statement} [${status}; last activity ${updated.slice(0, 16).replace('T', ' ')} UTC]`
@@ -560,7 +572,9 @@ test('P2.1 (point 3): the person settles a pending choice in the workbench: one 
   assert.equal(said[0].source.summary, 'Now working on requirement "Expander", solution s1')
   assert.equal(said[0].content[0].text, `OS Optics requirement switch: this conversation now works on requirement ${id} ("Expander"), solution s1. The user chose this in the workbench. `
     + `Its working folder is ${picked.body.binding.dir}: shell commands without a workdir and relative file paths run there. Every command and file write from here on belongs to it. `
-    + 'If its name or statement does not say what is to be designed, correct them: `requirement` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}.')
+    + 'Its statement is the user\'s requirement and is changed only when the user asks.')
+  // An existing requirement the person picked: its statement is the user's, the lead is not invited to rewrite it.
+  assert.doesNotMatch(said[0].content[0].text, /rename|correct them/)
   allowed(await h.call(lead, 'bash', WRITE))
   // Bound now: the route's rule for a working conversation is the old one.
   assert.equal((await h.post({ action: 'new', rootSessionId: 'S-lead', name: 'Other' })).status, 409)
@@ -572,7 +586,11 @@ test('P2.1 (point 3): the person settles a pending choice in the workbench: one 
     [200, 'user', 'Continue the beam expander with an asphere', 'Continue the beam expander with an asphere'], JSON.stringify(started.body))
   assert.notEqual(started.body.binding.design, id)
   const told = await h.step(lead2)
-  assert.match(told[0].content[0].text, /The user chose this in the workbench\..*If its name or statement does not say what is to be designed, correct them: `requirement` \{"action":"rename"/)
+  // Only a requirement just started from the line has a placeholder name and statement for the lead to correct.
+  assert.equal(told[0].content[0].text, `OS Optics requirement switch: this conversation now works on requirement ${started.body.binding.design} ("Continue the beam expander with an asphere"), solution s1. `
+    + `The user chose this in the workbench. Its working folder is ${started.body.binding.dir}: shell commands without a workdir and relative file paths run there. `
+    + 'Every command and file write from here on belongs to it. It was started with the user\'s first message as its name and statement: if they do not say what is to be designed, '
+    + 'correct them: `requirement` {"action":"rename","name":"<short name>","statement":"<what is to be designed>"}.')
   // Without a pending choice a new requirement still needs its name; and a first binding the person makes before the
   // assistant was ever refused is no switch (nobody was waiting for it).
   const idle = h.addAgent('S-idle', ws)
@@ -580,6 +598,181 @@ test('P2.1 (point 3): the person settles a pending choice in the workbench: one 
   assert.deepEqual([nameless.status, nameless.body.error.code], [400, 'DESIGN_INVALID'])
   assert.equal((await h.post({ action: 'continue', rootSessionId: 'S-idle', design: id })).status, 200)
   assert.deepEqual(await h.step(idle), [])
+})
+
+test('gate-intent: a first binding the person makes while the lead runs, before any refusal, reaches the lead with the switch notice', async () => {
+  const ws = tmp()
+  const h = host({ mode: 'user-directed' })
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  // The lead is inside its turn and has only read so far: nothing was refused, no choice is pending.
+  const lead = h.addAgent('S-lead', ws, undefined, 'running')
+  await h.step(lead)
+  allowed(await h.call(lead, 'bash', { command: 'ls' }))
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined)
+  // The person continues "Expander" from the header menu.
+  const picked = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
+  assert.deepEqual([picked.status, picked.body.binding.design, picked.body.binding.origin], [200, id, 'user'], JSON.stringify(picked.body))
+  const said = await h.step(lead)
+  assert.equal(said.length, 1, 'the lead is told the user chose')
+  assert.equal(said[0].source.summary, 'Now working on requirement "Expander", solution s1')
+  assert.equal(said[0].content[0].text, `OS Optics requirement switch: this conversation now works on requirement ${id} ("Expander"), solution s1. The user chose this in the workbench. `
+    + `Its working folder is ${picked.body.binding.dir}: shell commands without a workdir and relative file paths run there. Every command and file write from here on belongs to it. `
+    + 'Its statement is the user\'s requirement and is changed only when the user asks.')
+  // A new requirement the person names and states in the header menu: the same, and its statement is the user's too.
+  const lead2 = h.addAgent('S-lead-2', ws, undefined, 'running')
+  await h.step(lead2)
+  const made = await h.post({ action: 'new', rootSessionId: 'S-lead-2', name: 'Isolator', statement: 'Faraday isolator, 1064 nm, 30 dB', locale: 'en' })
+  assert.equal(made.status, 200, JSON.stringify(made.body))
+  const told = await h.step(lead2)
+  assert.equal(told.length, 1)
+  assert.match(told[0].content[0].text, /The user chose this in the workbench\..* Its statement is the user's requirement and is changed only when the user asks\.$/)
+  assert.doesNotMatch(told[0].content[0].text, /rename|correct them/)
+})
+
+test('gate-intent: the count of refusals is per design mode: after User-Directed refusals, Autonomous mode refuses with its own text before the last resort', async () => {
+  const ws = tmp()
+  const options: { mode: DesignMode } = { mode: 'user-directed' }
+  const h = host(options)
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws)
+  for (let refusal = 1; refusal <= 4; refusal++) {
+    await h.step(lead)
+    assert.ok(denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE').endsWith(`${DECIDE_USER_DIRECTED}\nThen run this call again. Writes are refused until this conversation has a requirement.`))
+  }
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 4, limit: 6 })
+  // The user switches to Autonomous mode (4 refusals are more than its limit of 3): the count starts again.
+  options.mode = 'autonomous'
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 0, limit: 3 })
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) {
+    await h.step(lead)
+    const reason = denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+    assert.ok(reason.endsWith(`${DECIDE_AUTONOMOUS}\nThen run this call again. Writes are refused until this conversation has a requirement.`), reason)
+    assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: refusal, limit: 3 })
+  }
+  assert.equal(listDesigns(ws).length, 1, 'nothing was started while the lead was refused')
+  await h.step(lead)
+  allowed(await h.call(lead, 'bash', WRITE))
+  assert.equal(h.store.ownBinding('S-lead')?.origin, 'auto')
+  assert.notEqual(h.store.bindingFor('S-lead')?.design, id)
+})
+
+/** Lets the macrotask queue run once: every promise chain started before has run up to its next real wait. */
+const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
+
+test('gate-intent race: the person\'s click while the last resort registers waits for it, and the registration never overwrites the click', async () => {
+  const ws = tmp()
+  let hold: Promise<void> | undefined
+  const h = host({ observe: () => hold })
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws, undefined, 'running')
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) {
+    await h.step(lead)
+    denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  }
+  // The last resort starts (it reads the first message) and the person clicks "Continue Expander" in the same instant.
+  let release!: () => void
+  hold = new Promise(resolve => { release = resolve })
+  await h.step(lead)
+  const write = h.call(lead, 'bash', WRITE)
+  await settle()
+  const click = h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
+  await settle()
+  release()
+  allowed(await write)
+  const answer = await click
+  // The registration came first: the click is answered against it (the conversation is working now), and it is not
+  // overwritten by the click either. One new requirement, one binding, one notice.
+  assert.deepEqual([answer.status, answer.body.error?.code], [409, 'DESIGN_BUSY'], JSON.stringify(answer.body))
+  const bound = h.store.bindingFor('S-lead')!
+  assert.equal(bound.origin, 'auto')
+  assert.notEqual(bound.design, id)
+  assert.equal(listDesigns(ws).length, 2)
+  assert.deepEqual((await h.step(lead)).map(m => m.source.summary), [`No requirement was chosen: started the new requirement "${nameOf(readDesign(ws, bound.design)!)}", solution s1`])
+})
+
+test('gate-intent race: the last resort waits for the person\'s click in flight; the click stands and nothing else is registered', async () => {
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const folders = readdirSync(join(ws, 'designs')).sort()
+  const lead = h.addAgent('S-lead', ws, undefined, 'running')
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_AUTONOMOUS; refusal++) {
+    await h.step(lead)
+    denied(await h.call(lead, 'bash', WRITE), 'REQUIREMENT_CHOICE')
+  }
+  // The person's continue is slow (its working folder is being prepared) when the lead writes once more.
+  const prepare = h.store.prepare.bind(h.store)
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  h.store.prepare = (async (binding, options) => {
+    if (binding.design === id) await hold
+    return prepare(binding, options)
+  }) as typeof h.store.prepare
+  await h.step(lead)
+  const click = h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
+  await settle()
+  const write = h.call(lead, 'bash', WRITE)
+  await settle()
+  release()
+  const answer = await click
+  allowed(await write)
+  assert.deepEqual([answer.status, answer.body.binding?.design, answer.body.binding?.origin], [200, id, 'user'], JSON.stringify(answer.body))
+  assert.deepEqual([h.store.bindingFor('S-lead')?.design, h.store.bindingFor('S-lead')?.origin], [id, 'user'])
+  assert.equal(listDesigns(ws).length, 1, 'no requirement was started over the person\'s choice')
+  assert.deepEqual(readdirSync(join(ws, 'designs')).sort(), folders, 'no folder was left behind')
+  const said = await h.step(lead)
+  assert.equal(said.length, 1, JSON.stringify(said.map(m => m.content[0].text)))
+  assert.match(said[0].content[0].text, /The user chose this in the workbench\./)
+})
+
+test('gate-intent: the reads the refusal names are reads at the gate (jq, a printing sed -n, a quiet awk, json.tool with one file); every other command is a write', async () => {
+  for (const command of [
+    'jq .requirement .os-optics/designs/d-000000000001/design.json', 'jq \'.solutions | length\' design.json',
+    'os-optics-kit node status --requirement d-000000000001 | jq \'.solutions[] | {name, status}\'', 'jq -r ".name" design.json 2>/dev/null',
+    'sed -n 1,40p .os-optics/designs/d-000000000001/design.json', 'sed -n \'/"requirement"/,/"revisions"/p\' design.json',
+    'sed -n -e 1p -e \'$p\' a.txt', 'sed -nE \'s/^name: (.*)$/\\1/p\' notes.md', 'sed -n \'5q;p\' a.txt', 'sed --quiet \'2,$!d;p\' a.txt',
+    'sed -n \'/a;b/p\' a.txt', 'cat design.json | python -m json.tool', 'python3 -m json.tool --sort-keys design.json',
+    'python -m json.tool --indent 2 design.json', 'python -m json.tool < design.json', 'awk \'NR<5\' design.json',
+    'awk -F, \'{print $1}\' table.csv', 'awk -v n=3 \'NR<=n {print}\' a.txt', 'grep -n \'>\' notes.md', 'grep "a;b|c" notes.md',
+    'cat \'a (copy).json\'', 'find . \\( -name a -o -name b \\)',
+  ]) assert.equal(readOnlyCommand(command), true, command)
+  for (const command of [
+    'sed -i \'s/a/b/\' p.json', 'sed -n -i \'s/a/b/p\' p.json', 'sed -ni \'s/a/b/p\' p.json', 'sed --in-place -n p p.json', 'sed -n p p.json -i',
+    'sed -n -i.bak p p.json', 'sed -n \'s/a/b/w out.txt\' p.json', 'sed -n \'1w out.txt\' p.json', 'sed -n \'1W out.txt\' p.json',
+    'sed -n \'s/a/date/e\' p.json', 'sed -n \'1e touch x\' p.json', 'sed -n -f script.sed p.json', 'sed \'s/a/b/\' p.json',
+    'sed -n \'/a/{p}\' p.json', 'sed -n \'r other.txt\' p.json', 'sed -n', 'sed -n -e',
+    'python -m json.tool a.json b.json', 'python -m json.tool --indent 2 a.json b.json', 'python -m json.tool --unknown a.json',
+    './python -m json.tool a.json', 'awk \'{print > "out.txt"}\' a', 'awk \'{print >> "out.txt"}\' a', 'awk \'{print | "sh"}\' a',
+    'awk \'BEGIN{system("rm x")}\'', 'awk \'BEGIN{"date" | getline d}\'', 'awk -f prog.awk a', 'awk \'@load "rwarray"; BEGIN{}\'',
+    'awk \'NR>5\' a', 'gawk -i inplace \'{print}\' a', 'awk -E prog.awk a', 'awk', 'jq . a.json > b.json', 'cat <(rm x)',
+    'echo \'unclosed', 'python -c "print(1)"', 'less a.txt', 'cat "a" ; rm x', 'grep x "a" > out',
+  ]) assert.equal(readOnlyCommand(command), false, command)
+  // PowerShell: a parenthesised argument runs what it holds.
+  for (const command of ['Get-Content (Remove-Item x)', 'Get-Content $x.Delete()', 'Get-Content "a (1).json" | ConvertFrom-Json']) {
+    assert.equal(readOnlyCommand(command, { pwsh: true }), command.startsWith('Get-Content "a'), command)
+  }
+  // At the gate: such reads run in an unbound conversation and cost no refusal.
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws)
+  for (const command of [`sed -n 1,40p .os-optics/designs/${id}/design.json`, `jq .requirement .os-optics/designs/${id}/design.json`,
+    `python -m json.tool .os-optics/designs/${id}/design.json`, `awk 'NR<5' .os-optics/designs/${id}/design.json`]) {
+    await h.step(lead)
+    allowed(await h.call(lead, 'bash', { command }))
+  }
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'no refusal was counted')
+  assert.equal(listDesigns(ws).length, 1)
+})
+
+test('gate-intent: the tool description says what a bare node log lists before the solution\'s first node', () => {
+  assert.ok(TOOL_DESCRIPTION.includes('a bare `os-optics-kit node log`, `HEAD` and `HEAD~n` mean your bound solution\'s own line (before its first node: '
+    + 'the node it starts from and that node\'s ancestors, which belong to the solution it was started from; nothing when it starts from the '
+    + 'requirement); name another solution to read it (`node log <solution>`).'), TOOL_DESCRIPTION)
+  assert.doesNotMatch(TOOL_DESCRIPTION, /empty log/)
+  assert.doesNotMatch(TOOL_DESCRIPTION, /a new requirement is started and the originals stay untouched/)
+  assert.ok(TOOL_DESCRIPTION.includes('when several requirements match nothing is bound and you get the candidates: in User-Directed mode ask the user one short question, '
+    + 'in Autonomous mode continue the one the user means by its id, or start a new one when the user means none of them'), TOOL_DESCRIPTION)
 })
 
 test('P2.1: the list names every requirement with status and last activity, newest first, at most twelve, and History apart', () => {

@@ -21,8 +21,8 @@
  *   a new requirement (the same request again before any write is the same one; never the requirement of another
  *   conversation with a similar statement); a bound shell call with its folder as `workdir` runs and carries
  *   `DSH_OSO_DESIGN_ID` and `DSH_OSO_DESIGN_DIR`; a shell command that sets `DSH_OSO_DESIGN_ID` itself is denied; an
- *   ambiguous `continue` in Autonomous mode binds a new requirement (its own folder) and returns the matches as
- *   suggestions, leaving them untouched.
+ *   ambiguous `continue` in Autonomous mode creates and binds nothing and returns the candidates (`DESIGN_AMBIGUOUS`),
+ *   leaving them untouched; the lead then continues the one the user means by its id.
  * - The route answers status and list, and after an app restart the bindings are still there (the data folder's
  *   `oso/designs/bindings.json`, the same store every shell call's environment is resolved from).
  *
@@ -252,33 +252,37 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const secondId = answersOf(await finished(second, 'SECOND DONE.'))[0].binding.requirement
     assert.notEqual(secondId, firstId)
 
-    // Ambiguous continue, Autonomous mode: a new requirement, the matches as suggestions, originals untouched.
+    // Ambiguous continue, Autonomous mode: nothing is created or bound (the choice is the lead's, not the runtime's);
+    // the lead gets the candidates and the exact calls, then continues the one the user means by its id.
     const before = designsOf(ws).map(d => JSON.stringify(d)).sort()
     const third = await converse(ws, `Continue the 50 mm one. ${scriptMarker({
-      steps: [[requirement({ action: 'continue', query: '50 mm portrait' })], [sh('echo "THIRD:$DSH_OSO_DESIGN_ID:"', firstDir)]], final: 'THIRD DONE.' })}`)
+      steps: [[requirement({ action: 'continue', query: '50 mm portrait' })], [requirement({ action: 'current' })],
+              [requirement({ action: 'continue', requirement: firstId })], [sh('echo "THIRD:$DSH_OSO_DESIGN_ID:"', firstDir)]], final: 'THIRD DONE.' })}`)
     const thirdTrace = await finished(third, 'THIRD DONE.')
-    const ambiguous = answersOf(thirdTrace)[0]
-    assert.equal(ambiguous.ok, true, JSON.stringify(ambiguous))
-    assert.deepEqual(ambiguous.suggestions.map((s: { id: string }) => s.id).sort(), [firstId, secondId].sort())
-    const thirdId = ambiguous.binding.requirement
-    assert.ok(![firstId, secondId].includes(thirdId))
-    // Its own folder: an explicit workdir in the first requirement's folder is still denied and names the new one.
-    assert.notEqual(ambiguous.binding.working_folder, firstDir)
-    const outside = results(thirdTrace, 'bash')[0] ?? ''
-    assert.ok(outside.includes(ambiguous.binding.working_folder) && !JSON.stringify(thirdTrace).includes(`THIRD:${thirdId}:\\n`), outside)
+    const [ambiguous, unboundNow, picked] = answersOf(thirdTrace)
+    assert.equal(ambiguous.ok, false, JSON.stringify(ambiguous))
+    assert.equal(ambiguous.error.code, 'DESIGN_AMBIGUOUS')
+    assert.match(ambiguous.error.message, /^2 requirements match; nothing was bound or changed\. Nobody can be asked now: pick the one the user means from the candidates by its id and call `requirement` \{"action":"continue","requirement":"<id from the list>"\}, or, if the user means none of them, start a new one: `requirement` \{"action":"new"/)
+    assert.deepEqual(ambiguous.requirements.map((r: { id: string }) => r.id).sort(), [firstId, secondId].sort())
+    assert.ok(ambiguous.requirements.every((r: any) => typeof r.name === 'string' && typeof r.statement === 'string' && typeof r.status === 'string' && typeof r.updated_at === 'string'), JSON.stringify(ambiguous.requirements))
+    assert.equal(ambiguous.binding, undefined)
+    assert.equal(unboundNow.binding, null, 'the ambiguous continue bound nothing')
+    assert.equal(picked.binding.requirement, firstId)
+    assert.ok(JSON.stringify(thirdTrace).includes(`THIRD:${firstId}:`), 'the lead works in the requirement it picked')
     const after = designsOf(ws).map(d => JSON.stringify(d))
     for (const row of before) assert.ok(after.includes(row), 'an original requirement changed')
+    assert.equal(after.length, before.length, 'no requirement was started')
 
     const listed = await route({ action: 'list', rootSessionId: first })
     assert.equal(listed.status, 200)
-    assert.deepEqual(listed.body.designs.map((d: { id: string }) => d.id).sort(), [firstId, secondId, thirdId].sort())
+    assert.deepEqual(listed.body.designs.map((d: { id: string }) => d.id).sort(), [firstId, secondId].sort())
 
     // ---- restart: the bindings persist ----
     assert.ok(existsSync(join(data, 'oso', 'designs', 'bindings.json')))
     await rt.restart()
     const reopened = (await route({ action: 'status', rootSessionId: first })).body.binding
     assert.deepEqual([reopened.design, reopened.dir], [firstId, firstDir])
-    assert.equal((await route({ action: 'status', rootSessionId: third })).body.binding.design, thirdId)
+    assert.equal((await route({ action: 'status', rootSessionId: third })).body.binding.design, firstId)
   })
 
   /** A conversation of one scripted lead; its trace once the final text is there. */

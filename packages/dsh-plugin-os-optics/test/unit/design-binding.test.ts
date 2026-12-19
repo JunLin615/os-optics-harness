@@ -3,8 +3,8 @@
  * automatic registration, the `requirement` tool (alias `design`) and the route, on synthetic temporary workspaces and
  * fake runtime services. The owner's behaviour table: answer-only creates nothing; `new` is a new requirement even for
  * the same statement; one reliable match continues; a new solution leaves the one it started from untouched; derive
- * keeps provenance; show is read-only; an ambiguous continue asks in User-Directed mode and starts a new safe
- * requirement in Autonomous mode, originals untouched. (The choice before the first write, the record's name and
+ * keeps provenance; show is read-only; an ambiguous continue binds nothing in either mode and gives the lead the
+ * candidates (User-Directed: ask the user; Autonomous: pick the one the user means by its id, or start a new one). (The choice before the first write, the record's name and
  * statement, solutions through the Kit and the switch marker: `requirement-tree.test.ts`.)
  */
 import { afterEach, test } from 'node:test'
@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, TOOL_PARAMETERS, autoFields, clip, designCommand, designDir,
+  BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, TOOL_PARAMETERS, autoFields, autoRegister, clip, designCommand, designDir,
   installDesignBinding, isDesignWrite, kitLogHead, listDesigns, matchDesigns, overridesBindingEnv, readDesign, runAction,
   type ActionDeps, type ActionRequest, type ActionResult, type Caller, type KitHeadRunner,
   legacyExists,
@@ -252,7 +252,7 @@ test('new: a new design per request, even for the same spec; the same request ag
   refused(await run(d, lead('S-a', ws), { action: 'new', title: '  ' }), 'DESIGN_INVALID')
 })
 
-test('continue: one reliable match binds it; ambiguous asks (User-Directed) or starts a new safe design (Autonomous)', async () => {
+test('continue: one reliable match binds it; ambiguous binds nothing and returns the candidates (User-Directed: ask; Autonomous: pick by id or start a new one)', async () => {
   const ws = tmp()
   const store = new DesignBindings().configure({})
   const setup = deps(store)
@@ -271,15 +271,70 @@ test('continue: one reliable match binds it; ambiguous asks (User-Directed) or s
   const asked = refused(await run(deps(store, { mode: 'user-directed' }), lead('S-5', ws), { action: 'continue', query: '50 mm' }), 'DESIGN_AMBIGUOUS')
   assert.deepEqual(asked.candidates!.map(c => c.id).sort(), [a, b].sort())
   assert.deepEqual(asked.choices!.at(-1), 'new')
+  assert.equal(asked.error.message, '2 requirements match; nothing was bound or changed. Ask the user which one to continue, or whether to start a new requirement, then call '
+    + '`requirement` {"action":"continue","requirement":"<id from the list>"} or `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}')
   assert.equal(store.bindingFor('S-5'), undefined)
 
-  const auto = ok(await run(deps(store, { mode: 'autonomous' }), lead('S-6', ws), { action: 'continue', query: '50 mm' }))
-  assert.ok(![a, b].includes(auto.binding!.design))
-  assert.deepEqual(auto.suggestions!.map(c => c.id).sort(), [a, b].sort())
-  assert.match(auto.note!, /untouched/)
+  // Autonomous: nobody can be asked, but the choice is still the lead's, never the runtime's. Nothing is created or
+  // bound; the lead gets the candidates (id, name, statement, status, last activity) and the exact calls.
+  const autonomous = deps(store, { mode: 'autonomous' })
+  const alone = refused(await run(autonomous, lead('S-6', ws), { action: 'continue', query: '50 mm' }), 'DESIGN_AMBIGUOUS')
+  assert.deepEqual(alone.candidates!.map(c => c.id).sort(), [a, b].sort())
+  assert.ok(alone.candidates!.every(c => c.title !== '' && c.status === 'idle' && c.updated_at !== ''), JSON.stringify(alone.candidates))
+  assert.deepEqual(alone.choices!.at(-1), 'new')
+  assert.equal(alone.error.message, '2 requirements match; nothing was bound or changed. Nobody can be asked now: pick the one the user means from the candidates by its id and call '
+    + '`requirement` {"action":"continue","requirement":"<id from the list>"}, or, if the user means none of them, start a new one: '
+    + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}')
+  assert.equal(store.bindingFor('S-6'), undefined)
+  assert.equal(listDesigns(ws).length, 2, 'no requirement was started')
+  // A bound conversation is not moved by it.
+  refused(await run(autonomous, lead('S-1', ws), { action: 'continue', query: '50 mm' }), 'DESIGN_AMBIGUOUS')
+  assert.equal(store.bindingFor('S-1')?.design, a)
+  // The lead then continues the one the user means by its id.
+  assert.equal(ok(await run(autonomous, lead('S-6', ws), { action: 'continue', requirement: b })).binding!.design, b)
   assert.deepEqual([a, b].map(id => readFileSync(join(designDir(ws, id), 'design.json'), 'utf8')), before)
   assert.equal(store.bindingFor('S-1')?.design, a)
   assert.equal(store.bindingFor('S-2')?.design, b)
+  assert.equal(listDesigns(ws).length, 2)
+})
+
+test('a binding that appears while another is prepared is never overwritten: the last resort yields to it, a later bind is refused, the folder made for it goes', async () => {
+  const ws = tmp()
+  const store = new DesignBindings().configure({})
+  const d = deps(store)
+  const a = ok(await run(d, lead('S-1', ws), { action: 'new', title: 'Expander', spec: '2x' })).binding!
+  const b = ok(await run(d, lead('S-2', ws), { action: 'new', title: 'Isolator', spec: '30 dB' })).binding!
+  const folders = (): string[] => readdirSync(join(ws, 'designs')).sort()
+  const made = folders()
+  // Bound while the last resort read the first message: that binding is returned, nothing is registered.
+  const chosen: DesignBinding = { ...a, origin: 'user', bound_at: 'meanwhile' }
+  const yielded = await autoRegister(d, lead('S-3', ws), async () => { store.bind('S-3', chosen); return 'Design a telescope' })
+  assert.deepEqual(yielded, chosen)
+  assert.deepEqual([listDesigns(ws).length, folders()], [2, made])
+  // Bound while the last resort's folder was made: that binding stays, the folder goes, the registration is not written.
+  const prepare = store.prepare.bind(store)
+  store.prepare = (async (binding, options) => {
+    const done = await prepare(binding, options)
+    if (binding.design !== a.design) store.bind('S-4', chosen)
+    return done
+  }) as typeof store.prepare
+  const kept = await autoRegister(d, lead('S-4', ws), async () => 'Design a telescope')
+  assert.deepEqual(kept, chosen)
+  assert.deepEqual(store.bindingFor('S-4'), chosen)
+  assert.deepEqual([listDesigns(ws).length, folders()], [2, made], 'no registration and no folder of the yielded requirement')
+  // The other way round: the runtime bound the conversation while the person's continue prepared its folder. The
+  // person's call changes nothing and says so (the route answers it 409).
+  const auto: DesignBinding = { ...b, origin: 'auto', bound_at: 'meanwhile' }
+  store.prepare = (async (binding, options) => {
+    const done = await prepare(binding, options)
+    store.bind('S-5', auto)
+    return done
+  }) as typeof store.prepare
+  const late = refused(await runAction(d, lead('S-5', ws), { action: 'continue', requirement: a.design }, 'user', true), 'DESIGN_BUSY')
+  assert.equal(late.error.message, `while this call ran, the runtime bound this conversation to requirement ${b.design}, solution s1; this call changed nothing. `
+    + 'Work there, or call again to move the conversation')
+  assert.deepEqual(store.bindingFor('S-5'), auto)
+  store.prepare = prepare
 })
 
 test('variant (the earlier name of solution): a new solution of the bound requirement from the newest node of the current one', async () => {
