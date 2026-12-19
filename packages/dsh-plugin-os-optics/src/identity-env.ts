@@ -42,12 +42,12 @@ export const VARIABLES = {
   [NAME_KEY]: { description: 'Name of this helper in its conversation, for example commander-1 (OS Optics).' },
   [CONTEXT_KEY]: { description: 'root, fresh (a helper with its own context) or fork (inherited context) (OS Optics).' },
   [REVIEW_EXPECTED_KEY]: { description: '1 when this conversation did substantive design work that needs independent review (OS Optics).' },
-  [BINDING_ENV.design]: { description: 'Id of the design this agent works on; unset before the conversation has one (OS Optics).' },
-  [BINDING_ENV.workspace]: { description: 'Absolute workspace folder that holds the bound design (OS Optics).' },
-  [BINDING_ENV.variant]: { description: 'The working copy (a branch of the design tree) this agent writes, when it has one (OS Optics).' },
-  [BINDING_ENV.base]: { description: 'The design tree node the working copy started from (OS Optics).' },
-  [BINDING_ENV.source]: { description: 'design[@node] a derived design was made from: provenance only (OS Optics).' },
-  [BINDING_ENV.dir]: { description: 'Absolute working folder of this working copy: its project files, results and deliverable (OS Optics).' },
+  [BINDING_ENV.design]: { description: 'Id of the requirement this agent works on; unset before the conversation has one (OS Optics).' },
+  [BINDING_ENV.workspace]: { description: 'Absolute workspace folder that holds the bound requirement (OS Optics).' },
+  [BINDING_ENV.variant]: { description: 'The solution (a branch of the requirement\'s design tree) this agent writes (OS Optics).' },
+  [BINDING_ENV.base]: { description: 'The design tree node the solution started from (OS Optics).' },
+  [BINDING_ENV.source]: { description: 'requirement[@node] a derived requirement was made from: provenance only (OS Optics).' },
+  [BINDING_ENV.dir]: { description: 'Absolute working folder of the bound solution: its project files, results and deliverable (OS Optics).' },
 } as const
 
 /** The binding variables, in `BINDING_ENV` order. */

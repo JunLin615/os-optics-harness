@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { pluginTarball } from '../support/plugin-tarball.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { DENIAL_INFO, STAFF_DENIAL_INFO } from '../../src/autonomy-guard.ts'
@@ -49,14 +50,7 @@ const TIMEOUT = 600_000
 const TEAM_TOOLS = ['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update']
 
 function tarball(): string {
-  const given = process.env.OS_OPTICS_WB_TARBALL
-  if (given !== undefined && given !== '') return given
-  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: PKG_DIR, stdio: ['ignore', 'ignore', 'inherit'] })
-  const out = execFileSync(process.execPath, ['scripts/pack.mjs'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-  const path = out.trim().split('\n').at(-1) ?? ''
-  if (!existsSync(path)) throw new Error(`pack did not produce a tarball: ${out}`)
-  process.env.OS_OPTICS_WB_TARBALL = path
-  return path
+  return pluginTarball()
 }
 
 const settingsFile = (rt: Runtime): string => join(rt.root, 'userhome', '.os-optics', 'settings.json')
@@ -241,10 +235,11 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     const span = Math.max(...slow.map(r => r.end!)) - Math.min(...slow.map(r => r.start!))
     assert.ok(span < fetches * delay / 2, `the fetches took ${span} ms, far less than one after another`)
     // The shell calls did not overlap each other. They write a file, so the conversation's first one registered its
-    // design and both ran in that design's working folder (designs/<folder>/main), not in the workspace root.
+    // requirement and both ran in the working folder of its first solution (designs/<folder>/s1), not in the workspace
+    // root.
     assert.equal(existsSync(join(rt.workspace, 'policy-shell-times.txt')), false)
     const folders = existsSync(join(rt.workspace, 'designs')) ? readdirSync(join(rt.workspace, 'designs')) : []
-    const written = folders.map(name => join(rt.workspace, 'designs', name, 'main', 'policy-shell-times.txt')).filter(file => existsSync(file))
+    const written = folders.map(name => join(rt.workspace, 'designs', name, 's1', 'policy-shell-times.txt')).filter(file => existsSync(file))
     assert.equal(written.length, 1, JSON.stringify(folders))
     const times = readFileSync(written[0]!, 'utf8').trim().split('\n')
       .map(line => line.split(' ')).map(([label, s, e]) => ({ label, start: Number(s), end: Number(e) }))

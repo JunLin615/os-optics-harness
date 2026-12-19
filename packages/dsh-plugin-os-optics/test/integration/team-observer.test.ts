@@ -40,13 +40,17 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { pluginTarball } from '../support/plugin-tarball.ts'
 import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
+import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
 import { HARD_TEXT, packagedRoot } from '../support/packaged-kit.ts'
 
 type Rec = { seq: number; type: string; data?: any; [key: string]: unknown }
 interface Workspace { name: string; path: string; workspaceId: string }
 interface Runtime {
+  origin: string
+  cookie: string
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   addWorkspace(options: { name: string }): Promise<Workspace>
   sessionTrace(sessionId: string): Rec[]
@@ -74,14 +78,7 @@ function teamRel(wsPath: string, writer?: string): string {
 const PATH = [SHIM_DIR, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':')
 
 function tarball(): string {
-  const given = process.env.OS_OPTICS_WB_TARBALL
-  if (given !== undefined && given !== '') return given
-  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: PKG_DIR, stdio: ['ignore', 'ignore', 'inherit'] })
-  const out = execFileSync(process.execPath, ['scripts/pack.mjs'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-  const path = out.trim().split('\n').at(-1) ?? ''
-  if (!existsSync(path)) throw new Error(`pack did not produce a tarball: ${out}`)
-  process.env.OS_OPTICS_WB_TARBALL = path
-  return path
+  return pluginTarball()
 }
 
 /**
@@ -98,8 +95,20 @@ async function workspace(rt: Runtime, name: string): Promise<Workspace> {
   return ws
 }
 
-async function start(rt: Runtime, ws: Workspace, script: string, text = briefOf(script)): Promise<string> {
+/**
+ * @param own - give the conversation a requirement of its own first, as "New requirement" in the workbench does (for a
+ *   conversation in a workspace that already has requirements: its writes would else be refused until it chose a
+ *   requirement).
+ */
+async function start(rt: Runtime, ws: Workspace, script: string, text = briefOf(script), own = false): Promise<string> {
   const { sessionId } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: 'os-optics-lead' })
+  if (own) {
+    const response = await fetch(`${rt.origin}${DESIGN_BINDING_PATH}`, {
+      method: 'POST', headers: { cookie: rt.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'new', rootSessionId: sessionId, name: `Conversation ${sessionId.slice(-8)}` }),
+    })
+    assert.equal(response.status, 200, await response.text())
+  }
   await prompt(rt, sessionId, script, text)
   return sessionId
 }
@@ -215,8 +224,10 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
   // The packaged app's folder: the host must start its Kit, never the one the lead's shell finds on PATH.
   const packaged = packagedRoot(join(mkdtempSync(join(tmpdir(), 'oso-packaged-')), 'OS Optics 光学 (1)'), 'posix')
   before(async () => {
+    // The data folder keeps the bindings across a restart, as the app's does.
     rt = await startWorkbenchRuntime({
-      label: 'team-observer', pluginTarball: tarball(), composition: true, env: { PATH, OS_OPTICS_ROOT: packaged },
+      label: 'team-observer', pluginTarball: tarball(), composition: true,
+      env: { PATH, OS_OPTICS_ROOT: packaged, OS_OPTICS_DATA_DIR: mkdtempSync(join(tmpdir(), 'oso-team-observer-data-')) },
     })
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
@@ -234,7 +245,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     // Delivered right after the second branch's result, before the next call's result.
     assert.ok(checkpoints[0]!.seq > bash[1]!.seq && checkpoints[0]!.seq < bash[2]!.seq, 'checkpoint after --branch b')
     const text = JSON.stringify(checkpoints[0]!.data.content)
-    assert.match(text, /second design branch \(b\)/)
+    assert.match(text, /a second solution \(b\)/)
     assert.match(text, /os-optics-staff/)
     // The lead ignored it (no helper, no review, no strategy) and ran an unmet optimisation: the host acted, once.
     const corrective = notices(trace, CORRECTIVE_KIND)
@@ -302,10 +313,10 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.match(JSON.stringify(notices(trace, REVIEW_CHECK_KIND)[0]!.data.content), /UNREVIEWED/)
     // The outcome path is the review check's: no delivery check at the answer.
     assert.equal(notices(trace, DELIVERY_KIND).length, 0)
-    // The lead's own shell calls ran in its design's working folder, and its outcome is that working copy's own
-    // (`designs/<folder>/main/deliverable/`), never the workspace's.
+    // The lead's own shell calls ran in the working folder of its requirement's first solution, and its outcome is
+    // that solution's own (`designs/<folder>/s1/deliverable/`), never the workspace's.
     const folder = lead.find(entry => entry.argv[0] === 'node')!.cwd
-    assert.match(folder, /[/\\]designs[/\\][^/\\]+[/\\]main$/)
+    assert.match(folder, /[/\\]designs[/\\][^/\\]+[/\\]s1$/)
     const hostCalls = new Set(viaPackaged.map(entry => entry.argv.join('\n')))
     const leadOwn = lead.filter(entry => !hostCalls.has(entry.argv.join('\n')))
     assert.ok(leadOwn.every(entry => entry.cwd === folder), JSON.stringify(leadOwn.map(entry => entry.cwd)))
@@ -356,7 +367,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const first = await start(rt, ws, 'team-solo')
     await reviewed(rt, first, /it was not independently reviewed/)
     assert.equal(rt.childTraces(first).length, 1)
-    const second = await start(rt, ws, 'team-solo')
+    const second = await start(rt, ws, 'team-solo', undefined, true)
     const trace = await reviewed(rt, second, /it was not independently reviewed/)
     assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
     const corrective = notices(trace, CORRECTIVE_KIND)
@@ -594,7 +605,8 @@ describe('team observer, User-Directed mode', { timeout: TIMEOUT }, () => {
   let rt: Runtime
   before(async () => {
     rt = await startWorkbenchRuntime({
-      label: 'team-observer-directed', pluginTarball: tarball(), composition: true, designMode: 'user-directed', env: { PATH },
+      label: 'team-observer-directed', pluginTarball: tarball(), composition: true, designMode: 'user-directed',
+      env: { PATH, OS_OPTICS_DATA_DIR: mkdtempSync(join(tmpdir(), 'oso-team-observer-data-')) },
     })
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
@@ -1023,8 +1035,8 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
     assert.equal(said.length, 1)
     assert.equal(said[0]!.source.summary, 'Delivery check: unreviewed scope (optical, mission)')
     const text = said[0]!.content[0]!.text
-    assert.match(text, /optical review R1 reviewed the baseline, not variant aspheric: not counted/)
-    assert.match(text, /mission review R2 reviewed the baseline, not variant aspheric: not counted/)
+    assert.match(text, /optical review R1 reviewed solution main, not solution aspheric: not counted/)
+    assert.match(text, /mission review R2 reviewed solution main, not solution aspheric: not counted/)
     assert.match(text, /optical review R3 not finished \(pending\)/)
     assert.deepEqual(o.kitCalls.map(c => c.args), [['team', 'status', '--workspace', ws]], 'one status read; no review started')
     assert.equal(o.kitCalls[0]!.env.DSH_OSO_DESIGN_VARIANT, 'aspheric')
@@ -1057,7 +1069,7 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
     shim(ws, { session: 'S-lead', root: 'S-lead' }, ['team', 'review', 'start', 'optical'])
     const said = await o.stop()
     assert.equal(said.length, 1)
-    assert.match(said[0]!.content[0]!.text, /optical review R1 started before the baseline had a committed version: commit it, then a new review can cover it/)
-    assert.match(said[0]!.content[0]!.text, /mission review R2 started before the baseline had a committed version/)
+    assert.match(said[0]!.content[0]!.text, /optical review R1 started before solution main had a committed version: commit it, then a new review can cover it/)
+    assert.match(said[0]!.content[0]!.text, /mission review R2 started before solution main had a committed version/)
   })
 })

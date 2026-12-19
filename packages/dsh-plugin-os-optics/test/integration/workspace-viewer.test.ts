@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { pluginTarball } from '../support/plugin-tarball.ts'
 import { VIEWER_REQUESTS_REL, WORKSPACE_VIEWER_PATH, type ProjectViewerAnswer } from '../../src/workspace-viewer-contract.ts'
 import { parseViewerEndpoint } from '../../src/client/viewer-endpoint.ts'
 import { alive, projectViewersUnavailable, startProjectViewers, type ProjectViewersService } from '../support/project-viewers.ts'
@@ -34,14 +35,7 @@ interface Runtime {
 }
 
 function tarball(): string {
-  const given = process.env.OS_OPTICS_WB_TARBALL
-  if (given !== undefined && given !== '') return given
-  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: PKG_DIR, stdio: ['ignore', 'ignore', 'inherit'] })
-  const out = execFileSync(process.execPath, ['scripts/pack.mjs'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-  const path = out.trim().split('\n').at(-1) ?? ''
-  if (!existsSync(path)) throw new Error(`pack did not produce a tarball: ${out}`)
-  process.env.OS_OPTICS_WB_TARBALL = path
-  return path
+  return pluginTarball()
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))

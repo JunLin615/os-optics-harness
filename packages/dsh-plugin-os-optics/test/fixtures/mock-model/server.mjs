@@ -45,22 +45,39 @@ export const MAX_DELAY_MS = 60_000
 const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/
 
 /**
- * The marker for a scripted agent.
- * @param {{ steps: { tool: string, args: unknown }[][], final?: string }} script
+ * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string }} script
  * @returns {string}
  */
 export function scriptMarker(script) {
   return `[os-optics-mock-script:${Buffer.from(JSON.stringify(script), 'utf8').toString('base64url')}]`
 }
 
+/**
+ * Lines the Host writes into a conversation as user-role text, which are no prompt: a row of the requirement list its
+ * session context gives an unbound agent (`1. d-... "name": statement`), the line naming a bound agent's requirement
+ * (`Requirement: d-... ("name"), solution ...`) and its switch marker (`OS Optics requirement switch: ...`). A
+ * requirement named from a first message may quote that message's marker.
+ */
+const HOST_LINE = /^(?:\d+\. d-[0-9a-f]{12} "|Requirement: d-[0-9a-f]{12} |OS Optics requirement(?: switch| choice)?: ).*$/gm
+
+/** The text of a message in which markers are looked for: its content without the Host's own lines. */
+const promptText = m => contentText(m?.content).replace(HOST_LINE, '')
+
+/**
+ * The script of a conversation: that of its last user message carrying a marker (a later prompt of the same
+ * conversation starts a new script), with the index of that message (`at`): steps are counted from there. The Host's
+ * own lines are not read (`HOST_LINE`).
+ */
 function scriptOf(messages) {
-  for (const m of messages) {
+  for (let at = messages.length - 1; at >= 0; at--) {
+    const m = messages[at]
     if (m?.role !== 'user') continue
-    const hit = SCRIPT_MARKER.exec(contentText(m.content))
+    const hit = SCRIPT_MARKER.exec(promptText(m))
     if (hit === null) continue
     try {
       const script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
-      return Array.isArray(script?.steps) ? script : null
+      return Array.isArray(script?.steps) ? { ...script, at } : null
     } catch {
       return null
     }
@@ -382,7 +399,7 @@ export function classifyScript(messages, lastRole, toolResult) {
   let name = null
   messages.forEach((m, i) => {
     if (m?.role !== 'user') return
-    const hit = TEAM_SCRIPT_MARKER.exec(contentText(m.content))
+    const hit = TEAM_SCRIPT_MARKER.exec(promptText(m))
     if (hit) { at = i; name = hit[1].toLowerCase() }
   })
   if (at < 0) return undefined
@@ -426,11 +443,13 @@ export function classify(body) {
   const script = scriptOf(messages)
   if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }
   if (script !== undefined) {
-    const step = messages.filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+    const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
     const calls = script.steps[step]
     if (Array.isArray(calls) && calls.length > 0) {
+      // A step whose first call carries `delayMs` is answered that much later (the model "thinks" meanwhile).
+      const delayMs = Math.min(MAX_DELAY_MS, Number(calls[0].delayMs) > 0 ? Number(calls[0].delayMs) : 0)
       return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
-               calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult }
+               calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult, delayMs }
     }
     return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop' }
   }
@@ -439,7 +458,7 @@ export function classify(body) {
   let unknownScenario = null
   for (const m of messages) {
     if (m?.role !== 'user') continue
-    const hit = MARKER.exec(contentText(m.content))
+    const hit = MARKER.exec(promptText(m))
     if (hit) {
       const name = hit[1].toLowerCase()
       if (Object.hasOwn(SCENARIOS, name)) scenario = name
@@ -490,6 +509,25 @@ export const PROGRESS_SENTENCE = 'Send the user a 1–2 sentence update before s
 export const WORKSPACE_MARKER = 'OS-OPTICS-MOCK-WORKSPACE-INSTRUCTIONS'
 
 /**
+ * The requirement binding's session context (src/design-binding.ts `folderContextText`), as a request carries it: what
+ * the agent was last told about its requirement before this request.
+ */
+const REQUIREMENT_CONTEXT = [
+  [/This conversation has no requirement yet\. Requirements of this workspace \((\d+)\):/g, hit => `list:${hit[1]}`],
+  [/This conversation has no requirement yet, and this workspace has none\./g, () => 'none'],
+  [/Requirement: (d-[0-9a-f]{12}) \("[^\n]*?"\), solution ([a-z0-9._-]+)\. Working folder: /g, hit => `${hit[1]}/${hit[2]}`],
+]
+
+/** The last such statement in `text` (`none`, `list:<n>` or `<requirement id>/<solution>`), or null. */
+function requirementContext(text) {
+  let last = { at: -1, value: null }
+  for (const [pattern, value] of REQUIREMENT_CONTEXT) {
+    for (const hit of text.matchAll(pattern)) if (hit.index > last.at) last = { at: hit.index, value: value(hit) }
+  }
+  return last.value
+}
+
+/**
  * Prompt facts of one chat request, logged with it: how often the progress guidance occurs in the system text and
  * where (against the persona and the plan-mode section), how many system messages there are, how often the
  * workspace marker occurs in the whole request, and the first user message that carries a scenario marker.
@@ -506,6 +544,8 @@ export function systemFacts(body) {
     planAt: system.indexOf('The following instructions apply only while plan mode is active'),
     systemMessages: systemMessages.length,
     workspaceInstructions: all.split(WORKSPACE_MARKER).length - 1,
+    requirementContext: requirementContext(all),
+    requirementContextRole: messages.findLast(m => REQUIREMENT_CONTEXT.some(([pattern]) => pattern.test(contentText(m?.content))))?.role ?? null,
     brief: contentText(messages.find(m => m?.role === 'user' && MARKER.test(contentText(m.content)))?.content).slice(0, 200),
   }
 }

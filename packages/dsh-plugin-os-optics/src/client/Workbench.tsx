@@ -44,7 +44,7 @@ import type { ProductState } from './product-client.ts'
 import { aboutView, type AboutFact } from './about.ts'
 import { HIDDEN as DESIGN_STOP_HIDDEN, type DesignActivity, type DesignStopControls, type DesignStopView } from './design-stop.ts'
 import { boundDesignOf, HIDDEN as DESIGN_BINDING_HIDDEN, teamActivityText, viewerScopeOf, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
-import { DesignBindingControl } from './DesignBindingControl.tsx'
+import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingControl.tsx'
 import { DesignStopBar } from './DesignStopBar.tsx'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
 import { projectViewerPane } from './project-viewer-pane.ts'
@@ -109,7 +109,7 @@ export interface WorkbenchControls {
   readonly product?: Observable<ProductState>
   /** "Stop whole design" for the focused conversation's helpers (`design-stop.ts`, `DesignStopBar.tsx`). */
   readonly designStop?: DesignStopControls
-  /** The focused conversation's design in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
+  /** The focused conversation's requirement in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
   readonly designBinding?: DesignBindingControls
 }
 
@@ -221,6 +221,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   // ---- The conversation's design (header control) and what the Viewer is asked to show ----
   const binding = useObservable(controls.designBinding?.view ?? NO_BINDING)
   const [bindingOpen, setBindingOpen] = useState(false)
+  const [bindingList, setBindingList] = useState(0)
   const boundDesign = boundDesignOf(binding)
   const viewerScope = viewerScopeOf(binding)
   const viewerTarget = useMemo(() => (focus.target === undefined || (boundDesign === undefined && viewerScope === undefined)
@@ -523,6 +524,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 t={t}
                 open={bindingOpen}
                 setOpen={(open) => { setBindingOpen(open); if (open) { setAboutOpen(false); setReasonOpen(false) } }}
+                listRequest={bindingList}
                 canBrowse={!chatOnly && connected === true && visible?.capabilities.includes(DESIGN_SCOPE_CAPABILITY) === true}
               />
             )}
@@ -720,6 +722,15 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             <button type="button" ref={restoreRef} data-os-optics-restore="" onClick={() => { controls.setMode(restoreMode) }}>{t('mode.restore')}</button>
           </div>
           {controls.designStop === undefined ? null : <DesignStopBar controls={controls.designStop} t={t} variant="banner" />}
+          {controls.designBinding === undefined
+            ? null
+            : (
+              <RequirementSwitchLine
+                controls={controls.designBinding}
+                t={t}
+                onMore={() => { setBindingOpen(true); setAboutOpen(false); setReasonOpen(false); setBindingList(n => n + 1) }}
+              />
+            )}
           <div className="osw-chat-body" data-os-optics-chat-body="">
             {renderSlot(SESSION_SLOT, {})}
           </div>
