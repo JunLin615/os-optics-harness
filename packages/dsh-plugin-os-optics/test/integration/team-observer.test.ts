@@ -40,6 +40,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { pluginTarball } from '../support/plugin-tarball.ts'
 import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
 import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
@@ -77,14 +78,7 @@ function teamRel(wsPath: string, writer?: string): string {
 const PATH = [SHIM_DIR, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':')
 
 function tarball(): string {
-  const given = process.env.OS_OPTICS_WB_TARBALL
-  if (given !== undefined && given !== '') return given
-  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: PKG_DIR, stdio: ['ignore', 'ignore', 'inherit'] })
-  const out = execFileSync(process.execPath, ['scripts/pack.mjs'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-  const path = out.trim().split('\n').at(-1) ?? ''
-  if (!existsSync(path)) throw new Error(`pack did not produce a tarball: ${out}`)
-  process.env.OS_OPTICS_WB_TARBALL = path
-  return path
+  return pluginTarball()
 }
 
 /**

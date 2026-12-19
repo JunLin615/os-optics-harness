@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { pluginTarball } from '../support/plugin-tarball.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { DESIGN_STOP_PATH } from '../../src/design-stop-contract.ts'
@@ -46,14 +47,7 @@ interface Runtime {
 const TIMEOUT = 600_000
 
 function tarball(): string {
-  const given = process.env.OS_OPTICS_WB_TARBALL
-  if (given !== undefined && given !== '') return given
-  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: PKG_DIR, stdio: ['ignore', 'ignore', 'inherit'] })
-  const out = execFileSync(process.execPath, ['scripts/pack.mjs'], { cwd: PKG_DIR, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-  const path = out.trim().split('\n').at(-1) ?? ''
-  if (!existsSync(path)) throw new Error(`pack did not produce a tarball: ${out}`)
-  process.env.OS_OPTICS_WB_TARBALL = path
-  return path
+  return pluginTarball()
 }
 
 /**
