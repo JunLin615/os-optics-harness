@@ -1914,7 +1914,14 @@ export const SANDBOX_DENIAL_WORDS: readonly string[] = Object.freeze(['read-only
  */
 export const DENIAL_MARKERS: readonly string[] = Object.freeze(['UnauthorizedAccessException', '[WinError 5]', '[Errno 13]', '[Errno 30]',
   'EACCES', 'EPERM', 'EROFS', 'WRITE_DENIED'])
-/** The same denials in Chinese (Windows' "access is denied", Linux's "permission denied" and "read-only file system"). */
+/**
+ * The same denials in Chinese (Windows' "access is denied", Linux's "permission denied" and "read-only file system").
+ * They help only where the output really is UTF-8 (a shell in a zh_CN.UTF-8 locale, a program that writes UTF-8). A
+ * read-only Windows PowerShell on a Chinese system writes its messages in the console's code page (GBK: its UTF-8
+ * preamble fails there), and the runtime reads them as UTF-8, so these words arrive as U+FFFD. Detection there rests
+ * on the ASCII markers above (`UnauthorizedAccessException` in the record's details) and, at exit 0, on the workspace
+ * path the record's message names (`deniedPaths`).
+ */
 export const DENIAL_PHRASES_ZH: readonly string[] = Object.freeze(['拒绝访问', '访问被拒绝', '权限不够', '只读文件系统'])
 /** The file tools' refusals by the file sandbox (and an escalation that could not be approved). */
 const SANDBOX_REFUSALS: ReadonlySet<string> = new Set(['FS_SANDBOX_DENIED', 'SANDBOX_ESCALATION_REJECTED'])
@@ -1939,13 +1946,54 @@ function streamText(stream: unknown): string {
 }
 
 const QUOTED_PATH = /'([^'\r\n]+)'|"([^"\r\n]+)"|“([^”\r\n]+)”|‘([^’\r\n]+)’/g
+/** An absolute Windows path in a message whose quotes were lost (GBK read as UTF-8: they became U+FFFD, and so did the
+ *  text around the path; the path's ASCII stays). */
+const ABSOLUTE_PATH = /(?:[A-Za-z]:[\\/]|\\\\)[^\uFFFD\r\n:*?"<>|“”‘’]+/g
 /** How a shell's own denial starts, after the path it names (`x: Permission denied`). */
 const SHELL_DENIAL_START = /^(?:read-only file system|permission denied|operation not permitted|access is denied|只读文件系统|权限不够|拒绝访问)/i
+/** The position line of a Windows PowerShell error record ends in two numbers (`At line:1 char:129`, `At C:\x.ps1:3
+ *  char:1`, `所在位置 行:1 字符: 129`, also garbled); the record's source line (`+ ...`, column 0) follows it. */
+const RECORD_POSITION = /\d+\D+\d+\s*$/
+/** The first line of a cmdlet's error record (`Set-Content : `, `out-file : `). */
+const RECORD_START = /^[A-Za-z][\w-]*(?:\.exe)? : /
+/** At most this many lines of a record's message (a long path wraps over several). */
+const RECORD_MESSAGE_LINES = 8
+
+/** A Windows PowerShell error record in a stderr's lines: its message (`first` up to `position`), its position line
+ *  and its detail lines (source, caret, `+ CategoryInfo`, `+ FullyQualifiedErrorId`, up to `last`). */
+interface ErrorRecord { readonly first: number; readonly position: number; readonly last: number }
+
+function errorRecords(lines: readonly string[]): ErrorRecord[] {
+  const records: ErrorRecord[] = []
+  let floor = 0
+  for (let p = 1; p + 1 < lines.length; p++) {
+    if (!/^\+ /.test(lines[p + 1]!) || /^\s*\+/.test(lines[p]!) || !RECORD_POSITION.test(lines[p]!)) continue
+    let first = p
+    while (first > floor && p - first < RECORD_MESSAGE_LINES && lines[first - 1]!.trim() !== '' && !/^\s*\+/.test(lines[first - 1]!)) {
+      first--
+      if (RECORD_START.test(lines[first]!)) break
+    }
+    if (first === p) continue
+    // The detail lines: `+ ...` at column 0, indented ones, and the wrapped rest of an indented one.
+    let last = p + 1
+    while (last + 1 < lines.length && lines[last + 1]!.trim() !== '' && /^(?:\+|\s)/.test(lines[last + 1]!)) last++
+    records.push({ first, position: p, last })
+    floor = last + 1
+    p = last
+  }
+  return records
+}
 
 /**
  * The paths the denial lines of a stderr name: quoted ones (Python, PowerShell, Node, coreutils: `'x'`, `"x"`, `“x”`)
  * and otherwise the one a shell puts before the denial (`bash: line 1: x: Read-only file system`). A line without a
  * path names none. Python's doubled backslashes are undone.
+ *
+ * A Windows PowerShell error record is read as one message: PowerShell wraps it at the console width, so its quoted
+ * path often starts on the next line or runs over several (`Access to the path \r\n'C:\...\des\r\nigns\...' is
+ * denied.`); the message lines are joined up to the record's position line. The record names a denial in its message
+ * or in its details (`UnauthorizedAccessException`), and in its message only its path: where the quotes were garbled
+ * (a zh-CN console's GBK read as UTF-8), the absolute path in the message.
  */
 export function deniedPaths(stderr: string): string[] {
   const lines = stderr.split(/\r?\n/)
@@ -1954,14 +2002,25 @@ export function deniedPaths(stderr: string): string[] {
     const plain = path.includes('\\\\') ? path.replace(/\\\\/g, '\\') : path
     if (plain.trim() !== '' && !paths.includes(plain)) paths.push(plain)
   }
+  const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
+  const inRecord = new Set<number>()
+  for (const record of errorRecords(lines)) {
+    for (let k = record.first; k <= record.last; k++) inRecord.add(k)
+    const message = lines.slice(record.first, record.position)
+    if (!namesDenial(message.join('\n')) && !namesDenial(lines.slice(record.position + 1, record.last + 1).join('\n'))) continue
+    const joined = message.join('')
+    const quoted = quotes(joined)
+    if (quoted.length > 0) quoted.forEach(add)
+    else if (joined.includes('\uFFFD')) for (const match of joined.matchAll(ABSOLUTE_PATH)) add(match[0].trimEnd())
+  }
   for (let i = 0; i < lines.length; i++) {
+    if (inRecord.has(i)) continue
     const line = lines[i]!
     const next = lines[i + 1] ?? ''
     // A wrapped Chinese phrase ends on the next line: that pair is one denial line.
     if (!namesDenial(line) && !(namesDenial(`${line}\n${next}`) && !namesDenial(next))) continue
-    const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
     const opens = /['"“‘]/.test(line)
-    // A quoted path the console wrapped onto the next line is joined again (PowerShell breaks at the width, no indent).
+    // A quoted path the console wrapped onto the next line is joined again (a console breaks at the width, no indent).
     const quoted = quotes(line).length > 0 || !opens ? quotes(line) : quotes(`${line}${next}`)
     if (quoted.length > 0) {
       quoted.forEach(add)
@@ -2034,30 +2093,51 @@ export function withoutPreambleErrors(text: string): string {
   return lines.filter((_line, index) => !drop.has(index)).join('')
 }
 
+/** The runtime's marker lines after a shell result's output (the pwsh tool's, a promoted call's, `job_output`'s). */
+const RESULT_MARKER = String.raw`\[(?:sandbox|exit code|timed out|stopped|killed by signal|still running after|status:|some output was dropped)`
+const EMPTY_STDERR = new RegExp(String.raw`\[stderr\]\r?\n(?=(?:${RESULT_MARKER}[^\n]*\]\r?\n?)*$)`)
+const STARTS_WITH_MARKER = new RegExp(`^${RESULT_MARKER}`)
+
 /**
  * A PowerShell result's text without the preamble's error records (`withoutPreambleErrors`); a `[stderr]` section
- * left empty goes, and a text left empty says `(no output)`, as the runtime renders one.
+ * left empty goes, and a text left with markers only says `empty` before them, as the runtime renders one (`(no
+ * output)` for a finished call, `(no new output)` for `job_output`, nothing for a call moved to the background).
  */
-export function withoutPreambleText(text: string): string {
+export function withoutPreambleText(text: string, empty = '(no output)'): string {
   const stripped = withoutPreambleErrors(text)
   if (stripped === text) return text
-  const tidy = stripped.replace(/\[stderr\]\r?\n(?=(?:\[(?:sandbox|exit code|timed out|stopped|killed by signal)[^\n]*\]\r?\n?)*$)/, '')
-  if (tidy.trim() === '') return '(no output)'
-  return /^\[(?:sandbox|exit code|timed out|stopped|killed by signal)/.test(tidy) ? `(no output)\n${tidy}` : tidy
+  const tidy = stripped.replace(EMPTY_STDERR, '')
+  if (tidy.trim() === '') return empty
+  return empty !== '' && STARTS_WITH_MARKER.test(tidy) ? `${empty}\n${tidy}` : tidy
 }
 
 /** A PowerShell result's content blocks without the preamble's error records (`withoutPreambleText`); the same array
  *  when nothing changed. */
-export function withoutPreambleContent(content: readonly ContentBlockLike[]): readonly ContentBlockLike[] {
+export function withoutPreambleContent(content: readonly ContentBlockLike[], empty?: string): readonly ContentBlockLike[] {
   let changed = false
   const out = content.map((block) => {
     if (typeof block.text !== 'string') return block
-    const text = withoutPreambleText(block.text)
+    const text = withoutPreambleText(block.text, empty)
     if (text === block.text) return block
     changed = true
     return { ...block, text }
   })
   return changed ? out : content
+}
+
+/** The tools whose results carry a PowerShell's output: `pwsh` (finished, or moved to the background) and `job_output`. */
+const PREAMBLE_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'job_output'])
+
+/**
+ * `tools/post-execute`'s decision for a call's result without the PowerShell preamble's error records
+ * (`withoutPreambleContent`): the same decision when nothing matched, or when another listener blocked the call.
+ */
+export function withoutPreambleResult(tool: string, result: ExecutionResultLike, decision: PostDecision): PostDecision {
+  if (decision.kind !== 'accept' || result.isError || !PREAMBLE_TOOLS.has(tool)) return decision
+  const content = decision.content ?? result.content
+  const kind = (result.value as { kind?: unknown } | null | undefined)?.kind
+  const stripped = withoutPreambleContent(content, tool === 'job_output' ? '(no new output)' : kind === 'promoted' ? '' : '(no output)')
+  return stripped === content ? decision : { ...decision, content: [...stripped] }
 }
 
 /** The runtime's escalation hint (`[sandbox: escalation available — ...]`): nobody can approve one for a conversation that
@@ -2950,13 +3030,19 @@ export function readOnlyRule(windows = false): string {
 /**
  * The refusal of a file tool's write outside the workspace of a conversation that has not chosen (`DESIGN_SCOPE`): the
  * file sandbox refused it, and choosing would not change that (a bound conversation writes inside its working folder
- * only), so it counts for nothing and the text does not send the model to choose for it.
+ * only), so it counts for nothing and the text does not send the model to choose for it. `binding`: the conversation
+ * chose while the call ran (its result came after), so the text names the working folder it has now.
  */
-export function outsideWriteText(paths: readonly string[], workspace: string): string {
-  const named = paths.length === 0 ? 'This file' : paths.map(path => JSON.stringify(path)).join(', ')
-  return `${named} ${paths.length > 1 ? 'are' : 'is'} outside this conversation's workspace ${workspace}; nothing was written. `
-    + 'This conversation may not write outside its working folder, and that stays so after it has chosen a requirement, so choosing one '
-    + 'would not make this call work. Write the file inside the working folder once this conversation has a requirement, or leave it out.'
+export function outsideWriteText(paths: readonly string[], workspace: string, binding?: Pick<DesignBinding, 'dir'>): string {
+  const named = paths.length === 0 ? 'This file' : paths.map(path => `'${path}'`).join(', ')
+  const head = `${named} ${paths.length > 1 ? 'are' : 'is'} outside this conversation's workspace ${workspace}; nothing was written. `
+  if (binding !== undefined) {
+    return `${head}This conversation's file tools may not write outside its working folder${binding.dir === undefined ? '' : ` ${binding.dir}`}: `
+      + 'write the file inside it, or leave it out.'
+  }
+  return `${head}This conversation's file tools may not write outside its working folder, and that stays so after it has chosen a `
+    + 'requirement, so choosing one would not make this call work. Write the file inside the working folder once this conversation '
+    + 'has a requirement, or leave it out.'
 }
 /** The same where the person chose the conversation's mode themselves (Workspace Write or Full access): the plugin
  *  holds nothing read-only there, and only the file tools are refused. */
@@ -3977,11 +4063,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     return await ready(now) ?? outOfScope(exec, agent, now, now.origin === 'auto') ?? decision
   }
 
+  // Every PowerShell result, whatever the hold: in a read-only sandbox (the plugin's hold, the person's own Read Only)
+  // Windows PowerShell runs in ConstrainedLanguage, so the runtime's UTF-8 preamble fails before every command, and its
+  // two error records go from the result (`withoutPreambleErrors`): a finished call's, one moved to the background at
+  // its timeout (`promoted`), and its later `job_output` reads. Everything else stays; elsewhere nothing matches.
+  //
   // A held conversation's result. The call ran read-only (marked before it ran, `heldCalls`; or its Session is still
   // held): its conversation may have chosen meanwhile (the lead's own `continue` in the same step, the person's click),
   // which gives the mode back before the result comes here.
-  // - PowerShell on Windows runs in ConstrainedLanguage there: the runtime's UTF-8 preamble fails before every command,
-  //   and its two error records go from the result (`withoutPreambleErrors`); everything else stays.
   // - A shell command whose write the read-only sandbox blocked (`blockedWrite`: a failed command with a denial in any
   //   language; an exit 0 only for a path inside the workspace), or a file tool the file sandbox refused: the runtime's
   //   escalation hint goes (nobody can approve it), the choice comes in its place, and the write counts as one refused
@@ -3991,17 +4080,17 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     const decision = await next()
     const agent = exec.agent
     const ranHeld = heldCalls.delete(exec)
-    if (agent === undefined || (!ranHeld && store.holdOf(agent.id) === undefined)) return decision
-    if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined) return decision
+    const clean = withoutPreambleResult(exec.name, result, decision)
+    if (agent === undefined || (!ranHeld && store.holdOf(agent.id) === undefined)) return clean
+    if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined) return clean
     const shell = isShellCall(exec.name, exec.arguments)
     const confined = shell && !result.isError && (result.value as { sandbox?: { mode?: unknown } } | undefined)?.sandbox?.mode === 'read-only'
-    const content = confined && exec.name === 'pwsh' ? withoutPreambleContent(result.content) : result.content
+    const content = clean.kind === 'accept' && clean.content !== undefined ? clean.content : result.content
     const more = decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }
-    const kept: PostDecision = content === result.content ? decision : { kind: 'accept', content: [...content], ...more }
     let caller: Caller
-    try { caller = callerOf(agent) } catch { return kept }
+    try { caller = callerOf(agent) } catch { return clean }
     const workspace = caller.workspace
-    if (workspace === undefined) return kept
+    if (workspace === undefined) return clean
     const api = pathApi(platform)
     const own = workingDirectory(agent, agent.session.header) ?? workspace
     let blocked = false
@@ -4015,9 +4104,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       const paths = writtenPaths(exec.name, exec.arguments)
       if (paths.length > 0 && paths.every(path => !insideFolder(workspace, api.resolve(own, path), platform))) outside = paths
     }
-    if (!blocked) return kept
+    if (!blocked) return clean
     if (outside.length > 0) {
-      return { kind: 'block', feedback: [{ type: 'text', text: outsideWriteText(outside, workspace) }], info: { name: DENIAL_INFO_NAME, code: 'DESIGN_SCOPE' }, ...more }
+      return { kind: 'block', feedback: [{ type: 'text', text: outsideWriteText(outside, workspace, store.bindingFor(agent.id)) }], info: { name: DENIAL_INFO_NAME, code: 'DESIGN_SCOPE' }, ...more }
     }
     const subject = shell ? 'command' : 'call'
     const answer = (text: string): PostDecision => (shell

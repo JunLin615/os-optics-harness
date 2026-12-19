@@ -2031,12 +2031,48 @@ const setContentDenied = (path: string): string => `Set-Content : Access to the 
   + '+ ... Encoding]::new($false); Set-Content -Path probe.txt -Value hi; Write- ...\r\n+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
   + '    + CategoryInfo          : PermissionDenied: (probe.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n'
   + '    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n'
-/** A refused Set-Content with the zh-CN display language (ro-check-harness\zh\err.txt): no English word in it. */
+/** A refused Set-Content with the zh-CN display language (ro-check-harness\zh\err.txt), as a program that writes UTF-8
+ *  would show it: no English word in it. */
 const SET_CONTENT_ZH = 'Set-Content : 对路径“D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\locked.txt”的访问\r\n'
   + '被拒绝。\r\n所在位置 D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\zh.ps1:3 字符: 1\r\n'
   + '+ Set-Content -Path .\\locked.txt -Value y\r\n+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
   + '    + CategoryInfo          : NotSpecified: (:) [Set-Content], UnauthorizedAccessException\r\n'
   + '    + FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n'
+/**
+ * What the runtime really gets from a read-only Windows PowerShell on a zh-CN system: its preamble fails, so it writes
+ * in the console's code page (GBK), and the runtime reads the bytes as UTF-8 (dsh-pwsh-local). These are the stderr
+ * bytes of `Set-Content -Path locked.txt -Value y; 'after'` (exit 0) in ro-check5-harness\zhws (out-zh.json): the two
+ * preamble records, then the refusal. Its Chinese words and its quotes arrive as U+FFFD; its ASCII stays.
+ */
+const ZH_GBK_STDERR = Buffer.from(''
+  + 'zt63qLS0vajA4NDNoaO0y9Pv0dTEo8q9vfbWp7PWusvQxMDg0M2how0Ky/nU2s671sMg0NA6MSDX1rf7OiAxDQorIFtDb25zb2xlXTo6T3V0cHV0RW5j'
+  + 'b2RpbmcgPSBbU3lzdGVtLlRleHQuVVRGOEVuY29kaW5nXTo6bmV3KCRmYWxzZSk7ICAuLi4NCisgfn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+'
+  + 'fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fg0KICAgICsgQ2F0ZWdvcnlJbmZvICAgICAgICAgIDogSW52YWxpZE9wZXJhdGlvbjog'
+  + 'KDopIFtdo6xSdW50aW1lRXhjZXB0aW9uDQogICAgKyBGdWxseVF1YWxpZmllZEVycm9ySWQgOiBDYW5ub3RDcmVhdGVUeXBlQ29uc3RyYWluZWRMYW5n'
+  + 'dWFnZQ0KIA0Kzt63qLS0vajA4NDNoaO0y9Pv0dTEo8q9vfbWp7PWusvQxMDg0M2how0Ky/nU2s671sMg0NA6MSDX1rf7OiA3MA0KKyAuLi4gZXcoJGZh'
+  + 'bHNlKTsgJE91dHB1dEVuY29kaW5nID0gW1N5c3RlbS5UZXh0LlVURjhFbmNvZGluZ106Om5ldygkZmFsc2UpIC4uLg0KKyAgICAgICAgICAgICAgICAg'
+  + 'fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+DQogICAgKyBDYXRlZ29yeUluZm8gICAgICAgICAg'
+  + 'OiBJbnZhbGlkT3BlcmF0aW9uOiAoOikgW12jrFJ1bnRpbWVFeGNlcHRpb24NCiAgICArIEZ1bGx5UXVhbGlmaWVkRXJyb3JJZCA6IENhbm5vdENyZWF0'
+  + 'ZVR5cGVDb25zdHJhaW5lZExhbmd1YWdlDQogDQpTZXQtQ29udGVudCA6ILbUwre+tqGwRDpcY2FjaGVcY2xhdWRlLXRtcFxjbGF1ZGVcc1wwMTUxNTc4'
+  + 'Mjg5ODBcc2NyYXRjaHBhZFxyZXF0cmVlXHJvLWNoZWNrNS1oYXJuZXNzXHpod3NcbG9ja2VkLnR4dKGxtcQNCrfDzsqxu77cvvihow0Ky/nU2s671sMg'
+  + '0NA6MSDX1rf7OiAxMjkNCisgLi4uIEVuY29kaW5nXTo6bmV3KCRmYWxzZSk7IFNldC1Db250ZW50IC1QYXRoIGxvY2tlZC50eHQgLVZhbHVlIHk7ICdh'
+  + 'ZnRlciAuLi4NCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgIH5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn4NCiAgICArIENh'
+  + 'dGVnb3J5SW5mbyAgICAgICAgICA6IE5vdFNwZWNpZmllZDogKDopIFtTZXQtQ29udGVudF0sIFVuYXV0aG9yaXplZEFjY2Vzc0V4Y2VwdGlvbg0KICAg'
+  + 'ICsgRnVsbHlRdWFsaWZpZWRFcnJvcklkIDogU3lzdGVtLlVuYXV0aG9yaXplZEFjY2Vzc0V4Y2VwdGlvbixNaWNyb3NvZnQuUG93ZXJTaGVsbC5Db21t'
+  + 'YW5kcy5TZXRDb250ZW50Q29tbWFuZA0KIA0K', 'base64')
+const ZH_RUNTIME_STDERR = ZH_GBK_STDERR.toString('utf8')
+const ZH_WORKSPACE = 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\zhws'
+/** The refusals of PowerShell writes in the workspace that went on (exit 0), as the real ACL runner gave them in
+ *  read-only (ro-check5-harness\out-ro.json, hfix6): the console wrapped each quoted path onto the next line, or over
+ *  three. (The two preamble records came before each; `PREAMBLE_EN`.) */
+const WRAPPED: Readonly<Record<string, string>> = {
+  setThenEcho: "Set-Content : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\probe2.txt' is denied.\r\nAt line:1 char:129\r\n+ ... ncoding]::new($false); Set-Content -Path probe2.txt -Value hi; Write- ...\r\n+                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...s\\ws\\probe2.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n",
+  setDeepThenEcho: "Set-Content : Access to the path 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\des\r\nigns\\a-rather-long-folder-name-for-a-requirement\\solution-with-a-long-name-too\\runs\\r0001\\result-with-a-long-file-name.\r\njson' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\cache\\claude-tmp\\claude\\s\\015157828 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...-file-name.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n",
+  copyThenEcho: "Copy-Item : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\copy.json' is denied.\r\nAt line:1 char:129\r\n+ ... xt.UTF8Encoding]::new($false); Copy-Item notes.json copy.json; 'after ...\r\n+                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...s\\ws\\notes.json:FileInfo) [Copy-Item], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : CopyFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.CopyItemCommand\r\n \r\n",
+  removeThenEcho: "Remove-Item : Cannot remove item \r\nD:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\notes.json: Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\notes.json' is denied.\r\nAt line:1 char:129\r\n+ ... ystem.Text.UTF8Encoding]::new($false); Remove-Item notes.json; 'after ...\r\n+                                            ~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...s\\ws\\notes.json:FileInfo) [Remove-Item], Unauthoriz \r\n   edAccessException\r\n    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand\r\n",
+  outFileThenEcho: "out-file : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\hfix6\\ws-a-longer-name-0123456789ab\\probe3.txt' is \r\ndenied.\r\nAt line:1 char:129\r\n+ ... g = [System.Text.UTF8Encoding]::new($false); 'x' > probe3.txt; 'after ...\r\n+                                                  ~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : OpenError: (:) [Out-File], UnauthorizedAccessException\r\n    + FullyQualifiedErrorId : FileOpenFailure,Microsoft.PowerShell.Commands.OutFileCommand\r\n \r\n",
+}
+const CHECK_WS = 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws'
 const BOUND_LINE = '[os-optics: this conversation had not chosen a requirement when this command ran, so it ran read-only and the write was blocked. '
   + 'It has a requirement now and its commands can write again: run the command again]'
 
@@ -2077,12 +2113,13 @@ test('read-only on Windows (H1): the preamble\'s two error records go from a hel
   assert.ok(quiet.text.startsWith(`after\r\n[stderr]\n${setContentDenied(join(ws, 'probe.txt'))}\n[os-optics: this conversation has not chosen a requirement`), quiet.text)
   assert.ok(!quiet.text.includes('CannotCreateTypeConstrainedLanguage'))
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: CHOICE_REFUSALS_AUTONOMOUS })
-  // Bound (not held): the result is the runtime's.
+  // Bound (not held), and the person's own Read Only: the preamble's records go there too (R3), nothing else changes.
   await h.tool(lead, { action: 'continue', requirement: id })
-  assert.equal((await h.run(lead, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'x\r\n', stderr: PREAMBLE_EN })).text, `x\r\n[stderr]\n${PREAMBLE_EN}`)
-  // The person's own Read Only (not held by the plugin): the runtime's result as it came.
+  assert.equal((await h.run(lead, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'x\r\n', stderr: PREAMBLE_EN })).text, 'x\r\n')
   const careful = h.addAgent('S-careful', ws, undefined, 'idle', 'read-only')
-  assert.equal((await h.run(careful, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'x\r\n', stderr: PREAMBLE_EN })).text, `x\r\n[stderr]\n${PREAMBLE_EN}`)
+  assert.equal((await h.run(careful, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'x\r\n', stderr: PREAMBLE_EN })).text, 'x\r\n')
+  assert.equal((await h.run(careful, 'pwsh', { command: 'Get-Item nope' }, { stdout: '', stderr: `${PREAMBLE_EN}${OWN_CLM_ERROR}`, exitCode: 1 })).text,
+    `[stderr]\n${OWN_CLM_ERROR}[exit code: 1]`)
 })
 
 test('read-only on Windows (H1): the texts say what read-only changes for PowerShell there, and only there', () => {
@@ -2100,18 +2137,26 @@ test('read-only on Windows (H1): the texts say what read-only changes for PowerS
 })
 
 test('read-only (H2): a blocked write is told in any display language: the zh-CN Set-Content refusal gets the choice and counts, although the runtime saw no denial', async () => {
+  // The Chinese words count where the output is UTF-8 (a program that writes it, a shell in a zh_CN.UTF-8 locale).
   assert.equal(namesDenial(SET_CONTENT_ZH), true)
   assert.equal(['access is denied', 'access to the path', 'permission denied', 'operation not permitted'].some(word => SET_CONTENT_ZH.toLowerCase().includes(word)), false, 'no English word')
   assert.equal(namesDenial('Set-Content : 对路径“C:\\w\\x”的访问\r\n被拒绝。'), true, 'a phrase the console wrapped')
+  assert.equal(namesDenial('bash: line 1: x: 只读文件系统\n'), true)
+  // A read-only Windows PowerShell's GBK, as the runtime reads it: no Chinese word survives, the ASCII marker does.
+  assert.equal(new TextDecoder('gbk').decode(ZH_GBK_STDERR).includes('访问被拒绝'), true, 'the bytes say it in GBK')
+  assert.ok(ZH_RUNTIME_STDERR.includes('\uFFFD') && !['拒绝访问', '访问被拒绝', '权限不够', '只读文件系统'].some(word => ZH_RUNTIME_STDERR.includes(word)), 'no Chinese word as the runtime reads it')
+  assert.equal(namesDenial(ZH_RUNTIME_STDERR.replaceAll('UnauthorizedAccessException', 'X')), false, 'nothing else names it')
+  assert.equal(namesDenial(ZH_RUNTIME_STDERR), true, 'UnauthorizedAccessException does')
   const ws = tmp()
   const h = host()
   const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
   const lead = h.addAgent('S-lead', ws)
   await h.step(lead)
-  const zh = await h.run(lead, 'pwsh', { command: 'Set-Content -Path .\\locked.txt -Value y' }, { stdout: '', stderr: `${PREAMBLE_ZH}${SET_CONTENT_ZH}`, exitCode: 1 })
+  const zh = await h.run(lead, 'pwsh', { command: 'Set-Content -Path locked.txt -Value y' }, { stdout: '', stderr: ZH_RUNTIME_STDERR, exitCode: 1 })
   assert.equal(zh.result.value.sandbox.denied, false, 'the runtime knows its English words only')
-  assert.equal(zh.text, `[stderr]\n${SET_CONTENT_ZH}[exit code: 1]\n${EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_AUTONOMOUS)}`)
+  const refusal = ZH_RUNTIME_STDERR.slice(ZH_RUNTIME_STDERR.indexOf('Set-Content : '))
+  assert.equal(zh.text, `[stderr]\n${refusal}[exit code: 1]\n${EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_AUTONOMOUS)}`)
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: CHOICE_REFUSALS_AUTONOMOUS })
   // The Kit's own refusal code counts too.
   await h.step(lead)
@@ -2200,9 +2245,10 @@ test('read-only (H5): a file tool\'s write outside the workspace (temp) is refus
     const r = await h.run(lead, 'write', { file_path: file, content: 'x' }, { writes: true })
     allowed(r.pre)
     assert.deepEqual([r.post.kind, r.post.info], ['block', { name: DENIAL_INFO_NAME, code: 'DESIGN_SCOPE' }])
-    assert.equal(r.text, `${JSON.stringify(file)} is outside this conversation's workspace ${ws}; nothing was written. `
-      + 'This conversation may not write outside its working folder, and that stays so after it has chosen a requirement, so choosing one '
-      + 'would not make this call work. Write the file inside the working folder once this conversation has a requirement, or leave it out.')
+    assert.equal(r.text, `'${file}' is outside this conversation's workspace ${ws}; nothing was written. `
+      + 'This conversation\'s file tools may not write outside its working folder, and that stays so after it has chosen a requirement, so '
+      + 'choosing one would not make this call work. Write the file inside the working folder once this conversation has a requirement, or '
+      + 'leave it out.')
   }
   assert.match((await h.run(helper, 'write', { file_path: join(scratch, 'h.md'), content: 'x' }, { writes: true })).text, /is outside this conversation's workspace/)
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted')
@@ -2211,6 +2257,100 @@ test('read-only (H5): a file tool\'s write outside the workspace (temp) is refus
   // After choosing: refused before it runs, as the text said.
   await h.tool(lead, { action: 'continue', requirement: id })
   denied(await h.call(lead, 'write', { file_path: join(scratch, 'again.md'), content: 'x' }), 'DESIGN_SCOPE')
+})
+
+test('read-only (R1): PowerShell\'s refusal of a workspace write that went on (exit 0) is a blocked write also where the console wrapped its path, and in a zh-CN console\'s garbled text', async () => {
+  const win = (stderr: string, workspace: string, exitCode = 0): boolean =>
+    blockedWrite({ exitCode, stderr: { text: `${PREAMBLE_EN}${stderr}` }, sandbox: { mode: 'read-only', denied: false } }, { workspace, platform: 'win32' })
+  const deep = `${CHECK_WS}\\designs\\a-rather-long-folder-name-for-a-requirement\\solution-with-a-long-name-too\\runs\\r0001\\result-with-a-long-file-name.json`
+  const cases: readonly [string, string, string][] = [
+    ['setThenEcho', `${CHECK_WS}\\probe2.txt`, CHECK_WS],
+    ['setDeepThenEcho', deep, CHECK_WS],
+    ['copyThenEcho', `${CHECK_WS}\\copy.json`, CHECK_WS],
+    ['removeThenEcho', `${CHECK_WS}\\notes.json`, CHECK_WS],
+    ['outFileThenEcho', 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\hfix6\\ws-a-longer-name-0123456789ab\\probe3.txt',
+      'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\hfix6\\ws-a-longer-name-0123456789ab'],
+  ]
+  for (const [name, path, workspace] of cases) {
+    assert.deepEqual(deniedPaths(`${PREAMBLE_EN}${WRAPPED[name]!}`), [path], name)
+    assert.equal(win(WRAPPED[name]!, workspace), true, name)
+    assert.equal(win(WRAPPED[name]!, 'D:\\elsewhere'), false, `${name}: a path outside the workspace counts nothing at exit 0`)
+  }
+  // The zh-CN console's text as the runtime reads it: the quotes are U+FFFD, the absolute path in the message is ASCII.
+  assert.deepEqual(deniedPaths(ZH_RUNTIME_STDERR), [`${ZH_WORKSPACE}\\locked.txt`])
+  assert.equal(blockedWrite({ exitCode: 0, stderr: { text: ZH_RUNTIME_STDERR }, sandbox: { mode: 'read-only', denied: false } }, { workspace: ZH_WORKSPACE, platform: 'win32' }), true)
+  assert.equal(blockedWrite({ exitCode: 0, stderr: { text: ZH_RUNTIME_STDERR }, sandbox: { mode: 'read-only', denied: false } }, { workspace: 'D:\\elsewhere', platform: 'win32' }), false)
+  // A record that names no denial (a path that does not exist, the preamble's own) names no path; one-line forms stay.
+  assert.deepEqual(deniedPaths(`${PREAMBLE_EN}Get-Item : Cannot find path \r\n'C:\\w\\nope.txt' because it does not exist.\r\nAt line:1 char:129\r\n`
+    + '+ ... Get-Item nope.txt\r\n+     ~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : ObjectNotFound: (C:\\w\\nope.txt:String) [Get-Item], ItemNotFoundExcep \r\n   tion\r\n'
+    + '    + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand\r\n \r\n'), [])
+  assert.deepEqual(deniedPaths(setContentDenied('C:\\w\\a.txt')), ['C:\\w\\a.txt'])
+  // In a held conversation, a wrapped refusal at exit 0 gets the choice and counts (the path inside its workspace).
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
+  const lead = h.addAgent('S-lead', ws)
+  await h.step(lead)
+  const wrapped = WRAPPED.setThenEcho!.replace(`${CHECK_WS}\\probe2.txt`, join(ws, 'probe2.txt'))
+  const quiet = await h.run(lead, 'pwsh', { command: 'Set-Content -Path probe2.txt -Value hi; Write-Output after' }, { stdout: 'after\r\n', stderr: `${PREAMBLE_EN}${wrapped}` })
+  assert.equal(quiet.text, `after\r\n[stderr]\n${wrapped}\n${EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_AUTONOMOUS)}`)
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: CHOICE_REFUSALS_AUTONOMOUS })
+})
+
+test('read-only (R3): the preamble\'s records go from every PowerShell result, whatever the hold: a call moved to the background at its timeout, and its job_output reads', async () => {
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const careful = h.addAgent('S-careful', ws, undefined, 'idle', 'read-only')
+  await h.tool(careful, { action: 'continue', requirement: id })
+  const lead = h.addAgent('S-lead', ws)
+  for (const agent of [careful, lead]) {
+    // Promoted: the output so far (its stderr section), then the runtime's line (renderPwshPromoted); the value has no
+    // sandbox field.
+    const promoted = await h.begin(agent, 'pwsh', { command: 'os-optics-kit status' })
+    const value = { kind: 'promoted', cwd: ws, jobId: 'job-1', timeoutMs: 120000, output: `rows: 3\r\n[stderr]\n${PREAMBLE_EN}` }
+    const still = (await h.finish(promoted.exec, { isError: false, value, content: [{ type: 'text', text: `${value.output}[still running after 120000ms; moved to background job job-1]` }] })).text
+    assert.equal(still, 'rows: 3\r\n[still running after 120000ms; moved to background job job-1]', agent.id)
+    const quiet = await h.begin(agent, 'pwsh', { command: 'Start-Sleep 300' })
+    const silent = { kind: 'promoted', cwd: ws, jobId: 'job-2', timeoutMs: 120000, output: `[stderr]\n${PREAMBLE_EN}` }
+    assert.equal((await h.finish(quiet.exec, { isError: false, value: silent, content: [{ type: 'text', text: `${silent.output}[still running after 120000ms; moved to background job job-2]` }] })).text,
+      '[still running after 120000ms; moved to background job job-2]')
+    // job_output: the first read carries the records; a read left with nothing says so as the runtime does.
+    const read = await h.begin(agent, 'job_output', { job_id: 'job-3' })
+    const first = `[stderr]\n${PREAMBLE_EN}[status: completed, exit 0]`
+    assert.equal((await h.finish(read.exec, { isError: false, value: { text: `[stderr]\n${PREAMBLE_EN}`, job: {} }, content: [{ type: 'text', text: first }] })).text,
+      '(no new output)\n[status: completed, exit 0]')
+    const more = await h.begin(agent, 'job_output', { job_id: 'job-4' })
+    const text = `done\r\n[stderr]\n${PREAMBLE_ZH}${OWN_CLM_ERROR}[status: failed, exit 1]`
+    assert.equal((await h.finish(more.exec, { isError: false, value: { text: '', job: {} }, content: [{ type: 'text', text }] })).text,
+      `done\r\n[stderr]\n${OWN_CLM_ERROR}[status: failed, exit 1]`)
+    // A bash job's output and an error result are never touched.
+    const bash = await h.begin(agent, 'job_output', { job_id: 'job-5' })
+    assert.equal((await h.finish(bash.exec, { isError: false, value: { text: 'x', job: {} }, content: [{ type: 'text', text: 'x\n[status: running]' }] })).text, 'x\n[status: running]')
+  }
+  assert.equal(h.store.bindingFor('S-lead'), undefined)
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted')
+})
+
+test('read-only (R4): a file tool\'s write outside the workspace whose conversation chose while it ran is told the working folder it has now', async () => {
+  const ws = tmp()
+  const scratch = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws, undefined, 'running')
+  await h.step(lead)
+  const file = join(scratch, 'notes.md')
+  const { exec, pre, mode } = await h.begin(lead, 'write', { file_path: file, content: 'x' })
+  allowed(pre)
+  assert.equal(mode, 'read-only')
+  await h.tool(lead, { action: 'continue', requirement: id })
+  const dir = h.store.bindingFor('S-lead')!.dir!
+  const { post, text } = await h.finish(exec, sandboxResult('write', { file_path: file, content: 'x' }, mode, { writes: true }))
+  assert.deepEqual([post.kind, post.info], ['block', { name: DENIAL_INFO_NAME, code: 'DESIGN_SCOPE' }])
+  assert.equal(text, `'${file}' is outside this conversation's workspace ${ws}; nothing was written. `
+    + `This conversation's file tools may not write outside its working folder ${dir}: write the file inside it, or leave it out.`)
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted')
 })
 
 const ACL_RUNNER = join(import.meta.dirname, '..', '..', 'node_modules', '@deepseek-ai', 'dsh-sandbox-windows-acl', 'lib', 'runner.js')
