@@ -281,7 +281,8 @@ export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIG
 /**
  * Tool-gate refusals (`tools/pre-execute`). `DESIGN_SCOPE`: a bound Session's shell call whose explicit `workdir` is
  * outside the binding's working folder, or a file write outside it (a call without a workdir and relative paths run in
- * the folder). `DESIGN_TAKEN_OVER`: another conversation bound the same solution later (an explicit `continue` or
+ * the folder); also, after the call, a file write outside the workspace that the read-only sandbox of an unbound
+ * conversation refused (choosing would not let it run, so it counts for nothing). `DESIGN_TAKEN_OVER`: another conversation bound the same solution later (an explicit `continue` or
  * `solution`); this one writes again only after its own explicit `continue` or `solution`. `DESIGN_UNAVAILABLE`: the
  * working folder a write needs could not be registered, made or prepared (a file in the way, an unwritable store);
  * nothing ran. `REQUIREMENT_CHOICE`: a file tool's write (or a call that asks for sandbox escalation) of an unbound

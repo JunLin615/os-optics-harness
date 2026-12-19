@@ -1903,28 +1903,161 @@ const ENV_OVERRIDE = new RegExp([
 export function overridesBindingEnv(command: string): boolean { return ENV_OVERRIDE.test(command) }
 
 /**
- * The denial words of the runtime's sandbox backends on stderr (bwrap, Landlock, Seatbelt, the Windows ACL runner):
- * the runtime marks a denial only when the command also failed; a command that went on after a blocked write and
- * exited 0 is found by these.
+ * The denial words of the runtime's sandbox backends on stderr (bwrap, Landlock, Seatbelt, the Windows ACL runner),
+ * in English: the runtime marks a denial only when the command also failed, and only from these.
  */
 export const SANDBOX_DENIAL_WORDS: readonly string[] = Object.freeze(['read-only file system', 'permission denied', 'operation not permitted',
   'access is denied', 'access to the path'])
+/**
+ * Denial markers that do not depend on the system's language: the .NET exception, Python's and Windows' error numbers,
+ * the POSIX error names and the Kit's own refusal code (matched as whole words, any case).
+ */
+export const DENIAL_MARKERS: readonly string[] = Object.freeze(['UnauthorizedAccessException', '[WinError 5]', '[Errno 13]', '[Errno 30]',
+  'EACCES', 'EPERM', 'EROFS', 'WRITE_DENIED'])
+/** The same denials in Chinese (Windows' "access is denied", Linux's "permission denied" and "read-only file system"). */
+export const DENIAL_PHRASES_ZH: readonly string[] = Object.freeze(['拒绝访问', '访问被拒绝', '权限不够', '只读文件系统'])
 /** The file tools' refusals by the file sandbox (and an escalation that could not be approved). */
 const SANDBOX_REFUSALS: ReadonlySet<string> = new Set(['FS_SANDBOX_DENIED', 'SANDBOX_ESCALATION_REJECTED'])
 
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const MARKER_PATTERN = new RegExp(DENIAL_MARKERS.map(marker => `(?<![\\w])${escapeRegExp(marker)}(?![\\w])`).join('|'), 'i')
+
+/** Whether a text names a denial: an English word, a marker or a Chinese phrase. PowerShell wraps its error records at
+ *  the console width (`Unauthorized \r\n   AccessException`, `的访问\r\n被拒绝`), so wrapped lines are joined too. */
+export function namesDenial(text: string): boolean {
+  const spaced = text.replace(/[ \t]*\r?\n[ \t]*/g, ' ').toLowerCase()
+  const joined = text.replace(/[ \t]*\r?\n[ \t]*/g, '')
+  return SANDBOX_DENIAL_WORDS.some(word => spaced.includes(word)) || MARKER_PATTERN.test(text) || MARKER_PATTERN.test(joined)
+    || DENIAL_PHRASES_ZH.some(phrase => joined.includes(phrase))
+}
+
+/** A stream of a shell result as text (`{text}` or a plain string). */
+function streamText(stream: unknown): string {
+  if (typeof stream === 'string') return stream
+  const text = (stream as { text?: unknown } | null | undefined)?.text
+  return typeof text === 'string' ? text : ''
+}
+
+const QUOTED_PATH = /'([^'\r\n]+)'|"([^"\r\n]+)"|“([^”\r\n]+)”|‘([^’\r\n]+)’/g
+/** How a shell's own denial starts, after the path it names (`x: Permission denied`). */
+const SHELL_DENIAL_START = /^(?:read-only file system|permission denied|operation not permitted|access is denied|只读文件系统|权限不够|拒绝访问)/i
+
+/**
+ * The paths the denial lines of a stderr name: quoted ones (Python, PowerShell, Node, coreutils: `'x'`, `"x"`, `“x”`)
+ * and otherwise the one a shell puts before the denial (`bash: line 1: x: Read-only file system`). A line without a
+ * path names none. Python's doubled backslashes are undone.
+ */
+export function deniedPaths(stderr: string): string[] {
+  const lines = stderr.split(/\r?\n/)
+  const paths: string[] = []
+  const add = (path: string): void => {
+    const plain = path.includes('\\\\') ? path.replace(/\\\\/g, '\\') : path
+    if (plain.trim() !== '' && !paths.includes(plain)) paths.push(plain)
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    const next = lines[i + 1] ?? ''
+    // A wrapped Chinese phrase ends on the next line: that pair is one denial line.
+    if (!namesDenial(line) && !(namesDenial(`${line}\n${next}`) && !namesDenial(next))) continue
+    const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
+    const opens = /['"“‘]/.test(line)
+    // A quoted path the console wrapped onto the next line is joined again (PowerShell breaks at the width, no indent).
+    const quoted = quotes(line).length > 0 || !opens ? quotes(line) : quotes(`${line}${next}`)
+    if (quoted.length > 0) {
+      quoted.forEach(add)
+      continue
+    }
+    // A quote that does not close, or a detail line of a PowerShell error record (`+ CategoryInfo : ...`): no guess.
+    if (opens || /^\s*\+ /.test(line)) continue
+    // `<shell>: [line N: ]<path>: <denial>`: the part before the one that starts with the denial.
+    const parts = line.split(': ')
+    const at = parts.findIndex((part, index) => index > 0 && SHELL_DENIAL_START.test(part) && !namesDenial(parts.slice(0, index).join(': ')))
+    if (at <= 0) continue
+    const before = parts[at - 1]!.trim()
+    if (before === '' || /^line \d+$/.test(before) || /^\d+$/.test(before)) continue
+    // `cannot create x` (dash): the path is the last word, unless the part is a path itself.
+    add(/^(?:[/~.]|[A-Za-z]:[\\/]|\\\\)/.test(before) ? before : before.split(/\s+/).at(-1)!)
+  }
+  return paths
+}
+
+/** Where a shell command ran, for telling whether what it was denied lies inside the workspace. */
+export interface DenialPlace {
+  readonly workspace: string
+  /** The command's folder (relative paths resolve against it); default: the workspace. */
+  readonly cwd?: string | undefined
+  readonly platform?: NodeJS.Platform
+}
+
 /**
  * Whether a shell command's result (`bash`, `pwsh`: `{exitCode, stderr, sandbox: {mode, denied}}`) shows a write the
- * read-only sandbox blocked: the runtime's denial, or an exit 0 with a backend's denial words on stderr.
+ * read-only sandbox blocked:
+ * - a failed command: the runtime's denial, or a denial on stderr in any language (`namesDenial`: the runtime knows
+ *   the English words only);
+ * - a command that exited 0 (it went on after the blocked write): only when a path its denial names lies inside the
+ *   workspace (`place`). A warning about a cache outside it (Matplotlib's font cache) is a read that went well.
  */
-export function blockedWrite(value: unknown): boolean {
+export function blockedWrite(value: unknown, place?: DenialPlace): boolean {
   const result = value as { exitCode?: unknown; stderr?: unknown; sandbox?: { mode?: unknown; denied?: unknown } } | null | undefined
   if (result?.sandbox?.mode !== 'read-only') return false
-  if (result.sandbox.denied === true) return true
-  if (result.exitCode !== 0) return false
-  const stream = result.stderr
-  const text = typeof stream === 'string' ? stream : typeof (stream as { text?: unknown } | undefined)?.text === 'string' ? (stream as { text: string }).text : ''
-  const lower = text.toLowerCase()
-  return SANDBOX_DENIAL_WORDS.some(word => lower.includes(word))
+  const text = streamText(result.stderr)
+  if (result.exitCode !== 0) return result.sandbox.denied === true || namesDenial(text)
+  if (place === undefined) return false
+  const platform = place.platform ?? process.platform
+  const api = pathApi(platform)
+  const cwd = api.resolve(place.workspace, place.cwd ?? place.workspace)
+  return deniedPaths(text).some(path => insideFolder(place.workspace, api.resolve(cwd, path), platform))
+}
+
+/**
+ * Windows PowerShell's error records for the runtime's own UTF-8 preamble (`[Console]::OutputEncoding = ...;
+ * $OutputEncoding = ...;`, line 1 at char 1 and char 70), which a read-only sandbox's ConstrainedLanguage refuses
+ * before every command: `CannotCreateTypeConstrainedLanguage`, in any display language. The command's own errors stay
+ * (its text starts after the preamble, so never at those places). Unchanged text is returned as it came.
+ */
+export function withoutPreambleErrors(text: string): string {
+  if (!text.includes('CannotCreateTypeConstrainedLanguage')) return text
+  const lines = text.split(/(?<=\n)/)
+  const drop = new Set<number>()
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*\+ FullyQualifiedErrorId\s*:\s*CannotCreateTypeConstrainedLanguage\s*$/.test(lines[i]!)) continue
+    // Back to the position line (`At line:1 char:1`, `所在位置 行:1 字符: 1`): the source, caret and category lines
+    // between start with `+`.
+    let at = i - 1
+    while (at > 0 && i - at <= 5 && /^\s*\+/.test(lines[at]!)) at--
+    if (at < 1 || i - at > 5 || !/[:：]\s*1\D*?[:：]\s*(?:1|70)\s*$/.test(lines[at]!.trimEnd()) || drop.has(at - 1)) continue
+    for (let k = at - 1; k <= i; k++) drop.add(k)
+    // The blank line PowerShell writes after a record.
+    if (i + 1 < lines.length && lines[i + 1]!.trim() === '') drop.add(i + 1)
+  }
+  if (drop.size === 0) return text
+  return lines.filter((_line, index) => !drop.has(index)).join('')
+}
+
+/**
+ * A PowerShell result's text without the preamble's error records (`withoutPreambleErrors`); a `[stderr]` section
+ * left empty goes, and a text left empty says `(no output)`, as the runtime renders one.
+ */
+export function withoutPreambleText(text: string): string {
+  const stripped = withoutPreambleErrors(text)
+  if (stripped === text) return text
+  const tidy = stripped.replace(/\[stderr\]\r?\n(?=(?:\[(?:sandbox|exit code|timed out|stopped|killed by signal)[^\n]*\]\r?\n?)*$)/, '')
+  if (tidy.trim() === '') return '(no output)'
+  return /^\[(?:sandbox|exit code|timed out|stopped|killed by signal)/.test(tidy) ? `(no output)\n${tidy}` : tidy
+}
+
+/** A PowerShell result's content blocks without the preamble's error records (`withoutPreambleText`); the same array
+ *  when nothing changed. */
+export function withoutPreambleContent(content: readonly ContentBlockLike[]): readonly ContentBlockLike[] {
+  let changed = false
+  const out = content.map((block) => {
+    if (typeof block.text !== 'string') return block
+    const text = withoutPreambleText(block.text)
+    if (text === block.text) return block
+    changed = true
+    return { ...block, text }
+  })
+  return changed ? out : content
 }
 
 /** The runtime's escalation hint (`[sandbox: escalation available — ...]`): nobody can approve one for a conversation that
@@ -2806,6 +2939,25 @@ export const CHOICE_ROWS = 12
  * commands run in the runtime's read-only sandbox until it has chosen.
  */
 export const READ_ONLY_RULE = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
+/** What else read-only changes on Windows: PowerShell starts in ConstrainedLanguage there (it cannot write its policy
+ *  probe to temp), so the runtime's UTF-8 setting fails and cmdlets print in the console's code page. */
+export const WINDOWS_READ_ONLY_NOTE = 'On Windows, PowerShell then runs in constrained language: cmdlets work, .NET method calls do not, '
+  + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
+/** `READ_ONLY_RULE`, with `WINDOWS_READ_ONLY_NOTE` on Windows. */
+export function readOnlyRule(windows = false): string {
+  return windows ? `${READ_ONLY_RULE} ${WINDOWS_READ_ONLY_NOTE}` : READ_ONLY_RULE
+}
+/**
+ * The refusal of a file tool's write outside the workspace of a conversation that has not chosen (`DESIGN_SCOPE`): the
+ * file sandbox refused it, and choosing would not change that (a bound conversation writes inside its working folder
+ * only), so it counts for nothing and the text does not send the model to choose for it.
+ */
+export function outsideWriteText(paths: readonly string[], workspace: string): string {
+  const named = paths.length === 0 ? 'This file' : paths.map(path => JSON.stringify(path)).join(', ')
+  return `${named} ${paths.length > 1 ? 'are' : 'is'} outside this conversation's workspace ${workspace}; nothing was written. `
+    + 'This conversation may not write outside its working folder, and that stays so after it has chosen a requirement, so choosing one '
+    + 'would not make this call work. Write the file inside the working folder once this conversation has a requirement, or leave it out.'
+}
 /** The same where the person chose the conversation's mode themselves (Workspace Write or Full access): the plugin
  *  holds nothing read-only there, and only the file tools are refused. */
 export const OWN_MODE_RULE = 'Until it has chosen, this conversation\'s file writes are refused; its commands run in the permission mode the user chose.'
@@ -2839,7 +2991,7 @@ const requirementCount = (rows: readonly DesignSummary[]): string => {
  * @param options - `short`: for a command's result (no reading advice and no rule: the result's own line says it);
  *   `readOnly`: false where the person chose the conversation's mode (`OWN_MODE_RULE`).
  */
-function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined, options: { short?: boolean; readOnly?: boolean } = {}): string[] {
+function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined, options: { short?: boolean; readOnly?: boolean; windows?: boolean } = {}): string[] {
   const own = rows.filter(row => row.status !== 'historical')
   const shown = own.slice(0, CHOICE_ROWS)
   const lines = shown.map((row, index) => choiceRow(row, index, true))
@@ -2853,7 +3005,7 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
   if (options.short !== true) {
     lines.push(`You may read before you choose: \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
       + 'solutions and newest node; for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.')
-    lines.push(options.readOnly === false ? OWN_MODE_RULE : READ_ONLY_RULE)
+    lines.push(options.readOnly === false ? OWN_MODE_RULE : readOnlyRule(options.windows))
   }
   const decide = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
   lines.push(mode === 'user-directed'
@@ -2868,13 +3020,14 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
  * The refusal of a write of a conversation's lead that has not chosen a requirement, in a workspace that already has
  * requirements (`REQUIREMENT_CHOICE`). The same text at every refusal, until the lead chooses.
  * @param rows - the workspace's requirements, most recently changed first (the historical row included, if any).
- * @param options - `mode`: the design mode in force; `readOnly`: false where the person chose the conversation's mode.
+ * @param options - `mode`: the design mode in force; `readOnly`: false where the person chose the conversation's mode;
+ *   `windows`: the Host runs on Windows (`WINDOWS_READ_ONLY_NOTE`).
  */
-export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined; readOnly?: boolean } = {}): string {
+export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined; readOnly?: boolean; windows?: boolean } = {}): string {
   return [
     `This conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed. `
       + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
-    ...choiceBody(rows, options.mode, { readOnly: options.readOnly !== false }),
+    ...choiceBody(rows, options.mode, { readOnly: options.readOnly !== false, windows: options.windows === true }),
     'Then run this call again. Writes are refused until this conversation has a requirement.',
   ].join('\n')
 }
@@ -2883,11 +3036,11 @@ export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: 
  * The refusal of a helper's write in a conversation whose lead has not chosen a requirement (`REQUIREMENT_CHOICE`). A
  * helper can make neither answer, so the text holds no call: only what to tell its lead, and to stop writing.
  */
-export function helperChoiceMessage(rows: readonly DesignSummary[], options: { readOnly?: boolean } = {}): string {
+export function helperChoiceMessage(rows: readonly DesignSummary[], options: { readOnly?: boolean; windows?: boolean } = {}): string {
   return [
     `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed.`,
     HELPER_TOLD,
-    options.readOnly === false ? OWN_MODE_RULE : READ_ONLY_RULE,
+    options.readOnly === false ? OWN_MODE_RULE : readOnlyRule(options.windows),
   ].join('\n')
 }
 
@@ -2922,11 +3075,11 @@ export function blockedWriteText(rows: readonly DesignSummary[], options: { mode
  * The notice a lead gets, once, when a helper of its conversation was refused a write because the conversation has no
  * requirement: the choice is the lead's, so the list and the answers go to it.
  */
-export function choiceNotice(rows: readonly DesignSummary[], mode: DesignMode | undefined, locale: MarkerLocale): unknown {
+export function choiceNotice(rows: readonly DesignSummary[], mode: DesignMode | undefined, locale: MarkerLocale, windows = false): unknown {
   const text = [
     `OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing was written. This workspace already has ${requirementCount(rows)}. `
       + 'Only you, its lead, can choose; your helpers cannot write until you have:',
-    ...choiceBody(rows, mode),
+    ...choiceBody(rows, mode, { windows }),
     'Then tell your helpers to go on. Writes of this conversation, your helpers\' included, are refused until it has a requirement.',
   ].join('\n')
   return noticeOf(text, SWITCH_SUMMARY[locale].choice)
@@ -2944,10 +3097,10 @@ export const FOLDER_CONTEXT_ORDER_AFTER = 'WORKING_DIRECTORY'
  * does) and the rule to bind first.
  * @param rows - the workspace's requirements for an unbound agent (undefined: unknown, the short rule only).
  * @param options - `helper`: a helper of the conversation; `readOnly`: false where the person chose the conversation's
- *   mode (its commands do not run read-only).
+ *   mode (its commands do not run read-only); `windows`: the Host runs on Windows (`WINDOWS_READ_ONLY_NOTE`).
  */
 export function folderContextText(store: DesignBindings, agentId: string | undefined, rows?: readonly DesignSummary[],
-                                  options: { helper?: boolean; readOnly?: boolean } = {}): string {
+                                  options: { helper?: boolean; readOnly?: boolean; windows?: boolean } = {}): string {
   if (agentId === undefined) return ''
   try {
     const binding = store.bindingFor(agentId)
@@ -2960,9 +3113,10 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
     }
     if (binding !== undefined) return ''
     const folder = 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.'
+    const windows = options.windows === true ? ` ${WINDOWS_READ_ONLY_NOTE}` : ''
     if (options.helper === true) {
       const rule = rows !== undefined && rows.some(row => row.status !== 'historical') && options.readOnly !== false
-        ? ' Until then its commands run read-only: reading works as usual; nothing can be written.' : ''
+        ? ` Until then its commands run read-only: reading works as usual; nothing can be written.${windows}` : ''
       return `This conversation has no requirement yet; its lead binds one with the \`${REQUIREMENT_TOOL}\` tool before design work is written.${rule} ${folder}`
     }
     const own = (rows ?? []).filter(row => row.status !== 'historical')
@@ -2977,7 +3131,7 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
       ...(own.length > shown.length ? [`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`] : []),
       (options.readOnly === false
         ? 'Until this conversation has chosen, its file writes are refused. '
-        : 'Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit\'s read commands included; nothing can be written. ')
+        : `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written.${windows} `)
         + `To write, choose with the \`${REQUIREMENT_TOOL}\` tool: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
         + `When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. ${folder}`,
     ].join('\n')
@@ -3341,6 +3495,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     warn: message => ctx.logger?.warn(message),
   })
   const platform = options.platform ?? process.platform
+  // The Windows texts say what read-only changes there besides writing (PowerShell's constrained language).
+  const windows = platform === 'win32'
   const seed = options.seed ?? kitSeeder(env, { platform })
   store.useWorkingCopies({ seed, platform, link: options.link })
   // Every shell call of an agent and every host-run Kit call carries its binding (identity-env.ts).
@@ -3675,7 +3831,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     choices.set(caller.root, asked)
     if (caller.id !== caller.root) {
       if (asked.notice === undefined) {
-        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title))
+        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), windows)
         notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
         ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
       }
@@ -3707,6 +3863,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
    *  its own is under way). */
   const mustChoose = (caller: Caller): boolean => caller.workspace !== undefined && registering.get(caller.root) === undefined
     && listDesigns(caller.workspace).length > 0
+
+  /** The calls that passed the gate while their Session was held (they run read-only), until their result comes. */
+  const heldCalls = new WeakSet<object>()
 
   // The gate: no command sets the binding itself. A conversation without a requirement in a workspace that has some
   // runs read-only (above) until its lead chooses: its commands run, a file tool's write and a call that asks for
@@ -3759,7 +3918,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       const held = (shell || writes) && holdReadOnly(agent, caller.root)
       const escalates = held && (exec.arguments as { sandbox_permissions?: unknown } | null)?.sandbox_permissions !== undefined
       const fileWrite = writes && isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))
-      if (!escalates && !fileWrite) return next()
+      if (!escalates && !fileWrite) {
+        const decision = await next()
+        // It runs read-only: its result is the hold's, also when the conversation chooses before the result comes back.
+        if (held && decision.kind === 'allow') heldCalls.add(exec)
+        return decision
+      }
       const decision = await next()
       if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
       const mode = await modeNow()
@@ -3769,8 +3933,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       const rows = summaries(caller.workspace!, deps)
       const readOnly = held || readOnlyFor(agent, caller.root)
       const kind = refuseWrite(agent, caller, rows, mode)
-      if (kind === 'helper') return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows, { readOnly }))
-      if (kind === 'lead') return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode, readOnly }))
+      if (kind === 'helper') return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows, { readOnly, windows }))
+      if (kind === 'lead') return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode, readOnly, windows }))
       return lastResort(exec, agent, caller, decision)
     }
     // A workspace without requirements: nothing to choose, so nothing runs read-only. The first write registers a
@@ -3813,33 +3977,58 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     return await ready(now) ?? outOfScope(exec, agent, now, now.origin === 'auto') ?? decision
   }
 
-  // A held conversation's result: a shell command whose write the read-only sandbox blocked (`sandbox.denied`, or exit 0
-  // with the backends' denial words on stderr: a command that went on after the blocked write), or a file tool the
-  // file sandbox refused (a path outside the workspace). The runtime's escalation hint goes (nobody can approve it);
-  // the choice comes in its place, and the write counts as one refused step, as a refusal before the call does.
+  // A held conversation's result. The call ran read-only (marked before it ran, `heldCalls`; or its Session is still
+  // held): its conversation may have chosen meanwhile (the lead's own `continue` in the same step, the person's click),
+  // which gives the mode back before the result comes here.
+  // - PowerShell on Windows runs in ConstrainedLanguage there: the runtime's UTF-8 preamble fails before every command,
+  //   and its two error records go from the result (`withoutPreambleErrors`); everything else stays.
+  // - A shell command whose write the read-only sandbox blocked (`blockedWrite`: a failed command with a denial in any
+  //   language; an exit 0 only for a path inside the workspace), or a file tool the file sandbox refused: the runtime's
+  //   escalation hint goes (nobody can approve it), the choice comes in its place, and the write counts as one refused
+  //   step, as a refusal before the call does. A file write outside the workspace (temp) is refused after choosing too:
+  //   its own text, and it counts for nothing.
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
     const agent = exec.agent
-    if (agent === undefined || store.holdOf(agent.id) === undefined) return decision
+    const ranHeld = heldCalls.delete(exec)
+    if (agent === undefined || (!ranHeld && store.holdOf(agent.id) === undefined)) return decision
     if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined) return decision
     const shell = isShellCall(exec.name, exec.arguments)
-    const blocked = shell ? !result.isError && blockedWrite(result.value)
-      : result.isError && FILE_WRITE_TOOLS.has(exec.name) && SANDBOX_REFUSALS.has(String(result.error?.info?.code ?? ''))
-    if (!blocked) return decision
-    let caller: Caller
-    try { caller = callerOf(agent) } catch { return decision }
-    if (caller.workspace === undefined) return decision
+    const confined = shell && !result.isError && (result.value as { sandbox?: { mode?: unknown } } | undefined)?.sandbox?.mode === 'read-only'
+    const content = confined && exec.name === 'pwsh' ? withoutPreambleContent(result.content) : result.content
     const more = decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }
+    const kept: PostDecision = content === result.content ? decision : { kind: 'accept', content: [...content], ...more }
+    let caller: Caller
+    try { caller = callerOf(agent) } catch { return kept }
+    const workspace = caller.workspace
+    if (workspace === undefined) return kept
+    const api = pathApi(platform)
+    const own = workingDirectory(agent, agent.session.header) ?? workspace
+    let blocked = false
+    let outside: string[] = []
+    if (shell) {
+      const workdir = (exec.arguments as { workdir?: unknown } | null)?.workdir
+      const cwd = typeof workdir === 'string' && workdir.trim() !== '' ? api.resolve(own, workdir) : own
+      blocked = confined && blockedWrite(result.value, { workspace, cwd, platform })
+    } else if (result.isError && FILE_WRITE_TOOLS.has(exec.name) && SANDBOX_REFUSALS.has(String(result.error?.info?.code ?? ''))) {
+      blocked = true
+      const paths = writtenPaths(exec.name, exec.arguments)
+      if (paths.length > 0 && paths.every(path => !insideFolder(workspace, api.resolve(own, path), platform))) outside = paths
+    }
+    if (!blocked) return kept
+    if (outside.length > 0) {
+      return { kind: 'block', feedback: [{ type: 'text', text: outsideWriteText(outside, workspace) }], info: { name: DENIAL_INFO_NAME, code: 'DESIGN_SCOPE' }, ...more }
+    }
     const subject = shell ? 'command' : 'call'
     const answer = (text: string): PostDecision => (shell
-      ? { kind: 'accept', content: [...withoutEscalationHint(result.content), { type: 'text', text: `\n${text}` }], ...more }
+      ? { kind: 'accept', content: [...withoutEscalationHint(content), { type: 'text', text: `\n${text}` }], ...more }
       : { kind: 'block', feedback: [{ type: 'text', text }], info: { name: DENIAL_INFO_NAME, code: 'REQUIREMENT_CHOICE' }, ...more })
     if (store.bindingFor(agent.id) !== undefined) return answer(blockedWriteText([], { outcome: 'bound', subject }))
     const mode = await modeNow()
-    const rows = summaries(caller.workspace, deps)
+    const rows = summaries(workspace, deps)
     const kind = refuseWrite(agent, caller, rows, mode)
-    if (kind === 'helper') return answer(shell ? blockedWriteText(rows, { helper: true }) : helperChoiceMessage(rows))
-    if (kind === 'lead') return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode }))
+    if (kind === 'helper') return answer(shell ? blockedWriteText(rows, { helper: true }) : helperChoiceMessage(rows, { windows }))
+    if (kind === 'lead') return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode, windows }))
     // The last resort, after the write was blocked: the conversation gets a requirement now, and the call is run again.
     const choosing = routing.get(caller.root)
     if (choosing !== undefined) await choosing
@@ -3849,7 +4038,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
     }
-    return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode }))
+    return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode, windows }))
   })
 
   // Each step of an agent: its number (the choice above is asked within one step), and a lead's pending switch markers.
@@ -3885,7 +4074,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       if (store.bindingFor(agent.id) !== undefined) return folderContextText(store, agent.id)
       const caller = callerOf(agent as LiveAgent)
       const rows = caller.workspace === undefined ? undefined : rowsOf(caller.workspace)
-      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root, readOnly: readOnlyFor(agent, caller.root) })
+      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root, readOnly: readOnlyFor(agent, caller.root), windows })
     } catch {
       return folderContextText(store, agent.id)
     }

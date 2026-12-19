@@ -20,10 +20,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, designCommand, designDir, folderContextText,
-  helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, readDesign, readOnlyCommand, renameDesign,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, designCommand, designDir, folderContextText,
+  helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
   solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
-  withoutEscalationHint, type DesignSeeder, type KitHostRunner,
+  withoutEscalationHint, withoutPreambleErrors, withoutPreambleText, type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
 import {
   BINDING_ENV, CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, DESIGN_BINDING_ACTIONS, parseDesignBindingRequest, solutionOf,
@@ -61,6 +61,35 @@ function fakeSession(header: FakeSession['header'], mode: string | null): FakeSe
 const overrideOf = (session: FakeSession): string | undefined => session.events.filter(e => e.type === 'sandbox/mode').at(-1)?.data.mode
 /** The runtime's escalation hint after a denial, as the bash tool renders it. */
 const HINT = '[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]'
+/** How a call behaves when it runs: `writes` a file (blocked in read-only: a command's stderr has the denial and it
+ *  exits 1, `sandbox.denied`; `quiet`: it went on after the blocked write and exited 0; a file tool fails with
+ *  `FS_SANDBOX_DENIED`); or a command's own `stderr` and `exitCode` (the runtime marks a denial as it does: a failure
+ *  with one of its English words). */
+interface Behaviour { writes?: boolean; quiet?: boolean; stdout?: string; stderr?: string; exitCode?: number }
+const RUNTIME_WORDS = ['access is denied', 'access to the path', 'permission denied', 'operation not permitted', 'read-only file system']
+/** The result a call gets from the runtime in `mode`, rendered as the bash and pwsh tools render it. */
+function sandboxResult(name: string, args: Record<string, unknown>, mode: string, behaviour: Behaviour = {}): any {
+  const blocked = behaviour.writes === true && mode === 'read-only'
+  if (name === 'bash' || name === 'pwsh') {
+    const stderr = behaviour.stderr ?? (blocked ? 'bash: line 1: project.json: Read-only file system\n' : '')
+    const exitCode = behaviour.exitCode ?? (blocked && behaviour.quiet !== true ? 1 : 0)
+    const denied = mode !== 'danger-full-access' && exitCode !== 0 && RUNTIME_WORDS.some(word => stderr.toLowerCase().includes(word))
+    const stdout = behaviour.stdout ?? (blocked && exitCode !== 0 ? '' : 'done\n')
+    let text = stdout
+    if (stderr !== '') text += `${text === '' || text.endsWith('\n') ? '' : '\n'}[stderr]\n${stderr}`
+    if (text === '') text = '(no output)'
+    const markers = [...(denied ? ['[sandbox: file access denied under read-only mode]', HINT] : []), ...(exitCode !== 0 ? [`[exit code: ${exitCode}]`] : [])]
+    if (markers.length > 0) text += `${text.endsWith('\n') ? '' : '\n'}${markers.join('\n')}`
+    return { isError: false, value: { kind: 'foreground', exitCode, signal: null, timedOut: false, aborted: false, timeoutMs: 120000,
+      stdout: { text: stdout, truncated: false }, stderr: { text: stderr, truncated: false }, sandbox: { mode, denied } }, content: [{ type: 'text', text }] }
+  }
+  if (blocked) {
+    const message = `cannot write "${String(args.file_path)}": file access denied under read-only mode`
+    return { isError: true, error: { message, info: { name: 'FsError', code: 'FS_SANDBOX_DENIED' } },
+      content: [{ type: 'text', text: `${message}\n[sandbox: file access denied under read-only mode]` }] }
+  }
+  return { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] }
+}
 
 let clock = 0
 function host(options: { data?: string; mode?: DesignMode; firstMessage?: string; seed?: DesignSeeder
@@ -132,45 +161,33 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     agents.set(id, agent)
     return agent
   }
+  let calls = 0
+  /** A call as the runtime hands it to both listeners: one object, from the gate before to the gate after. */
+  const execOf = (agent: FakeAgent, name: string, args: unknown): any => ({ callId: `call-${calls++}`, name, arguments: Object.freeze(args), agent })
   const call = async (agent: FakeAgent, name: string, args: unknown, decision: any = { kind: 'allow' }): Promise<any> =>
-    preExecute!({ name, arguments: Object.freeze(args), agent }, async () => decision)
+    preExecute!(execOf(agent, name, args), async () => decision)
   /** The mode a Session's next confined call runs in. */
   const modeOf = (agent: FakeAgent): string | undefined => overrideOf(agent.session) ?? policy?.defaultMode
   /** The modes a Session's log was switched to, in order. */
   const modes = (agent: FakeAgent): string[] => agent.session.events.filter(e => e.type === 'sandbox/mode').map(e => e.data.mode)
-  /**
-   * One call as the runtime runs it: the gate before; if it runs, the result the sandbox gives it (`writes`: it writes
-   * a file; in read-only that is blocked: a command's stderr has the denial and it exits 1, `sandbox.denied`; `quiet`:
-   * it went on after the blocked write and exited 0; a file tool fails with `FS_SANDBOX_DENIED`), then the gate after.
-   */
-  const run = async (agent: FakeAgent, name: string, args: Record<string, unknown>, behaviour: { writes?: boolean; quiet?: boolean; stdout?: string } = {}): Promise<Ran> => {
-    const pre = await call(agent, name, args)
-    if (pre.kind !== 'allow') return { pre, result: undefined, post: undefined, text: pre.reason }
-    const mode = modeOf(agent)!
-    const blocked = behaviour.writes === true && mode === 'read-only'
-    let result: any
-    if (name === 'bash' || name === 'pwsh') {
-      const stderr = blocked ? 'bash: line 1: project.json: Read-only file system\n' : ''
-      const exitCode = blocked && behaviour.quiet !== true ? 1 : 0
-      const denied = blocked && exitCode !== 0
-      const stdout = behaviour.stdout ?? (blocked && exitCode !== 0 ? '' : 'done\n')
-      let text = stdout
-      if (stderr !== '') text += `${text === '' || text.endsWith('\n') ? '' : '\n'}[stderr]\n${stderr}`
-      if (text === '') text = '(no output)'
-      const markers = [...(denied ? ['[sandbox: file access denied under read-only mode]', HINT] : []), ...(exitCode !== 0 ? [`[exit code: ${exitCode}]`] : [])]
-      if (markers.length > 0) text += `${text.endsWith('\n') ? '' : '\n'}${markers.join('\n')}`
-      result = { isError: false, value: { kind: 'foreground', exitCode, signal: null, timedOut: false, aborted: false, timeoutMs: 120000,
-        stdout: { text: stdout, truncated: false }, stderr: { text: stderr, truncated: false }, sandbox: { mode, denied } }, content: [{ type: 'text', text }] }
-    } else if (blocked) {
-      const message = `cannot write "${String(args.file_path)}": file access denied under read-only mode`
-      result = { isError: true, error: { message, info: { name: 'FsError', code: 'FS_SANDBOX_DENIED' } },
-        content: [{ type: 'text', text: `${message}\n[sandbox: file access denied under read-only mode]` }] }
-    } else {
-      result = { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] }
-    }
-    const post = await postExecute!({ name, arguments: Object.freeze(args), agent }, result, async () => ({ kind: 'accept' }))
+  /** The gate before a call, and the mode it then runs in (resolved as the tools do, when they start). */
+  const begin = async (agent: FakeAgent, name: string, args: Record<string, unknown>): Promise<{ exec: any; pre: any; mode: string }> => {
+    const exec = execOf(agent, name, args)
+    const pre = await preExecute!(exec, async () => ({ kind: 'allow' }))
+    return { exec, pre, mode: modeOf(agent)! }
+  }
+  /** The gate after a call that ran, and the text the model reads. */
+  const finish = async (exec: any, result: any): Promise<{ post: any; text: string }> => {
+    const post = await postExecute!(exec, result, async () => ({ kind: 'accept' }))
     const blocks = post.kind === 'block' ? post.feedback : post.content ?? result.content
-    return { pre, result, post, text: blocks.map((b: { text?: string }) => b.text ?? '').join('') }
+    return { post, text: blocks.map((b: { text?: string }) => b.text ?? '').join('') }
+  }
+  /** One call as the runtime runs it: the gate before; if it runs, the result the sandbox gives it, then the gate after. */
+  const run = async (agent: FakeAgent, name: string, args: Record<string, unknown>, behaviour: Behaviour = {}): Promise<Ran> => {
+    const { exec, pre, mode } = await begin(agent, name, args)
+    if (pre.kind !== 'allow') return { pre, result: undefined, post: undefined, text: pre.reason }
+    const result = sandboxResult(name, args, mode, behaviour)
+    return { pre, result, ...await finish(exec, result) }
   }
   /** The tool as the model calls it: the result value and the text the model reads. */
   const tool = async (agent: FakeAgent, args: Record<string, string>, name = 'requirement'): Promise<{ value: any; read: any }> => {
@@ -184,7 +201,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     const response: Response = await route.fetch(new Request('http://x/', { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
   }
-  return { store, agents, tools, addAgent, call, run, modeOf, modes, tool, step, post, warnings, kitCalls, contextText: (agent?: FakeAgent): string => context.text({ agent }) }
+  return { store, agents, tools, addAgent, call, begin, finish, run, modeOf, modes, tool, step, post, warnings, kitCalls, contextText: (agent?: FakeAgent): string => context.text({ agent }) }
 }
 const allowed = (decision: any): void => assert.deepEqual(decision, { kind: 'allow' })
 const denied = (decision: any, code: string): string => {
@@ -380,12 +397,18 @@ const DECIDE = 'Decide from the user\'s own words and the record. Taking an exis
 const DECIDE_AUTONOMOUS = `${DECIDE} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
 const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
 const READ_ONLY = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
+/** What read-only changes on Windows besides writing (harness HFIX5 H1). */
+const WINDOWS_NOTE = 'On Windows, PowerShell then runs in constrained language: cmdlets work, .NET method calls do not, '
+  + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
+/** The rule as this Host's texts say it (the platform the tests run on): with the note on Windows. */
+const READ_ONLY_HERE = process.platform === 'win32' ? `${READ_ONLY} ${WINDOWS_NOTE}` : READ_ONLY
+const NOTE_HERE = process.platform === 'win32' ? ` ${WINDOWS_NOTE}` : ''
 const OWN_MODE = 'Until it has chosen, this conversation\'s file writes are refused; its commands run in the permission mode the user chose.'
 const CONTINUE_LINE = 'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}'
 const SHARED_LINE = 'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.'
 const NEW_LINE = 'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}'
 /** What a lead reads to choose, after the list: the two exact answers, what it may read first, what runs until then, how to decide. */
-const CHOICE_BODY = (decide: string, rule = READ_ONLY): string[] => [
+const CHOICE_BODY = (decide: string, rule = READ_ONLY_HERE): string[] => [
   CONTINUE_LINE,
   SHARED_LINE,
   NEW_LINE,
@@ -394,7 +417,7 @@ const CHOICE_BODY = (decide: string, rule = READ_ONLY): string[] => [
   rule,
   decide,
 ]
-const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY): string => [
+const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY_HERE): string => [
   `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. `
     + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
   ...rows,
@@ -403,7 +426,7 @@ const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY): stri
 ].join('\n')
 const HELPER_TOLD = 'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
   + 'and stop writing until it has. The runtime has given your lead the list.'
-const EXPECTED_HELPER = (count: string, rule = READ_ONLY): string => [
+const EXPECTED_HELPER = (count: string, rule = READ_ONLY_HERE): string => [
   `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${count}. Nothing ran and no file was changed.`,
   HELPER_TOLD,
   rule,
@@ -936,19 +959,16 @@ test('read-only until chosen: a call that asks for escalation is refused before 
   await h.step(lead)
   assert.equal(denied(await h.call(lead, 'bash', escalate), 'REQUIREMENT_CHOICE'), EXPECTED_CHOICE([row], DECIDE_AUTONOMOUS))
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: 3 })
-  // A file write outside the workspace is not the gate's to refuse before it runs; the file sandbox refuses it in
-  // read-only (FS_SANDBOX_DENIED): the result is the choice, and it is one more refused step.
+  // A file write inside the workspace is refused before it runs, with the choice; it is one more refused step.
   await h.step(lead)
-  const away = await h.run(lead, 'write', { file_path: join(outside, 'notes.md'), content: 'x' }, { writes: true })
-  allowed(away.pre)
-  assert.deepEqual([away.post.kind, away.post.info], ['block', { name: DENIAL_INFO_NAME, code: 'REQUIREMENT_CHOICE' }])
-  assert.equal(away.text, EXPECTED_CHOICE([row], DECIDE_AUTONOMOUS))
+  const inside = await h.run(lead, 'write', { file_path: join(ws, 'notes.md'), content: 'x' }, { writes: true })
+  assert.equal(denied(inside.pre, 'REQUIREMENT_CHOICE'), EXPECTED_CHOICE([row], DECIDE_AUTONOMOUS))
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: 3 })
   // A helper: its own text, and nothing counted.
   const helper = h.addAgent('S-helper', ws, 'S-lead')
   assert.equal(denied(await h.call(helper, 'bash', escalate), 'REQUIREMENT_CHOICE'), EXPECTED_HELPER('one'))
-  assert.equal((await h.run(helper, 'write', { file_path: join(outside, 'h.md'), content: 'x' }, { writes: true })).text, EXPECTED_HELPER('one'))
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: 3 })
+  void outside
   // Where the person chose the mode (not held), an escalation is the runtime's to answer.
   const own = h.addAgent('S-own', ws, undefined, 'idle', 'read-only')
   allowed(await h.call(own, 'bash', escalate))
@@ -1006,15 +1026,30 @@ test('read-only until chosen: every binding path gives the conversation its mode
 
 test('read-only until chosen: what tells a blocked write, and what the result keeps', () => {
   const value = (fields: Record<string, unknown>): unknown => ({ exitCode: 1, stderr: { text: '', truncated: false }, sandbox: { mode: 'read-only', denied: false }, ...fields })
+  const ws = process.platform === 'win32' ? 'C:\\w' : '/w'
+  const place = { workspace: ws }
   assert.equal(blockedWrite(value({ sandbox: { mode: 'read-only', denied: true } })), true)
-  for (const text of ['x: Read-only file system', 'Permission denied', 'Access to the path \'C:\\w\\a.txt\' is denied.', 'Access is denied.', 'EPERM: operation not permitted']) {
-    assert.equal(blockedWrite(value({ exitCode: 0, stderr: { text, truncated: false } })), true, text)
-    assert.equal(blockedWrite(value({ exitCode: 0, stderr: text })), true, text)
+  // At exit 0 (the command went on after the blocked write) only a denied path inside the workspace counts.
+  for (const text of ['bash: line 1: x: Read-only file system', `Access to the path '${join(ws, 'a.txt')}' is denied.`, `EPERM: operation not permitted, open '${join(ws, 'b')}'`,
+    "PermissionError: [Errno 13] Permission denied: 'project.json'", '/bin/sh: 1: cannot create out.txt: Permission denied']) {
+    assert.equal(blockedWrite(value({ exitCode: 0, stderr: { text, truncated: false } }), place), true, text)
+    assert.equal(blockedWrite(value({ exitCode: 0, stderr: text }), place), true, text)
+    assert.equal(blockedWrite(value({ exitCode: 0, stderr: text })), false, `${text}: no workspace to tell`)
   }
-  assert.equal(blockedWrite(value({ exitCode: 0, stderr: { text: 'warning: nothing', truncated: false } })), false)
-  assert.equal(blockedWrite(value({ exitCode: 2, stderr: { text: 'Permission denied', truncated: false } })), false, 'a failure the runtime did not call a denial')
+  for (const text of ['Permission denied', 'Access is denied.', `Access to the path '${join(tmpdir(), 'x.txt')}' is denied.`, 'warning: nothing']) {
+    assert.equal(blockedWrite(value({ exitCode: 0, stderr: { text, truncated: false } }), place), false, `${text}: no path in the workspace`)
+  }
+  // A failure with a denial counts in any language and by language-independent markers, also when the runtime (which
+  // knows its English words only) did not call it a denial.
+  for (const text of ['Permission denied', 'Set-Content : 对路径“C:\\w\\p.json”的访问被拒绝。', 'rm: 无法删除 \'x\': 只读文件系统', 'touch: 无法创建 \'x\': 权限不够',
+    '拒绝访问。', '    + CategoryInfo          : NotSpecified: (:) [Set-Content], UnauthorizedAccessException', '[WinError 5] 拒绝访问。: \'d1\'',
+    'OSError: [Errno 30] x', 'error: EACCES', 'Error: EPERM, open', 'EROFS: x', '{"error": {"code": "WRITE_DENIED", "message": "cannot write x"}}']) {
+    assert.equal(blockedWrite(value({ exitCode: 1, stderr: text })), true, text)
+    assert.equal(namesDenial(text), true, text)
+  }
+  for (const text of ['deperms', 'error: not found', 'WRITE_DENIEDX', 'Get-Item : 找不到路径']) assert.equal(blockedWrite(value({ exitCode: 1, stderr: text })), false, text)
   assert.equal(blockedWrite(value({ sandbox: { mode: 'workspace-write', denied: true } })), false, 'only the read-only sandbox')
-  assert.equal(blockedWrite({ exitCode: 0, stderr: 'Permission denied' }), false, 'unconfined')
+  assert.equal(blockedWrite({ exitCode: 0, stderr: 'Permission denied' }, place), false, 'unconfined')
   assert.equal(blockedWrite(undefined), false)
   assert.deepEqual(withoutEscalationHint([{ type: 'text', text: `out\n[sandbox: file access denied under read-only mode]\n${HINT}\n[exit code: 1]` }, { type: 'image' }]),
     [{ type: 'text', text: 'out\n[sandbox: file access denied under read-only mode]\n[exit code: 1]' }, { type: 'image' }])
@@ -1134,7 +1169,7 @@ test('P2.1: the list names every requirement with status and last activity, newe
   assert.match(lines[14]!, /^\(The workspace also has History, read-only records made before requirements; `requirement` \{"action":"derive","source":"legacy","name":"<short name>"\} adopts it as a new requirement\.\)$/)
   assert.ok(!text.includes('legacy "History'), 'History is not one of the requirements to continue')
   // The helper's text counts the same requirements and lists none of them.
-  assert.equal(helperChoiceMessage(rows), EXPECTED_HELPER('15'))
+  assert.equal(helperChoiceMessage(rows), EXPECTED_HELPER('15', READ_ONLY))
 })
 
 // ------------------------------------------------------------------------------------------------ P2.2: the session context
@@ -1157,7 +1192,7 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
     'This conversation has no requirement yet. Requirements of this workspace (2):',
     `1. ${second} "望远物镜": 200 mm F/8`,
     `2. ${first} "Expander": 2x, 780 nm`,
-    'Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit\'s read commands included; nothing can be written. '
+    `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written.${NOTE_HERE} `
       + 'To write, choose with the `requirement` tool: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
       + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"} for a new one. '
       + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
@@ -1972,4 +2007,234 @@ test('windows-and-kit-4: a solution the Kit registered whose folder cannot be ma
   const id2: string = (await bare.tool(solo, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   nodeTree(designDir(ws2, id2), 'aaaa1111', { project: {} }, 's1')
   assert.match((await bare.tool(solo, { action: 'solution', solution: 'b2', from: 'current' })).value.error.message, /no Kit; nothing changed\. The same call would fail the same way: tell the user what could not be made, or choose another start point or name$/)
+})
+
+// ------------------------------------------------------------------------------------------------ read-only results (HFIX5)
+
+/** Windows PowerShell 5.1's two error records for the runtime's UTF-8 preamble under ConstrainedLanguage, as the real
+ *  ACL runner gave them in read-only (en-US). */
+const PREAMBLE_EN = 'Cannot create type. Only core types are supported in this language mode.\r\nAt line:1 char:1\r\n'
+  + '+ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);  ...\r\n+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
+  + '    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException\r\n    + FullyQualifiedErrorId : CannotCreateTypeConstrainedLanguage\r\n \r\n'
+  + 'Cannot create type. Only core types are supported in this language mode.\r\nAt line:1 char:70\r\n'
+  + '+ ... ew($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false) ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
+  + '    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException\r\n    + FullyQualifiedErrorId : CannotCreateTypeConstrainedLanguage\r\n \r\n'
+/** The same records with the zh-CN display language (message and position line translated). */
+const PREAMBLE_ZH = PREAMBLE_EN.replaceAll('Cannot create type. Only core types are supported in this language mode.', '无法创建类型。此语言模式仅支持核心类型。')
+  .replace('At line:1 char:1\r\n', '所在位置 行:1 字符: 1\r\n').replace('At line:1 char:70\r\n', '所在位置 行:1 字符: 70\r\n').replaceAll('(:) [], RuntimeException', '(:) []，RuntimeException')
+/** The command's own refusal in ConstrainedLanguage (after the preamble on line 1): it stays. */
+const OWN_CLM_ERROR = 'Cannot invoke method. Method invocation is supported only on core types in this language mode.\r\nAt line:1 char:129\r\n'
+  + "+ ... F8Encoding]::new($false); [System.IO.File]::ReadAllText('notes.json')\r\n+                               ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n"
+  + '    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException\r\n    + FullyQualifiedErrorId : MethodInvocationNotSupportedInConstrainedLanguage\r\n \r\n'
+/** A refused Set-Content as Windows PowerShell 5.1 reports it, wrapped at the console width. */
+const setContentDenied = (path: string): string => `Set-Content : Access to the path '${path}' is \r\ndenied.\r\nAt line:1 char:129\r\n`
+  + '+ ... Encoding]::new($false); Set-Content -Path probe.txt -Value hi; Write- ...\r\n+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
+  + '    + CategoryInfo          : PermissionDenied: (probe.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n'
+  + '    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n'
+/** A refused Set-Content with the zh-CN display language (ro-check-harness\zh\err.txt): no English word in it. */
+const SET_CONTENT_ZH = 'Set-Content : 对路径“D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\locked.txt”的访问\r\n'
+  + '被拒绝。\r\n所在位置 D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\zh.ps1:3 字符: 1\r\n'
+  + '+ Set-Content -Path .\\locked.txt -Value y\r\n+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
+  + '    + CategoryInfo          : NotSpecified: (:) [Set-Content], UnauthorizedAccessException\r\n'
+  + '    + FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n'
+const BOUND_LINE = '[os-optics: this conversation had not chosen a requirement when this command ran, so it ran read-only and the write was blocked. '
+  + 'It has a requirement now and its commands can write again: run the command again]'
+
+test('read-only on Windows (H1): the preamble\'s two error records go from a held PowerShell result, in any display language; everything else stays', async () => {
+  assert.equal(withoutPreambleErrors(PREAMBLE_EN), '')
+  assert.equal(withoutPreambleErrors(PREAMBLE_ZH), '')
+  assert.equal(withoutPreambleErrors(`${PREAMBLE_EN}${OWN_CLM_ERROR}`), OWN_CLM_ERROR, 'the command\'s own constrained-language error stays')
+  assert.equal(withoutPreambleErrors(`${PREAMBLE_ZH}warning: x\r\n`), 'warning: x\r\n')
+  // The command's own `[System.Text.UTF8Encoding]::new(...)` fails with the same id, but after the preamble: it stays.
+  const own = PREAMBLE_EN.split(' \r\n')[0]!.replace('char:1\r\n', 'char:124\r\n') + ' \r\n'
+  assert.equal(withoutPreambleErrors(own), own)
+  const text = 'nothing to strip\n[stderr]\nboom\n'
+  assert.equal(withoutPreambleErrors(text), text)
+  // As the pwsh tool renders a result: stdout, `[stderr]`, then the markers.
+  assert.equal(withoutPreambleText(`notes.json\r\n[stderr]\n${PREAMBLE_EN}`), 'notes.json\r\n')
+  assert.equal(withoutPreambleText(`[stderr]\n${PREAMBLE_EN}`), '(no output)')
+  assert.equal(withoutPreambleText(`[stderr]\n${PREAMBLE_EN}[exit code: 1]`), '(no output)\n[exit code: 1]')
+  assert.equal(withoutPreambleText(`[stderr]\n${PREAMBLE_EN}${OWN_CLM_ERROR}[exit code: 1]`), `[stderr]\n${OWN_CLM_ERROR}[exit code: 1]`)
+
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws)
+  // A held lead's read: its output only, nothing counted.
+  await h.step(lead)
+  const ls = await h.run(lead, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'notes.json\r\n', stderr: PREAMBLE_EN })
+  assert.equal(h.modeOf(lead), 'read-only')
+  assert.equal(ls.text, 'notes.json\r\n')
+  assert.deepEqual(ls.post, { kind: 'accept', content: [{ type: 'text', text: 'notes.json\r\n' }] })
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'a read counts for nothing')
+  // Its own error stays; a bash result is never touched.
+  assert.equal((await h.run(lead, 'pwsh', { command: '[System.IO.File]::ReadAllText(\'notes.json\')' }, { stdout: '', stderr: `${PREAMBLE_EN}${OWN_CLM_ERROR}`, exitCode: 1 })).text,
+    `[stderr]\n${OWN_CLM_ERROR}[exit code: 1]`)
+  assert.equal((await h.run(lead, 'bash', { command: 'ls' }, { stderr: PREAMBLE_EN })).text, `done\n[stderr]\n${PREAMBLE_EN}`)
+  // A blocked write that went on (exit 0): the preamble goes, the refusal stays, and the choice follows.
+  const quiet = await h.run(lead, 'pwsh', { command: 'Set-Content -Path probe.txt -Value hi; Write-Output after' },
+    { stdout: 'after\r\n', stderr: `${PREAMBLE_EN}${setContentDenied(join(ws, 'probe.txt'))}` })
+  assert.ok(quiet.text.startsWith(`after\r\n[stderr]\n${setContentDenied(join(ws, 'probe.txt'))}\n[os-optics: this conversation has not chosen a requirement`), quiet.text)
+  assert.ok(!quiet.text.includes('CannotCreateTypeConstrainedLanguage'))
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: CHOICE_REFUSALS_AUTONOMOUS })
+  // Bound (not held): the result is the runtime's.
+  await h.tool(lead, { action: 'continue', requirement: id })
+  assert.equal((await h.run(lead, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'x\r\n', stderr: PREAMBLE_EN })).text, `x\r\n[stderr]\n${PREAMBLE_EN}`)
+  // The person's own Read Only (not held by the plugin): the runtime's result as it came.
+  const careful = h.addAgent('S-careful', ws, undefined, 'idle', 'read-only')
+  assert.equal((await h.run(careful, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'x\r\n', stderr: PREAMBLE_EN })).text, `x\r\n[stderr]\n${PREAMBLE_EN}`)
+})
+
+test('read-only on Windows (H1): the texts say what read-only changes for PowerShell there, and only there', () => {
+  const rows: DesignSummary[] = [{ id: 'd-000000000001', title: 'Expander', spec: '2x', status: 'idle', updated_at: '2026-12-18T09:00:00.000Z', source: null }]
+  assert.ok(choiceMessage(rows, { windows: true }).includes(`${READ_ONLY} ${WINDOWS_NOTE}`))
+  assert.ok(!choiceMessage(rows).includes('PowerShell'))
+  assert.ok(helperChoiceMessage(rows, { windows: true }).endsWith(`${READ_ONLY} ${WINDOWS_NOTE}`))
+  assert.ok(!choiceMessage(rows, { windows: true, readOnly: false }).includes('PowerShell'), 'nothing runs read-only where the person chose the mode')
+  const store = new DesignBindings()
+  const context = folderContextText(store, 'S-x', rows, { windows: true })
+  assert.ok(context.includes(`nothing can be written. ${WINDOWS_NOTE} To write, choose`), context)
+  assert.ok(!folderContextText(store, 'S-x', rows).includes('PowerShell'))
+  assert.ok(folderContextText(store, 'S-x', rows, { helper: true, windows: true }).includes(`nothing can be written. ${WINDOWS_NOTE} `))
+  assert.ok(!folderContextText(store, 'S-x', rows, { windows: true, readOnly: false }).includes('PowerShell'))
+})
+
+test('read-only (H2): a blocked write is told in any display language: the zh-CN Set-Content refusal gets the choice and counts, although the runtime saw no denial', async () => {
+  assert.equal(namesDenial(SET_CONTENT_ZH), true)
+  assert.equal(['access is denied', 'access to the path', 'permission denied', 'operation not permitted'].some(word => SET_CONTENT_ZH.toLowerCase().includes(word)), false, 'no English word')
+  assert.equal(namesDenial('Set-Content : 对路径“C:\\w\\x”的访问\r\n被拒绝。'), true, 'a phrase the console wrapped')
+  const ws = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
+  const lead = h.addAgent('S-lead', ws)
+  await h.step(lead)
+  const zh = await h.run(lead, 'pwsh', { command: 'Set-Content -Path .\\locked.txt -Value y' }, { stdout: '', stderr: `${PREAMBLE_ZH}${SET_CONTENT_ZH}`, exitCode: 1 })
+  assert.equal(zh.result.value.sandbox.denied, false, 'the runtime knows its English words only')
+  assert.equal(zh.text, `[stderr]\n${SET_CONTENT_ZH}[exit code: 1]\n${EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_AUTONOMOUS)}`)
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 1, limit: CHOICE_REFUSALS_AUTONOMOUS })
+  // The Kit's own refusal code counts too.
+  await h.step(lead)
+  const kit = await h.run(lead, 'bash', { command: 'os-optics-kit node mark n1 --message x' },
+    { stdout: '', stderr: '{"error": {"code": "WRITE_DENIED", "message": "cannot write .os-optics/tree/x (只读文件系统)"}}\n', exitCode: 4 })
+  assert.match(kit.text, /the write above was blocked\]/)
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: CHOICE_REFUSALS_AUTONOMOUS })
+})
+
+for (const [label, choose] of [
+  ['the lead\'s own continue in the same step', async (h: ReturnType<typeof host>, lead: FakeAgent, id: string): Promise<unknown> => h.tool(lead, { action: 'continue', requirement: id })],
+  ['the person\'s click in the workbench', async (h: ReturnType<typeof host>, lead: FakeAgent, id: string): Promise<unknown> => h.post({ action: 'continue', rootSessionId: lead.id, design: id })],
+] as const) {
+  test(`read-only (H3): a command that ran held and whose conversation chose before its result came (${label}) is told so, without the escalation hint`, async () => {
+    const ws = tmp()
+    const h = host()
+    const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+    const lead = h.addAgent('S-lead', ws, undefined, 'running')
+    await h.step(lead)
+    const { exec, pre, mode } = await h.begin(lead, 'bash', WRITE)
+    allowed(pre)
+    assert.equal(mode, 'read-only', 'the command runs read-only')
+    await choose(h, lead, id)
+    assert.equal(h.modeOf(lead), 'workspace-write')
+    assert.equal(h.store.holdOf('S-lead'), undefined, 'the hold is gone before the result comes')
+    const { post, text } = await h.finish(exec, sandboxResult('bash', WRITE, mode, { writes: true }))
+    assert.equal(post.kind, 'accept')
+    assert.equal(text, `${BLOCKED_OUTPUT}\n${BOUND_LINE}`)
+    assert.ok(!text.includes('escalation available'))
+    assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted, nothing pending')
+    // One that passed the gate held but started after the choice ran in the restored mode: its result is its own.
+    const late = await h.begin(lead, 'bash', WRITE)
+    assert.equal(late.mode, 'workspace-write')
+    const again = h.addAgent('S-again', ws, undefined, 'running')
+    const early = await h.begin(again, 'bash', WRITE)
+    assert.equal(early.mode, 'read-only')
+    await choose(h, again, id)
+    assert.equal((await h.finish(early.exec, sandboxResult('bash', WRITE, 'workspace-write', { writes: true }))).text, 'done\n')
+  })
+}
+
+test('read-only (H4): at exit 0 only a denied path inside the workspace is a blocked write: Matplotlib\'s font-cache warning leaves a read untouched and counts nothing', async () => {
+  const ws = tmp()
+  const mpl = tmp()
+  const lock = join(mpl, 'fontlist-v390.json.matplotlib-lock')
+  // Python prints a path in an OSError with its backslashes doubled.
+  const warning = `Could not save font_manager cache [Errno 13] Permission denied: '${lock.replace(/\\/g, '\\\\')}'\n`
+  assert.deepEqual(deniedPaths(warning), [lock])
+  // PowerShell's record names the path once (its detail lines are no guess), also when the console wrapped the quote.
+  assert.deepEqual(deniedPaths(SET_CONTENT_ZH), ['D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\locked.txt'])
+  assert.deepEqual(deniedPaths("Set-Content : Access to the path 'C:\\very\\lo\r\nng\\p.txt' is denied.\r\n"), ['C:\\very\\long\\p.txt'])
+  assert.deepEqual(deniedPaths('    + CategoryInfo          : NotSpecified: (:) [Set-Content], UnauthorizedAccessException\r\nAccess is denied.\r\n'), [])
+  const temp = { exitCode: 0, stderr: SET_CONTENT_ZH.replace(/D:\\[^”]*locked\.txt/, join(mpl, 'x.txt')), sandbox: { mode: 'read-only', denied: false } }
+  assert.equal(blockedWrite(temp, { workspace: ws }), false, 'a temp write that the command went past')
+  const h = host()
+  await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })
+  const lead = h.addAgent('S-lead', ws)
+  for (let i = 0; i <= CHOICE_REFUSALS_AUTONOMOUS; i++) {
+    await h.step(lead)
+    const read = await h.run(lead, 'bash', { command: 'python -c "import matplotlib.pyplot; print(\'mpl-ok\')"' }, { stdout: 'mpl-ok\n', stderr: warning })
+    assert.equal(read.text, `mpl-ok\n[stderr]\n${warning}`)
+    assert.deepEqual(read.post, { kind: 'accept' }, 'untouched')
+  }
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined)
+  assert.equal(h.store.bindingFor('S-lead'), undefined, 'no requirement was started')
+  // The same warning in PowerShell: the preamble goes, the warning stays, nothing more.
+  assert.equal((await h.run(lead, 'pwsh', { command: 'python -c "import matplotlib"' }, { stdout: 'mpl-ok\r\n', stderr: `${PREAMBLE_EN}${warning}` })).text, `mpl-ok\r\n[stderr]\n${warning}`)
+  // A write inside the workspace that the command went past does count: by a relative path, and by an absolute one.
+  for (const stderr of ["PermissionError: [Errno 13] Permission denied: 'results/a.json'\n", `OSError: [Errno 30] Read-only file system: '${join(ws, 'x').replace(/\\/g, '\\\\')}'\n`]) {
+    await h.step(lead)
+    assert.match((await h.run(lead, 'bash', { command: 'python run.py; echo done' }, { stdout: 'done\n', stderr })).text, /the write above was blocked\]/, stderr)
+  }
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 2, limit: CHOICE_REFUSALS_AUTONOMOUS })
+})
+
+test('read-only (H5): a file tool\'s write outside the workspace (temp) is refused with its own text, counts for nothing and never starts a requirement; after choosing it is refused too', async () => {
+  const ws = tmp()
+  const scratch = tmp()
+  const h = host()
+  const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  const lead = h.addAgent('S-lead', ws)
+  const helper = h.addAgent('S-helper', ws, 'S-lead')
+  for (let i = 0; i <= CHOICE_REFUSALS_AUTONOMOUS + 1; i++) {
+    await h.step(lead)
+    const file = join(scratch, `notes${i}.md`)
+    const r = await h.run(lead, 'write', { file_path: file, content: 'x' }, { writes: true })
+    allowed(r.pre)
+    assert.deepEqual([r.post.kind, r.post.info], ['block', { name: DENIAL_INFO_NAME, code: 'DESIGN_SCOPE' }])
+    assert.equal(r.text, `${JSON.stringify(file)} is outside this conversation's workspace ${ws}; nothing was written. `
+      + 'This conversation may not write outside its working folder, and that stays so after it has chosen a requirement, so choosing one '
+      + 'would not make this call work. Write the file inside the working folder once this conversation has a requirement, or leave it out.')
+  }
+  assert.match((await h.run(helper, 'write', { file_path: join(scratch, 'h.md'), content: 'x' }, { writes: true })).text, /is outside this conversation's workspace/)
+  assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'nothing counted')
+  assert.equal(h.store.bindingFor('S-lead'), undefined, 'no requirement was started')
+  assert.deepEqual(await h.step(lead), [], 'no notice either')
+  // After choosing: refused before it runs, as the text said.
+  await h.tool(lead, { action: 'continue', requirement: id })
+  denied(await h.call(lead, 'write', { file_path: join(scratch, 'again.md'), content: 'x' }), 'DESIGN_SCOPE')
+})
+
+const ACL_RUNNER = join(import.meta.dirname, '..', '..', 'node_modules', '@deepseek-ai', 'dsh-sandbox-windows-acl', 'lib', 'runner.js')
+test('read-only on Windows (H1), the real ACL runner: PowerShell runs in ConstrainedLanguage there, and a held result of `Get-ChildItem` reads clean', {
+  skip: process.platform !== 'win32' ? 'Windows only' : !existsSync(ACL_RUNNER) ? 'no ACL runner installed' : false,
+}, async (t) => {
+  const { spawnSync } = await import('node:child_process')
+  const ws = tmp()
+  writeFileSync(join(ws, 'notes.json'), '{}')
+  const preamble = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+  const pwsh = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const run = (command: string): { exit: number | null; stdout: string; stderr: string } => {
+    const done = spawnSync(process.execPath, [ACL_RUNNER, '--workspace', ws, '--temp', tmpdir(), '--mode', 'read-only', '--',
+      pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${preamble}${command}`], { cwd: ws, encoding: 'utf8', timeout: 60000 })
+    return { exit: done.status, stdout: done.stdout ?? '', stderr: done.stderr ?? '' }
+  }
+  const mode = run('$ExecutionContext.SessionState.LanguageMode')
+  if (mode.exit === 127 || mode.stderr.includes('windows-acl-run:')) { t.skip(`the ACL runner cannot run here: ${mode.stderr.slice(0, 200)}`); return }
+  if (mode.stdout.trim() === 'FullLanguage') { t.skip('PowerShell can write its policy probe here: nothing to strip'); return }
+  assert.equal(mode.stdout.trim(), 'ConstrainedLanguage')
+  const ls = run('Get-ChildItem -Name')
+  assert.equal(ls.exit, 0)
+  assert.match(ls.stderr, /CannotCreateTypeConstrainedLanguage/, 'the runtime\'s preamble fails before the command')
+  // As the pwsh tool renders it, then as the plugin gives it back.
+  assert.equal(withoutPreambleText(`${ls.stdout}[stderr]\n${ls.stderr}`), ls.stdout)
+  assert.equal(ls.stdout.trim(), 'notes.json')
 })
