@@ -262,7 +262,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.equal(ran.length, 7)
     const refusedD = ran.filter(text => text.includes(BLOCKED))
     assert.equal(refusedD.length, 4, 'three steps were refused (one of them with two calls)')
-    assert.equal(new Set(refusedD).size, 1, 'the same text every time')
+    assert.equal(new Set(refusedD.map(text => text.slice(text.indexOf(BLOCKED)))).size, 1, 'the same choice every time (after each command\'s own output)')
     assert.ok(ran[1]!.includes('COMPLETED') && !ran[1]!.includes('[os-optics:'), ran[1])
     // The fourth step's write was blocked as well; then the runtime started the requirement, and said to run it again.
     assert.ok(ran[5]!.includes('As the last resort the runtime has now started a new requirement for it') && ran[5]!.endsWith('run the command again]'), ran[5])

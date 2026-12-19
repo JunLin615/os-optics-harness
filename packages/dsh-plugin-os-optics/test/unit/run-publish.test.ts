@@ -413,11 +413,12 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
   const ws = mkdtempSync(join(tmpdir(), 'oso-publish-order-'))
   try {
     const pre: ((exec: unknown, next: () => Promise<unknown>) => Promise<unknown>)[] = []
-    let post: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+    // Both install a `tools/post-execute` listener (the design binding: what it holds read-only); the runtime chains them.
+    const posts: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>)[] = []
     const ctx = {
       logger: { warn: () => {}, info: () => {} },
       get: (name: string) => (name === 'workingDirectory' ? { get: (session: { header: { cwd: string } }) => session.header.cwd } : undefined),
-      on: (event: string, listener: any) => { if (event === 'tools/pre-execute') pre.push(listener); else if (event === 'tools/post-execute') post = listener },
+      on: (event: string, listener: any) => { if (event === 'tools/pre-execute') pre.push(listener); else if (event === 'tools/post-execute') posts.push(listener) },
       inject: (_names: string[], callback: (child: any) => void) => callback({
         tools: { register: () => () => {} }, connection: { fetch: { register: () => async () => {} } }, effect: (run: () => void) => { run() },
       }),
@@ -437,7 +438,10 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
     const dir = effectiveFolder(store, 'S-lead')!
     assert.match(dir, /designs\/[^/]+\/s1$/)
     writeRun(join(dir, 'r'))
-    await post!(exec, { isError: false, value: { cwd: dir, exitCode: 0 } }, async () => ({ kind: 'accept' }))
+    const result = { isError: false, value: { cwd: dir, exitCode: 0 } }
+    const after = (index: number): Promise<unknown> => (index < posts.length ? posts[index]!(exec, result, () => after(index + 1)) : Promise.resolve({ kind: 'accept' }))
+    assert.equal(posts.length, 2)
+    assert.deepEqual(await after(0), { kind: 'accept' })
     await publisher.idle()
     assert.equal(handed.length, 1)
     assert.equal(handed[0]!.args.at(-3), join(dir, 'r'))
