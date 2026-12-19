@@ -1420,17 +1420,74 @@ const WRITERS = /(?:^|[^\w-])(?:set-content|out-file|add-content|tee|tee-object)
 /** A PowerShell `Verb-Noun` name. */
 const CMDLET_NAME = /\b[a-z]+-[a-z]+\b/gi
 
-/** Shell words: quotes removed (a quoted word stays one word). */
-function shellWords(text: string): string[] {
-  const out: string[] = []
-  for (const match of text.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g)) out.push(match[1] ?? match[2] ?? match[3] ?? '')
+/**
+ * One shell word as the shell builds it: adjacent quoted and unquoted pieces glued into one word (`"p"';w x'` is the one
+ * word `p;w x`), quotes removed, and outside PowerShell backslash escapes resolved (a backslash-newline removed).
+ * `glued`: a quoted piece touches another piece (`"p"';w x'`, `-F','`, `$'...'`); `quoteFirst`: the word starts with a
+ * quoted piece and goes on after it (where PowerShell may pass two arguments, `'-de'lete`); `expands`: a `$` outside
+ * single quotes (a variable, `$_`, `${...}`, `$'...'`), whose value the classifier cannot see.
+ */
+interface ShellWord { text: string; glued: boolean; quoteFirst: boolean; expands: boolean }
+
+/** The shell words of one segment (separators already split off): bash rules, or PowerShell's with `pwsh`. */
+function shellWords(text: string, pwsh: boolean): ShellWord[] {
+  const out: ShellWord[] = []
+  let word = ''
+  let active = false
+  let quoted = false
+  let firstQuoted = false
+  let pieces = 0
+  let plain = false
+  let expands = false
+  const end = (): void => {
+    if (active) out.push({ text: word, glued: quoted && pieces > 1, quoteFirst: firstQuoted && pieces > 1, expands })
+    word = ''; active = false; quoted = false; firstQuoted = false; pieces = 0; plain = false; expands = false
+  }
+  const dollar = (i: number): boolean => text[i] === '$' && i + 1 < text.length && !/[ \t\r\n]/.test(text[i + 1]!)
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { end(); continue }
+    if (c === '\'' || c === '"') {
+      if (pieces === 0) firstQuoted = true
+      active = true; quoted = true; pieces++; plain = false
+      for (i++; i < text.length; i++) {
+        const d = text[i]!
+        if (d === c) {
+          if (pwsh && text[i + 1] === c) { word += c; i++; continue } // PowerShell: a doubled quote is one quote
+          break
+        }
+        if (c === '"' && dollar(i)) expands = true
+        if (c === '"' && d === '\\' && !pwsh && i + 1 < text.length && '$`"\\\n'.includes(text[i + 1]!)) {
+          i++
+          if (text[i] !== '\n') word += text[i]
+          continue
+        }
+        word += d
+      }
+      continue
+    }
+    if (c === '\\' && !pwsh && i + 1 < text.length) {
+      i++
+      if (text[i] === '\n') continue // a line continuation: nothing
+      if (!plain) { pieces++; plain = true }
+      active = true
+      word += text[i]
+      continue
+    }
+    if (!plain) { pieces++; plain = true }
+    active = true
+    if (dollar(i)) expands = true
+    word += c
+  }
+  end()
   return out
 }
 
 /**
  * The command line with the text of every quoted string (and, outside PowerShell, every backslash-escaped character)
- * replaced by `_`, the same length: what is left is what the shell itself reads as separators, redirections and
- * blocks. Undefined when a quote is not closed (the line is then no lookup).
+ * replaced by `_`, and every comment (`#` at the start of a word, up to the end of the line) by spaces, the same
+ * length: what is left is what the shell itself reads as separators, redirections and blocks. Undefined when a quote
+ * is not closed (the line is then no lookup).
  */
 function unquoted(command: string, pwsh: boolean): string | undefined {
   let out = ''
@@ -1439,6 +1496,12 @@ function unquoted(command: string, pwsh: boolean): string | undefined {
     const c = command[i]!
     if (quote === undefined) {
       if (c === '\\' && !pwsh && i + 1 < command.length) { out += '__'; i++; continue }
+      // A comment: `#` at the start of a word (after an unescaped blank or `;`, `|`, `&`; an escaped one is `_` here).
+      if (c === '#' && (out === '' || /[\s;|&]/.test(out.at(-1)!))) {
+        while (i < command.length && command[i] !== '\n' && command[i] !== '\r') { out += ' '; i++ }
+        i--
+        continue
+      }
       if (c === '"' || c === '\'') quote = c
       out += c
       continue
@@ -1573,7 +1636,10 @@ function quietAwk(args: readonly string[]): boolean {
 /** `python -m json.tool` options; `--indent` takes a value. */
 const JSON_TOOL_FLAGS: ReadonlySet<string> = new Set(['--sort-keys', '--no-ensure-ascii', '--json-lines', '--tab', '--no-indent', '--compact'])
 
-/** `python -m json.tool` with at most one file (a second one is the file it writes). */
+/**
+ * `python -m json.tool` with at most one file (a second one is the file it writes), whose name has no blank (a shell
+ * that splits it would pass two).
+ */
 function jsonToolRead(args: readonly string[]): boolean {
   const files: string[] = []
   for (let i = 0; i < args.length; i++) {
@@ -1583,26 +1649,61 @@ function jsonToolRead(args: readonly string[]): boolean {
     if (arg.startsWith('-') && arg !== '-') return false
     files.push(arg)
   }
-  return files.length <= 1
+  return files.length <= 1 && files.every(file => !/\s/.test(file))
+}
+
+/**
+ * Programs whose arguments decide whether they write or run something (each is checked below): a `$` expansion in
+ * their words is refused, since its value (`$_` is the previous command's last word) is not on the line.
+ */
+const ARGUMENTS_MATTER: ReadonlySet<string> = new Set(['sed', 'awk', 'gawk', 'mawk', 'jq', 'find', 'sort', 'git', 'rg',
+  'tree', 'file', 'printf'])
+/** Of those, the ones whose words may not glue a quoted piece to anything (`"p"';w x'`, `-F','`, `$'...'`). */
+const NO_GLUED_WORDS: ReadonlySet<string> = new Set(['sed', 'awk', 'gawk', 'mawk', 'jq', 'find'])
+/**
+ * A token of a PowerShell script block (the quote mask: quoted text is `_`) that only reads: a variable or a property
+ * of one (`$_.Length`), an operator (`-gt`, `-like`, `-and`), a quoted string, a number (`1MB`), `!`. Anything else, a
+ * bare word (a command or an alias such as `ri`), `.` or `&` (an invocation), is refused.
+ */
+const BLOCK_TOKEN = /^(?:!?\$\w+(?:\.\w+)*|-[a-z]+|(?:'_*')+|(?:"_*")+|\d+(?:\.\d+)?(?:kb|mb|gb|tb|pb)?|!)$/i
+
+/** Whether a PowerShell script block (its masked and its own text) only compares values. */
+function readingBlock(masked: string, body: string): boolean {
+  if (/[(=]/.test(masked)) return false
+  if (!masked.split(/\s+/).filter(token => token !== '').every(token => BLOCK_TOKEN.test(token))) return false
+  // A cmdlet name anywhere in it, quoted ones included (`. 'Remove-Item' $_`), must be a lookup.
+  return [...body.matchAll(CMDLET_NAME)].every(name => LOOKUP_CMDLETS.has(name[0].toLowerCase()) || /^format-/i.test(name[0]))
 }
 
 /** Whether one segment of a command line (no `;`, `&&`, `||`, `|`, `&` or newline inside) is a read-only lookup. */
 function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
-  const all = shellWords(segment)
+  const shell = shellWords(segment, pwsh)
+  const all = shell.map(word => word.text)
   if (all.length === 0) return true
   const [first = '', ...rest] = all
   const base = first.split(/[\\/]/).at(-1) ?? first
   const lower = base.toLowerCase()
   const plain = lower.replace(/\.(?:exe|cmd|bat|ps1|com)$/, '')
   const bare = !/[\\/]/.test(first)
-  // A PowerShell script block may hold anything: only plain comparisons count as a lookup (a quoted `{` is text).
+  // A script block (an unquoted `{...}`; a quoted `{` is text). PowerShell: only comparisons of values count as a
+  // lookup (`readingBlock`); bash: a brace expansion, or a group whose first word `{` is no lookup anyway.
   for (const block of mask.matchAll(/\{([^}]*)\}?/g)) {
-    const body = block[1] ?? ''
-    if (/[(=]/.test(body)) return false
-    if ([...body.matchAll(CMDLET_NAME)].some(name => !LOOKUP_CMDLETS.has(name[0].toLowerCase()) && !/^format-/i.test(name[0]))) return false
+    const masked = block[1] ?? ''
+    if (pwsh) {
+      const from = block.index + 1
+      if (!readingBlock(masked, segment.slice(from, from + masked.length))) return false
+      continue
+    }
+    if (/[(=]/.test(masked)) return false
+    if ([...masked.matchAll(CMDLET_NAME)].some(name => !LOOKUP_CMDLETS.has(name[0].toLowerCase()) && !/^format-/i.test(name[0]))) return false
   }
   // `<program> --help`, `-h` or `--version` (`-V` for Python) as the only argument.
   if (rest.length === 1 && (ONLY_HELP.has(rest[0]!) || (PYTHON.test(plain) && rest[0] === '-V'))) return true
+  // A program whose arguments are checked: no word whose value the line does not show (a `$` expansion), none that
+  // PowerShell may split in two (`'-de'lete`), and for sed, awk, jq and find no quoted piece glued to anything.
+  const name = pwsh ? lower : base
+  if ((ARGUMENTS_MATTER.has(name) || PYTHON.test(plain) || plain === 'os-optics-kit' || plain === 'os-optics')
+      && shell.some(word => word.expands || (pwsh && word.quoteFirst) || (NO_GLUED_WORDS.has(name) && word.glued))) return false
   // The read-only verbs of the Kit and the Engine (any launcher of theirs), and `scripts/outcome.py` without `write`.
   let kit: string[] | undefined
   let engine: string[] | undefined
@@ -1618,12 +1719,16 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
   if (!bare) return false
   if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'json.tool') return jsonToolRead(withoutInput(rest.slice(2)))
   if (LOOKUP_CMDLETS.has(lower) || /^format-[a-z]+$/.test(lower)) return true
-  const name = pwsh ? lower : base
   if (name === 'jq') return true
   if (name === 'sed') return printingSed(withoutInput(rest))
   if (name === 'awk' || name === 'gawk' || name === 'mawk') return quietAwk(withoutInput(rest))
   if (name === 'find') return !rest.some(arg => FIND_WRITES.test(arg))
-  if (name === 'sort') return !rest.some(arg => /^-[^-]*o/.test(arg) || arg.startsWith('--output'))
+  if (name === 'sort') return !rest.some(arg => /^-[^-]*o/.test(arg) || arg.startsWith('--output') || arg.startsWith('--compress-program'))
+  // rg --pre runs a program on every file; tree -o and file -C write a file; printf -v sets a shell variable.
+  if (name === 'rg') return !rest.some(arg => arg === '--pre' || arg.startsWith('--pre='))
+  if (name === 'tree') return !rest.some(arg => /^-[^-]*o/.test(arg) || arg.startsWith('--output'))
+  if (name === 'file') return !rest.some(arg => /^-[^-]*C/.test(arg) || arg === '--compile')
+  if (name === 'printf') return !rest.some(arg => arg.startsWith('-v'))
   if (name === 'git') {
     const [sub = '', ...more] = rest
     if (GIT_LOOKUPS.has(sub)) return !more.some(arg => arg.startsWith('--output'))
@@ -1638,9 +1743,12 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
  * lookups such as ls/cat/grep/find without actions, PowerShell `Get-*`/`Select-*`/`Format-*` lookups, `git status|log|
  * diff|show|rev-parse|ls-files` and a listing `git branch`, `<program> --help|-h|--version`, the read-only Kit and Engine
  * verbs, `scripts/outcome.py` without `write`, `jq`, a printing `sed -n`, an `awk` that cannot write or run anything,
- * `python -m json.tool` with at most one file); no unquoted output redirection (but `2>&1` and `>/dev/null`, `>$null`,
- * `>NUL`), no unquoted `(` (a PowerShell subexpression, a bash process substitution), no unclosed quote, no `$(`, no
- * backticks, no `Set-Content`/`Out-File`/`Add-Content`/`tee`. Anything else, an unknown program included, is a write.
+ * `python -m json.tool` with at most one file); words as the shell glues them (`"p"';w x'` is one word), and for the
+ * programs whose arguments are checked no `$` expansion, and for sed, awk, jq and find no glued quoted piece; a
+ * PowerShell `{...}` block only comparing values (no command, alias, `.` or `&`); no unquoted output redirection (but
+ * `2>&1` and `>/dev/null`, `>$null`, `>NUL`), no unquoted `(` (a PowerShell subexpression, a bash process substitution),
+ * no unclosed quote (a comment is not looked at), no `$(`, no `${name=...}`, no backticks, no `Set-Content`/`Out-File`/
+ * `Add-Content`/`tee`. Anything else, an unknown program included, is a write.
  * {@link READS_RULE} tells the model the same.
  * @param options - `pwsh`: PowerShell (program names are case-insensitive).
  */
@@ -1654,8 +1762,11 @@ export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {
   // Unquoted: an output redirection, or a subexpression / process substitution (`(...)` runs what it holds in
   // PowerShell arguments, `<(...)` in bash).
   if (cleaned.includes('>') || cleaned.includes('(')) return false
+  // `${name=value}`, `${name:=value}`: an assignment inside an argument (bash; PowerShell's `${...}` names a variable).
+  if (/\$\{[^}]*=/.test(command)) return false
+  // The text of each segment: the command with the blanked redirections and comments blanked too.
   let text = ''
-  for (let i = 0; i < command.length; i++) text += cleaned[i] === ' ' && mask[i] !== ' ' ? ' ' : command[i]
+  for (let i = 0; i < command.length; i++) text += cleaned[i] === ' ' ? ' ' : command[i]
   const segments: [string, string][] = []
   let start = 0
   for (const separator of cleaned.matchAll(/&&|\|\||[;|&\n\r]/g)) {
@@ -2581,11 +2692,15 @@ export const CHOICE_ROWS = 12
  */
 export const READS_RULE = `Reads are never refused: the \`${REQUIREMENT_TOOL}\` tool's list and show, file reads with the read tool, and shell `
   + 'commands made only of these lookups: ls, cat, head, tail, wc, grep, rg, cut, nl, diff, sort without -o, find without -exec, '
-  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String, the read '
-  + 'commands of os-optics-kit and os-optics (such as node log, node show, node status, requirement list), jq, `sed -n` without -i '
-  + 'whose script only prints (p, =, l, q, s///p), awk with no option but -F and -v and a program without >, |, system or @, and '
-  + '`python -m json.tool` with at most one file. Their output may only go to the screen (2>&1 and >/dev/null are fine; no other '
-  + '>, no $(...), no backticks, no tee). Any other shell command counts as a write and is refused like one, python -c and scripts included.'
+  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String (a { } block '
+  + 'may only compare values such as $_.Length -gt 1: no command, alias, . or &), the read commands of os-optics-kit and os-optics '
+  + '(such as node log, node show, node status, requirement list), jq, `sed -n` without -i whose script only prints (p, =, l, q, '
+  + 's///p), awk with no option but -F and -v and a program without >, |, system or @, and `python -m json.tool` with at most one '
+  + 'file. Write out the arguments of jq, sed, awk, find, sort, git, python and the os-optics commands: no $variable in them, and '
+  + 'for jq, sed, awk and find each argument one plain or one quoted piece (no quoted text glued to other text, as in '
+  + '"p"\';w x\'). Their output may only go to the screen (2>&1 and >/dev/null are fine; no other >, no $(...), no backticks, '
+  + 'no tee), and no unquoted ( (quote a file name that has one). Any other shell command counts as a write and is refused like '
+  + 'one, python -c and scripts included.'
 const STATUS_WORDS: Readonly<Record<DesignSummary['status'], string>> = Object.freeze({
   active: 'in progress', idle: 'idle', delivered: 'delivered', historical: 'read-only',
 })
@@ -2716,7 +2831,8 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
       ...(own.length > shown.length ? [`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`] : []),
       `Before the first command or file write of design work, bind this conversation: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
         + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
-        + `Until you have chosen, writes of this conversation are refused with this list; reads are not. ${folder}`,
+        + 'Until you have chosen, writes of this conversation are refused with this list; file reads and the shell lookups the refusal '
+        + `names (ls, cat, grep, the read commands of os-optics-kit and the like) are not, and any other shell command counts as a write. ${folder}`,
     ].join('\n')
   } catch {
     return ''

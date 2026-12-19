@@ -317,11 +317,15 @@ const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle wh
 /** Which reads are free, exactly, and that every other shell command is refused like a write. */
 const READS = 'Reads are never refused: the `requirement` tool\'s list and show, file reads with the read tool, and shell '
   + 'commands made only of these lookups: ls, cat, head, tail, wc, grep, rg, cut, nl, diff, sort without -o, find without -exec, '
-  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String, the read '
-  + 'commands of os-optics-kit and os-optics (such as node log, node show, node status, requirement list), jq, `sed -n` without -i '
-  + 'whose script only prints (p, =, l, q, s///p), awk with no option but -F and -v and a program without >, |, system or @, and '
-  + '`python -m json.tool` with at most one file. Their output may only go to the screen (2>&1 and >/dev/null are fine; no other '
-  + '>, no $(...), no backticks, no tee). Any other shell command counts as a write and is refused like one, python -c and scripts included.'
+  + '-delete or other actions, git status, log, diff and show, PowerShell Get-Content, Get-ChildItem and Select-String (a { } block '
+  + 'may only compare values such as $_.Length -gt 1: no command, alias, . or &), the read commands of os-optics-kit and os-optics '
+  + '(such as node log, node show, node status, requirement list), jq, `sed -n` without -i whose script only prints (p, =, l, q, '
+  + 's///p), awk with no option but -F and -v and a program without >, |, system or @, and `python -m json.tool` with at most one '
+  + 'file. Write out the arguments of jq, sed, awk, find, sort, git, python and the os-optics commands: no $variable in them, and '
+  + 'for jq, sed, awk and find each argument one plain or one quoted piece (no quoted text glued to other text, as in '
+  + '"p"\';w x\'). Their output may only go to the screen (2>&1 and >/dev/null are fine; no other >, no $(...), no backticks, '
+  + 'no tee), and no unquoted ( (quote a file name that has one). Any other shell command counts as a write and is refused like '
+  + 'one, python -c and scripts included.'
 /** What a lead reads to choose, after the list: the two exact answers, what it may read first, how to decide. */
 const CHOICE_BODY = (decide: string): string[] => [
   'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}',
@@ -765,6 +769,49 @@ test('gate-intent: the reads the refusal names are reads at the gate (jq, a prin
   assert.equal(listDesigns(ws).length, 1)
 })
 
+test('gate-intent: words are what the shell glues them into; a value the line does not show and a PowerShell block that runs anything are writes', () => {
+  const writes = [
+    // Adjacent quoted pieces are one word: the script and the program checked are the whole of it.
+    'sed -n "p"\';w /tmp/o\' f', 'sed -n -e "p"\';w /tmp/o\' f', 'sed -n \'p;w /tmp/o\' f', 'sed -n \'s/a/b/w /tmp/o\' f', 'sed -n p f -i',
+    'sed -n \'1e date\' f', String.raw`awk '{print $0 '"> \"/tmp/x\"}" f`, String.raw`awk '{print $0 }'' > "/tmp/x"' f`,
+    String.raw`awk 'BEGIN{sys'"tem(\"rm x\")}"`, String.raw`awk $'BEGIN{sys\x74em("rm x")}'`, 'awk \'BEGIN{sys\'\\\n\'tem("rm x")}\'',
+    'awk \'{print > "x"}\' f', 'find . -name x -del"ete"', 'find . \'-de\'\'lete\'', 'find . -de\\lete', 'find . -name x -fpr"int" out',
+    // A value the line does not show: `$_` is the previous command's last word, a variable may hold anything.
+    'sed -n "$p" f', 'echo \'w /tmp/o\'; sed -n "$_" f', 'echo -delete; find . $_', 'echo -o; sort $_ out in', 'echo project; os-optics $_ run p.json',
+    'echo write; python scripts/outcome.py $_', 'echo commit; os-optics-kit node "$_" p.json', 'python -m json.tool a.json $_',
+    'echo ${PROMPT_COMMAND:=x}', 'printf -v PATH .; ls', 'jq . a > b', 'jq "$q" a',
+    // Programs whose options run something or write a file.
+    'rg --pre sh focal', 'rg --pre=sh focal', 'tree -o out.txt', 'file -C -m magic', 'sort --compress-program=sh a.txt',
+    'python -m json.tool a.json b.json', 'python -m json.tool a.json "b.json"', 'python -m json.tool \'a.json\'\' b.json\'',
+    // A comment hides nothing after the end of its line, and an escaped blank does not start one.
+    'ls \\ #; rm x', 'ls # x\nrm y', 'cat <(rm x)', 'echo "a" > out',
+  ]
+  const reads = [
+    'sed -n 1,40p file.json', 'sed -n \'$p\' a.txt', 'awk \'{print $1}\' f', 'awk \'NR<5\' f', 'jq .requirement design.json',
+    'python -m json.tool a.json', 'python -m json.tool "a.json""b.json"', 'grep \'>\' f', 'grep \'a;b\' f', 'grep -n "$" a.txt',
+    'os-optics-kit node show HEAD', 'os-optics-kit node log', 'os-optics-kit node status --requirement abc', 'os-optics-kit requirement list',
+    'os-optics-kit node status | python -m json.tool', 'echo ">" out', 'cat f 2>&1', 'cat f >/dev/null', 'cat "f" ">"/tmp/x',
+    'git log --oneline | head', 'git log --format=\'%h %s\' -5', 'ls # don\'t', 'cat a.json # (the notes) > there', 'cat $HOME/notes.md',
+    'head -n 5 "a b.json"', 'find . -name \'*.json\' -type f',
+  ]
+  for (const command of writes) assert.equal(readOnlyCommand(command), false, command)
+  for (const command of reads) assert.equal(readOnlyCommand(command), true, command)
+  const pwshWrites = [
+    'Get-ChildItem | Where-Object { . \'Remove-Item\' $_ }', 'Get-Content x | Sort-Object { . \'Remove-Item\' \'y\' }',
+    'Get-ChildItem | Where-Object { & \'Remove-Item\' $_ }', 'Get-ChildItem | Where-Object { Remove-Item $_ }',
+    ...['ri', 'rm', 'del', 'erase', 'rd', 'rmdir', 'mv', 'move', 'cp', 'copy', 'ni', 'sc', 'ac', 'set-content'].map(alias => `Get-ChildItem | Where-Object { ${alias} $_ }`),
+    'Get-ChildItem | Where-Object { .\\x.ps1 }', 'Get-ChildItem | Where-Object { python x.py }', 'Get-ChildItem | Where-Object { $_.Delete() }',
+    'Get-Content (Remove-Item x)', 'find . \'-delete\'x', 'Write-Output \'w x\' -OutVariable p; sed -n $p f', 'sed -n "$p" f',
+  ]
+  const pwshReads = [
+    'Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1MB } | Sort-Object Length',
+    'Get-ChildItem | Where-Object { $_.Name -like \'*.json\' -and !$_.PSIsContainer }', 'Get-ChildItem | Sort-Object { $_.LastWriteTime }',
+    'Get-Content p.json # don\'t', 'Get-Content "a (1).json" | ConvertFrom-Json', 'Select-String -Path *.json -Pattern focal',
+  ]
+  for (const command of pwshWrites) assert.equal(readOnlyCommand(command, { pwsh: true }), false, command)
+  for (const command of pwshReads) assert.equal(readOnlyCommand(command, { pwsh: true }), true, command)
+})
+
 test('gate-intent: the tool description says what a bare node log lists before the solution\'s first node', () => {
   assert.ok(TOOL_DESCRIPTION.includes('a bare `os-optics-kit node log`, `HEAD` and `HEAD~n` mean your bound solution\'s own line (before its first node: '
     + 'the node it starts from and that node\'s ancestors, which belong to the solution it was started from; nothing when it starts from the '
@@ -818,7 +865,8 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
     'Before the first command or file write of design work, bind this conversation: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
       + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"} for a new one. '
       + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
-      + 'Until you have chosen, writes of this conversation are refused with this list; reads are not. '
+      + 'Until you have chosen, writes of this conversation are refused with this list; file reads and the shell lookups the refusal '
+      + 'names (ls, cat, grep, the read commands of os-optics-kit and the like) are not, and any other shell command counts as a write. '
       + 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.',
   ].join('\n'))
   assert.equal(h2.contextText(reader), text, 'no status and no time: the text only changes when the list does')
