@@ -1,12 +1,13 @@
 /**
- * "Stop whole design" as the user sees it (src/client/DesignStopBar.tsx, src/design-stop.ts), with the product
- * composition and the mock model (a lead starts a real helper whose shell call blocks; no paid calls):
+ * "Stop all work in this conversation" as the user sees it (src/client/DesignStopBar.tsx, src/design-stop.ts), with the
+ * product composition and the mock model (a lead starts a real helper whose shell call blocks; no paid calls):
  *
- * - while the lead and a helper work, the chat card says so and offers **Stop whole design**; the runtime's own
- *   "Stop generating" stops only the lead, in one click, and the bar then says honestly that the helper still works;
- * - **Stop whole design** (keyboard) stops the helper too: the bar reports it, the helper's turn ends, and its late
- *   result starts no new step; the run status reads "Stopped" (also after a reload), never "Finished" (Harness #38);
- *   the user's next message continues and the bar goes away;
+ * - while the lead and a helper work, the chat card says so and offers **Stop all work in this conversation**; the
+ *   runtime's own "Stop generating" stops only the lead, in one click, and the bar then says honestly that the helper
+ *   still works;
+ * - **Stop all work in this conversation** (keyboard) stops the helper too: the bar reports it, the helper's turn ends,
+ *   and its late result starts no new step; the run status reads "Stopped" (also after a reload), never "Finished"
+ *   (Harness #38); the user's next message continues and the bar goes away;
  * - Chinese, dark, a compact window and the minimized pill: the same, with Chinese words;
  * - a conversation without helpers gets no bar and its Stop stays one click without any dialog.
  */
@@ -69,7 +70,7 @@ async function barProblems(page: Page): Promise<string[]> {
   })
 }
 
-test('lead and helper: the runtime\'s Stop stops the lead in one click, the bar says the helper still works, Stop whole design stops it', async ({ browser }) => {
+test('lead and helper: the runtime\'s Stop stops the lead in one click, the bar says the helper still works, Stop all work stops it', async ({ browser }) => {
   const rt = await startWorkbenchRuntime({ label: 'design-stop-en', pluginTarball: pluginTarball(), composition: true }) as Runtime
   try {
     const page = await newPage(browser, { locale: 'en-US', colorScheme: 'light', width: 1280, height: 792 })
@@ -98,7 +99,7 @@ test('lead and helper: the runtime\'s Stop stops the lead in one click, the bar 
     await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'running')
     await shot(page, 'en-helper-still-working')
 
-    // Stop whole design, by keyboard.
+    // Stop all work in this conversation, by keyboard.
     const leadMark = lastSeq(rt.sessionTrace(lead))
     await stopAll.focus()
     await page.keyboard.press('Enter')

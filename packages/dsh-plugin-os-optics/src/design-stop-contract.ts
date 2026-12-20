@@ -1,11 +1,12 @@
 /**
- * The "Stop whole design" route shared by the plugin Host (`design-stop.ts`) and the workbench (`client/design-stop.ts`).
+ * The "Stop all work in this conversation" route shared by the plugin Host (`design-stop.ts`) and the workbench
+ * (`client/design-stop.ts`).
  * Browser-safe: no Node or DOM API here.
  *
  * One exact route on the runtime's authenticated `/api` channel, POST only, JSON body `{ action, rootSessionId }`:
  *
  * - `status`: whether the conversation's lead (`rootSessionId`, a top-level Session) runs, which of its own helpers
- *   (subagent descendants) are still inside a turn, and whether the user stopped the whole design (held until the user
+ *   (subagent descendants) are still inside a turn, and whether the user stopped all its work (held until the user
  *   sends the conversation a new message; also by "Stop and archive"), and since when (`stoppedAt`, durable).
  * - `stop`: stops every active helper of that conversation (deepest first) with the runtime's user interrupt, and the
  *   lead with the user's own Stop, and answers per helper what happened. Idempotent: a second stop answers
@@ -46,7 +47,7 @@ export interface DesignStatusAnswer {
   readonly active: readonly DesignHelper[]
   /** How many helpers are inside a turn now. */
   readonly activeCount: number
-  /** The user stopped the whole design and has not sent the conversation a new message since. */
+  /** The user stopped all work in the conversation and has not sent it a new message since. */
   readonly stopped: boolean
   /**
    * When that stop was recorded (ISO 8601), while `stopped`. Durable: it survives an archive and its undo, reopening

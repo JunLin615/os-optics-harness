@@ -1,5 +1,6 @@
 /**
- * "Stop whole design": a user stop for a conversation's lead and every helper it still runs, without archive.
+ * "Stop all work in this conversation": a user stop for a conversation's lead and every helper it still runs, without
+ * archive.
  *
  * The runtime's own Stop on the conversation cancels only the lead's turn (`session.cancel`: `agent.cancel({ kind:
  * 'user' }, { keepInbox: true })`); its helpers (subagent descendants) keep working, and the upstream way to stop them
@@ -215,9 +216,9 @@ export class DesignStops {
 export const designStops = new DesignStops()
 
 /**
- * Whether the user stopped this conversation's whole design and has not sent it a new message since.
+ * Whether the user stopped all work in this conversation and has not sent it a new message since.
  * @param rootSessionId - the conversation's top-level Session id (the lead's).
- * @returns true from "Stop whole design" until the user's next message to that conversation.
+ * @returns true from "Stop all work in this conversation" until the user's next message to that conversation.
  */
 export function isDesignStopped(rootSessionId: string): boolean {
   return designStops.isStopped(rootSessionId)
@@ -361,7 +362,7 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
 }
 
 /**
- * Stop the conversation's whole design: record it, interrupt every running helper deepest first, stop the lead, wait a
+ * Stop all work in the conversation: record it, interrupt every running helper deepest first, stop the lead, wait a
  * little for them to end, and say what happened to each.
  * @returns the answer, or a refusal with its HTTP status (nothing is stopped then).
  */
@@ -440,8 +441,9 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
 
 /**
  * "Stop and archive" (the runtime's `workspace/session-stop`) stops a conversation as a whole: record it like "Stop
- * whole design" (the runtime itself stops the work), so the stop outlives the archive, its undo and a restart. A
- * conversation already stopped keeps its record (its new helpers are added). A helper's or an unknown id: nothing.
+ * all work in this conversation" (the runtime itself stops the work), so the stop outlives the archive, its undo and
+ * a restart. A conversation already stopped keeps its record (its new helpers are added). A helper's or an unknown
+ * id: nothing.
  * @returns whether a record holds for `sessionId` now.
  */
 export async function recordConversationStop(deps: StopDeps, sessionId: string): Promise<boolean> {

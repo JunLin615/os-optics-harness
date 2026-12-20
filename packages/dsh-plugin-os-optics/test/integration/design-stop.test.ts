@@ -1,6 +1,6 @@
 /**
- * "Stop whole design" in the real pinned runtime with the product composition and the deterministic mock model.
- * No browser, no paid calls.
+ * "Stop all work in this conversation" in the real pinned runtime with the product composition and the
+ * deterministic mock model. No browser, no paid calls.
  *
  * A lead starts a real helper whose shell call blocks (`sleep`), and itself blocks in a shell call, so both are inside
  * a turn; the user also queued a message to the lead. An unrelated conversation works in a shell call, and another
@@ -94,7 +94,7 @@ const running = (trace: Rec[]) => turnStarts(trace) > trace.filter(r => r.type =
 const userTexts = (trace: Rec[], fromSeq: number) => trace.filter(r => r.type === 'user/message' && r.seq > fromSeq)
   .map(r => JSON.stringify(r.data?.content ?? r.data))
 
-describe('Stop whole design in the product composition', { timeout: TIMEOUT }, () => {
+describe('Stop all work in this conversation in the product composition', { timeout: TIMEOUT }, () => {
   let rt: Runtime
   before(async () => {
     rt = await startWorkbenchRuntime({ label: 'design-stop', pluginTarball: tarball(), composition: true }) as Runtime
@@ -135,7 +135,7 @@ describe('Stop whole design in the product composition', { timeout: TIMEOUT }, (
     assert.deepEqual([refused.status, refused.body.error], [400, 'not-a-root'])
     assert.equal(running(rt.sessionTrace(child!.sessionId)), true)
 
-    // ---- Stop whole design ----
+    // ---- Stop all work in this conversation ----
     const leadMark = lastSeqOf(rt.sessionTrace(lead))
     const childMark = lastSeqOf(rt.sessionTrace(child!.sessionId))
     const stop = await route(rt, 'stop', lead)

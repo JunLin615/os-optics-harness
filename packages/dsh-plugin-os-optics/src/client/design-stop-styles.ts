@@ -1,4 +1,7 @@
-/** Styles of the "Stop whole design" bar (`DesignStopBar.tsx`), appended to the workbench style sheet; light and dark come from the host's tokens. */
+/**
+ * Styles of the "Stop all work in this conversation" bar (`DesignStopBar.tsx`), appended to the workbench style sheet;
+ * light and dark come from the host's tokens.
+ */
 export const DESIGN_STOP_CSS = `
 .osw-stopbar {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; flex: none; padding: 6px 8px 6px 12px;

@@ -152,7 +152,7 @@ export interface OsOpticsWorkbenchApi {
   openStartPanel(panel: StartPanel): void
   /** The in-app import's status as last read from the Host (undefined before the first read). */
   importStatus(): ImportStatusView | undefined
-  /** The "Stop whole design" bar's state for the focused conversation (`design-stop.ts`). */
+  /** The "Stop all work in this conversation" bar's state for the focused conversation (`design-stop.ts`). */
   designStop(): DesignStopView
   /** The header's design control state for the focused conversation (`design-binding.ts`). */
   designBinding(): DesignBindingView
@@ -323,7 +323,8 @@ export function apply(ctx: Context): void {
     showWorkbench: () => { showWorkbench(ctx.layout) },
   })
 
-  // ---- "Stop whole design": the focused conversation's helpers and the stop for all of them (design-stop.ts) ----
+  // ---- "Stop all work in this conversation": the focused conversation's helpers and the stop for all of them ----
+  // (design-stop.ts)
   const designStopView = cell<DesignStopView>(DESIGN_STOP_HIDDEN)
   const designActivity = cell<DesignActivity | undefined>(undefined)
   let stopDesign: () => Promise<void> = async () => undefined
