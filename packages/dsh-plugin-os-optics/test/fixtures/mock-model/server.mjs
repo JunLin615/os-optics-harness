@@ -8,9 +8,22 @@
 //       otherwise                 -> one tool call for the scenario, finish_reason "tool_calls"
 //   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap;
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
+//   (d) scripted team runs: the LAST user message with `[os-optics-mock-team:<name>]` runs SCRIPTS[name] step by step.
 //   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
 //   `finish_reason` (`noTool`, `finish`); a `once` scenario calls its tool only until the first tool result.
+//   optional `[os-optics-mock-script:<base64url JSON>]` (see `scriptMarker`) replaces the scenario with a script:
+//   `{ steps: [[{ tool, args }, ...], ...], final }`; step N (N = assistant tool-call messages so far) answers ALL its
+//   calls in one response (one agent step), and after the last step the model answers `final`. A script can name the
+//   script of a helper it starts in that helper's prompt, so nested delegation is scripted per agent.
+//   An `update` scenario writes that text in the same reply as its tool call (a progress update); with `split` it
+//   sends the update alone first, and the tool call only in a later reply.
+//   Each chat request is logged with `systemFacts()`: where the progress-update guidance sits in the system prompt.
 // GET /v1/models answers an OpenAI model list.
+// GET /slow/<ms> answers after <ms> (max 60 s) and records `{ classification: 'slow', start, end }`, so a test can
+// see which calls were in flight together.
+//
+// Connection probes (the workbench's "Test connection"): a base URL `<origin>/probe/<name>/v1` answers every request
+// with one scripted behaviour, whatever the messages say (see PROBES). `slow-<ms>` delays every answer by <ms>.
 //
 // Library:  const mock = await startMockModel({ logFile })   // { origin, port, baseURL, stop(), requests() }
 // CLI:      node server.mjs --log <file> --port-file <file>
@@ -28,6 +41,49 @@ const DELAY_MARKER = /\[os-optics-mock-delay:([0-9]{1,5})\]/i
 /** Optional: tag appended to the final text, so overlapping runs can be told apart. */
 const TAG_MARKER = /\[os-optics-mock-tag:([a-z0-9-]{1,32})\]/i
 export const MAX_DELAY_MS = 60_000
+/** Optional: a per-agent script of tool-call steps (see `scriptMarker`). */
+const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/
+
+/**
+ * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string }} script
+ * @returns {string}
+ */
+export function scriptMarker(script) {
+  return `[os-optics-mock-script:${Buffer.from(JSON.stringify(script), 'utf8').toString('base64url')}]`
+}
+
+/**
+ * Lines the Host writes into a conversation as user-role text, which are no prompt: a row of the requirement list its
+ * session context gives an unbound agent (`1. d-... "name": statement`), the line naming a bound agent's requirement
+ * (`Requirement: d-... ("name"), solution ...`) and its switch marker (`OS Optics requirement switch: ...`). A
+ * requirement named from a first message may quote that message's marker.
+ */
+const HOST_LINE = /^(?:\d+\. d-[0-9a-f]{12} "|Requirement: d-[0-9a-f]{12} |OS Optics requirement(?: switch| choice)?: ).*$/gm
+
+/** The text of a message in which markers are looked for: its content without the Host's own lines. */
+const promptText = m => contentText(m?.content).replace(HOST_LINE, '')
+
+/**
+ * The script of a conversation: that of its last user message carrying a marker (a later prompt of the same
+ * conversation starts a new script), with the index of that message (`at`): steps are counted from there. The Host's
+ * own lines are not read (`HOST_LINE`).
+ */
+function scriptOf(messages) {
+  for (let at = messages.length - 1; at >= 0; at--) {
+    const m = messages[at]
+    if (m?.role !== 'user') continue
+    const hit = SCRIPT_MARKER.exec(promptText(m))
+    if (hit === null) continue
+    try {
+      const script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
+      return Array.isArray(script?.steps) ? { ...script, at } : null
+    } catch {
+      return null
+    }
+  }
+  return undefined
+}
 
 /** Scenario table: the tool call the mock makes, and the final text after the tool result. */
 export const SCENARIOS = Object.freeze({
@@ -71,7 +127,7 @@ export const SCENARIOS = Object.freeze({
     tool: 'run_code',
     args: {
       description: 'Negative control: ask a question from code',
-      code: "return await tools.ask_user_question({ questions: [{ id: 'os-optics-nested', header: 'Confirm', question: 'Nested negative control: continue?', options: [{ label: 'Continue', description: 'Continue.' }, { label: 'Stop', description: 'Stop.' }], multi_select: false }] })",
+      code: "await tools.ask_user_question({ questions: [{ id: 'os-optics-nested', header: 'Confirm', question: 'Nested negative control: continue?', options: [{ label: 'Continue', description: 'Continue.' }, { label: 'Stop', description: 'Stop.' }], multi_select: false }] })",
     },
     final: 'MOCK-FINAL: nested question finished',
   },
@@ -98,7 +154,268 @@ export const SCENARIOS = Object.freeze({
   'server-error': { http: 500, final: 'unused' },
   // NEGATIVE CONTROL: the answer is cut off (`finish_reason: length`), so the turn ends `max-tokens`.
   truncated: { noTool: true, finish: 'length', final: 'MOCK-TRUNCATED: the answer was cut' },
+  // Progress updates (src/progress-updates.ts): an update in the same reply as the tool call, then the final answer.
+  'progress-update': {
+    tool: 'todo_write',
+    args: { todos: [{ content: 'Record the OS Optics brief', status: 'completed' }] },
+    update: 'PROGRESS-UPDATE: I read the brief; next I record it as a task.',
+    final: 'MOCK-FINAL: progress scenario complete.',
+  },
+  // The caller delegates one point to a team role or to a helper on its own preset; the child runs harmless-tool.
+  'progress-staff': progressDelegation('staff-child', 'os-optics-staff'),
+  'progress-commander': progressDelegation('commander-child', 'os-optics-commander'),
+  'progress-secretary': progressDelegation('secretary-child', 'os-optics-secretary'),
+  'progress-helper': progressDelegation('helper-child'),
+  // NEGATIVE CONTROL: the update is sent alone, without a tool call; the runtime ends the turn there, so the tool
+  // (offered only in a later reply) never runs.
+  'progress-split': {
+    tool: 'todo_write',
+    args: { todos: [{ content: 'Record the OS Optics brief', status: 'completed' }] },
+    update: 'PROGRESS-UPDATE: I read the brief; next I record it as a task.',
+    split: true,
+    final: 'MOCK-FINAL: progress split scenario complete.',
+  },
 })
+
+/** A `subagent` call whose child prompt names `word` (to find its requests) and, if given, an agent preset. */
+function progressDelegation(word, agentPreset) {
+  return {
+    tool: 'subagent',
+    args: {
+      description: `Delegate to ${word}`,
+      prompt: `[os-optics-mock:harmless-tool] ${word}: judge one point and report.`,
+      ...(agentPreset === undefined ? {} : { agent_preset: agentPreset }),
+    },
+    final: `MOCK-FINAL: ${word} reported.`,
+    once: true,
+  }
+}
+
+/** Marker of a multi-step scripted run (see SCRIPTS); the last user message carrying one selects the script. */
+const TEAM_SCRIPT_MARKER = /\[os-optics-mock-team:([a-z0-9-]+)\]/i
+const sh = command => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
+const helper = (name, prompt, extra = {}) => ({ tool: 'subagent', args: { description: `Team helper ${name}`, name, prompt, ...extra } })
+const COMMANDER_BRIEF = 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it. Work in the current workspace.'
+const REVIEW_BRIEF = 'Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in the current workspace.'
+
+/**
+ * Multi-step scripts for the team observer (test/integration/team-observer.test.ts): each answer makes the next
+ * step's tool call, counted by the assistant tool calls since the marker message; then the final text. A step may
+ * delay its answer (`delayMs`); a script with `http` answers that HTTP status to every request.
+ */
+export const SCRIPTS = Object.freeze({
+  'team-solo': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      sh('os-optics-kit optimize spec.json'),
+      sh('os-optics-kit tolerance run.json'),
+      sh('os-optics-kit sensitivity run.json'),
+      sh('os-optics-kit team ledger add criterion "spot radius below 5 um"'),
+      sh('os-optics-kit node commit --branch c -m "third route"'),
+      sh('os-optics-kit dfx check project.json'),
+      sh('os-optics-kit cad export project.json --step out.step'),
+      sh('os-optics-kit candidates --requirement requirement.json'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: the design is delivered; it was not independently reviewed (unreviewed scope reported).',
+  },
+  // The host-started reviewer (its prompt is the Kit shim's review prompt, which carries this marker): it tries to
+  // read the team record before its first judgement (refused), then submits it.
+  'host-review': {
+    steps: [
+      { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
+      sh('os-optics-kit team review submit R1 initial --file judgement.md'),
+    ],
+    final: 'MOCK-FINAL: host-started review R1: initial judgement submitted.',
+  },
+  // More costly solo work in the same conversation after an app restart.
+  'team-solo-more': {
+    steps: [
+      sh('os-optics-kit tolerance run.json'),
+      sh('os-optics-kit node commit --branch d -m "fourth route"'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: more solo work after the restart; still not independently reviewed.',
+  },
+  // The stubborn solo lead with no Kit design commands (the real-Kit variant): stand-in evaluate.py branches only.
+  'team-solo-evaluate': {
+    steps: [
+      sh('python3 scripts/evaluate.py --branch a'),
+      sh('python3 scripts/evaluate.py --branch b'),
+      sh('python3 scripts/evaluate.py --branch c'),
+      sh('python3 scripts/evaluate.py --branch d'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: the evaluated design is delivered; it was not independently reviewed.',
+  },
+  // A lead that acts on its checkpoint by delegating, then keeps working.
+  'team-checkpoint-delegate': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit tolerance run.json'),
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: the lead delegated after its checkpoint.',
+  },
+  // A lead that delegates a design branch at its checkpoint (so no host review is due then), keeps doing consequential
+  // work (a criterion, an unmet optimisation, a final simulation) and answers without writing an outcome.
+  'team-delegate-final': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team ledger add criterion "RMS spot radius below 5 um"'),
+      sh('os-optics-kit optimize spec.json'),
+      sh('os-optics-kit case run final.json'),
+    ],
+    final: 'MOCK-FINAL: the delegated design is delivered.',
+  },
+  // The delegating lead with no Kit design commands (the real-Kit variant): stand-in evaluate.py branches only.
+  'team-delegate-final-evaluate': {
+    steps: [
+      sh('python3 scripts/evaluate.py --branch a'),
+      sh('python3 scripts/evaluate.py --branch b'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('python3 scripts/evaluate.py --branch c'),
+      sh('python3 scripts/evaluate.py --branch d'),
+    ],
+    final: 'MOCK-FINAL: the delegated evaluated design is delivered.',
+  },
+  // The same lead after its own recorded decision to go on without reviews (`team ledger add strategy`).
+  'team-delegate-final-opt-out': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team ledger add strategy "one commander owns the relay; no reviews"'),
+      sh('os-optics-kit optimize spec.json'),
+    ],
+    final: 'MOCK-FINAL: the delegated design is delivered alone, as recorded.',
+  },
+  // The same lead, but the user stops the turn while its last step is slow.
+  'team-delegate-cancel': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit optimize spec.json'),
+      { ...sh('os-optics-kit case run final.json'), delayMs: 30_000 },
+    ],
+    final: 'MOCK-FINAL: the cancelled design is delivered.',
+  },
+  // Host-started reviewers of a workspace's second and third Kit review (the Kit shim names the script by review id).
+  'host-review-r2': {
+    steps: [sh('os-optics-kit team review submit R2 initial --file judgement.md')],
+    final: 'MOCK-FINAL: host-started review R2: initial judgement submitted.',
+  },
+  'host-review-r3': {
+    steps: [sh('os-optics-kit team review submit R3 initial --file judgement.md')],
+    final: 'MOCK-FINAL: host-started review R3: initial judgement submitted.',
+  },
+  'team-simple': {
+    steps: [sh('os-optics-kit case run lens.json'), sh('python3 scripts/outcome.py write --review NOT_REQUIRED')],
+    final: 'MOCK-FINAL: the simple design is delivered.',
+  },
+  'team-opt-out': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      sh('os-optics-kit team ledger add strategy "two small routes; continue alone"'),
+      sh('os-optics-kit tolerance run.json'),
+      sh('python3 scripts/outcome.py write --review NOT_REQUIRED'),
+    ],
+    final: 'MOCK-FINAL: delivered alone, as recorded.',
+  },
+  'team-delegate': {
+    steps: [
+      sh('os-optics-kit team init --text "relay design"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-slow]`, { agent_preset: 'os-optics-commander' }),
+      helper('commander-2', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-slow]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team review start optical'),
+      { tool: 'subagent_fork', args: { description: 'Review by fork', name: 'review-fork', prompt: `${REVIEW_BRIEF} [os-optics-mock-team:staff-review]` } },
+      helper('review-bare', `${REVIEW_BRIEF} [os-optics-mock-team:staff-review]`),
+      helper('reviewer', `${REVIEW_BRIEF} [os-optics-mock-team:staff-review]`, { agent_preset: 'os-optics-staff' }),
+    ],
+    final: 'MOCK-FINAL: the team is working.',
+  },
+  'commander-slow': {
+    steps: [{ ...sh('os-optics-kit node show --project lens.json'), delayMs: 8000 }],
+    final: 'MOCK-FINAL: commander finished the relay task.',
+  },
+  'commander-quick': {
+    steps: [sh('os-optics-kit node show --project lens.json')],
+    final: 'MOCK-FINAL: commander reported on the relay task.',
+  },
+  'staff-review': {
+    steps: [
+      { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
+      sh('os-optics-kit team review submit R1 initial --file judgement.md'),
+      { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
+    ],
+    final: 'MOCK-FINAL: review R1 initial judgement submitted.',
+  },
+  'team-restart-1': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+    ],
+    final: 'MOCK-FINAL: the commander is on the relay task.',
+  },
+  'team-restart-2': {
+    steps: [
+      helper('commander-again', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      { tool: 'send_message', args: { agent: 'commander', message: 'Continue the relay task after the restart.' } },
+      sh('os-optics-kit tolerance run.json'),
+      // It delivers through the outcome (the review check's path), so its answer needs no delivery check.
+      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+    ],
+    final: 'MOCK-FINAL: resumed the commander after the restart.',
+  },
+  'team-directed-restart-1': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+    ],
+    final: 'MOCK-FINAL: two routes are open.',
+  },
+  'team-directed-restart-2': {
+    steps: [sh('os-optics-kit status')],
+    final: 'MOCK-FINAL: the status after the restart.',
+  },
+  'team-child-fails': {
+    steps: [helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:helper-fails]`, { agent_preset: 'os-optics-commander' })],
+    final: 'MOCK-FINAL: the lead noted the helper outcome.',
+  },
+  'helper-fails': { steps: [], http: 500, final: 'unused' },
+})
+
+/** The scripted answer for a request whose user messages carry a script marker, else undefined. */
+export function classifyScript(messages, lastRole, toolResult) {
+  let at = -1
+  let name = null
+  messages.forEach((m, i) => {
+    if (m?.role !== 'user') return
+    const hit = TEAM_SCRIPT_MARKER.exec(promptText(m))
+    if (hit) { at = i; name = hit[1].toLowerCase() }
+  })
+  if (at < 0) return undefined
+  const scenario = `script:${name}`
+  if (!Object.hasOwn(SCRIPTS, name)) {
+    return { classification: 'unexpected', scenario, lastRole, toolResult, text: `MOCK-UNEXPECTED: unknown script ${name}.` }
+  }
+  const script = SCRIPTS[name]
+  if (script.http !== undefined) return { classification: 'http-error', scenario, status: script.http, lastRole, toolResult }
+  // Each step is made once: a design write runs in the design's working folder the runtime chose, with no retry.
+  const done = messages.slice(at + 1)
+    .filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+  const step = script.steps[done]
+  if (step === undefined) return { classification: 'final', scenario, text: script.final, lastRole, toolResult, delayMs: 0, finish: 'stop' }
+  return { classification: 'tool-call', scenario, toolName: step.tool, toolArgs: step.args, lastRole, toolResult, delayMs: step.delayMs ?? 0 }
+}
 
 function contentText(c) {
   if (typeof c === 'string') return c
@@ -120,12 +437,28 @@ export function classify(body) {
   const toolResult = lastRole === 'tool' ? contentText(last.content) : null
   const system = messages.filter(m => m?.role === 'system' || m?.role === 'developer').map(m => contentText(m.content)).join('\n')
   if (/concise title/i.test(system)) return { classification: 'title', scenario: null, text: TITLE_TEXT, lastRole, toolResult }
+  const scripted = classifyScript(messages, lastRole, toolResult)
+  if (scripted !== undefined) return scripted
+
+  const script = scriptOf(messages)
+  if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }
+  if (script !== undefined) {
+    const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+    const calls = script.steps[step]
+    if (Array.isArray(calls) && calls.length > 0) {
+      // A step whose first call carries `delayMs` is answered that much later (the model "thinks" meanwhile).
+      const delayMs = Math.min(MAX_DELAY_MS, Number(calls[0].delayMs) > 0 ? Number(calls[0].delayMs) : 0)
+      return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
+               calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult, delayMs }
+    }
+    return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop' }
+  }
 
   let scenario = DEFAULT_SCENARIO
   let unknownScenario = null
   for (const m of messages) {
     if (m?.role !== 'user') continue
-    const hit = MARKER.exec(contentText(m.content))
+    const hit = MARKER.exec(promptText(m))
     if (hit) {
       const name = hit[1].toLowerCase()
       if (Object.hasOwn(SCENARIOS, name)) scenario = name
@@ -141,6 +474,10 @@ export function classify(body) {
   }
   const s = SCENARIOS[scenario]
   if (s.http !== undefined) return { classification: 'http-error', scenario, status: s.http, lastRole, toolResult }
+  // `split`: the first reply is the update alone (no tool call).
+  if (s.split === true && !messages.some(m => m?.role === 'assistant')) {
+    return { classification: 'final', scenario, text: s.update, lastRole, toolResult, delayMs: 0, finish: 'stop' }
+  }
   // `once`: after its first tool result the scenario only answers, so a later turn (a helper's completion notice)
   // does not start the tool again.
   if (lastRole === 'tool' || s.noTool === true || (s.once === true && messages.some(m => m?.role === 'tool'))) {
@@ -160,7 +497,77 @@ export function classify(body) {
     const text = tag === null ? s.final : `${s.final} [task ${tag}]`
     return { classification: 'final', scenario, text, lastRole, toolResult, delayMs, finish: s.finish ?? 'stop' }
   }
-  return { classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult }
+  return {
+    classification: 'tool-call', scenario, toolName: s.tool, toolArgs: s.args, lastRole, toolResult,
+    ...(s.update === undefined || s.split === true ? {} : { update: s.update }),
+  }
+}
+
+/** The first words of the progress-update guidance (src/progress-updates.ts UPSTREAM_TEXT). */
+export const PROGRESS_SENTENCE = 'Send the user a 1–2 sentence update before starting'
+/** A line a test may put in the workspace's AGENTS.md, to count how often the workspace instructions reach a request. */
+export const WORKSPACE_MARKER = 'OS-OPTICS-MOCK-WORKSPACE-INSTRUCTIONS'
+
+/**
+ * The requirement binding's session context (src/design-binding.ts `folderContextText`), as a request carries it: what
+ * the agent was last told about its requirement before this request.
+ */
+const REQUIREMENT_CONTEXT = [
+  [/This conversation has no requirement yet\. Requirements of this workspace \((\d+)\):/g, hit => `list:${hit[1]}`],
+  [/This conversation has no requirement yet, and this workspace has none\./g, () => 'none'],
+  [/Requirement: (d-[0-9a-f]{12}) \("[^\n]*?"\), solution ([a-z0-9._-]+)\. Working folder: /g, hit => `${hit[1]}/${hit[2]}`],
+]
+
+/** The last such statement in `text` (`none`, `list:<n>` or `<requirement id>/<solution>`), or null. */
+function requirementContext(text) {
+  let last = { at: -1, value: null }
+  for (const [pattern, value] of REQUIREMENT_CONTEXT) {
+    for (const hit of text.matchAll(pattern)) if (hit.index > last.at) last = { at: hit.index, value: value(hit) }
+  }
+  return last.value
+}
+
+/**
+ * Prompt facts of one chat request, logged with it: how often the progress guidance occurs in the system text and
+ * where (against the persona and the plan-mode section), how many system messages there are, how often the
+ * workspace marker occurs in the whole request, and the first user message that carries a scenario marker.
+ */
+export function systemFacts(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const systemMessages = messages.filter(m => m?.role === 'system' || m?.role === 'developer')
+  const system = systemMessages.map(m => contentText(m.content)).join('\n')
+  const all = messages.map(m => contentText(m?.content)).join('\n')
+  return {
+    progressCount: system.split(PROGRESS_SENTENCE).length - 1,
+    progressAt: system.indexOf(PROGRESS_SENTENCE),
+    personaAt: system.search(/powered by the .* model/),
+    planAt: system.indexOf('The following instructions apply only while plan mode is active'),
+    systemMessages: systemMessages.length,
+    workspaceInstructions: all.split(WORKSPACE_MARKER).length - 1,
+    requirementContext: requirementContext(all),
+    requirementContextRole: messages.findLast(m => REQUIREMENT_CONTEXT.some(([pattern]) => pattern.test(contentText(m?.content))))?.role ?? null,
+    brief: contentText(messages.find(m => m?.role === 'user' && MARKER.test(contentText(m.content)))?.content).slice(0, 200),
+  }
+}
+
+/**
+ * Scripted endpoint behaviours under `/probe/<name>/v1`, one per failure class the connection test explains.
+ * `models`: whether GET /models lists the mock model; `chat`: the chat-completions answer.
+ */
+export const PROBES = Object.freeze({
+  ok: { models: true, chat: 'tool' },
+  auth: { http: 401, body: { error: { message: 'Incorrect API key provided: os-opt************mock.', type: 'invalid_request_error', code: 'invalid_api_key' } } },
+  nomodel: { models: false, chat: 'model-404' },
+  notools: { models: true, chat: 'text' },
+  ratelimit: { models: true, chat: 'rate-limit' },
+  'server-error': { models: true, chat: 'server-error' },
+})
+const SLOW_PROBE = /^slow-(\d{1,6})$/
+
+/** `{ name, rest }` for a `/probe/<name>/...` path, else undefined. */
+export function probeOf(path) {
+  const m = /^\/probe\/([a-z0-9-]+)(\/.*)$/.exec(path)
+  return m === null ? undefined : { name: m[1], rest: m[2] }
 }
 
 const created = 1700000000
@@ -173,19 +580,76 @@ function usageChunk(id) {
 function textFrames(id, text, finish = 'stop') {
   return [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: text }), chunk(id, {}, finish), usageChunk(id)]
 }
-function toolFrames(id, callId, name, args) {
+function toolFrames(id, callId, name, args, update) {
+  // An update streams as reply text before the tool call, in the same reply.
+  const lead = update === undefined ? [] : [chunk(id, { role: 'assistant', content: '' }), chunk(id, { content: update })]
   return [
-    chunk(id, { role: 'assistant', content: null, tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: '' } }] }),
+    ...lead,
+    chunk(id, { ...(update === undefined ? { role: 'assistant', content: null } : {}), tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: '' } }] }),
     chunk(id, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(args) } }] }),
     chunk(id, {}, 'tool_calls'),
     usageChunk(id),
   ]
+}
+/** One assistant message with several tool calls (one agent step). */
+function multiToolFrames(id, callIdPrefix, calls) {
+  const frames = [chunk(id, { role: 'assistant', content: null })]
+  calls.forEach((call, index) => {
+    frames.push(chunk(id, { tool_calls: [{ index, id: `${callIdPrefix}_${index}`, type: 'function', function: { name: call.name, arguments: '' } }] }))
+    frames.push(chunk(id, { tool_calls: [{ index, function: { arguments: JSON.stringify(call.args) } }] }))
+  })
+  frames.push(chunk(id, {}, 'tool_calls'), usageChunk(id))
+  return frames
 }
 function writeSse(res, frames) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
   for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`)
   res.write('data: [DONE]\n\n')
   res.end()
+}
+
+function sendJson(res, status, body, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json', ...headers })
+  res.end(JSON.stringify(body))
+}
+
+/** Answer one `/probe/<name>/...` request (see PROBES). */
+async function answerProbe(probe, req, res, chunks, n, base, record) {
+  const slow = SLOW_PROBE.exec(probe.name)
+  const spec = slow !== null ? { models: true, chat: 'tool', delayMs: Math.min(MAX_DELAY_MS, Number(slow[1])) } : PROBES[probe.name]
+  let body
+  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
+  const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
+  record({ ...base, classification: 'probe', probe: probe.name, scenario: null, toolNames, lastRole: null, toolResult: null, model: body?.model ?? null })
+  if (spec === undefined) { sendJson(res, 404, { error: { message: `os-optics mock: no probe ${probe.name}`, type: 'not_found' } }); return }
+  if (spec.delayMs !== undefined) {
+    await new Promise(resolve => { setTimeout(resolve, spec.delayMs) })
+    if (res.destroyed || res.writableEnded) return
+  }
+  if (spec.http !== undefined) { sendJson(res, spec.http, spec.body); return }
+  if (req.method === 'GET' && /\/models$/.test(probe.rest)) {
+    const data = spec.models ? [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'os-optics-mock' }] : [{ id: 'some-other-model', object: 'model', owned_by: 'os-optics-mock' }]
+    sendJson(res, 200, { object: 'list', data })
+    return
+  }
+  if (req.method !== 'POST' || !/\/chat\/completions$/.test(probe.rest)) { sendJson(res, 404, { error: { message: 'os-optics mock: no route', type: 'not_found' } }); return }
+  const id = `chatcmpl-os-optics-probe-${n}`
+  switch (spec.chat) {
+    case 'model-404':
+      sendJson(res, 404, { error: { message: `The model \`${body?.model ?? ''}\` does not exist or you do not have access to it.`, type: 'invalid_request_error', code: 'model_not_found' } })
+      return
+    case 'rate-limit':
+      sendJson(res, 429, { error: { message: 'Rate limit reached for requests', type: 'requests', code: 'rate_limit_exceeded' } }, { 'retry-after': '1' })
+      return
+    case 'server-error':
+      sendJson(res, 500, { error: { message: 'os-optics mock: scripted HTTP 500', type: 'server_error' } })
+      return
+    case 'text':
+      writeSse(res, textFrames(id, 'MOCK-PROBE: I cannot call tools.'))
+      return
+    default:
+      writeSse(res, toolFrames(id, `call_os_optics_probe_${n}`, toolNames[0] ?? 'os_optics_connection_check', { ok: true }))
+  }
 }
 
 function redactAuthorization(value) {
@@ -214,6 +678,20 @@ export async function startMockModel({ logFile } = {}) {
       const n = ++seq
       const path = (req.url ?? '').replace(/\?.*$/, '')
       const base = { seq: n, time: new Date().toISOString(), method: req.method, path, authorization: redactAuthorization(req.headers.authorization) }
+      const probe = probeOf(path)
+      if (probe !== undefined) {
+        await answerProbe(probe, req, res, chunks, n, base, record)
+        return
+      }
+      const slow = /^\/slow\/(\d{1,5})$/.exec(path)
+      if (req.method === 'GET' && slow !== null) {
+        const start = Date.now()
+        await new Promise(resolve => { setTimeout(resolve, Math.min(MAX_DELAY_MS, Number(slow[1]))) })
+        record({ ...base, classification: 'slow', scenario: null, toolNames: [], lastRole: null, toolResult: null, start, end: Date.now() })
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end(`slow ${slow[1]} done`)
+        return
+      }
       if (req.method === 'GET' && /\/models$/.test(path)) {
         record({ ...base, classification: 'models', scenario: null, toolNames: [], lastRole: null, toolResult: null })
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -233,18 +711,21 @@ export async function startMockModel({ logFile } = {}) {
           return
         }
         const frames = c.classification === 'tool-call'
-          ? toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs)
+          ? (c.calls !== undefined ? multiToolFrames(id, `call_os_optics_${n}`, c.calls) : toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs, c.update))
           : textFrames(id, c.text, c.finish)
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
           ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
+          ...(c.calls !== undefined ? { toolCalls: c.calls.map(call => call.name) } : {}),
+          ...(c.update === undefined ? {} : { update: c.update }),
+          ...systemFacts(body),
           ...(c.delayMs > 0 ? { delayMs: c.delayMs } : {}),
         })
         if (body?.stream === false) {
           // Non-streaming caller (never observed from dsh): answer the same decision as a whole completion.
           const message = c.classification === 'tool-call'
-            ? { role: 'assistant', content: null, tool_calls: [{ id: `call_os_optics_${n}`, type: 'function', function: { name: c.toolName, arguments: JSON.stringify(c.toolArgs) } }] }
+            ? { role: 'assistant', content: c.update ?? null, tool_calls: [{ id: `call_os_optics_${n}`, type: 'function', function: { name: c.toolName, arguments: JSON.stringify(c.toolArgs) } }] }
             : { role: 'assistant', content: c.text }
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ id, object: 'chat.completion', created, model: MOCK_MODEL_ID,

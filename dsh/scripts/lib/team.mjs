@@ -30,16 +30,17 @@
 // keeps `ask_user_question` for User-Directed mode; while the design mode is
 // Autonomous the plugin's runtime guard denies it to every agent.
 //
-// Delegation depth: the lead's, commanders' and secretaries' delegation tools set
-// `maxDepth: TEAM_DEPTH`, so a team tree may nest three levels (lead, commander,
-// staff, with room for a successor). The Host `subagent` row is left alone, so the
-// user's Settings -> Subagent values (helper cap, depth for other presets) keep
-// applying, and every other preset keeps the runtime's direct-children default.
+// Role rights, not resource limits: what a role may start (`allowedAgentPresets`)
+// and that staff cannot delegate at all live here. Delegation depth and the cap on
+// active helpers are the Host's single `subagent` settings (Settings -> Subagent):
+// no delegation tool sets its own `maxDepth`. OS Optics ships its depth default in
+// the workbench plugin's bundle patch (generated from TUNING in
+// packages/dsh-plugin-os-optics/src/policy.ts), below the profile, so the user's
+// Settings value applies to the team like every other preset.
 
 import { PRESET_PLUGIN, TOOL_SUBAGENT, child, clone, eachChild, removeChildren } from './presets.mjs'
 
 export const STANDARD_ROW = 'preset-standard'
-export const TEAM_DEPTH = 3
 export const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
 export const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
 
@@ -53,7 +54,7 @@ const ROLES = {
     order: 20,
     name: 'OS Optics lead',
     description: 'For optical design: the standard tools, plus helpers started as OS Optics staff, commanders or secretaries (os-optics-kit team). The Autonomous design mode starts new sessions here.',
-    persona: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user\'s goal and decide per task how much organisation it needs: work alone on a simple task; for a long or hard one, start staff, commanders and secretaries to do the rest.',
+    persona: 'You are the lead of an OS Optics optical design team, powered by the {{model}} model. You keep the strategy and the user\'s goal and decide per task how much organisation it needs: work alone on a simple task; for a long or hard one, start staff, commanders and secretaries to do the rest. Decide again whenever the work turns out longer or harder than it looked; independent optical and mission reviews come from fresh staff, never from yourself.',
     delegates: TEAM_ROLES,
   },
   'os-optics-staff': {
@@ -78,6 +79,12 @@ const ROLES = {
     delegates: TEAM_ROLES,
   },
 }
+
+// Where a team role's project instructions start. A bound conversation works in its design's working folder
+// (<workspace>/designs/<folder>/main, the runtime's effective folder), which has no .git of its own; the workspace's
+// design store (.os-optics, made when the first design is registered) marks the workspace as the project root, so
+// the workspace's AGENTS.md still applies there. `.git` stays first: a checkout keeps its own root.
+export const PROJECT_ROOT_MARKERS = ['.git', '.os-optics']
 
 // The standard preset's top-level children that staff keep (an allowlist, so a new
 // child in a future runtime never reaches staff unreviewed). Every one must exist.
@@ -120,6 +127,8 @@ export function teamPresets(pinned) {
     const role = ROLES[id]
     let plugins = clone(base.config.plugins)
     child(plugins, 'persona').config = { ...child(plugins, 'persona').config, prefix: role.persona }
+    const instructions = child(plugins, 'agent-instructions')
+    instructions.config = { ...instructions.config, projectRootMarkers: [...PROJECT_ROOT_MARKERS] }
     if (role.readOnly) {
       for (const kept of STAFF_CHILDREN) child(plugins, kept)
       plugins = plugins.filter((entry) => STAFF_CHILDREN.includes(entry.id))
@@ -129,9 +138,6 @@ export function teamPresets(pinned) {
       if (id !== 'os-optics-lead') helperCannotAsk(plugins)
       const tool = spawnTool(plugins)
       tool.config = { ...tool.config, allowedAgentPresets: [...role.delegates] }
-      eachChild(plugins, (entry) => {
-        if (entry.name === TOOL_SUBAGENT) entry.config = { ...entry.config, maxDepth: TEAM_DEPTH }
-      })
     }
     rows.push({
       id: `preset-${id}`,

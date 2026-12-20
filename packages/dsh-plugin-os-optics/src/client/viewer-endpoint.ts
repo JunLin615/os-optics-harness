@@ -25,6 +25,29 @@ import { ViewerCredential } from './viewer-auth.ts'
 /** Workspace-relative path of the endpoint file the Viewer publishes. */
 export const VIEWER_ENDPOINT_PATH = '.os-optics/run/viewer.json'
 
+/**
+ * Path the workbench reads a Session's endpoint file from: the file under the
+ * Session's workspace registration root (the Session list's `cwd`), as an
+ * absolute path, so every branch Session of one workspace shares that
+ * workspace's Viewer (and gets its branch context through the bridge).
+ *
+ * The workspace-files Remote resolves a relative path against the Session's
+ * workspace root, which since DSH 0.3 is the root the sandbox policy resolves
+ * for a live Session: a worktree Session's worktree, where no Viewer publishes.
+ * Observed on @deepseek-ai/dsh 0.3.0-rc.2 (`multi-session.spec.ts`). Without a
+ * known workspace root, the relative path keeps the runtime's own resolution.
+ * @param workspaceRoot - the Session's workspace registration root, POSIX or Windows spelling.
+ * @returns an absolute path in the root's own spelling, or the workspace-relative path.
+ */
+export function viewerEndpointPath(workspaceRoot: string | undefined): string {
+  if (workspaceRoot === undefined || workspaceRoot === '') return VIEWER_ENDPOINT_PATH
+  const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(workspaceRoot) || (workspaceRoot.includes('\\') && !workspaceRoot.includes('/'))
+  const sep = windows ? '\\' : '/'
+  // Trailing separators go; a filesystem root (`/`, `C:\`) gets its separator back below.
+  const root = workspaceRoot.replace(/[\\/]+$/, '')
+  return `${root}${sep}${VIEWER_ENDPOINT_PATH.split('/').join(sep)}`
+}
+
 /** Largest endpoint file the workbench reads (the real file is about a kilobyte). */
 export const VIEWER_ENDPOINT_MAX_BYTES = 16 * 1024
 

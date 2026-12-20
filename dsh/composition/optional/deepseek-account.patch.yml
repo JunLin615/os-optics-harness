@@ -1,7 +1,7 @@
 # OS Optics optional provider feature: DeepSeek account sign-in, common layer.
 #
 # Version: os-optics-composition/1
-# Pinned runtime: @deepseek-ai/dsh 0.2.2-rc.5
+# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
 # Not applied by default. A deployment that offers DeepSeek account sign-in as an
 # explicitly optional provider feature applies this after os-optics.patch.yml (and
 # after lan-only.patch.yml, if any). API-key access is unaffected either way.

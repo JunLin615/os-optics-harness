@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 14:40:08 +0300
+Subject: [PATCH 04/13] Remote configuration off in the desktop Host bundle
+
+---
+ apps/desktop-host/cordis.patch.yml | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/apps/desktop-host/cordis.patch.yml b/apps/desktop-host/cordis.patch.yml
+index 0cdbab6c359003e6f0e77b5d9426594ad699ec24..4cc867e4161c737ac7b23121b20a02d8a3f48b8b 100644
+--- a/apps/desktop-host/cordis.patch.yml
++++ b/apps/desktop-host/cordis.patch.yml
+@@ -1,4 +1,7 @@
++# OS Optics: remote configuration stays off. Upstream turns it on here, which calls the DeepSeek Harness
++# configuration service (harness.deepseek.com) with an anonymous user ID and can recommend channels or enable
++# plugins; the OS Optics desktop composition (dsh/composition/os-optics-desktop.patch.yml) disables it again.
+ - insert:
+     - id: remote-config
+       name: '@deepseek-ai/dsh-remote-config'
+-      disabled: false
++      disabled: true

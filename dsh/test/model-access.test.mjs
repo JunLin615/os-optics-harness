@@ -9,11 +9,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createTestHome, nonLoopbackNetwork, overlays, patchWarnings, runBrief } from './support/harness.mjs'
+import { PINNED_RUNTIME, createTestHome, nonLoopbackNetwork, overlays, patchWarnings, runBrief } from './support/harness.mjs'
 import { startStub } from './support/stub-server.mjs'
 import { auditZeroIntervention, interactiveToolCalls } from './support/interaction-audit.mjs'
 import { MAGPIE_HEADER_PATCH, STORED_CREDENTIALS_PATCH, builtinCatalog, exampleSelection, providerExample } from './support/fixtures.mjs'
 
+// The runtime names itself and its exact version in the User-Agent (derived from the package.json pin).
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const PINNED_USER_AGENT = new RegExp(`deepseek-harness/${escapeRegExp(PINNED_RUNTIME)} `)
 const BRIEF = 'Design a 5x Galilean beam expander for a 633 nm HeNe beam with a 0.8 mm input waist. Deliver the prescription, evaluated metrics and evidence.'
 const WEB_TOOLS = ['web_fetch', 'web_search']
 
@@ -29,7 +32,7 @@ function assertCommonRun(run, stub, { exitCode = 0, outcome = 'completed' } = {}
   assert.deepEqual(patchWarnings(run.stderr), [])
   assert.deepEqual(auditZeroIntervention({ brief: BRIEF, run }), [], 'zero post-submission interventions')
   assert.deepEqual(nonLoopbackNetwork(run.netlog), [], 'the run reached nothing but the loopback stub')
-  for (const request of stub.requests) assert.match(request.headers['user-agent'], /deepseek-harness\/0\.2\.2-rc\.5 /, 'pinned runtime on the wire')
+  for (const request of stub.requests) assert.match(request.headers['user-agent'], PINNED_USER_AGENT, 'pinned runtime on the wire')
 }
 
 function traceRecords(run, type) {
@@ -151,7 +154,11 @@ test('LAN custom route (vLLM example, stored credential): streamed tool round tr
     // Session trace: capacity metadata, explicit limit and the linked tool result.
     assert.deepEqual(traceRecords(run, 'request/context')[0].data, { provider, model, contextWindow: modelConfig.contextWindow })
     const header = traceRecords(run, 'request/header')[0].data.header
-    assert.deepEqual(header.config, { provider, model, maxTokens: modelConfig.maxTokens })
+    // The header also records the selected reasoning effort when the runtime resolves one (observed on 0.3.0-rc.2:
+    // the route's first declared effort); it must be one the route declares.
+    const { reasoningEffort, ...selection } = header.config
+    assert.deepEqual(selection, { provider, model, maxTokens: modelConfig.maxTokens })
+    if (reasoningEffort !== undefined) assert.ok(Object.keys(modelConfig.reasoningEfforts ?? {}).includes(reasoningEffort), `reasoning effort ${reasoningEffort}`)
     for (const tool of WEB_TOOLS) assert.ok(!header.tools.map((t) => t.name).includes(tool))
     const toolCall = traceRecords(run, 'tool/call')[0]
     const toolResult = traceRecords(run, 'tool/result')[0]

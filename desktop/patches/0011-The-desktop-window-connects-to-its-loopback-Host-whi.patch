@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Tue, 15 Dec 2026 15:47:09 +0300
+Subject: [PATCH 11/13] The desktop window connects to its loopback Host while
+ the computer is offline
+
+---
+ apps/desktop-host/cordis.patch.yml | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/apps/desktop-host/cordis.patch.yml b/apps/desktop-host/cordis.patch.yml
+index 4cc867e4161c737ac7b23121b20a02d8a3f48b8b..81535f149293cbf8caa54c1630dd0c0c4e775775 100644
+--- a/apps/desktop-host/cordis.patch.yml
++++ b/apps/desktop-host/cordis.patch.yml
+@@ -5,3 +5,15 @@
+     - id: remote-config
+       name: '@deepseek-ai/dsh-remote-config'
+       disabled: true
++
++# OS Optics: the desktop window talks to its own Host on 127.0.0.1, so the browser's offline report (no network
++# interface up, as on an offline or air-gapped computer) must not stop the connection: upstream would show
++# "Disconnected" and never load the workspace. The row restates the web app bundle's config (a patch row replaces
++# the whole config of its target) and turns followBrowserNetwork off.
++- id: connection
++  name: '@deepseek-ai/dsh-client-connection'
++  inject: [webStartup]
++  config:
++    trustedHosts: !!js ctx.webStartup.trustedHosts
++    recovery:
++      followBrowserNetwork: false

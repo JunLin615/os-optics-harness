@@ -1,0 +1,13 @@
+{
+  "name": "@os-optics/harness-desktop-smoke",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Behaviour smoke of a built OS Optics desktop app (Linux AppImage) in a loopback-only network namespace; see ../README.md.",
+  "type": "module",
+  "scripts": {
+    "smoke": "node run-smoke.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0"
+  }
+}

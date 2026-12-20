@@ -1,0 +1,22 @@
+{
+ "schema": "os-optics-agent.import-status",
+ "v": 1,
+ "action": "import",
+ "state": "failed",
+ "import_id": "1",
+ "error": {
+  "code": "IMPORT_INTERRUPTED",
+  "params": {
+   "import_id": "1"
+  }
+ },
+ "finished_at": "20261216-043439",
+ "undone": {
+  "removed": [],
+  "restored": [
+   "dsh/storages/workspace.json"
+  ],
+  "kept_changed": [],
+  "tree": null
+ }
+}

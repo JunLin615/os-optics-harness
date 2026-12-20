@@ -1,0 +1,9 @@
+{
+ "schema": "os-optics-agent.import-request",
+ "v": 1,
+ "carry_conversations": true,
+ "lang": "zh-CN",
+ "requested_at": "2026-12-16T00:00:00.000Z",
+ "action": "import",
+ "source": "/fixture/旧版 OS Optics (1.0.0)"
+}

@@ -1,0 +1,10 @@
+{
+  "schema": "os-optics-harness.desktop-upstream",
+  "schema_version": 1,
+  "note": "The DeepSeek Harness desktop app the OS Optics desktop shell is built from: the tag must be dsh-v<the @deepseek-ai/dsh version of ../dsh/package.json> (the single runtime pin), the commit is what that tag named when the patch series was last rebased, pnpm is the tag's own packageManager and electron the version its lockfile resolves for apps/desktop. desktop/scripts/check-pin.mjs checks all four.",
+  "repository": "https://github.com/deepseek-ai/deepseek-harness",
+  "tag": "dsh-v0.3.0-rc.2",
+  "commit": "3c8592f5417a5cb74e52832ac656260f3a3b58ee",
+  "pnpm": "11.28.5",
+  "electron": "44.11.5"
+}

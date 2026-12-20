@@ -9,19 +9,24 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import {
-  DSH_BIN, PACKAGE_DIR, PINNED_RUNTIME, createTestHome, dumpConfig, nonLoopbackNetwork, overlays, runDsh,
+  DSH_BIN, LAUNCHER, PACKAGE_DIR, PINNED_RUNTIME, createTestHome, dumpConfig, nonLoopbackNetwork, overlays, runDsh,
 } from './support/harness.mjs'
 import { isDisabled, parseDump, row } from './support/fixtures.mjs'
+import { RESTATED_PRESETS } from '../scripts/lib/runtime-presets.mjs'
 
 const require = createRequire(import.meta.url)
 
-test('the pinned runtime is exactly @deepseek-ai/dsh 0.2.2-rc.5', async () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'))
-  assert.equal(pkg.dependencies['@deepseek-ai/dsh'], PINNED_RUNTIME, 'package.json pins the exact version')
+test(`the runtime that runs is exactly the package.json pin (@deepseek-ai/dsh ${PINNED_RUNTIME})`, async () => {
+  assert.match(PINNED_RUNTIME, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, 'package.json pins an exact version, not a range')
   const lock = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package-lock.json'), 'utf8'))
-  assert.equal(lock.packages['node_modules/@deepseek-ai/dsh'].version, PINNED_RUNTIME, 'lockfile resolves the pin')
-  const installed = JSON.parse(fs.readFileSync(require.resolve('@deepseek-ai/dsh/package.json'), 'utf8'))
-  assert.equal(installed.version, PINNED_RUNTIME, 'installed tree matches the lockfile')
+  for (const name of ['@deepseek-ai/dsh', '@deepseek-ai/dsh-app-boot']) {
+    assert.equal(lock.packages[`node_modules/${name}`]?.version, PINNED_RUNTIME, `lockfile resolves ${name} to the pin`)
+    const installed = JSON.parse(fs.readFileSync(require.resolve(`${name}/package.json`, { paths: [path.dirname(require.resolve('@deepseek-ai/dsh/package.json'))] }), 'utf8'))
+    // dsh-app-boot's version is what the runtime's plugin gate compares engines.dsh with.
+    assert.equal(installed.version, PINNED_RUNTIME, `installed ${name} matches the lockfile`)
+  }
+  // The launcher contract names the runtime its overlays were written for.
+  assert.equal(LAUNCHER.runtime, `@deepseek-ai/dsh@${PINNED_RUNTIME}`, 'launcher-environment.json runtime')
   const home = createTestHome('version')
   try {
     const run = await runDsh({ testHome: home, args: ['--version'] })
@@ -40,6 +45,8 @@ for (const script of ['generate-team-gui.mjs', 'generate-lan-only-gui.mjs']) {
 }
 
 const TEAM_ROLES = ['os-optics-staff', 'os-optics-commander', 'os-optics-secretary']
+// Settings rows whose OS Optics defaults live in the plugin bundle patch (or nowhere), never in an overlay.
+const USER_EDITABLE_ROWS = ['subagent', 'agent-loop', 'agent-preset-registry', 'agent-team']
 const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
 // Staff keep only these standard-preset children (scripts/lib/team.mjs).
 const STAFF_CHILDREN = ['persona', 'agent-instructions', 'time-context', 'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search',
@@ -117,6 +124,13 @@ for (const { profile, groups } of CASES) {
       for (const id of ['ui-settings-models', 'credentials', 'authorization', 'settings-controller', 'config-editor', 'ui-model-selection']) {
         assert.equal(isDisabled(row(rows, id)), false, `${id} stays mounted`)
       }
+      // First-run setup is the workbench Start view: the runtime's automatic DeepSeek-only credential dialog (on by
+      // default in the runtime's own row) stays off in every GUI composition, optional account groups included.
+      assert.notEqual(row(baseRows, 'ui-settings-models').config?.credentialOnboarding, false,
+        'the runtime row leaves the automatic credential step on, so the overlay is what turns it off')
+      // A patch row replaces the whole config, so any other value the runtime's row sets must survive unchanged.
+      assert.deepEqual(row(rows, 'ui-settings-models').config, { ...row(baseRows, 'ui-settings-models').config, credentialOnboarding: false },
+        'the automatic credential step is off and the rest of the Models row is the runtime\'s')
     }
 
     const lan = groups.includes('lanOnly')
@@ -125,8 +139,18 @@ for (const { profile, groups } of CASES) {
     }
     assert.equal(isDisabled(row(rows, 'llm-deepseek')), lan, 'DeepSeek API-key route mounted unless LAN-only')
 
-    // The Host subagent row (Settings -> Subagent: helper cap, default depth) is the user's.
-    assert.deepEqual(row(rows, 'subagent'), row(baseRows, 'subagent'), 'the Host subagent row is untouched')
+    // Remote configuration (a periodic request to the runtime vendor, new in the 0.3 Desktop Host) is never active
+    // in an OS Optics composition: the npm runtime's profiles do not compose it, and a profile that does must
+    // disable it (the desktop composition layer).
+    const remoteConfig = children(rows).filter((entry) => entry.name === '@deepseek-ai/dsh-remote-config' || entry.id === 'remote-config')
+    assert.ok(remoteConfig.every((entry) => isDisabled(entry)), `remote-config rows enabled: ${JSON.stringify(remoteConfig)}`)
+
+    // Rows the user edits in Settings (depth and helper cap, parallel calls, default preset, Agent Teams) never sit
+    // in a --patch overlay, which would make the runtime refuse those Settings writes. OS Optics ships its defaults
+    // for them in the workbench plugin's bundle patch, below the profile (packages/dsh-plugin-os-optics/cordis.patch.yml).
+    for (const id of USER_EDITABLE_ROWS) {
+      assert.deepEqual(row(rows, id), row(baseRows, id), `the ${id} row is not set by an overlay`)
+    }
 
     if (profile === 'web') {
       const presets = rows.filter((r) => r.name === '@deepseek-ai/dsh-agent-preset')
@@ -141,10 +165,16 @@ for (const { profile, groups } of CASES) {
           continue
         }
         // Every runtime preset, standard included, is unchanged apart from LAN-only's
-        // tool-web removal, so Web preset-editor edits to them keep applying.
+        // tool-web removal, so Web preset-editor edits to them keep applying. Chat and
+        // Creator differ only in their persona text (runtime-identity.test.mjs).
         const before = structuredClone(row(baseRows, preset.id))
         if (lan) before.config.plugins = before.config.plugins.filter((entry) => entry.name !== '@deepseek-ai/dsh-tool-web')
         const after = structuredClone(preset)
+        if (RESTATED_PRESETS.includes(preset.config.id)) {
+          const persona = (rowValue) => children(rowValue.config.plugins).find((entry) => entry.id === 'persona')
+          assert.notEqual(persona(after).config.prefix, persona(before).config.prefix, `${preset.id} has the OS Optics persona`)
+          persona(after).config.prefix = persona(before).config.prefix
+        }
         assert.deepEqual(after, before, `${preset.id} is otherwise unchanged`)
       }
 
@@ -160,13 +190,15 @@ for (const { profile, groups } of CASES) {
       assert.ok(staffIds.every((entry) => STAFF_CHILDREN.includes(entry)), `staff top-level children ${staffIds} stay within the allowlist`)
       assert.ok(!children(staff.config.plugins).some((entry) => entry.name === '@deepseek-ai/dsh-tool-subagent'), 'staff cannot delegate')
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-lead')), TEAM_ROLES)
-      // The team's delegation tools nest three levels; standard keeps the Host default.
-      for (const id of ['os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
-        const tools = children(row(rows, `preset-${id}`).config.plugins).filter((e) => e.name === '@deepseek-ai/dsh-tool-subagent')
-        assert.ok(tools.length > 0 && tools.every((e) => e.config.maxDepth === 3), `${id} delegation tools nest three levels`)
+      // One depth setting: no preset's delegation tool sets its own depth, so Settings -> Subagent governs the
+      // team like every other preset (role rights stay: staff have no delegation tool, allowlists above and below).
+      for (const preset of presets) {
+        const own = children(preset.config.plugins).filter((e) => e.name === '@deepseek-ai/dsh-tool-subagent' && e.config?.maxDepth !== undefined)
+        assert.deepEqual(own, [], `${preset.id} sets no delegation depth of its own`)
       }
-      assert.ok(children(row(rows, 'preset-standard').config.plugins).every((e) => e.config?.maxDepth === undefined),
-        'standard keeps the Host default depth')
+      for (const id of ['os-optics-lead', 'os-optics-commander', 'os-optics-secretary']) {
+        assert.ok(children(row(rows, `preset-${id}`).config.plugins).some((e) => e.name === '@deepseek-ai/dsh-tool-subagent'), `${id} can delegate`)
+      }
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-commander')), ['os-optics-staff', 'os-optics-commander'])
       assert.deepEqual(spawnPresets(row(rows, 'preset-os-optics-secretary')), TEAM_ROLES)
       // Nobody answers a helper: no question tool, and plan mode hands the plan back instead of
@@ -190,6 +222,9 @@ for (const { profile, groups } of CASES) {
         assert.ok(ids.every((entry) => standardIds.includes(entry)), `${id} adds no child the standard preset lacks`)
         const persona = children(preset.config.plugins).find((entry) => entry.id === 'persona')
         assert.match(persona.config.prefix, /OS Optics optical design team/)
+        // A design working folder (<workspace>/designs/<folder>/main) keeps the workspace as its project root.
+        const instructions = children(preset.config.plugins).find((entry) => entry.id === 'agent-instructions')
+        assert.deepEqual(instructions.config.projectRootMarkers, ['.git', '.os-optics'], `${id} finds the workspace root from a design folder`)
         assert.ok(preset.config.name && preset.config.description, `${id} has a roster name and description`)
       }
       assert.equal(isDisabled(row(rows, 'ui-settings-web-search')), lan)

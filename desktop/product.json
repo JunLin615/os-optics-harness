@@ -1,0 +1,18 @@
+{
+  "schema": "os-optics-harness.desktop-product",
+  "schema_version": 1,
+  "productName": "OS Optics",
+  "appId": "io.github.junlin615.osoptics",
+  "packageName": "os-optics-desktop",
+  "userDataName": "OS Optics",
+  "executableName": "os-optics",
+  "artifactPrefix": "OSO",
+  "publisher": "OpenSci",
+  "description": "Design, simulate and review optical systems with an agent, on your own computer.",
+  "copyright": "Copyright (c) OpenSci and the OS Optics contributors.",
+  "icon": "../packages/dsh-plugin-os-optics/icon.svg",
+  "rendererOrigin": "dsh-app://app",
+  "payloadResource": "payload",
+  "windowsProfileNameBudget": 36,
+  "updateFeed": null
+}

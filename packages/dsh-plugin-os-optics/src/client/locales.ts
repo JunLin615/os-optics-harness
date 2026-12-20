@@ -1,12 +1,19 @@
 /** Runtime UI strings for the OS Optics workbench (en and zh are the runtime's required baselines). */
-import type { PoolRefusal } from './viewer-pool.ts'
+import type { PoolRefusal, ViewerState } from './viewer-pool.ts'
+import { headerEn, headerZh } from './workbench-locales.ts'
+import { designStopEn, designStopZh } from './design-stop-locales.ts'
+import { projectViewerEn, projectViewerZh } from './project-viewer-locales.ts'
+import { designBindingEn, designBindingZh } from './design-binding-locales.ts'
 
 export const NS = 'osOptics.workbench'
 
 export const en = {
+  ...headerEn,
+  ...designStopEn,
+  ...projectViewerEn,
+  ...designBindingEn,
   'product.name': 'OS Optics',
   'product.workbench': 'Optical design workbench',
-  'panel.label': 'OS Optics',
   'chat.title': 'OS Optics assistant',
   'mode.group': 'Chat presentation',
   'mode.docked': 'Docked',
@@ -24,11 +31,19 @@ export const en = {
   'status.no-session': 'No session',
   'viewer.title': 'OS Optics Viewer',
   'viewer.no-session': 'Open a session in a workspace to show its Viewer.',
-  'viewer.no-endpoint': 'The Viewer is not running for this workspace yet. It appears here when it publishes .os-optics/run/viewer.json.',
+  'viewer.no-endpoint': 'The 3D Viewer is not open for this workspace yet. It appears here as soon as it starts, for example when the assistant runs or shows a design.',
+  'viewer.no-endpoint-project': 'This project has no 3D Viewer yet. It appears here when the assistant runs or shows a design in this project. The example and your OS Optics requirements are in the OS Optics workspace.',
+  'viewer.restarting': 'The 3D Viewer stopped and is restarting. Your design comes back here in a moment.',
+  'viewer.saveNotMade': 'A file from the 3D Viewer was not saved. Save it again in a moment.',
+  'viewer.backHome': 'Back to OS Optics workspace',
+  'viewer.retryWaiting': 'Tries so far: {n}. OS Optics keeps trying by itself.',
+  'viewer.retryingNow': 'Trying again now (try {n})…',
+  'viewer.retryHint': 'If this does not change within a minute, quit OS Optics and start it again; that starts this Viewer afresh.',
+  'viewer.details': 'Details for support',
   'viewer.refused': 'The Viewer endpoint was refused',
   'viewer.connecting': 'Connecting to the Viewer…',
   'viewer.connected': 'Viewer connected',
-  'viewer.disconnected': 'Viewer disconnected. Waiting for it to restart…',
+  'viewer.disconnected': 'The 3D Viewer is not answering. It appears here again as soon as it runs, for example when the assistant runs or shows a design.',
   'viewer.selection': 'Selected node',
   'viewer.refusalCode': 'Code',
   'refusal.too-large': 'The Viewer endpoint file is too large to be a valid descriptor.',
@@ -54,7 +69,7 @@ export const en = {
   'refusal.navigation-blocked': 'The Viewer tried to open a page outside its own address and was stopped.',
   'refusal.boundary-unavailable': 'The Viewer could not be isolated safely in this window, so it was not loaded.',
   'refusal.host-origin': 'The Viewer address is the same as this app, so it cannot be embedded safely.',
-  'refusal.auth-timeout': 'The Viewer did not confirm its identity in time. Retrying…',
+  'refusal.auth-timeout': 'The 3D Viewer did not open in this window in time. It may still be starting, or it did not accept this window.',
   'refusal.auth-failed': 'The Viewer could not prove it is the one this workspace started.',
   'layout.follow': 'Follow agent',
   'layout.followHint': 'You chose the chat presentation, so layout requests from the agent are paused. Click to follow them again.',
@@ -85,14 +100,116 @@ export const en = {
   'viewer.state.connecting': 'Connecting',
   'viewer.state.connected': 'Connected',
   'viewer.state.disconnected': 'Disconnected',
+  'start.open': 'Start',
+  'start.openHint': 'Model setup, connection test and ways to begin',
+  'start.title': 'Welcome to OS Optics',
+  'start.subtitle': 'Design, import and analyze optical systems together with an AI assistant. Connect a model once, then start working.',
+  'start.close': 'Close',
+  'model.heading': '1. Connect a model',
+  'model.loading': 'Checking the model setup…',
+  'model.none': 'No model is ready yet. OS Optics needs one AI model to work. Choose how you reach one below.',
+  'model.default': 'Default model',
+  'model.ready': 'Model ready',
+  'model.error': 'The model setup could not be read. Reload the page, or check Settings → Models.',
+  'model.change': 'Change or add a model',
+  'model.unusable': 'The default model cannot be used right now, so a design session would fail when you send a request.',
+  'model.working': 'Working now',
+  'model.unusableHint': 'To fix it, open a session (for example with New requirement below) and choose a working model in the model menu of the chat box. That choice becomes the default for new sessions. Or finish the default model\'s setup under Models below.',
+  'setup.makeDefault': 'New sessions use the default model. After you add a model, choose it once in the model menu of the chat box; that choice becomes the default.',
+  'test.button': 'Test connection',
+  'test.running': 'Testing the connection…',
+  'test.ok': 'Connected. The model answered and can call OS Optics tools.',
+  'test.unavailable': 'The test could not run. Reload the page and try again.',
+  'test.details': 'Technical details',
+  'test.step.route': 'Model route',
+  'test.step.listing': 'Model list',
+  'test.step.completion': 'Test reply with a tool call',
+  'test.status.pass': 'OK',
+  'test.status.fail': 'Failed',
+  'test.status.catalog': 'Known model',
+  'test.status.skipped': 'Not offered by this server',
+  'test.fail.no-route': 'No model is set up.',
+  'test.hint.no-route': 'Choose one of the ways below to reach a model and save it.',
+  'test.fail.not-configured': 'This provider is not set up.',
+  'test.hint.not-configured': 'Open its card under Models and complete it.',
+  'test.fail.missing-key': 'The API key is missing.',
+  'test.hint.missing-key': 'Paste the key into the provider card under Models and press Apply. A local server without keys still needs a placeholder such as "unused".',
+  'test.fail.auth': 'The API key was rejected.',
+  'test.hint.auth': 'Check that the key is complete and still valid, then paste it again and save.',
+  'test.fail.unknown-model': 'The server does not know this model name.',
+  'test.hint.unknown-model': 'Check the model ID, or press Fetch available models in the provider card and pick one.',
+  'test.fail.unreachable': 'The server could not be reached.',
+  'test.hint.unreachable': 'Check the Base URL address and port and that the server is running. For a server on another computer, check that this computer can reach it.',
+  'test.fail.timeout': 'The server did not answer in time.',
+  'test.hint.timeout': 'The server may be busy, or a large model may still be loading. Wait a moment and test again.',
+  'test.fail.tls': 'A secure (TLS) connection could not be made.',
+  'test.hint.tls': 'Check the https address. If your company gateway uses its own certificate, that certificate must be trusted on this computer (NODE_EXTRA_CA_CERTS).',
+  'test.fail.proxy': 'The connection through the proxy failed.',
+  'test.hint.proxy': 'Check the proxy setting (HTTPS_PROXY). Add local and LAN addresses to NO_PROXY.',
+  'test.fail.no-tool-calls': 'The model answered but did not call a tool.',
+  'test.hint.no-tool-calls': 'OS Optics works through tool calls. Choose a model that supports tool calling, or enable it on the server (vLLM and SGLang need a tool-call parser).',
+  'test.fail.rate-limit': 'The provider is limiting requests, or the quota is used up.',
+  'test.hint.rate-limit': 'Wait a minute and test again, or check the plan and balance of the account.',
+  'test.fail.server': 'The server reported an error.',
+  'test.hint.server': 'Try again later. If it keeps happening, check the server log.',
+  'test.fail.other': 'The test failed.',
+  'test.hint.other': 'See the technical details below, or copy diagnostics from About for a support request.',
+  'choice.heading': 'How do you reach a model?',
+  'choice.cloud': 'Cloud provider',
+  'choice.cloudHint': 'You have an account and an API key, for example DeepSeek.',
+  'choice.gateway': 'Company gateway',
+  'choice.gatewayHint': 'Your IT team runs an OpenAI-compatible endpoint.',
+  'choice.local': 'This computer or LAN',
+  'choice.localHint': 'Ollama, vLLM or SGLang on your own hardware.',
+  'cloud.providers': 'Providers this runtime can set up',
+  'local.server': 'Server',
+  'local.step1': 'Start the server first and load the model.',
+  'local.lan': 'Server on another computer in your network? Put that computer’s address in place of the address in Base URL.',
+  'local.field.route': 'Provider ID',
+  'local.field.endpoint': 'Base URL',
+  'local.field.api': 'API protocol',
+  'local.field.key': 'API key',
+  'local.field.model': 'Model ID',
+  'local.keyValue': 'The server’s --api-key value, or any placeholder such as "unused" when it checks none',
+  'local.context': 'Start the server with a context length of at least {n} tokens, or long designs get cut off.',
+  'copy': 'Copy',
+  'copied': 'Copied',
+  'models.unavailable': 'The Models settings page is not available here. Open Settings → Models.',
+  'begin.heading': '2. Start working',
+  'begin.workspace': 'Workspace',
+  'begin.new': 'New requirement',
+  'begin.newHint': 'Describe what you need; the assistant designs it.',
+  'begin.open': 'Open an existing design',
+  'begin.openHint': 'A Zemax .zmx, CODE V .seq or .len prescription, or an OS Optics project.',
+  'begin.openPrescription': 'Prescription file (.zmx, .seq, .len)',
+  'begin.openProject': 'OS Optics project folder…',
+  'begin.analyze': 'Analyze a design',
+  'begin.analyzeHint': 'Spot size, aberrations and MTF of the current design.',
+  'begin.example': 'See an example',
+  'begin.exampleHint': 'A finished example design in the Viewer. No model needed.',
+  'begin.viewer': 'Show the Viewer',
+  'begin.viewerHint': 'Opens this workspace\'s 3D Viewer. It shows the workspace\'s starter design if it has one; it is not a separate example. No model needed.',
+  'begin.draftNote': 'Each choice puts a draft into the chat box. Nothing is sent until you press Send.',
+  'begin.needsModel': 'You can prepare a draft now; sending it needs a working model.',
+  'begin.exampleUnavailable': 'The Viewer is not running for this workspace yet, so nothing can be shown.',
+  'begin.pickerUnavailable': 'Folder picking is not available here; type the folder path into the draft instead.',
+  'begin.unavailable': 'The chat is not available yet. Reload the page and try again.',
+  'draft.pathPlaceholder': '<folder path>',
+  'draft.new': 'New optical design.\nGoal: \nKey requirements (wavelengths, focal length or magnification, field of view, aperture or F-number, size limits): \nConstraints (preferred parts or materials, budget): \nWhat I want at the end (layout, performance report, parts list): ',
+  'draft.prescription': 'Import the lens prescription I attach to this message (.zmx, .seq or .len) as an OS Optics project, show it in the Viewer and summarize what it contains. Do not change the design yet.\nFile: ',
+  'draft.project': 'Open the OS Optics project in {path}, show it in the Viewer and summarize its current state. Do not change the design yet.',
+  'draft.analyze': 'Analyze the current design: spot size, aberrations, MTF and anything else that matters for it. Show the results in the Viewer and do not change the design.\nWhat matters most to me: ',
 }
 
 export type WorkbenchDict = typeof en
 
 export const zh: WorkbenchDict = {
+  ...headerZh,
+  ...designStopZh,
+  ...projectViewerZh,
+  ...designBindingZh,
   'product.name': 'OS Optics',
   'product.workbench': '光学设计工作台',
-  'panel.label': 'OS Optics',
   'chat.title': 'OS Optics 助手',
   'mode.group': '对话呈现方式',
   'mode.docked': '停靠',
@@ -110,11 +227,19 @@ export const zh: WorkbenchDict = {
   'status.no-session': '无会话',
   'viewer.title': 'OS Optics 查看器',
   'viewer.no-session': '在工作区中打开会话后显示其查看器。',
-  'viewer.no-endpoint': '此工作区的查看器尚未运行。查看器发布 .os-optics/run/viewer.json 后会显示在这里。',
+  'viewer.no-endpoint': '此工作区的 3D 查看器尚未打开。查看器一启动就会显示在这里，例如助手运行或展示设计时。',
+  'viewer.no-endpoint-project': '此项目还没有 3D 查看器。当助手在此项目中运行或展示设计时，查看器会显示在这里。示例和你的 OS Optics 需求位于 OS Optics 工作区。',
+  'viewer.restarting': '3D 查看器已停止，正在重新启动。你的设计稍后会回到这里。',
+  'viewer.saveNotMade': '来自 3D 查看器的一个文件没有保存。请稍后再保存一次。',
+  'viewer.backHome': '返回 OS Optics 工作区',
+  'viewer.retryWaiting': '已尝试 {n} 次。OS Optics 会继续自动重试。',
+  'viewer.retryingNow': '正在再次尝试（第 {n} 次）…',
+  'viewer.retryHint': '如果一分钟内仍无变化，请退出 OS Optics 并重新启动，这会重新启动此查看器。',
+  'viewer.details': '供技术支持参考的详情',
   'viewer.refused': '查看器端点被拒绝',
   'viewer.connecting': '正在连接查看器…',
   'viewer.connected': '查看器已连接',
-  'viewer.disconnected': '查看器已断开，正在等待其重新启动…',
+  'viewer.disconnected': '3D 查看器没有响应。它一运行就会重新显示在这里，例如助手运行或展示设计时。',
   'viewer.selection': '已选节点',
   'viewer.refusalCode': '代码',
   'refusal.too-large': '查看器端点文件过大，不是有效的描述文件。',
@@ -140,7 +265,7 @@ export const zh: WorkbenchDict = {
   'refusal.navigation-blocked': '查看器试图打开其地址以外的页面，已被阻止。',
   'refusal.boundary-unavailable': '无法在此窗口中安全隔离查看器，因此未加载。',
   'refusal.host-origin': '查看器地址与本应用相同，无法安全嵌入。',
-  'refusal.auth-timeout': '查看器未能及时确认身份，正在重试…',
+  'refusal.auth-timeout': '3D 查看器未能及时在此窗口中打开。它可能仍在启动，或未接受此窗口。',
   'refusal.auth-failed': '查看器无法证明它就是此工作区启动的查看器。',
   'layout.follow': '跟随助手',
   'layout.followHint': '你已手动选择对话呈现方式，助手的布局请求已暂停。点击后重新跟随。',
@@ -171,6 +296,105 @@ export const zh: WorkbenchDict = {
   'viewer.state.connecting': '连接中',
   'viewer.state.connected': '已连接',
   'viewer.state.disconnected': '已断开',
+  'start.open': '开始',
+  'start.openHint': '模型设置、连接测试和开始方式',
+  'start.title': '欢迎使用 OS Optics',
+  'start.subtitle': '与 AI 助手一起设计、导入和分析光学系统。先连接一次模型，然后开始工作。',
+  'start.close': '关闭',
+  'model.heading': '1. 连接模型',
+  'model.loading': '正在检查模型设置…',
+  'model.none': '还没有可用的模型。OS Optics 需要一个 AI 模型才能工作。请在下面选择获取模型的方式。',
+  'model.default': '默认模型',
+  'model.ready': '模型已就绪',
+  'model.error': '无法读取模型设置。请刷新页面，或检查“设置 → 模型”。',
+  'model.change': '更改或添加模型',
+  'model.unusable': '默认模型现在无法使用，发送请求时设计会话会失败。',
+  'model.working': '可用的模型',
+  'model.unusableHint': '解决方法：打开一个会话（例如用下面的“新建需求”），在聊天框的模型菜单中选择一个可用的模型，这个选择会成为新会话的默认模型。也可以在下面的“模型”中完成默认模型的设置。',
+  'setup.makeDefault': '新会话使用默认模型。添加模型后，在聊天框的模型菜单中选择它一次，这个选择就会成为默认模型。',
+  'test.button': '测试连接',
+  'test.running': '正在测试连接…',
+  'test.ok': '已连接。模型已响应，并且可以调用 OS Optics 工具。',
+  'test.unavailable': '无法进行测试。请刷新页面后重试。',
+  'test.details': '技术细节',
+  'test.step.route': '模型路由',
+  'test.step.listing': '模型列表',
+  'test.step.completion': '带工具调用的测试回复',
+  'test.status.pass': '通过',
+  'test.status.fail': '失败',
+  'test.status.catalog': '已知模型',
+  'test.status.skipped': '此服务器不提供',
+  'test.fail.no-route': '尚未设置模型。',
+  'test.hint.no-route': '请在下面选择一种获取模型的方式并保存。',
+  'test.fail.not-configured': '此提供商尚未设置。',
+  'test.hint.not-configured': '请在“模型”中打开它的卡片并填写完整。',
+  'test.fail.missing-key': '缺少 API 密钥。',
+  'test.hint.missing-key': '请把密钥粘贴到“模型”中对应提供商的卡片里，然后点击“保存”。不校验密钥的本地服务器也需要一个占位值，例如 "unused"。',
+  'test.fail.auth': 'API 密钥被拒绝。',
+  'test.hint.auth': '请确认密钥完整且仍然有效，然后重新粘贴并保存。',
+  'test.fail.unknown-model': '服务器不认识这个模型名称。',
+  'test.hint.unknown-model': '请检查模型 ID，或在提供商卡片中点击“获取可用模型”并选择一个。',
+  'test.fail.unreachable': '无法连接到服务器。',
+  'test.hint.unreachable': '请检查 API 地址和端口，并确认服务器正在运行。如果服务器在另一台电脑上，请确认本机能访问它。',
+  'test.fail.timeout': '服务器没有及时响应。',
+  'test.hint.timeout': '服务器可能正忙，或者大模型仍在加载。请稍等后再测试。',
+  'test.fail.tls': '无法建立安全（TLS）连接。',
+  'test.hint.tls': '请检查 https 地址。如果公司网关使用自己的证书，需要让本机信任该证书（NODE_EXTRA_CA_CERTS）。',
+  'test.fail.proxy': '通过代理连接失败。',
+  'test.hint.proxy': '请检查代理设置（HTTPS_PROXY），并把本机和局域网地址加入 NO_PROXY。',
+  'test.fail.no-tool-calls': '模型有回复，但没有调用工具。',
+  'test.hint.no-tool-calls': 'OS Optics 通过工具调用工作。请选择支持工具调用的模型，或在服务器上启用工具调用（vLLM 和 SGLang 需要设置工具调用解析器）。',
+  'test.fail.rate-limit': '提供商正在限制请求，或额度已用完。',
+  'test.hint.rate-limit': '请等一分钟再测试，或检查账户的套餐和余额。',
+  'test.fail.server': '服务器报告了错误。',
+  'test.hint.server': '请稍后重试。如果一直出现，请查看服务器日志。',
+  'test.fail.other': '测试失败。',
+  'test.hint.other': '请查看下面的技术细节，或在“关于”中复制诊断信息用于技术支持。',
+  'choice.heading': '你通过什么方式使用模型？',
+  'choice.cloud': '云端提供商',
+  'choice.cloudHint': '你有账户和 API 密钥，例如 DeepSeek。',
+  'choice.gateway': '公司网关',
+  'choice.gatewayHint': '公司 IT 提供的 OpenAI 兼容端点。',
+  'choice.local': '本机或局域网',
+  'choice.localHint': '在自己的硬件上运行 Ollama、vLLM 或 SGLang。',
+  'cloud.providers': '此运行环境可设置的提供商',
+  'local.server': '服务器',
+  'local.step1': '先启动服务器并加载模型。',
+  'local.lan': '服务器在局域网的另一台电脑上？把“API 地址”中的地址换成那台电脑的地址。',
+  'local.field.route': 'Provider ID',
+  'local.field.endpoint': 'API 地址',
+  'local.field.api': 'API 协议',
+  'local.field.key': 'API 密钥',
+  'local.field.model': '模型 ID',
+  'local.keyValue': '服务器 --api-key 的值；服务器不校验密钥时，填任意占位值，例如 "unused"',
+  'local.context': '启动服务器时请把上下文长度设为至少 {n} 个 token，否则较长的设计会被截断。',
+  'copy': '复制',
+  'copied': '已复制',
+  'models.unavailable': '这里无法显示“模型”设置页。请打开“设置 → 模型”。',
+  'begin.heading': '2. 开始工作',
+  'begin.workspace': '工作区',
+  'begin.new': '新建需求',
+  'begin.newHint': '描述你的需求，由助手完成设计。',
+  'begin.open': '打开已有设计',
+  'begin.openHint': 'Zemax .zmx、CODE V .seq 或 .len 处方，或 OS Optics 项目。',
+  'begin.openPrescription': '处方文件（.zmx、.seq、.len）',
+  'begin.openProject': 'OS Optics 项目文件夹…',
+  'begin.analyze': '分析设计',
+  'begin.analyzeHint': '当前设计的光斑大小、像差和 MTF。',
+  'begin.example': '查看示例',
+  'begin.exampleHint': '在查看器中查看一个完整的示例设计，无需模型。',
+  'begin.viewer': '显示查看器',
+  'begin.viewerHint': '打开此工作区的 3D 查看器。如果工作区有起始设计，就显示它；这不是单独的示例。无需模型。',
+  'begin.draftNote': '每个选项都会在对话框中放入一份草稿。在你点击发送之前，不会发送任何内容。',
+  'begin.needsModel': '现在就可以准备草稿；发送需要一个可用的模型。',
+  'begin.exampleUnavailable': '此工作区的查看器尚未运行，暂时无法显示。',
+  'begin.pickerUnavailable': '这里无法选择文件夹；请直接在草稿中填写文件夹路径。',
+  'begin.unavailable': '对话尚不可用。请刷新页面后重试。',
+  'draft.pathPlaceholder': '<文件夹路径>',
+  'draft.new': '新的光学设计。\n目标：\n主要要求（波长、焦距或放大率、视场、孔径或 F 数、尺寸限制）：\n约束（首选零件或材料、预算）：\n最终需要的结果（布局、性能报告、零件清单）：',
+  'draft.prescription': '把我随本消息附上的镜头处方（.zmx、.seq 或 .len）导入为 OS Optics 项目，在查看器中显示，并概述其内容。暂时不要修改设计。\n文件：',
+  'draft.project': '打开 {path} 中的 OS Optics 项目，在查看器中显示，并概述它的当前状态。暂时不要修改设计。',
+  'draft.analyze': '分析当前设计：光斑大小、像差、MTF 以及其他与它相关的重要指标。在查看器中显示结果，不要修改设计。\n我最关心的是：',
 }
 
 /** Every refusal code the pool reports, with its user-facing sentence. */
@@ -210,4 +434,137 @@ export const REFUSAL_TEXT: Readonly<Record<PoolRefusal, keyof WorkbenchDict>> = 
  */
 export function refusalTextKey(reason: string | undefined): keyof WorkbenchDict {
   return reason !== undefined && Object.hasOwn(REFUSAL_TEXT, reason) ? REFUSAL_TEXT[reason as PoolRefusal] : 'viewer.refused'
+}
+
+/**
+ * How long after the OS Optics workspace's Viewer stopped the pane says it is restarting: the launcher's Viewer start
+ * timeout (VIEWER_START_TIMEOUT_S, 120 s) plus a margin. A Viewer that is not back by then is not coming back by
+ * itself (the launcher may have turned it off), so the pane says what the state says.
+ */
+export const VIEWER_RESTART_GRACE_MS = 150_000
+
+/**
+ * Whether the pane may say the Viewer is restarting. Only the launcher restarts a Viewer, and only the OS Optics
+ * workspace's (its supervisor loop); a project's Viewer the assistant started, or a Viewer turned off, is restarted by
+ * nobody. So: the focused workspace is the OS Optics workspace, its Viewer was connected earlier in this page, it is
+ * gone now (the endpoint file is removed meanwhile: `no-endpoint`, or `disconnected`), and not for longer than the grace.
+ * @param state - pool state.
+ * @param seenBefore - this workspace's Viewer reached `connected` earlier in this page.
+ * @param home - the focused workspace is the OS Optics workspace.
+ * @param lostForMs - how long ago it stopped being connected (undefined: unknown).
+ * @returns true while a restart is to be expected.
+ */
+export function viewerRestarting(state: ViewerState, seenBefore: boolean, home: boolean, lostForMs: number | undefined): boolean {
+  return (state === 'no-endpoint' || state === 'disconnected') && seenBefore && home
+    && lostForMs !== undefined && lostForMs < VIEWER_RESTART_GRACE_MS
+}
+
+const OVERLAY_TEXT: Record<ViewerState, keyof WorkbenchDict> = {
+  'no-session': 'viewer.no-session',
+  'no-endpoint': 'viewer.no-endpoint',
+  'refused': 'viewer.refused',
+  'connecting': 'viewer.connecting',
+  'connected': 'viewer.connected',
+  'disconnected': 'viewer.disconnected',
+}
+
+/**
+ * The pane's sentence for a Viewer state, in the user's words (no file names, no codes):
+ * - `restarting` while {@link viewerRestarting} says so;
+ * - `no-endpoint-project`: no Viewer for a project that is not the OS Optics workspace (it appears once the assistant
+ *   runs or shows a design there), also after a project's Viewer stopped or stopped answering (nobody restarts it);
+ * - otherwise the state's own sentence, none of which promises a restart.
+ * @param state - pool state.
+ * @param restarting - from viewerRestarting.
+ * @param elsewhere - the focused workspace is known not to be the OS Optics workspace.
+ * @returns the dictionary key.
+ */
+export function viewerOverlayKey(state: ViewerState, restarting: boolean, elsewhere: boolean): keyof WorkbenchDict {
+  if (restarting) return 'viewer.restarting'
+  if ((state === 'no-endpoint' || state === 'disconnected') && elsewhere) return 'viewer.no-endpoint-project'
+  return OVERLAY_TEXT[state]
+}
+
+/**
+ * Refusals the pool keeps trying again by itself: a Viewer that did not prove itself (in time) is reloaded with a
+ * backoff while it answers (viewer-pool.ts, `decide` 'unverified'), so the pane goes refused, connecting, refused ...
+ * Every other refusal holds until the endpoint file changes.
+ */
+export const RETRIED_REFUSALS: ReadonlySet<string> = new Set<PoolRefusal>(['auth-timeout', 'auth-failed'])
+
+/** What the pane remembers of one workspace's Viewer since it was last connected: the last refusal and how many. */
+export interface RefusalTrack {
+  readonly state: ViewerState
+  readonly reason?: string
+  /** Refusals in a row (each entry into `refused` counts once). */
+  readonly tries: number
+}
+
+/**
+ * The next track after the pool's state changed (or did not). A refusal counts when the state enters `refused`; the
+ * reconnection the pool tries after it (`connecting`) keeps the count; connected, or any other state, clears it.
+ * Calling it again with the same state changes nothing, so a re-render does not count twice.
+ * @param prev - the track so far.
+ * @param state - pool state now.
+ * @param reason - the refusal code now (state `refused`).
+ * @returns the new track.
+ */
+export function trackRefusal(prev: RefusalTrack | undefined, state: ViewerState, reason: string | undefined): RefusalTrack {
+  if (state === 'refused') {
+    const tries = (prev?.tries ?? 0) + (prev?.state === 'refused' ? 0 : 1)
+    const why = reason ?? prev?.reason
+    return { state, tries, ...(why === undefined ? {} : { reason: why }) }
+  }
+  if (state === 'connecting' && prev !== undefined && prev.tries > 0) return { ...prev, state }
+  return { state, tries: 0 }
+}
+
+/** What the Viewer pane shows: its sentence, a retry status, the way back home, and the code for support. */
+export interface PaneView {
+  /** The sentence (undefined: nothing over the Viewer). */
+  readonly text?: keyof WorkbenchDict
+  /** A retry in progress or awaited, with its count (`n`). */
+  readonly retry?: { readonly key: 'viewer.retryingNow' | 'viewer.retryWaiting'; readonly n: number }
+  /** What to do when retrying does not help (the OS Optics workspace only: another place has its way back home). */
+  readonly hint?: 'viewer.retryHint'
+  /** Offer "Back to OS Optics workspace". */
+  readonly offerHome: boolean
+  /** The refusal code, folded away for support. */
+  readonly code?: string
+}
+
+/**
+ * The pane for a Viewer state. A refused Viewer keeps its sentence through the reconnection the pool tries after it
+ * (instead of flipping to "Connecting" and back every few seconds), with a retry status for the refusals the pool
+ * retries. Outside the OS Optics workspace the pane always offers the way back there, as for a project without a
+ * Viewer; in the OS Optics workspace a Viewer that keeps refusing gets a hint instead (quit and start again).
+ * @param state - pool state.
+ * @param reason - the pool's refusal code (state `refused`).
+ * @param track - from trackRefusal for the focused workspace.
+ * @param restarting - from viewerRestarting.
+ * @param elsewhere - the focused workspace is known not to be the OS Optics workspace.
+ * @param home - the focused workspace is the OS Optics workspace.
+ * @returns what the pane shows.
+ */
+export function viewerPane(
+  state: ViewerState, reason: string | undefined, track: RefusalTrack | undefined, restarting: boolean, elsewhere: boolean, home = false,
+): PaneView {
+  if (state === 'connected') return { offerHome: false }
+  const retrying = state === 'connecting' && track !== undefined && track.tries > 0 && track.reason !== undefined
+  if (state === 'refused' || retrying) {
+    const code = state === 'refused' ? reason ?? track?.reason : track!.reason!
+    const retried = code !== undefined && RETRIED_REFUSALS.has(code)
+    const tries = track?.tries ?? 1
+    return {
+      text: refusalTextKey(code),
+      ...(retried ? { retry: state === 'connecting' ? { key: 'viewer.retryingNow' as const, n: tries + 1 } : { key: 'viewer.retryWaiting' as const, n: Math.max(1, tries) } } : {}),
+      ...(retried && home && !elsewhere ? { hint: 'viewer.retryHint' as const } : {}),
+      offerHome: elsewhere,
+      ...(code === undefined ? {} : { code }),
+    }
+  }
+  return {
+    text: viewerOverlayKey(state, restarting, elsewhere),
+    offerHome: elsewhere && (state === 'no-endpoint' || state === 'disconnected'),
+  }
 }

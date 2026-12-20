@@ -18,7 +18,9 @@ export const PACKAGE_DIR = path.resolve(here, '..', '..')
 export const COMPOSITION_DIR = path.join(PACKAGE_DIR, 'composition')
 export const EXAMPLES_DIR = path.join(PACKAGE_DIR, 'examples')
 export const SUPPORT_DIR = here
-export const PINNED_RUNTIME = '0.2.2-rc.5'
+// The single source of the runtime version: this package's exact dependency. Everything the suite compares
+// (lockfile, installed tree, `dsh --version`, the User-Agent on the wire) is checked against it.
+export const PINNED_RUNTIME = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8')).dependencies['@deepseek-ai/dsh']
 export const DSH_BIN = path.join(path.dirname(require.resolve('@deepseek-ai/dsh/package.json')), 'lib', 'bin.js')
 export const LAUNCHER = JSON.parse(fs.readFileSync(path.join(COMPOSITION_DIR, 'launcher-environment.json'), 'utf8'))
 export const PROBE_PATCH = path.join(SUPPORT_DIR, 'catalog-probe.patch.yml')

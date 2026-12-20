@@ -1,0 +1,14 @@
+{
+  "name": "@os-optics/harness-desktop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OS Optics desktop shell: the pinned DeepSeek Harness desktop app plus the OS Optics patch series (no dependencies; see README.md).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "check:pin": "node scripts/check-pin.mjs",
+    "test": "node --test --test-concurrency=1 'test/*.test.mjs'"
+  }
+}

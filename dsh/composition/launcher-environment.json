@@ -1,6 +1,6 @@
 {
   "schema": "os-optics-launcher-environment/1",
-  "runtime": "@deepseek-ai/dsh@0.2.2-rc.5",
+  "runtime": "@deepseek-ai/dsh@0.3.0-rc.2",
   "description": "Environment and overlay contract the OS Optics launcher applies to its private DeepSeek Harness runtime. Paths are relative to the OS Optics per-user data directory chosen by the installer. The model-access CI applies the same contract to a fresh test home.",
   "paths": {
     "HOME": "home",
@@ -38,11 +38,15 @@
     ],
     "optionalAccountGui": [
       "optional/deepseek-account-gui.patch.yml"
+    ],
+    "desktop": [
+      "os-optics-desktop.patch.yml"
     ]
   },
   "overlayOrder": [
     "common",
     "gui",
+    "desktop",
     "lanOnly",
     "lanOnlyGui",
     "optionalAccount",

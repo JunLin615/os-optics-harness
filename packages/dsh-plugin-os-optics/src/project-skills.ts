@@ -5,7 +5,7 @@
  * opening the same folder does not load this plugin and so never sees them; it reads only the shared project
  * folders `.dsh/skills` and `.agents/skills`.
  *
- * Lookup order inside OS Optics (the pinned runtime, @deepseek-ai/dsh 0.2.2-rc.5): the runtime's local provider is
+ * Lookup order inside OS Optics (the pinned runtime; observed on @deepseek-ai/dsh 0.2.2-rc.5 and 0.3.0-rc.2): the runtime's local provider is
  * mounted in every agent preset, and a preset's own layer wins a duplicate name outright over this Host-level
  * provider. Inside the Host (global) layer, this provider's rank comes after the runtime's bundled rank, so the
  * runtime's own bundled skills (Office and the like) win too, and so would a Host-level local provider in another

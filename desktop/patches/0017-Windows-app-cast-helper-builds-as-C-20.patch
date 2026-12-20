@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JunLin615 <ljjjun123@gmail.com>
+Date: Wed, 16 Dec 2026 22:00:00 +0300
+Subject: [PATCH 17/17] Windows app-cast helper builds as C++20
+
+The Windows window-capture helper (packages/computer-use/app-cast/native/windows/Main.cpp) uses C++/WinRT, whose
+base.h includes the standard <coroutine> under C++20 and falls back to <experimental/coroutine> under C++17.
+native/build.mjs compiled it with /std:c++17, and MSVC 14.52 (Visual Studio 18) turns that header into a hard error,
+STL1011: "The /await compiler option, <experimental/coroutine> ... are deprecated by Microsoft and will be REMOVED
+SOON. They are superseded by the C++20 <coroutine> ...". The Windows x64 desktop build stopped there with
+"app-cast: cl failed (2)". The helper now compiles with /std:c++20. Every other flag, the sources, the SDK, the
+libraries and the macOS build are unchanged; there is no /await and no suppression macro.
+---
+ packages/computer-use/app-cast/native/build.mjs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/packages/computer-use/app-cast/native/build.mjs b/packages/computer-use/app-cast/native/build.mjs
+index ab798e1c980d213055cfa413d78695b110bf4b19..b089d6a9302808e29ff2e64fc0efe2fff5384ed8 100644
+--- a/packages/computer-use/app-cast/native/build.mjs
++++ b/packages/computer-use/app-cast/native/build.mjs
+@@ -47,7 +47,8 @@ function buildWindows() {
+   const scratch = mkdtempSync(resolve(tmpdir(), 'dsh-app-cast-'))
+   const output = resolve(bin, 'dsh-app-cast-helper.exe')
+   run('cl', [
+-    '/nologo', '/std:c++17', '/EHsc', '/MD', '/O2', '/utf-8', '/D_WIN32_WINNT=0x0A00',
++    // C++/WinRT includes <coroutine> under C++20; under C++17 <experimental/coroutine>, which MSVC 14.5x rejects (STL1011).
++    '/nologo', '/std:c++20', '/EHsc', '/MD', '/O2', '/utf-8', '/D_WIN32_WINNT=0x0A00',
+     '/I' + dirname(resolve(sdkRoot, sdk.header)), resolve(root, 'windows/Main.cpp'),
+     '/Fo' + resolve(scratch, 'Main.obj'), '/Fe' + output, library,
+     '/link', 'windowsapp.lib', 'd3d11.lib', 'd3dcompiler.lib', 'dxgi.lib', 'user32.lib', 'advapi32.lib', 'bcrypt.lib',

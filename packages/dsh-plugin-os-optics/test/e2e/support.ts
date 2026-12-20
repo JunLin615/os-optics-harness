@@ -7,7 +7,10 @@ import { expect, type Frame, type Page, type TestInfo } from '@playwright/test'
 import { writeFileSync } from 'node:fs'
 import type { AuditEvidence, ChildTrace, TraceRecord } from '../support/unattended-audit.ts'
 // @ts-expect-error -- plain ESM harness without declarations
-import { startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { startWorkbenchRuntime, LATE_KEY_REF } from '../harness/runtime.mjs'
+
+/** Credential reference of the `modelRoute: 'keyless'` mock route (see the harness). */
+export const MOCK_LATE_KEY_REF: string = LATE_KEY_REF
 
 /** The subset of the harness runtime the specs use. */
 export interface Runtime {
@@ -22,7 +25,7 @@ export interface Runtime {
   readonly viewer: ViewerHandle
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   /** Restart the Viewer stub on 127.0.0.1: a new OS-assigned port by default, or `port` for a deliberate same-port restart. */
-  restartViewer(options?: { port?: number; sameInstance?: boolean }): Promise<ViewerHandle>
+  restartViewer(options?: { port?: number; sameInstance?: boolean; capabilities?: string[]; example?: { name: string; title: string; title_zh?: string }; page?: string }): Promise<ViewerHandle>
   writeViewerEndpoint(overrides?: Record<string, unknown> | string): string
   removeViewerEndpoint(): void
   sessionTrace(sessionId: string): TraceRecord[]
@@ -57,8 +60,15 @@ export function pluginTarball(): string {
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
 export async function startRuntime(label: string,
-  { profileRows, designMode }: { profileRows?: string; designMode?: 'autonomous' | 'user-directed' } = {}): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode }) as Runtime
+  { profileRows, designMode, modelRoute, probes, env }: {
+    profileRows?: string; designMode?: 'autonomous' | 'user-directed'
+    /** `false`: no model route at all (a first start before model setup); `'keyless'`: the mock route without its key. */
+    modelRoute?: boolean | 'keyless'
+    /** Extra mock routes `probe-<name>`, one per connection probe of the mock (`refused`: a closed loopback port). */
+    probes?: string[]
+    env?: Record<string, string>
+  } = {}): Promise<Runtime> {
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */
@@ -100,6 +110,89 @@ export async function viewerDocument(page: Page): Promise<Frame> {
     return found !== undefined && found.url().startsWith('http')
   }).toBe(true)
   return found!
+}
+
+/** One read of a Viewer endpoint (`.os-optics/run/viewer.json`) the page sent to the runtime. */
+export interface EndpointRead {
+  /** Milliseconds since the watch started. */
+  readonly at: number
+  readonly via: 'request' | 'websocket'
+  /** The Session the read is for (the runtime's workspace-file scope), when the read names one. */
+  readonly sessionId: string | undefined
+  /** The endpoint file path the read names, when it names one. */
+  readonly path: string | undefined
+}
+
+export interface EndpointReadWatch {
+  /** When the watch started (epoch milliseconds, the clock `at` counts from). */
+  readonly started: number
+  count(): number
+  /** Every read seen so far, in order. */
+  reads(): readonly EndpointRead[]
+  stop(): void
+}
+
+/** The Session and path a read names (`workspaceFiles/read` args), if its body is the runtime's JSON request. */
+function readTarget(text: string): { sessionId: string | undefined; path: string | undefined } {
+  let sessionId: string | undefined
+  let path: string | undefined
+  const visit = (value: unknown): void => {
+    if (value === null || typeof value !== 'object') return
+    for (const [key, field] of Object.entries(value)) {
+      if (key === 'workspaceFileScopeId' && typeof field === 'string') sessionId ??= field
+      else if (key === 'path' && typeof field === 'string' && field.includes('viewer.json')) path ??= field
+      else visit(field)
+    }
+  }
+  try { visit(JSON.parse(text)) } catch { /* not JSON: the read names no Session */ }
+  return { sessionId, path }
+}
+
+/**
+ * Endpoint reads (the workbench reads `.os-optics/run/viewer.json` through the runtime) seen from now on: every
+ * request whose URL or body names the file, and every frame naming it sent on a WebSocket the page opens from now on.
+ * Each read keeps the Session it is for, so a test can tell the outgoing workbench's last reads from a read for
+ * another workspace.
+ */
+export function watchEndpointReads(page: Page): EndpointReadWatch {
+  const started = Date.now()
+  const seen: EndpointRead[] = []
+  const record = (via: EndpointRead['via'], text: string): void => { seen.push({ at: Date.now() - started, via, ...readTarget(text) }) }
+  const onRequest = (r: { postData(): string | null; url(): string }): void => {
+    const body = r.postData() ?? ''
+    if (body.includes('viewer.json') || r.url().includes('viewer.json')) record('request', body)
+  }
+  const sockets: { off(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void }[] = []
+  const onFrame = (f: { payload: string | Buffer }): void => {
+    const text = String(f.payload)
+    if (text.includes('viewer.json')) record('websocket', text)
+  }
+  const onSocket = (ws: { on(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void; off(event: 'framesent', fn: (f: { payload: string | Buffer }) => void): void }): void => {
+    ws.on('framesent', onFrame)
+    sockets.push(ws)
+  }
+  page.on('request', onRequest)
+  page.on('websocket', onSocket as never)
+  return {
+    started,
+    count: () => seen.length,
+    reads: () => [...seen],
+    stop: () => {
+      page.off('request', onRequest)
+      page.off('websocket', onSocket as never)
+      for (const s of sockets) s.off('framesent', onFrame)
+    },
+  }
+}
+
+/**
+ * The page has no Viewer: no Viewer frame, and no Viewer pool. The workbench disposes its pool (which stops the
+ * endpoint polling and aborts a read in flight) right before it unpublishes it, so a read seen after this is not the
+ * outgoing Viewer's last one.
+ */
+export async function expectNoViewerPool(page: Page): Promise<void> {
+  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.viewer() === undefined), { message: 'the Viewer pool is disposed' }).toBe(true)
 }
 
 /**

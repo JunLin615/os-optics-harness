@@ -25,7 +25,7 @@ import { parseViewerEndpoint } from '../../src/client/viewer-endpoint.ts'
 import { newNonce } from '../../src/client/viewer-auth.ts'
 import { ViewerPool } from '../../src/client/viewer-pool.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type TailFiles } from '../../src/client/layout-events.ts'
-import type { ChatMode } from '../../src/client/viewer-protocol.ts'
+import { selectMessage, type ChatMode } from '../../src/client/viewer-protocol.ts'
 
 const PYTHON = process.env.OS_OPTICS_KIT_PYTHON ?? 'python3'
 const env = { ...process.env, ...(process.env.OS_OPTICS_KIT_PYTHONPATH === undefined ? {} : { PYTHONPATH: process.env.OS_OPTICS_KIT_PYTHONPATH }) }
@@ -180,10 +180,60 @@ test('the real Kit Viewer: the pool completes the handshake through a frame that
     assert.equal(s.state, 'connected')
     assert.equal(s.entries[0]!.verifiedInstanceId, instanceId)
     assert.equal(s.entries[0]!.page, 'classic')
-    assert.deepEqual(outbound.at(-1), { type: 'os-optics.select', v: 1, branch: 'main', context: workspace })
+    assert.deepEqual(outbound.at(-1), { type: 'os-optics.select', v: 1, branch: 'main', context: workspace, session: 'S' })
     const secret = JSON.parse(text).secret as string
     assert.ok(outbound.every(m => !JSON.stringify(m).includes(secret)), 'the secret never crosses a window')
     pool.dispose()
+  } finally {
+    await stop(proc)
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+/** Why the Kit cannot record the publishing conversation (prd17 C2), or undefined when it can. */
+function scopeUnavailable(): string | undefined {
+  const why = viewerUnavailable()
+  if (why !== undefined) return why
+  const help = kit(['live', 'run', '--help'])
+  if (help.status !== 0 || !help.stdout.includes('--session')) return 'this Kit does not record the publishing conversation (`live run --session`, prd17 C2)'
+  const engine = spawnSync(PYTHON, ['-c', 'import os_optics'], { env, encoding: 'utf8' })
+  if (engine.status !== 0) return 'no OS Optics Engine for `live run` (os_optics is not importable)'
+  return undefined
+}
+
+test('the real Kit: a run records the conversation the workbench names, in the form the workbench sends it (C2)', { skip: scopeUnavailable() }, async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'os-optics-kit-scope-'))
+  const channel = join(workspace, 'channel')
+  const scopeEnv = { ...env, OS_OPTICS_KIT_LIVE_CHANNEL: channel }
+  delete (scopeEnv as Record<string, string | undefined>).OS_OPTICS_KIT_LIVE_SESSION
+  copyFileSync(projectFile()!, join(workspace, 'p.json'))
+  const run = (args: string[], extra: Record<string, string>) => {
+    const runEnv: Record<string, string | undefined> = { ...scopeEnv, DSH_OSO_ROOT_SESSION_ID: undefined, DSH_SESSION_ID: undefined, ...extra }
+    for (const k of Object.keys(runEnv)) if (runEnv[k] === undefined) delete runEnv[k]
+    const done = spawnSync(PYTHON, ['-m', 'os_optics_kit', 'live', 'run', 'p.json', ...args], { env: runEnv as NodeJS.ProcessEnv, cwd: workspace, encoding: 'utf8', timeout: 180_000 })
+    const line = done.stderr.split('\n').find(l => l.startsWith('{"live"'))
+    assert.ok(line !== undefined, `no live line: ${done.stderr.slice(-2000)}`)
+    return JSON.parse(line).live as Record<string, unknown>
+  }
+  // A team helper's run (its own Session in DSH_SESSION_ID) counts for the conversation it works for (the root).
+  assert.equal(run(['--out-dir', 'run-a', '--case', 'expansion'], { DSH_OSO_ROOT_SESSION_ID: 'session-a', DSH_SESSION_ID: 'session-helper' }).session, 'session-a')
+  assert.equal(run(['--out-dir', 'run-b', '--case', 'relay'], { DSH_SESSION_ID: 'session-b' }).session, 'session-b')
+  const proc = spawn(PYTHON, ['-m', 'os_optics_kit', 'view', 'p.json', '--live', '--no-open', '--embed', '--parent-origin', 'http://127.0.0.1:5999'], { env: scopeEnv, cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
+  try {
+    const ready = await new Promise<Record<string, any>>((resolve, reject) => {
+      let stderr = ''
+      proc.stderr!.on('data', (d) => { stderr += String(d) })
+      const timer = setTimeout(() => { reject(new Error(`viewer did not start: ${stderr.slice(-2000)}`)) }, 90_000)
+      createInterface({ input: proc.stdout! }).once('line', (line) => { clearTimeout(timer); resolve(JSON.parse(line)) })
+      proc.once('exit', (code) => { clearTimeout(timer); reject(new Error(`viewer exited ${code}: ${stderr.slice(-2000)}`)) })
+    })
+    const state = await (await fetch(new URL('/api/live/state', ready.url))).json() as { cases: { case_id: string; sessions: string[]; attempts: { session: string | null }[] }[] }
+    const byKey = Object.fromEntries(state.cases.map(c => [c.case_id, c]))
+    assert.deepEqual(byKey.expansion?.sessions, ['session-a'])
+    assert.deepEqual(byKey.relay?.sessions, ['session-b'])
+    assert.deepEqual(byKey.relay?.attempts.map(a => a.session), ['session-b'])
+    // And the pool names the focused Session in exactly the form the Kit recorded it.
+    assert.deepEqual(selectMessage(undefined, { context: workspace, session: 'session-b' })?.session, byKey.relay?.attempts[0]?.session)
   } finally {
     await stop(proc)
     rmSync(workspace, { recursive: true, force: true })

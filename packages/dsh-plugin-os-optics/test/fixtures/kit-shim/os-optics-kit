@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+// PATH shim for `os-optics-kit` in the team-observer integration test (never a real Kit).
+// It appends its argv, working directory and the host-attested DSH_* identity to `.oso-shim/kit.jsonl` in the
+// workspace (a bound call's `DSH_OSO_DESIGN_WORKSPACE`, so calls made in a working folder log beside the host's own;
+// unbound: the working directory), keeps the few Kit team journal events the observer reads
+// (`.os-optics/team/journal.jsonl`, or `.os-optics/designs/<id>/team/journal.jsonl` in the bound design's workspace, as
+// the Kit does under DSH_OSO_DESIGN_*),
+// and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED. A marker file
+// `.oso-shim/refuse-review-start` in the working directory makes `team review start` refuse (stderr JSON, exit 4).
+// `team review start` records the review's basis as the Kit does (`{branch, node, project_hash}`: the bound variant,
+// else null; the node named by a marker file `.oso-shim/head-node` in the working directory or the workspace, else
+// null), and `team status` reports one Kit-like review row per review (`observations.reviews`, with that basis): final
+// once a `final` judgement was submitted, independent when its writer is not the starter, no commits or mandate
+// changes counted.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const argv = process.argv.slice(2)
+const cwd = process.cwd()
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('DSH_') && key !== 'DSH_HOME'))
+const logRoot = env.DSH_OSO_DESIGN_WORKSPACE ?? cwd
+mkdirSync(join(logRoot, '.oso-shim'), { recursive: true })
+appendFileSync(join(logRoot, '.oso-shim', 'kit.jsonl'), JSON.stringify({ argv, cwd, env }) + '\n')
+
+const design = env.DSH_OSO_DESIGN_ID
+const teamRel = design === undefined ? '.os-optics/team' : `.os-optics/designs/${design}/team`
+const teamDir = join(design === undefined ? cwd : (env.DSH_OSO_DESIGN_WORKSPACE ?? cwd), ...teamRel.split('/'))
+const journal = join(teamDir, 'journal.jsonl')
+const events = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).length : 0)
+const variant = env.DSH_OSO_DESIGN_VARIANT
+const append = (event) => {
+  mkdirSync(teamDir, { recursive: true })
+  const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID, ...(env.DSH_OSO_ROOT_SESSION_ID === undefined ? {} : { root: env.DSH_OSO_ROOT_SESSION_ID }), ...(design === undefined ? {} : { design }), ...(variant === undefined ? {} : { variant }) } }
+  appendFileSync(journal, JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, seq: events() + 1, ...event, ...actor }) + '\n')
+}
+const say = value => process.stdout.write(JSON.stringify(value) + '\n')
+const read = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [])
+const headNode = () => {
+  for (const dir of [cwd, env.DSH_OSO_DESIGN_WORKSPACE ?? cwd]) {
+    const marker = join(dir, '.oso-shim', 'head-node')
+    if (existsSync(marker)) return readFileSync(marker, 'utf8').trim() || null
+  }
+  return null
+}
+/** The Kit-like review rows of `team status` (`observations.reviews`). */
+const reviewRows = () => {
+  const events = read()
+  return events.filter(e => e.type === 'review' && e.action === 'start').map((start) => {
+    const submits = events.filter(e => e.type === 'review' && e.action === 'submit' && e.id === start.id)
+    const final = submits.find(e => e.stage === 'final')
+    const stage = final !== undefined ? 'final' : submits.length > 0 ? 'initial' : 'pending'
+    const writer = (final ?? submits[0])?.actor
+    const independent = writer === undefined ? null : writer.session !== start.actor?.session
+    return { id: start.id, kind: start.kind, stage, started_by: start.actor ?? null, reviewer: writer ?? null,
+             independent, problems: independent === false ? ['self-review'] : [], commits_since_start: 0,
+             mandate_changes_since_start: 0, mandate_changes: [], basis: start.basis ?? null }
+  })
+}
+const [group, action, ...rest] = argv
+
+if (group === 'optimize') {
+  say({ status: 'COMPLETED', outcome: 'FAIL', targets: [{ target: 'spot_radius', assessment: 'UNMET' }] })
+} else if (group === 'team' && action === 'init') {
+  mkdirSync(teamDir, { recursive: true })
+  if (!existsSync(journal)) writeFileSync(journal, '')
+  append({ type: 'ledger', id: 'L1', kind: 'requirement', text: 'fixture' })
+  say({ status: 'COMPLETED' })
+} else if (group === 'team' && action === 'review' && rest[0] === 'start' && existsSync(join(cwd, '.oso-shim', 'refuse-review-start'))) {
+  // A test's marker file makes the Kit refuse, as the real Kit does: a JSON error on stderr, exit 4.
+  process.stderr.write(JSON.stringify({ error: { code: 'FIXTURE_REVIEW_REFUSED', message: 'the fixture refuses to open a review' } }) + '\n')
+  process.exitCode = 4
+} else if (group === 'team' && action === 'review' && rest[0] === 'start') {
+  // Reviews are numbered in the workspace as the Kit numbers them: R1, R2, ...
+  const n = (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [])
+    .filter(event => event.type === 'review' && event.action === 'start').length + 1
+  const id = `R${n}`
+  append({ type: 'review', action: 'start', id, kind: rest[1] ?? 'optical', dir: `${teamRel}/reviews/${id}`,
+           basis: { branch: variant ?? null, node: headNode(), project_hash: null } })
+  // The prompt carries the mock's script marker, so a reviewer started with it verbatim runs `host-review` (R1) or
+  // `host-review-rN`.
+  const script = n === 1 ? 'host-review' : `host-review-r${n}`
+  say({ status: 'COMPLETED', id, path: `${teamRel}/reviews/${id}/brief-initial.md`,
+        prompt: `Read ${teamRel}/reviews/${id}/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:${script}]` })
+} else if (group === 'team' && action === 'review' && rest[0] === 'submit') {
+  append({ type: 'review', action: 'submit', id: rest[1], stage: rest[2] })
+  say({ status: 'COMPLETED', id: rest[1], stage: rest[2] })
+} else if (group === 'team' && action === 'status') {
+  say({ status: 'COMPLETED', ...(design === undefined ? {} : { design }), observations: { reviews: reviewRows() } })
+} else if (group === 'team' && action === 'task' && rest[0] === 'instance') {
+  append({ type: 'task', action: 'instance', name: rest[1], label: rest[2], phase: rest.includes('--end') ? 'end' : 'start' })
+  say({ status: 'COMPLETED' })
+} else {
+  say({ status: 'COMPLETED' })
+}
