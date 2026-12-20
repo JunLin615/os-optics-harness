@@ -78,12 +78,8 @@ const ALLOWED: Readonly<Record<string, string>> = {
   // The Kit's Live channel calls what it publishes a Live design.
   'res.keptLive.one': 'the Kit\'s Live design (a name of the Live channel)',
   'res.keptLive.other': 'the Kit\'s Live designs (a name of the Live channel)',
-  // "Stop whole design" stops one conversation's design work (its lead and helpers), never a requirement.
-  'stop.whole': 'the design work of this conversation',
+  // "Stop all work in this conversation" (harness#53): the next message continues the design work it stopped.
   'stop.wholeHint': 'the design work of this conversation',
-  'stop.stopped': 'the design work of this conversation',
-  'stop.stoppedCount.one': 'the design work of this conversation',
-  'stop.stoppedCount.other': 'the design work of this conversation',
 }
 
 /** `text` without the fixed phrases. */

@@ -1,5 +1,6 @@
 /**
- * "Stop whole design" in the workbench: what the focused conversation's team is doing, and the stop for all of it.
+ * "Stop all work in this conversation" in the workbench: what the focused conversation's team is doing, and the
+ * stop for all of it.
  *
  * The conversation is the focused Session's top-level conversation (a helper Session shows its lead's design). The
  * Host route (`../design-stop-contract.ts`) is the source of truth: it lists the helpers still inside a turn and stops
@@ -20,7 +21,7 @@ import type { DesignStopDict } from './design-stop-locales.ts'
 export type DesignStopView =
   | { readonly state: 'hidden' }
   | {
-    /** Helpers are working: the bar offers "Stop whole design". */
+    /** Helpers are working: the bar offers "Stop all work in this conversation". */
     readonly state: 'working'
     readonly rootSessionId: string
     readonly rootRunning: boolean
@@ -146,7 +147,7 @@ export interface DesignStopControls {
   readonly view: Observable<DesignStopView>
   /** What the focused conversation's lead and helpers are doing now (undefined: nothing runs, or not known). */
   readonly activity?: Observable<DesignActivity | undefined>
-  /** Stop the focused conversation's whole design (no-op while a stop runs or when nothing is focused). */
+  /** Stop all work in the focused conversation (no-op while a stop runs or when nothing is focused). */
   stop(): Promise<void>
 }
 

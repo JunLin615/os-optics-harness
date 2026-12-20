@@ -1,9 +1,10 @@
 /**
- * The "Stop whole design" bar of the focused conversation (state: `design-stop.ts`).
+ * The "Stop all work in this conversation" bar of the focused conversation (state: `design-stop.ts`).
  *
  * - `banner`: in the chat card, right under its header (docked, floating, Chat Only): "N helpers are still working"
- *   (or "The lead and N helpers are working") with **Stop whole design**; after a stop, "Whole design stopped: N
- *   helpers stopped. Send a message to continue." It is a polite live region, so a screen reader hears it appear.
+ *   (or "The lead and N helpers are working") with **Stop all work in this conversation**; after a stop, "All work in
+ *   this conversation stopped: N helpers stopped. Send a message to continue." It is a polite live region, so a screen
+ *   reader hears it appear.
  * - `pill`: the minimized pill's compact **Stop all** (the full name stays its accessible name and tooltip).
  *
  * Nothing shows while no helper works: the runtime's one-click Stop stays the only control then.

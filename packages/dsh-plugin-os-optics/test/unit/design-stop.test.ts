@@ -1,8 +1,8 @@
 /**
- * "Stop whole design" (`src/design-stop.ts`, `src/design-stop-contract.ts`, `src/client/design-stop.ts`,
- * `src/client/DesignStopBar.tsx`): the Host record, gate and lift, the stop over a fake runtime (membership, order,
- * outcomes, idempotence, refusals), the route, and the workbench state and words. The real runtime is exercised by
- * `test/integration/design-stop.test.ts`.
+ * "Stop all work in this conversation" (`src/design-stop.ts`, `src/design-stop-contract.ts`,
+ * `src/client/design-stop.ts`, `src/client/DesignStopBar.tsx`): the Host record, gate and lift, the stop over a fake
+ * runtime (membership, order, outcomes, idempotence, refusals), the route, and the workbench state and words. The
+ * real runtime is exercised by `test/integration/design-stop.test.ts`.
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -386,8 +386,16 @@ test('the bar\'s words in English and Chinese, singular and plural', () => {
   assert.equal(designStopText(working(3, false), tEn), '3 helpers are still working')
   assert.equal(designStopText(working(2, true), tEn), 'The lead and 2 helpers are working')
   assert.equal(designStopText(working(1, false), tZh), '还有 1 个协作助手在工作')
-  assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: 2 }, tEn), 'Whole design stopped: 2 helpers stopped. Send a message to continue.')
-  assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: undefined }, tZh), '整个设计已停止。发送消息即可继续。')
+  assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: 2 }, tEn), 'All work in this conversation stopped: 2 helpers stopped. Send a message to continue.')
+  assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: 1 }, tZh), '本对话的全部工作已停止：已停止 1 个协作助手。发送消息即可继续。')
+  assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: undefined }, tEn), 'All work in this conversation stopped. Send a message to continue.')
+  assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: undefined }, tZh), '本对话的全部工作已停止。发送消息即可继续。')
+  // The button names what it stops: the conversation's work, its lead and helpers (harness#53, decided 2026-12-20).
+  assert.deepEqual([designStopEn['stop.whole'], designStopZh['stop.whole']], ['Stop all work in this conversation', '停止本对话的全部工作'])
+  assert.deepEqual([designStopEn['stop.wholeShort'], designStopZh['stop.wholeShort']], ['Stop all', '全部停止'])
+  for (const dictionary of [designStopEn, designStopZh]) {
+    for (const [key, text] of Object.entries(dictionary)) assert.doesNotMatch(text, /whole design|整个设计/i, key)
+  }
   assert.equal(designStopText(HIDDEN, tEn), '')
   // Both baselines carry every key, and the workbench dictionary has them.
   assert.deepEqual(Object.keys(designStopZh).sort(), Object.keys(designStopEn).sort())

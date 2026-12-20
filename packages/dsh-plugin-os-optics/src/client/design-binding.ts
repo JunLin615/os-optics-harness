@@ -382,7 +382,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
 }
 
 /**
- * Wire the header's binding state to the focused conversation (the same faces as "Stop whole design").
+ * Wire the header's binding state to the focused conversation (the same faces as "Stop all work in this conversation").
  * @returns the controls and `dispose`.
  */
 export function installDesignBindingClient(faces: DesignStopClientFaces & { readonly locale?: () => string }): DesignBindingControls & { dispose(): void } {

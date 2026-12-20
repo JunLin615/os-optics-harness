@@ -107,7 +107,8 @@ export interface WorkbenchControls {
   readonly workspaceTitles?: Observable<WorkspaceTitles>
   /** The product identity from the plugin Host (`registerBrand`), shown in About. */
   readonly product?: Observable<ProductState>
-  /** "Stop whole design" for the focused conversation's helpers (`design-stop.ts`, `DesignStopBar.tsx`). */
+  /** "Stop all work in this conversation" for the focused conversation's helpers (`design-stop.ts`,
+   * `DesignStopBar.tsx`). */
   readonly designStop?: DesignStopControls
   /** The focused conversation's requirement in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
   readonly designBinding?: DesignBindingControls

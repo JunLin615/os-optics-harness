@@ -125,8 +125,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   }))
   // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
   installProgressUpdates(ctx as unknown as ProgressHostContext)
-  // "Stop whole design": stop a conversation's lead and every helper it still runs, and hold late wakes until the user
-  // writes again (`isDesignStopped` is the record the team observer reads).
+  // "Stop all work in this conversation": stop a conversation's lead and every helper it still runs, and hold late
+  // wakes until the user writes again (`isDesignStopped` is the record the team observer reads).
   installDesignStop(ctx as unknown as DesignStopHostContext)
   // An ordinary successful Engine run (`os-optics project run --out-dir D`) is shown in the conversation's Viewer:
   // the Kit publishes it once, bound to the conversation's design (`python -m os_optics_kit.live.adopt`). Installed
