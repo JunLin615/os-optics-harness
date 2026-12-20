@@ -17,8 +17,8 @@ export const headerEn = {
   'about.productVersion': 'Version',
   'about.developmentBuild': 'Development build',
   'about.details': 'Technical details',
-  'viewer.unscoped': 'Live shows every design in this workspace',
-  'viewer.unscopedHint': 'This Viewer comes from an earlier OS Optics Kit: it cannot tell which conversation published a result, so a result here may belong to another conversation. Update the Kit to see only this conversation\'s design.',
+  'viewer.unscoped': 'Live shows every requirement in this workspace',
+  'viewer.unscopedHint': 'This Viewer comes from an earlier OS Optics Kit: it cannot tell which conversation published a result, so a result here may belong to another conversation. Update the Kit to see only this conversation\'s requirement.',
 }
 
 export type HeaderDict = typeof headerEn
@@ -37,6 +37,6 @@ export const headerZh: HeaderDict = {
   'about.productVersion': '版本',
   'about.developmentBuild': '开发版本',
   'about.details': '技术细节',
-  'viewer.unscoped': '实时视图显示此工作区中的所有设计',
-  'viewer.unscopedHint': '此查看器来自较早的 OS Optics Kit，无法分辨结果由哪个对话发布，因此这里的结果可能属于其他对话。更新 Kit 后即可只看到本对话的设计。',
+  'viewer.unscoped': '实时视图显示此工作区中的所有需求',
+  'viewer.unscopedHint': '此查看器来自较早的 OS Optics Kit，无法分辨结果由哪个对话发布，因此这里的结果可能属于其他对话。更新 Kit 后即可只看到本对话的需求。',
 }

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  cancelPending, importEnv, preflight, readPending, sameOrNested, statusView, writeImportRequest, writeJsonAtomic,
+  RENAME_RETRIES, RENAME_RETRY_MS, cancelPending, importEnv, preflight, readPending, sameOrNested, statusView, writeImportRequest, writeJsonAtomic,
   writeRollbackRequest, writeContinued, writeJournal,
 } from '../../src/import-files.ts'
 import { PREFLIGHT_CODES, REQUEST_REL, REQUEST_SCHEMA } from '../../src/import-contract.ts'
@@ -144,6 +144,51 @@ test('an atomic write that fails leaves the earlier file whole and no temporary 
   assert.throws(() => writeJsonAtomic(target, cyclic))
   assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { a: 1 })
   assert.deepEqual(readdirSync(root), ['x.json'])
+})
+
+test('windows-and-kit-5: on Windows the atomic rename is tried again while another process has the target open', (t) => {
+  const root = scratch(t)
+  const target = join(root, 'design.json')
+  writeJsonAtomic(target, { name: 'before' })
+  const busy = (code: string): NodeJS.ErrnoException => Object.assign(new Error(`${code}: operation not permitted, rename`), { code })
+  /** A rename that fails `failures` times with `code` (a reader holds the file), then works. */
+  const held = (failures: number, code: string): { rename: (from: string, to: string) => void; calls: number; waits: number[]; wait: (ms: number) => void } => {
+    const state = {
+      calls: 0, waits: [] as number[],
+      rename: (from: string, to: string): void => {
+        state.calls++
+        if (state.calls <= failures) throw busy(code)
+        writeFileSync(to, readFileSync(from))
+        rmSync(from)
+      },
+      wait: (ms: number): void => { state.waits.push(ms) },
+    }
+    return state
+  }
+  // The reader lets go after two tries: the write succeeds, with two short waits.
+  for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+    const reader = held(2, code)
+    writeJsonAtomic(target, { name: code }, { platform: 'win32', rename: reader.rename, wait: reader.wait })
+    assert.deepEqual([reader.calls, reader.waits], [3, [RENAME_RETRY_MS, RENAME_RETRY_MS]], code)
+    assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { name: code })
+  }
+  // It never lets go: the error is given up after the bounded tries; the earlier file is whole, no temporary file stays.
+  const stuck = held(1000, 'EPERM')
+  assert.throws(() => writeJsonAtomic(target, { name: 'never' }, { platform: 'win32', rename: stuck.rename, wait: stuck.wait }), /EPERM/)
+  assert.deepEqual([stuck.calls, stuck.waits.length], [RENAME_RETRIES, RENAME_RETRIES - 1])
+  assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { name: 'EACCES' })
+  assert.deepEqual(readdirSync(root), ['design.json'])
+  // Another error is not a reader: no second try. Other platforms replace an open file at once: no retry there.
+  const missing = held(1, 'ENOENT')
+  assert.throws(() => writeJsonAtomic(target, { name: 'x' }, { platform: 'win32', rename: missing.rename, wait: missing.wait }), /ENOENT/)
+  assert.deepEqual([missing.calls, missing.waits], [1, []])
+  const posix = held(1, 'EPERM')
+  assert.throws(() => writeJsonAtomic(target, { name: 'x' }, { platform: 'linux', rename: posix.rename, wait: posix.wait }), /EPERM/)
+  assert.deepEqual([posix.calls, posix.waits], [1, []])
+  assert.deepEqual(readdirSync(root), ['design.json'])
+  // The real calls still write.
+  writeJsonAtomic(target, { name: 'real' })
+  assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { name: 'real' })
 })
 
 function record(dataDir: string, id: string, status: object | undefined, report?: object, request?: object): string {

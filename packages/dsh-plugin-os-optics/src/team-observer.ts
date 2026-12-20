@@ -6,7 +6,7 @@
  * without step, time or agent-count thresholds:
  *
  * 1. **One organisation checkpoint per conversation.** Successful shell calls are classified into design signals
- *    (`classify`): a second design branch or a Kit route, an evaluation criterion or an optimisation/study run, an
+ *    (`classify`): a second solution or a Kit route, an evaluation criterion or an optimisation/study run, an
  *    optimisation whose requirement is still unmet, manufacturing work (tolerance, sensitivity, DFX, CAD export,
  *    catalog candidates, lens search), and the terminal `outcome.py write`. At the root lead's first non-terminal
  *    signal, in Autonomous mode, the lead gets ONE notice (source kind `os-optics-team-checkpoint`) naming the signal
@@ -63,7 +63,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, readFile, stat } from 'node:fs/promises'
+import { access, readFile, readdir, stat } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
@@ -71,7 +71,7 @@ import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
   summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
-import { BINDING_ENV, DESIGNS_DIR, DESIGN_STORE_DIR, type DesignBinding } from './design-binding-contract.ts'
+import { BINDING_ENV, DESIGNS_DIR, DESIGN_ID_PATTERN, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
 export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
 export const REVIEW_CHECK_KIND = 'os-optics-review-check'
@@ -85,6 +85,11 @@ export const STAFF_PRESET = 'os-optics-staff'
 export const COMMANDER_PRESET = 'os-optics-commander'
 /** Review checks per conversation, whatever the outcome files say. */
 export const MAX_REVIEW_CHECKS = 2
+/** Most ancestors of a solution's newest node, and most other solutions, the delivery step looks at for the delivered Project. */
+export const DELIVERY_ANCESTORS = 64
+export const DELIVERY_SOLUTIONS = 50
+/** Largest delivered Project file the delivery step hashes. */
+export const DELIVERY_PROJECT_BYTES = 32 * 1024 * 1024
 export const DENIAL_INFO_NAME = 'OsOpticsTeam'
 const FAILED_STOPS: ReadonlySet<string> = new Set(['error', 'aborted', 'max-tokens'])
 const JOURNAL = '.os-optics/team/journal.jsonl'
@@ -113,8 +118,10 @@ export interface Signal { readonly kind: SignalKind; readonly detail: string }
 export interface ShellCall { readonly command: string; readonly ok: boolean; readonly output: string }
 
 const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
-const BRANCH = String.raw`[^;&|\n]*?--branch(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
+/** The solution a command names: `--branch B`, or the Kit's newer spelling `--solution B`. */
+const BRANCH = String.raw`[^;&|\n]*?--(?:branch|solution)(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
 const COMMIT_BRANCH = new RegExp(`${KIT}node\\s+commit\\b${BRANCH}`, 'g')
+const NODE_COMMIT = new RegExp(`${KIT}node\\s+commit\\b`)
 const EVALUATE_BRANCH = new RegExp(String.raw`\bevaluate\.py\b${BRANCH}`, 'g')
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
 const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
@@ -172,7 +179,7 @@ function contentText(content: unknown): string {
     .join('\n')
 }
 
-/** Design branches a command names (`node commit --branch B`, `evaluate.py --branch B`). */
+/** The solutions a command names (`node commit --branch B` or `--solution B`, `evaluate.py --branch B`). */
 export function branchesOf(command: string): string[] {
   const out: string[] = []
   for (const pattern of [COMMIT_BRANCH, EVALUATE_BRANCH]) {
@@ -181,13 +188,19 @@ export function branchesOf(command: string): string[] {
   return out
 }
 
+/** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
+export function commitsBoundSolution(command: string): boolean {
+  return NODE_COMMIT.test(command) && branchesOf(command).length === 0
+}
+
 /**
- * The design signal of one successful shell call, given the branches seen before in this conversation. Failed calls
- * give none. Returns the branches the call named, so the caller can remember them.
+ * The design signal of one successful shell call, given the solutions seen before in this conversation. Failed calls
+ * give none. Returns the solutions the call wrote (those it names, and `bound`), so the caller can remember them.
+ * @param bound - the solution the call wrote without naming it (a commit of an agent bound to it), if any.
  */
-export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>): { signal?: Signal; branches: string[] } {
+export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bound: readonly string[] = []): { signal?: Signal; branches: string[] } {
   if (!call.ok) return { branches: [] }
-  const branches = branchesOf(call.command)
+  const branches = [...branchesOf(call.command), ...bound]
   const signal = classifyCommand(call, branches, branchesSeen)
   return signal === undefined ? { branches } : { signal, branches }
 }
@@ -203,7 +216,7 @@ function classifyCommand(call: ShellCall, branches: readonly string[], seen: Rea
   for (const branch of branches) {
     if (!all.has(branch)) {
       all.add(branch)
-      if (all.size >= 2) return { kind: 'routes', detail: `a second design branch (${branch})` }
+      if (all.size >= 2) return { kind: 'routes', detail: `a second solution (${branch})` }
     }
   }
   if (ROUTE_OPEN.test(command)) return { kind: 'routes', detail: 'a design route was opened' }
@@ -443,6 +456,93 @@ export function kitAnswer(text: string): Record<string, unknown> | undefined {
     } catch { /* not JSON */ }
   }
   return undefined
+}
+
+/**
+ * Whether a Kit refusal says the Kit does not know the command or option at all (an earlier Kit): its parser's usage
+ * error (`ValueError`: "invalid choice", "unrecognized arguments"). The Host then does without the command.
+ */
+export function kitLacksCommand(error: { readonly code?: unknown; readonly message?: unknown }): boolean {
+  return (error.code === undefined || error.code === 'ValueError')
+    && /invalid choice|unrecognized arguments|arguments are required/.test(String(error.message ?? ''))
+}
+
+/** A node as the delivery step reads it (`<design dir>/nodes/<id>.json`): its Project's hash and the stored bytes' sha256. */
+export interface DeliveryNode { readonly id: string; readonly hash?: string | undefined; readonly sha256?: string | undefined }
+
+/** What the delivery step knows of the tree and of the delivered file when it looks for the delivered node. */
+export interface DeliveryTree {
+  /** The bound solution's newest node (`refs/heads/<solution>`). */
+  readonly head?: string | undefined
+  /** The nodes that may hold the delivered Project, in the order they are tried: the bound solution's newest node and
+   *  its ancestors, then the newest node of every other solution. */
+  readonly nodes?: readonly DeliveryNode[] | undefined
+  /** sha256 of the delivered Project file's bytes, when the file could be read. */
+  readonly sha256?: string | undefined
+}
+
+/** A Project hash as the Engine gives it (64 hex, with or without a scheme prefix such as `osc1:`), or undefined. */
+function projectHash(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const hex = value.trim().toLowerCase().replace(/^[a-z0-9]+:/, '')
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : undefined
+}
+
+/**
+ * Whether `node` holds the delivered Project: the same Project hash, or the very same bytes. `undefined` when nothing
+ * can be compared (no node read, or neither side names a hash the other has).
+ */
+function holdsDelivered(node: DeliveryNode | undefined, delivered: { hash: string | undefined; sha256: string | undefined }): boolean | undefined {
+  if (node === undefined) return undefined
+  const checks: boolean[] = []
+  if (delivered.sha256 !== undefined && node.sha256 !== undefined) checks.push(node.sha256 === delivered.sha256)
+  const hash = projectHash(node.hash)
+  if (delivered.hash !== undefined && hash !== undefined) checks.push(hash === delivered.hash)
+  return checks.length === 0 ? undefined : checks.includes(true)
+}
+
+/** The Project a DELIVERED outcome names: its path (as written) and its hash, when it has them. */
+export function deliveredProject(outcome: unknown): { path?: string; hash?: string } {
+  const project = (outcome as { project?: { path?: unknown; hash?: unknown } | null } | null)?.project
+  const hash = projectHash(project?.hash)
+  return {
+    ...(typeof project?.path === 'string' && project.path !== '' ? { path: project.path } : {}), ...(hash === undefined ? {} : { hash }),
+  }
+}
+
+/**
+ * What the delivery step marks for a written outcome of solution `solution` (P4.4), or undefined when there is nothing
+ * to mark (the outcome is not DELIVERED, or names nothing that can be marked). The mark goes to the node that holds
+ * the delivered Project:
+ *
+ * 1. the last committed node the outcome itself lists, of this solution first, else of any solution (the lead named
+ *    it; a node committed with a one-off `--branch` is still the delivered node);
+ * 2. else the first of `tree.nodes` that holds the delivered Project (the same Project hash as `outcome.project.hash`,
+ *    or the same bytes as the delivered file): the solution's newest node, one of its ancestors (the lead tried one
+ *    more change after the delivered run), or another solution's newest node;
+ * 3. else the outcome's Project file, to commit with the mark (no node holds it, or nothing could be compared): the
+ *    Kit makes the node, or answers the solution's newest node when that already records this state;
+ * 4. else (the outcome names no Project at all) the solution's newest node, as long as it is not known to hold another
+ *    Project.
+ */
+export function deliveryTarget(outcome: unknown, solution: string, tree: DeliveryTree = {}):
+{ node: string } | { project: string } | undefined {
+  const doc = outcome as { status?: unknown; nodes?: unknown; project?: unknown } | null
+  if (doc === null || typeof doc !== 'object' || doc.status !== 'DELIVERED') return undefined
+  const committed = (Array.isArray(doc.nodes) ? doc.nodes : []).filter((n): n is { id: string; branch?: unknown } =>
+    n !== null && typeof n === 'object' && typeof (n as { id?: unknown }).id === 'string' && NODE_ID_PATTERN.test((n as { id: string }).id)
+    && (n as { status?: unknown }).status !== 'PENDING_KIT_NODE')
+  const own = committed.filter(n => n.branch === undefined || n.branch === null || n.branch === solution)
+  const listed = (own.length > 0 ? own : committed).at(-1)?.id
+  if (listed !== undefined) return { node: listed }
+  const project = deliveredProject(doc)
+  const delivered = { hash: project.hash, sha256: tree.sha256 }
+  const nodes = tree.nodes ?? []
+  const holder = nodes.find(node => holdsDelivered(node, delivered) === true)
+  if (holder !== undefined) return { node: holder.id }
+  if (project.path !== undefined) return { project: project.path }
+  const head = tree.head !== undefined && NODE_ID_PATTERN.test(tree.head) ? tree.head : undefined
+  return head !== undefined && holdsDelivered(nodes.find(node => node.id === head), delivered) !== false ? { node: head } : undefined
 }
 
 /** The text of a user message: its text parts, verbatim, joined. */
@@ -760,12 +860,15 @@ export function designDir(binding: DesignBinding): string {
   return join(binding.workspace, DESIGN_STORE_DIR, DESIGNS_DIR, binding.design)
 }
 
-/** The binding's shell variables when the source gives none (`DSH_OSO_DESIGN_*`; source provenance is the Host's). */
+/**
+ * The binding's shell variables when the source gives none (`DSH_OSO_DESIGN_*`; source provenance is the Host's). The
+ * solution is always carried, as `bindingEnv` does: a binding stored before solutions is the solution `main`.
+ */
 export function bindingVariables(binding: DesignBinding): Record<string, string> {
   return {
     [BINDING_ENV.design]: binding.design,
     [BINDING_ENV.workspace]: binding.workspace,
-    ...(binding.variant === undefined ? {} : { [BINDING_ENV.variant]: binding.variant }),
+    [BINDING_ENV.variant]: solutionOf(binding),
     ...(binding.base === undefined ? {} : { [BINDING_ENV.base]: binding.base }),
     ...(binding.dir === undefined || binding.dir === '' ? {} : { [BINDING_ENV.dir]: binding.dir }),
   }
@@ -997,6 +1100,11 @@ interface RootState {
   reviewsAtWork: ReadonlySet<string>
   /** A delivery check is being made now. */
   delivering: boolean
+  /** What the delivery step already handled in this conversation (`node:<id>`, `project:<hash>`, `commit:<path>`). */
+  readonly deliveryMarks: Set<string>
+  /** The solutions the lead committed to without naming them (its bound solution at the time), and their requirement. */
+  readonly boundSolutions: Set<string>
+  boundDesign?: string
 }
 
 interface SubagentsLike {
@@ -1102,6 +1210,7 @@ export class TeamObserver {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
       work: 0, workDetail: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
+      deliveryMarks: new Set(), boundSolutions: new Set(),
     }
     const own = await this.ownEvents(root)
     for (const [index, event] of own.entries()) {
@@ -1332,7 +1441,26 @@ export class TeamObserver {
     if (call === undefined) return
     const root = this.rootOf(agent)
     const state = await this.state(root)
-    const { signal, branches } = classify(call, state.branches)
+    // The lead's commit that names no solution writes the one it is bound to: a second solution started with the
+    // `requirement` tool is a second line of work exactly as `--branch B` was.
+    let bound: string[] = []
+    if (call.ok && !isSubagent(agent.session.header) && commitsBoundSolution(call.command)) {
+      try {
+        const binding = await this.designOf(agent)
+        if (binding !== undefined) {
+          // A solution of another requirement is no second line of this one: what was counted for the requirement the
+          // conversation left is forgotten.
+          if (state.boundDesign !== binding.design) {
+            for (const name of state.boundSolutions) state.branches.delete(name)
+            state.boundSolutions.clear()
+            state.boundDesign = binding.design
+          }
+          bound = [solutionOf(binding)]
+          state.boundSolutions.add(bound[0]!)
+        }
+      } catch { bound = [] }
+    }
+    const { signal, branches } = classify(call, state.branches, bound)
     for (const branch of branches) state.branches.add(branch)
     // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
     if (!isSubagent(agent.session.header) && this.delivered.has(root) && isStrategyDecision(call)) state.decided = true
@@ -1353,6 +1481,7 @@ export class TeamObserver {
     // Children never get checkpoints; the root's own calls (nested ones included) decide.
     if (isSubagent(agent.session.header)) return
     if (signal.kind === 'terminal') {
+      try { await this.markDelivered(agent, state) } catch (error) { this.ctx.logger?.warn(`os-optics team observer: delivery mark: ${errorText(error)}`) }
       await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
       return
     }
@@ -1636,6 +1765,111 @@ export class TeamObserver {
       const id = await subagents?.resolveName(agent, name, exec.signal ?? new AbortController().signal)
       if (typeof id === 'string') this.bindings.set(id, Promise.resolve(binding))
     } catch { /* the binding is read from the helper's own first message instead */ }
+  }
+
+  /**
+   * What the delivery step needs of the bound requirement's tree and of the delivered file (`DeliveryTree`): read from
+   * the tree's own files, bounded, never throwing (what cannot be read is left out).
+   */
+  private async deliveryTree(binding: DesignBinding, solution: string, dir: string, outcome: unknown): Promise<DeliveryTree> {
+    const root = designDir(binding)
+    const refOf = async (name: string): Promise<string | undefined> => {
+      try {
+        const node = (await readFile(join(root, 'refs', 'heads', name), 'utf8')).trim()
+        return NODE_ID_PATTERN.test(node) ? node : undefined
+      } catch { return undefined }
+    }
+    const nodeOf = async (id: string): Promise<(DeliveryNode & { parent?: string }) | undefined> => {
+      try {
+        const identity = (JSON.parse(await readFile(join(root, 'nodes', `${id}.json`), 'utf8')) as { identity?: { project?: { hash?: unknown; sha256?: unknown }; parents?: unknown } }).identity
+        const parent = Array.isArray(identity?.parents) ? identity.parents[0] as unknown : undefined
+        return {
+          id, ...(typeof identity?.project?.hash === 'string' ? { hash: identity.project.hash } : {}),
+          ...(typeof identity?.project?.sha256 === 'string' ? { sha256: identity.project.sha256.toLowerCase() } : {}),
+          ...(typeof parent === 'string' && NODE_ID_PATTERN.test(parent) ? { parent } : {}),
+        }
+      } catch { return undefined }
+    }
+    const head = await refOf(solution)
+    const nodes: DeliveryNode[] = []
+    const seen = new Set<string>()
+    // The solution's newest node and its ancestors (first parents): the delivered state may be a few nodes back.
+    for (let id = head, depth = 0; id !== undefined && depth <= DELIVERY_ANCESTORS && !seen.has(id); depth++) {
+      seen.add(id)
+      const node = await nodeOf(id)
+      if (node === undefined) break
+      nodes.push(node)
+      id = node.parent
+    }
+    // The newest node of every other solution: a node the lead committed with a one-off `--branch`.
+    let names: string[] = []
+    try { names = (await readdir(join(root, 'refs', 'heads'))).filter(name => name !== solution && DESIGN_ID_PATTERN.test(name) && !/\.(?:tmp|lock)$/.test(name)).sort() } catch { names = [] }
+    for (const name of names.slice(0, DELIVERY_SOLUTIONS)) {
+      const id = await refOf(name)
+      if (id === undefined || seen.has(id)) continue
+      seen.add(id)
+      const node = await nodeOf(id)
+      if (node !== undefined) nodes.push(node)
+    }
+    let sha256: string | undefined
+    const path = deliveredProject(outcome).path
+    if (path !== undefined) {
+      try {
+        const file = resolve(dir, path)
+        if ((await stat(file)).size <= DELIVERY_PROJECT_BYTES) sha256 = createHash('sha256').update(await readFile(file)).digest('hex')
+      } catch { sha256 = undefined }
+    }
+    return { head, nodes, sha256 }
+  }
+
+  /**
+   * Delivery marks the delivered node (P4.4): after the root lead wrote a DELIVERED outcome for its bound solution, the
+   * Host tells the Kit `node mark <node> delivery` for the node that holds the delivered Project (`deliveryTarget`:
+   * the node the outcome lists, else the node of the tree whose Project is the delivered one), or
+   * `node commit <Project> --mark delivery` for a deliverable no node holds, as the lead would (its identity, its
+   * binding, so the commit lands on the bound solution). In every mode and for every preset: the mark records what was
+   * delivered, it asks for nothing. Once per node and delivered Project in a conversation (a deliverable that changed
+   * is handled again). A Kit without the command (an earlier one) changes nothing and is not an error; any other
+   * failure is logged and tried again at the next outcome. Nothing here ever holds, repeats or refuses the delivery.
+   */
+  private async markDelivered(agent: LiveAgent, state: RootState): Promise<void> {
+    const binding = await this.designOf(agent)
+    if (binding === undefined) return
+    const dir = binding.dir !== undefined && binding.dir !== '' ? binding.dir : binding.workspace
+    let outcome: unknown
+    try { outcome = JSON.parse(await readFile(join(dir, OUTCOME), 'utf8')) } catch { return }
+    if ((outcome as { status?: unknown } | null)?.status !== 'DELIVERED') return
+    const solution = solutionOf(binding)
+    // A node the outcome itself lists needs nothing of the tree; anything else is looked up there.
+    const named = deliveryTarget(outcome, solution)
+    const listed = named !== undefined && 'node' in named ? named : undefined
+    let tree: DeliveryTree = {}
+    if (listed === undefined) { try { tree = await this.deliveryTree(binding, solution, dir, outcome) } catch { tree = {} } }
+    const target = listed ?? deliveryTarget(outcome, solution, tree)
+    if (target === undefined) return
+    // Once per listed node, else once per delivered Project (its hash, else its bytes): the same delivery written again
+    // is not marked or committed twice, a deliverable that changed is handled again.
+    const identity = deliveredProject(outcome).hash ?? tree.sha256
+    const key = listed !== undefined ? `node:${listed.node}` : identity !== undefined ? `project:${identity}`
+      : 'node' in target ? `node:${target.node}` : `commit:${target.project}`
+    if (state.deliveryMarks.has(key)) return
+    state.deliveryMarks.add(key)
+    const made = await this.kitFor(agent, 'node' in target ? binding.workspace : dir, binding)
+    if ('limit' in made) return
+    const done = await made.kit('node' in target ? ['node', 'mark', target.node, 'delivery']
+      : ['node', 'commit', target.project, '--mark', 'delivery', '-m', 'Delivered'])
+    const what = 'node' in target ? `node ${target.node}` : `Project ${target.project}`
+    if (done.limit === undefined) {
+      this.ctx.logger?.info?.(`os-optics team observer: delivery of requirement ${binding.design}, solution ${solution}: marked ${what}`)
+      return
+    }
+    const limit = done.limit
+    if (limit.code === 'KIT_FAILED' && kitLacksCommand({ code: limit.kitCode, message: limit.message })) {
+      this.ctx.logger?.info?.(`os-optics team observer: this Kit has no delivery mark (${what} of requirement ${binding.design} is not marked)`)
+      return
+    }
+    state.deliveryMarks.delete(key)
+    this.ctx.logger?.warn(`os-optics team observer: could not mark the delivery of requirement ${binding.design}, solution ${solution} (${what}): ${limitReason(limit)}`)
   }
 
   private async checkDelivery(agent: LiveAgent, state: RootState, cwd: unknown): Promise<void> {

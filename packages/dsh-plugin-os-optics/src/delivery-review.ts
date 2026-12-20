@@ -115,34 +115,40 @@ export interface KitReviewRow {
   readonly problems?: unknown
   readonly commits_since_start?: unknown
   readonly mandate_changes_since_start?: unknown
-  /** What the review covers (the Kit's `team review start` record): the branch (a variant's name; null = the
-   *  baseline), its head node at the start, and that node's Project hash. Absent or null on older records. */
+  /** What the review covers (the Kit's `team review start` record): the branch (the solution's name; null = the
+   *  baseline of a binding made before solutions, the solution `main`), its head node at the start, and that node's
+   *  Project hash. Absent or null on older records. */
   readonly basis?: { readonly branch?: unknown; readonly node?: unknown; readonly project_hash?: unknown } | null
 }
 
-/** The working copy a bound conversation delivers: its design and variant (absent = the baseline). */
+/** What a bound conversation delivers: its requirement (`design`) and solution (`variant`; absent = the baseline of a
+ *  binding made before solutions, the solution `main`). */
 export interface ReviewScope {
   readonly design: string
   readonly variant?: string | undefined
 }
 
+/** The baseline's name as a solution: a review basis without a branch and a binding without a solution both mean it. */
+const BASELINE = 'main'
+const solutionName = (branch: unknown): string => (typeof branch === 'string' && branch !== '' ? branch : BASELINE)
+
 const count = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 
-const copyName = (branch: string | null): string => (branch === null ? 'the baseline' : `variant ${branch}`)
+const copyName = (solution: string): string => `solution ${solution}`
 
 /**
- * Why a finished review row of the bound design does not apply to the working copy `scope` (undefined: it applies):
- * no recorded basis (recorded before review scopes) or another branch.
+ * Why a finished review row of the bound requirement does not apply to the solution `scope` names (undefined: it
+ * applies): no recorded basis (recorded before review scopes) or another solution.
  */
 function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): string | undefined {
   const id = String(row.id)
   const basis = row.basis
-  const wanted = scope.variant === undefined || scope.variant === '' ? null : scope.variant
+  const wanted = solutionName(scope.variant)
   if (basis === null || basis === undefined || typeof basis !== 'object' || Array.isArray(basis)) {
     return `${kind} review ${id} records no review basis (recorded before review scopes): it is not counted for ${copyName(wanted)}`
   }
-  const branch = typeof basis.branch === 'string' && basis.branch !== '' ? basis.branch : null
+  const branch = solutionName(basis.branch)
   if (branch !== wanted) return `${kind} review ${id} reviewed ${copyName(branch)}, not ${copyName(wanted)}: not counted`
   if (typeof basis.node !== 'string' || basis.node === '') {
     return `${kind} review ${id} started before ${copyName(wanted)} had a committed version: commit it, then a new review can cover it; not counted`
@@ -201,8 +207,8 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
       if (scope !== undefined) {
         const other = row.started_by?.design
         gaps.push(typeof other === 'string' && other !== ''
-          ? `${kind} review ${id(row)} belongs to another design; not counted`
-          : `${kind} review ${id(row)} was started without an attested design; not counted`)
+          ? `${kind} review ${id(row)} belongs to another requirement; not counted`
+          : `${kind} review ${id(row)} was started without an attested requirement; not counted`)
         continue
       }
       const other = row.started_by?.root

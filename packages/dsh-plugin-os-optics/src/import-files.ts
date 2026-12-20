@@ -48,18 +48,50 @@ function readJson(file: string): unknown {
   }
 }
 
+/** How often a rename over a file another process has open is tried again on Windows, and how long between tries. */
+export const RENAME_RETRIES = 10
+export const RENAME_RETRY_MS = 25
+/** What Windows answers a rename over a file that another process has open without delete sharing (as Python opens files). */
+const SHARING_CODES: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+/** How {@link writeJsonAtomic} replaces the target (the platform's own calls by default; tests pass theirs). */
+export interface AtomicWriteOptions {
+  readonly platform?: NodeJS.Platform
+  readonly rename?: (from: string, to: string) => void
+  /** Blocks for `ms` milliseconds. */
+  readonly wait?: (ms: number) => void
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
 /**
  * Write JSON atomically: a temporary file in the same folder, then a rename over the target, so a reader (the
  * launcher's 1 s loop, or a start) sees either the old file or the complete new one.
+ *
+ * On Windows the rename fails while another process has the target open for reading (a Kit command or the Viewer
+ * reading `design.json`; the Kit retries its own replaces for the same reason): it is tried again a few times,
+ * `RENAME_RETRY_MS` apart, before the error is given up.
  * @param file - target path.
  * @param value - JSON value.
  */
-export function writeJsonAtomic(file: string, value: unknown): void {
+export function writeJsonAtomic(file: string, value: unknown, options: AtomicWriteOptions = {}): void {
   mkdirSync(dirname(file), { recursive: true })
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  const rename = options.rename ?? renameSync
+  const tries = (options.platform ?? process.platform) === 'win32' ? RENAME_RETRIES : 1
   try {
     writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, { encoding: 'utf8', flag: 'wx' })
-    renameSync(tmp, file)
+    for (let attempt = 1; ; attempt++) {
+      try {
+        rename(tmp, file)
+        break
+      } catch (error) {
+        if (attempt >= tries || !SHARING_CODES.has(String((error as NodeJS.ErrnoException).code))) throw error
+        ;(options.wait ?? sleepSync)(RENAME_RETRY_MS)
+      }
+    }
   } catch (error) {
     rmSync(tmp, { force: true })
     throw error
