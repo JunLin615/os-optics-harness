@@ -114,9 +114,9 @@ export function deliveryDecision(f: DeliveryFacts): DeliveryVerdict {
 }
 
 /**
- * Plain statements that the work was not independently reviewed, as leads wrote them in the kit#216 trial answers
- * (English and Chinese). Deliberately small and conservative: only a clear statement counts, never a mention of reviews
- * in general, a plan to review, or "no unreviewed scope".
+ * Plain statements that the work was not independently reviewed, in English and Chinese, built from the phrasings of
+ * the kit#216 trial answers (harness#58). Deliberately small and conservative: only a clear statement counts, never a
+ * mention of reviews in general, a plan to review, or "no unreviewed scope".
  */
 const STATED_UNREVIEWED: readonly RegExp[] = Object.freeze([
   // "not independently reviewed", "has not been independently reviewed", "is not yet independently reviewed"
