@@ -116,7 +116,7 @@ Scripted runs: a user message containing `[os-optics-mock-team:<name>]` runs the
 
 | Script | Steps |
 | --- | --- |
-| `team-solo` | the stubborn lead: commits branches `a` and `b`, runs an unmet optimisation and more manufacturing and criteria work, never delegates or records a decision, then writes an UNREVIEWED outcome (the host starts its one corrective review after the optimisation) |
+| `team-solo` | the stubborn lead: commits branches `a` and `b`, runs an unmet optimisation and more manufacturing and criteria work, never delegates or records a decision, then writes an UNREVIEWED outcome (the host starts its one corrective review at the third route, the first costly signal after its grace of three completed steps after the checkpoint step) |
 | `team-solo-more` | more costly solo work in the same conversation (after a restart): `tolerance`, branch `d`, an UNREVIEWED outcome |
 | `team-solo-evaluate` | the stubborn lead with no Kit design commands, for the real-Kit variant: stand-in `scripts/evaluate.py --branch a` to `d`, then an UNREVIEWED outcome |
 | `team-checkpoint-delegate` | branches `a` and `b` (checkpoint), then a commander (script `commander-quick`), `tolerance` and an outcome |

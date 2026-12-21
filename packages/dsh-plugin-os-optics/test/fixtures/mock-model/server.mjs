@@ -295,6 +295,17 @@ export const SCRIPTS = Object.freeze({
     ],
     final: 'MOCK-FINAL: the delegated design is delivered alone, as recorded.',
   },
+  // The same lead, whose answer already states the unreviewed scope (no delivery notice is due).
+  'team-delegate-final-stated': {
+    steps: [
+      sh('os-optics-kit node commit --branch a -m "first route"'),
+      sh('os-optics-kit node commit --branch b -m "second route"'),
+      helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
+      sh('os-optics-kit team ledger add strategy "one commander owns the relay; no reviews"'),
+      sh('os-optics-kit optimize spec.json'),
+    ],
+    final: 'MOCK-FINAL: the delegated design is delivered alone, as recorded; it was not independently reviewed.',
+  },
   // The same lead, but the user stops the turn while its last step is slow.
   'team-delegate-cancel': {
     steps: [
