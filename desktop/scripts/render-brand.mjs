@@ -30,7 +30,7 @@ const iconSvg = readDesktopFile(iconPath).toString('utf8')
 const view = /viewBox="([^"]+)"/.exec(iconSvg)?.[1]
 if (view === undefined) throw new Error(`${iconPath}: the icon needs a viewBox`)
 const inner = iconSvg.replace(/^[\s\S]*?<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '')
-const background = /<rect[^>]*fill="(#[0-9a-fA-F]{3,8})"/.exec(iconSvg)?.[1] ?? '#1f3b73'
+const background = /<rect[^>]*fill="(#[0-9a-fA-F]{3,8})"/.exec(iconSvg)?.[1] ?? '#09090b'
 const font = "'Segoe UI', 'Noto Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif"
 
 /** @returns the icon as a nested SVG placed at x/y with the given size. */

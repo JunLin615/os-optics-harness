@@ -228,11 +228,11 @@ test('the boot page follows the app\'s theme from its first frame, in the startu
   const css = readFileSync(join(appliedTree, ...WEB, 'boot-page.module.css'), 'utf8')
   const light = between(css, '.boot {', '}')
   assert.match(light, /--dsh-boot-canvas: #fff;/u)
-  assert.match(light, /--dsh-boot-brand: #1f3b73;/u)
+  assert.match(light, /--dsh-boot-brand: #2f66e6;/u)
   // Before the client's theme bootstrap marks <html>, the system scheme decides (the desktop sets it to the app's theme).
   const system = between(css, '@media (prefers-color-scheme: dark) {', '\n}')
   assert.match(system, /:global\(html:not\(\[data-ds-theme-source\]\)\) \.boot \{[^}]*--dsh-boot-canvas: #151517;[^}]*color-scheme: dark;/u)
-  assert.match(css, /:global\(body\[data-ds-dark-theme\]\) \.boot \{[^}]*--dsh-boot-canvas: #151517;[^}]*--dsh-boot-brand: #8fb4ff;/u)
+  assert.match(css, /:global\(body\[data-ds-dark-theme\]\) \.boot \{[^}]*--dsh-boot-canvas: #151517;[^}]*--dsh-boot-brand: #4f86f7;/u)
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\n {2}\.spinner \{ animation: none; \}/u)
   assert.match(css, /:global\(html\[data-platform='win32'\]\) \.drag,\n:global\(html\[data-platform='darwin'\]\) \.drag \{\n {2}-webkit-app-region: drag;/u)
   // The desktop entry hands the app's language to the page; a failure always shows on the page.
