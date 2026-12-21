@@ -57,7 +57,8 @@ export interface DeliveryFacts {
   /**
    * Review kinds that are covered: the Kit's own `team status` shows a review of that kind this conversation (bound: its
    * design, on the bound working copy's branch) started after its last design work, finished (`final`), independent,
-   * with no design commit and no mandate change since it started (`reviewCoverage`). Opening a review covers nothing.
+   * with no Project change (or, when the Kit gives no valid count of those, no commit) and no mandate change since it
+   * started (`reviewCoverage`). Opening a review covers nothing.
    */
   readonly covered: ReadonlySet<ReviewKind>
   /** Reviews this conversation opened at all (the lead or the host). */
@@ -68,12 +69,17 @@ export interface DeliveryFacts {
   readonly decided: boolean
   /** The user switched Agent Teams off for this conversation. */
   readonly teamsOff: boolean
+  /**
+   * The lead's final answer of this turn already says plainly that the work was not independently reviewed
+   * (`statesUnreviewed`): a notice that only names the scope would make the user read a second message saying it again.
+   */
+  readonly stated: boolean
 }
 
 export type SurfaceWhy = 'attempted' | 'decided' | 'teams-off' | 'own-reviews'
 export type DeliveryVerdict =
   | { act: 'none'; why: 'mode' | 'preset' | 'not-root' | 'aborted' | 'stopped' | 'no-checkpoint' | 'no-work'
-      | 'outcome' | 'before-checkpoint' | 'waiting' | 'covered' | 'checks' }
+      | 'outcome' | 'before-checkpoint' | 'waiting' | 'covered' | 'checks' | 'stated' }
   | { act: 'start'; kinds: ReviewKind[] }
   | { act: 'surface'; missing: ReviewKind[]; why: SurfaceWhy }
 
@@ -82,7 +88,8 @@ export type DeliveryVerdict =
  * stopped tree, while the lead waits on its helpers, after a written outcome, or when reviews started after the last
  * design work cover it. Otherwise once per scope (at most `MAX_DELIVERY_CHECKS` per conversation): the host starts
  * fresh optical and mission reviews when the conversation never opened one, the lead recorded no decision, Agent Teams
- * is on and the host's one attempt is unused; else the unreviewed scope is named to the lead for its answer.
+ * is on and the host's one attempt is unused; else the unreviewed scope is named to the lead for its answer, unless
+ * that answer already states it (`stated`: no notice; a start still acts, the reviews are the point of it).
  */
 export function deliveryDecision(f: DeliveryFacts): DeliveryVerdict {
   if (f.mode !== 'autonomous') return { act: 'none', why: 'mode' }
@@ -98,11 +105,50 @@ export function deliveryDecision(f: DeliveryFacts): DeliveryVerdict {
   const missing = REVIEW_KINDS.filter(kind => !f.covered.has(kind))
   if (missing.length === 0) return { act: 'none', why: 'covered' }
   if (f.checks >= MAX_DELIVERY_CHECKS) return { act: 'none', why: 'checks' }
-  if (f.teamsOff) return { act: 'surface', missing, why: 'teams-off' }
-  if (f.decided) return { act: 'surface', missing, why: 'decided' }
-  if (f.attempted) return { act: 'surface', missing, why: 'attempted' }
-  if (f.ownReviews > 0) return { act: 'surface', missing, why: 'own-reviews' }
+  const surface = (why: SurfaceWhy): DeliveryVerdict => (f.stated ? { act: 'none', why: 'stated' } : { act: 'surface', missing, why })
+  if (f.teamsOff) return surface('teams-off')
+  if (f.decided) return surface('decided')
+  if (f.attempted) return surface('attempted')
+  if (f.ownReviews > 0) return surface('own-reviews')
   return { act: 'start', kinds: missing }
+}
+
+/**
+ * Plain statements that the work was not independently reviewed, in English and Chinese, built from the phrasings of
+ * the kit#216 trial answers (harness#58). Deliberately small and conservative: only a clear statement counts, never a
+ * mention of reviews in general, a plan to review, or a denial or overclaim of review ("no unreviewed scope", "none of
+ * it is unreviewed", "previously unreviewed, now reviewed", "no independent review issues", 没有未经评审的部分,
+ * 未经评审的部分为零). When unsure, an answer does not count as stated: the notice then names the scope once more.
+ */
+// English: not after a negation earlier in the same clause ("no part of the design is unreviewed", "none of it is
+// unreviewed", "nothing is unreviewed"), nor after "previously" ("previously unreviewed, now reviewed").
+const EN = (pattern: string): RegExp => new RegExp('(?<!\\b(?:no|nothing|none|neither|nor)\\b[^.;:!?\\n]*)'
+  + '(?<!\\b(?:previously|earlier|formerly|initially|originally)\\s+(?:\\w+\\s+){0,3})' + pattern, 'i')
+// Chinese: not after a negation (没有未经评审的部分, 不存在未经独立评审的内容, 不是未经评审的草稿), nor when the clause says
+// the unreviewed part is zero or absent (未经评审的部分为零).
+const ZH = (pattern: string): RegExp => new RegExp('(?<!(?:没有|不存在|并无|无|不是|并非)(?:任何|一点|一处|一项)?)'
+  + pattern + '(?![^，。；：！？,.;:!?\\n]*(?:为\\s*(?:零|0|〇)|不存在))')
+const STATED_UNREVIEWED: readonly RegExp[] = Object.freeze([
+  // "not independently reviewed", "has not been independently reviewed", "is not yet independently reviewed"
+  EN(String.raw`\bnot\s+(?:yet\s+)?(?:been\s+)?independently\s+reviewed\b`),
+  // "wasn't independently reviewed", "hasn't been independently reviewed"
+  EN(String.raw`\b(?:is|are|was|were|has|have)n[’']t\s+(?:yet\s+)?(?:been\s+)?independently\s+reviewed\b`),
+  // "unreviewed"
+  EN(String.raw`\bunreviewed\b`),
+  // "no independent review", "without an independent optical review"; not "no independent review issues"
+  EN(String.raw`\b(?:no|without(?:\s+an?|\s+any)?)\s+independent\s+(?:(?:optical|mission)\s+(?:(?:or|and)\s+)?)*reviews?\b`
+    + String.raw`(?!\s+(?:issues?|findings?|problems?|concerns?|comments?|objections?|remarks?)\b)`),
+  // 未经独立评审, 未做独立评审, 没有经过独立的光学评审, 尚未进行独立审查
+  ZH('(?:未经|未做|未进行|尚未(?:进行|经过)?|没有经过|没有进行|没有做|没经过)过?(?:任何)?独立的?[\\u4e00-\\u9fff]{0,4}?(?:评审|审查|审核|复核)'),
+  // 未经评审, 没有经过评审
+  ZH('(?:未经|未做|未进行|没有经过)过?(?:任何)?(?:评审|审查)'),
+  // 没有经过独立 (…评审, …审查: the statement is already made)
+  ZH('没有经过独立'),
+])
+
+/** Whether an answer already states plainly that the work was not independently reviewed (`STATED_UNREVIEWED`). */
+export function statesUnreviewed(answer: string): boolean {
+  return STATED_UNREVIEWED.some(pattern => pattern.test(answer))
 }
 
 /** One row of `os-optics-kit team status` `observations.reviews` (the fields this module reads; all untrusted). */
@@ -114,6 +160,9 @@ export interface KitReviewRow {
   readonly independent?: unknown
   readonly problems?: unknown
   readonly commits_since_start?: unknown
+  /** How many of `commits_since_start` changed the Project (their Project hash differs from `basis.project_hash`);
+   *  absent on Kits that do not count it. The others changed only records (reports, ledger entries, diagnostics). */
+  readonly project_changes_since_start?: unknown
   readonly mandate_changes_since_start?: unknown
   /** What the review covers (the Kit's `team review start` record): the branch (the solution's name; null = the
    *  baseline of a binding made before solutions, the solution `main`), its head node at the start, and that node's
@@ -138,6 +187,15 @@ const count = (value: unknown): number | undefined =>
 const copyName = (solution: string): string => `solution ${solution}`
 
 /**
+ * The design changes since a review started: the commits that changed the Project when the Kit counts them
+ * (`project_changes_since_start` is a count), else every commit (`commits_since_start`, an earlier Kit or a Project the
+ * Kit could not read). Undefined when neither is a count: the record lacks the evidence.
+ */
+function designChanges(row: KitReviewRow): number | undefined {
+  return count(row.project_changes_since_start) ?? count(row.commits_since_start)
+}
+
+/**
  * Why a finished review row of the bound requirement does not apply to the solution `scope` names (undefined: it
  * applies): no recorded basis (recorded before review scopes) or another solution.
  */
@@ -157,12 +215,15 @@ function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): stri
 }
 
 /**
- * Which review kinds the Kit's record covers for conversation `root`, and the unreviewed scope of the others (the
- * workspace script `outcome.py` judges a delivery the same way). A kind is covered only by a row whose `stage` is
- * `final`, that the Kit judged `independent` (one fresh staff writer per review, not the starter: a reviewer reused for
- * both kinds or the lead's own review is not), with zero design commits and zero mandate changes since it started, and
+ * Which review kinds the Kit's record covers for conversation `root`, and the unreviewed scope of the others. A kind is
+ * covered only by a row whose `stage` is `final`, that the Kit judged `independent` (one fresh staff writer per review,
+ * not the starter: a reviewer reused for both kinds or the lead's own review is not), that still covers the design, and
  * that was not already open at the conversation's last design work (`atWork`: uncommitted work such as an optimisation
- * run is not in the Kit's counts).
+ * run is not in the Kit's counts). The rule for "still covers the design" is the one the Kit documents for `team
+ * status` and the workspace script `outcome.py` applies to a delivery: `project_changes_since_start == 0` when that
+ * field is a valid count, else `commits_since_start == 0`, and `mandate_changes_since_start == 0`. A commit that kept
+ * the reviewed Project (a report, a ledger entry, a diagnostic variant's record) therefore does not stale a review; such
+ * commits are returned apart (`records`, "records changed after review") and only for a kind that is not covered.
  *
  * Whose rows count: unbound, the rows this conversation started (`started_by.root`, root only). Bound (`scope`), the
  * rows of the bound design (`started_by.design`), by any of its conversations (a deliberate continuation of unchanged
@@ -173,11 +234,12 @@ function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): stri
  */
 export function reviewCoverage(rows: readonly unknown[] | null, root: string, atWork: ReadonlySet<string> = new Set(),
                                scope?: ReviewScope):
-{ covered: Set<ReviewKind>; gaps: string[] } {
+{ covered: Set<ReviewKind>; gaps: string[]; records: string[] } {
   const covered = new Set<ReviewKind>()
   const gaps: string[] = []
+  const records: string[] = []
   if (rows === null) {
-    return { covered, gaps: ['the team record could not be read (os-optics-kit team status failed)'] }
+    return { covered, gaps: ['the team record could not be read (os-optics-kit team status failed)'], records }
   }
   const all = rows.filter((row): row is KitReviewRow => row !== null && typeof row === 'object' && !Array.isArray(row))
   const ours = (row: KitReviewRow): boolean => (scope === undefined
@@ -187,20 +249,23 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
     const everyone = all.filter(row => row.kind === kind)
     const mine = everyone.filter(ours)
     const good = mine.filter(row => row.stage === 'final' && row.independent === true
-      && count(row.commits_since_start) !== undefined && count(row.mandate_changes_since_start) !== undefined)
+      && designChanges(row) !== undefined && count(row.mandate_changes_since_start) !== undefined)
     const scoped = scope === undefined ? good : good.filter(row => scopeGap(row, kind, scope) === undefined)
-    const fresh = scoped.filter(row => count(row.commits_since_start) === 0 && count(row.mandate_changes_since_start) === 0
+    const fresh = scoped.filter(row => designChanges(row) === 0 && count(row.mandate_changes_since_start) === 0
       && !atWork.has(String(row.id)))
     if (fresh.length > 0) { covered.add(kind); continue }
     const id = (row: KitReviewRow): string => String(row.id)
     for (const row of good) {
       const outside = scope === undefined ? undefined : scopeGap(row, kind, scope)
       if (outside !== undefined) { gaps.push(outside); continue }
-      const later = count(row.commits_since_start)!
+      const later = designChanges(row)!
+      const commits = count(row.commits_since_start)
+      const kept = commits === undefined ? 0 : commits - later
       const changed = count(row.mandate_changes_since_start)!
       if (later > 0) gaps.push(`${later} design commit(s) after ${kind} review ${id(row)}`)
       if (changed > 0) gaps.push(`the mandate changed after ${kind} review ${id(row)} (${changed} change(s))`)
       if (later === 0 && changed === 0) gaps.push(`${kind} review ${id(row)} was started before the last design work`)
+      if (kept > 0) records.push(`${kept} commit(s) after ${kind} review ${id(row)}`)
     }
     for (const row of everyone) {
       if (mine.includes(row) || good.length > 0) continue
@@ -226,7 +291,7 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
       else gaps.push(`${kind} review ${id(row)}: the record lacks the evidence of who wrote it (${problems || 'unattested'})`)
     }
   }
-  return { covered, gaps }
+  return { covered, gaps, records }
 }
 
 /** One review the host started. */
@@ -234,6 +299,7 @@ export interface StartedReview { readonly kind: ReviewKind; readonly review: str
 /** One review the host could not start, with the concrete reason sentence. */
 export interface UnstartedReview { readonly kind: ReviewKind; readonly reason: string }
 
+/** @param work - the last design step, named neutrally without its outcome (team-observer `Signal.step`: "a sweep run"). */
 const opening = (work: string): string => 'OS Optics delivery check (once for this work): you are about to finish after '
   + `consequential design work (last: ${work}) that no independent review of this conversation covers. A design `
   + "helper's work is not a review."
@@ -244,6 +310,10 @@ const COMMISSION = (kinds: readonly ReviewKind[]): string => `- Or commission ${
 
 const SURFACE = '- In your answer, state the unreviewed scope apart from the physical results, and never call the work '
   + 'reviewed.'
+
+/** The notice comes after the lead wrote its answer: it asks for an addition, never a second answer. */
+const ADD_SCOPE = '- Your answer stands: add only one or two sentences that state this unreviewed scope apart from the '
+  + 'physical results (do not repeat the answer), and never call the work reviewed.'
 
 function missingText(missing: readonly ReviewKind[], ownReviews: boolean): string {
   return missing.map(kind => `no ${kind} review${ownReviews ? ' started after the last design work' : ''}`).join('; ')
@@ -260,18 +330,23 @@ export function surfaceReason(why: SurfaceWhy): string {
 }
 
 /**
- * The notice for a `surface` verdict: the unreviewed scope, why nothing was started, and what to say. `gaps` (from
- * `reviewCoverage`) names the scope concretely when the Kit's record was consulted.
+ * The notice for a `surface` verdict: the unreviewed scope, why nothing was started, and the one or two sentences to
+ * add to the answer the lead already wrote. `gaps` (from `reviewCoverage`) names the scope concretely when the Kit's
+ * record was consulted; `records` (also from it) names, on a line of its own, the commits after an uncovering review
+ * that kept its reviewed Project: they are not unreviewed design. A lead that recorded its organisation decision
+ * (`decided`, e.g. "lead alone" for a quick feasibility answer) or whose user switched Agent Teams off is not pushed to
+ * commission reviews.
  */
 export function surfaceText(work: string, missing: readonly ReviewKind[], why: SurfaceWhy, ownReviews: boolean,
-                            gaps?: readonly string[]): string {
+                            gaps?: readonly string[], records: readonly string[] = []): string {
   const scope = gaps !== undefined && gaps.length > 0 ? gaps.slice(0, 8).join('; ') : missingText(missing, ownReviews)
   const lines = [
     opening(work),
     `Unreviewed: ${scope}. ${surfaceReason(why)[0]!.toUpperCase()}${surfaceReason(why).slice(1)}.`,
-    SURFACE,
   ]
-  if (why !== 'teams-off') lines.push(COMMISSION(missing))
+  if (records.length > 0) lines.push(`Records changed after review (Project unchanged): ${records.slice(0, 8).join('; ')}.`)
+  lines.push(ADD_SCOPE)
+  if (why !== 'teams-off' && why !== 'decided') lines.push(COMMISSION(missing))
   return lines.join('\n')
 }
 

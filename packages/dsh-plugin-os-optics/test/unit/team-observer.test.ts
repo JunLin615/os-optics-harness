@@ -5,15 +5,15 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
-  CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
+  CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_GRACE_STEPS, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
   PACKAGED_KIT_PREFIX, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
-  recordedEnd, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
+  finalAnswer, recordedEnd, turnFinalAnswer, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import {
-  DELIVERY_KIND, MAX_DELIVERY_CHECKS, deliveryDecision, deliverySummary, reviewCoverage, startedText, summaryAttempted, surfaceText,
+  DELIVERY_KIND, MAX_DELIVERY_CHECKS, deliveryDecision, deliverySummary, reviewCoverage, startedText, statesUnreviewed, summaryAttempted, surfaceText,
   teamsSwitchedOff, type DeliveryFacts,
 } from '../../src/delivery-review.ts'
 import { PLUGIN_NOTICE_KINDS, unattendedViolations } from '../support/unattended-audit.ts'
@@ -68,7 +68,9 @@ test('a failed call gives no signal; a branch seen before gives no new routes si
 
 test('words-and-client-7: a second solution is the signal, however it is named: --branch, --solution, or the solution the lead is bound to', async () => {
   // The words people and the model read say Solution.
-  assert.deepEqual(classify(ok('os-optics-kit node commit p.json --branch b'), new Set(['a'])).signal, { kind: 'routes', detail: 'a second solution (b)' })
+  assert.deepEqual(classify(ok('os-optics-kit node commit p.json --branch b'), new Set(['a'])).signal, { kind: 'routes', detail: 'a second solution (b)', step: 'work on solution b' })
+  // A third or later solution is another one, not a second.
+  assert.deepEqual(classify(ok('os-optics-kit node commit p.json --branch c'), new Set(['a', 'b'])).signal, { kind: 'routes', detail: 'another solution (c)', step: 'work on solution c' })
   // The Kit's newer spelling of the option.
   for (const command of ['os-optics-kit node commit p.json --solution b -m x', 'os-optics-kit node commit --solution=b p.json', 'python scripts/evaluate.py --solution "b" cases/x']) {
     assert.deepEqual(branchesOf(command), ['b'], command)
@@ -80,7 +82,7 @@ test('words-and-client-7: a second solution is the signal, however it is named: 
   assert.equal(commitsBoundSolution('os-optics-kit node log'), false)
   assert.equal(commitsBoundSolution('os-optics project run p.json --out-dir r'), false)
   assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), none, ['s1']), { branches: ['s1'] })
-  assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), new Set(['s1']), ['b2']), { signal: { kind: 'routes', detail: 'a second solution (b2)' }, branches: ['b2'] })
+  assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), new Set(['s1']), ['b2']), { signal: { kind: 'routes', detail: 'a second solution (b2)', step: 'work on solution b2' }, branches: ['b2'] })
   assert.equal(classify(ok('os-optics-kit node commit project.json'), new Set(['s1']), ['s1']).signal, undefined)
   // At run time: the lead starts a second solution with the `requirement` tool (no --branch anywhere) and commits there.
   let solution = 'old-line'
@@ -267,6 +269,8 @@ interface Fake {
   listeners: Map<string, (...args: any[]) => any>
   agents: Map<string, any>
   workspace: string
+  /** The root Session's own events, as the fake session query answers them (a test may append to them). */
+  events: unknown[]
 }
 
 function fakeRuntime(mode: 'autonomous' | 'user-directed' = 'autonomous', priorEvents: unknown[] = [],
@@ -296,7 +300,7 @@ Fake & { observer: ReturnType<typeof installTeamObserver> } {
   }
   // No Kit on PATH unless a test gives one: the corrective review then names that limit.
   const observer = installTeamObserver(ctx, { modeInForce: async () => mode, env: { PATH: '' }, ...extra.options })
-  return { ctx, listeners, agents, workspace, observer }
+  return { ctx, listeners, agents, workspace, observer, events: priorEvents }
 }
 
 async function call(f: Fake, agentId: string, command: string, output = '{"status":"COMPLETED"}') {
@@ -318,10 +322,14 @@ test('runtime: one checkpoint at the first substantive signal, delivered at the 
   const first = await step(f, 'S-lead')
   assert.deepEqual(first.map(m => m.source.kind), [CHECKPOINT_KIND])
   assert.equal(f.observer.reviewExpected('S-lead'), true)
-  // The checkpoint is never repeated (the ignored checkpoint leads to the one corrective notice, tested below).
+  // The checkpoint is never repeated (the ignored checkpoint leads to the one corrective notice, tested below, once the
+  // lead had its grace steps).
   for (const command of ['os-optics-kit tolerance r', 'os-optics-kit optimize s', 'os-optics-kit node commit --branch c']) {
     await call(f, 'S-lead', command)
+    assert.deepEqual(await step(f, 'S-lead'), [])
   }
+  await step(f, 'S-lead')
+  await call(f, 'S-lead', 'os-optics-kit sensitivity r')
   assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
   await call(f, 'S-lead', 'os-optics-kit dfx check p')
   assert.deepEqual(await step(f, 'S-lead'), [])
@@ -436,9 +444,12 @@ const unmet: Signal = { kind: 'unmet-after-optimisation', detail: 'an optimize r
 test('corrective decision: only an ignored, delivered checkpoint of an Autonomous root lead with no help, once', () => {
   const base: CorrectiveFacts = {
     mode: 'autonomous', preset: 'os-optics-lead', isRoot: true, signal: unmet, checkpoint: 'delivered',
-    attempted: false, decided: false, helpers: 0, kitHelp: 0,
+    attempted: false, decided: false, helpers: 0, kitHelp: 0, steps: CORRECTIVE_GRACE_STEPS,
   }
   assert.deepEqual(correctiveDecision(base), { act: true })
+  // The lead's grace after its checkpoint step; the outcome about to be written never waits.
+  assert.deepEqual(correctiveDecision({ ...base, steps: CORRECTIVE_GRACE_STEPS - 1 }), { act: false, why: 'grace' })
+  assert.deepEqual(correctiveDecision({ ...base, steps: 0, signal: { kind: 'terminal', detail: 'the outcome is about to be written' } }), { act: true })
   // The outcome about to be written counts as a costly signal too.
   assert.deepEqual(correctiveDecision({ ...base, signal: { kind: 'terminal', detail: 'the outcome is about to be written' } }), { act: true })
   const cases: [Partial<CorrectiveFacts>, string][] = [
@@ -453,6 +464,7 @@ test('corrective decision: only an ignored, delivered checkpoint of an Autonomou
     [{ decided: true }, 'decided'],
     [{ helpers: 1 }, 'help-exists'],
     [{ kitHelp: 1 }, 'help-exists'],
+    [{ steps: 0 }, 'grace'],
   ]
   for (const [change, why] of cases) assert.deepEqual(correctiveDecision({ ...base, ...change }), { act: false, why }, why)
 })
@@ -541,11 +553,17 @@ function correctiveRuntime(opts: {
   return { ...f, kitCalls, starts }
 }
 
-/** Branch a, branch b (checkpoint), the lead's next step (delivered), then one more costly signal. */
+/** The lead's steps after its checkpoint step until `CORRECTIVE_GRACE_STEPS` of them completed (the step it is in now). */
+async function graceSteps(f: Fake): Promise<void> {
+  for (let i = 0; i <= CORRECTIVE_GRACE_STEPS; i++) assert.deepEqual(await step(f, 'S-lead'), [], 'nothing during the grace')
+}
+
+/** Branch a, branch b (checkpoint), the lead's next step (delivered), its grace steps, then one more costly signal. */
 async function ignoreCheckpoint(f: Fake): Promise<string[]> {
   await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
   await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
   assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
+  await graceSteps(f)
   await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
   return (await step(f, 'S-lead')).map(m => m.source.kind)
 }
@@ -661,6 +679,7 @@ test('runtime: when the review cannot be started the lead gets the concrete reas
     await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
     await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
     await step(f, 'S-lead')
+    await graceSteps(f)
     await call(f, 'S-lead', 'os-optics-kit optimize s')
     const notices = await step(f, 'S-lead') as unknown as { source: { kind: string }; content: { text: string }[] }[]
     assert.deepEqual(notices.map(m => m.source.kind), [CORRECTIVE_KIND], String(reason))
@@ -678,6 +697,7 @@ test('runtime: when the review cannot be started the lead gets the concrete reas
   await call(missing, 'S-lead', 'os-optics-kit node commit --branch a')
   await call(missing, 'S-lead', 'os-optics-kit node commit --branch b')
   await step(missing, 'S-lead')
+  await graceSteps(missing)
   await call(missing, 'S-lead', 'os-optics-kit optimize s')
   const notice = await step(missing, 'S-lead') as unknown as { source: { kind: string }; content: { text: string }[] }[]
   assert.deepEqual(notice.map(m => m.source.kind), [CORRECTIVE_KIND])
@@ -909,6 +929,7 @@ test('runtime: a packaged app whose Kit is missing names the packaged file in th
   await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
   await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
   await step(f, 'S-lead')
+  await graceSteps(f)
   await call(f, 'S-lead', 'os-optics-kit optimize s')
   const notice = await step(f, 'S-lead') as unknown as { source: { kind: string }; content: { text: string }[] }[]
   assert.deepEqual(notice.map(m => m.source.kind), [CORRECTIVE_KIND])
@@ -924,7 +945,7 @@ test('runtime: a packaged app whose Kit is missing names the packaged file in th
 const BASE: DeliveryFacts = {
   mode: 'autonomous', preset: 'os-optics-lead', isRoot: true, aborted: false, stopped: false, checkpointDelivered: true,
   workAfterCheckpoint: true, unchecked: true, outcomeAfterWork: false, waiting: false, checks: 0, covered: new Set(),
-  ownReviews: 0, attempted: false, decided: false, teamsOff: false,
+  ownReviews: 0, attempted: false, decided: false, teamsOff: false, stated: false,
 }
 
 test('delivery decision: fresh optical and mission reviews when a conversation delivers design work nobody reviewed', () => {
@@ -952,6 +973,75 @@ test('delivery decision: fresh optical and mission reviews when a conversation d
   assert.deepEqual(deliveryDecision({ ...BASE, teamsOff: true }), { act: 'surface', missing: ['optical', 'mission'], why: 'teams-off' })
   assert.deepEqual(deliveryDecision({ ...BASE, decided: true }), { act: 'surface', missing: ['optical', 'mission'], why: 'decided' })
   assert.deepEqual(deliveryDecision({ ...BASE, attempted: true }), { act: 'surface', missing: ['optical', 'mission'], why: 'attempted' })
+  // The answer already states the unreviewed scope: no surface notice; the host's start of reviews still acts.
+  for (const change of [{ teamsOff: true }, { decided: true }, { attempted: true }, { ownReviews: 1 }]) {
+    assert.deepEqual(deliveryDecision({ ...BASE, ...change, stated: true }), { act: 'none', why: 'stated' }, JSON.stringify(change))
+  }
+  assert.deepEqual(deliveryDecision({ ...BASE, stated: true }), { act: 'start', kinds: ['optical', 'mission'] })
+  assert.deepEqual(deliveryDecision({ ...BASE, stated: true, checks: MAX_DELIVERY_CHECKS }), { act: 'none', why: 'checks' })
+})
+
+test('an answer that already states the unreviewed scope: clear statements in English and Chinese only (kit#216 phrasings)', () => {
+  const stated = [
+    'The design meets both targets. It was not independently reviewed.',
+    'Note: this sketch has not been independently reviewed; treat it as a feasibility estimate.',
+    "It hasn't been independently reviewed yet.",
+    'Unreviewed scope: optical and mission review.',
+    'There was no independent review of this quick check.',
+    'Delivered without an independent optical or mission review.',
+    '结论：两个指标均满足。本方案未经独立评审。',
+    '该设计没有经过独立的光学评审，仅为可行性估算。',
+    '注意：结果未经评审。',
+    '本次未做独立评审，仅由主设计者完成。',
+    '设计尚未进行独立审查。',
+    '以上结果没有经过独立复核。',
+  ]
+  for (const answer of stated) assert.equal(statesUnreviewed(answer), true, answer)
+  const silent = [
+    'The design meets both targets: focal length 50.0 mm, RMS spot 3.2 um.',
+    'I recommend an independent optical review before ordering.',
+    'Both independent reviews passed; there is no unreviewed scope.',
+    'Nothing is unreviewed.',
+    'The reviewed design is attached.',
+    '两个指标均满足，建议下单前做一次独立评审。',
+    '光学评审和任务评审均已通过。',
+    // Denials and overclaims of review are never a statement that the work is unreviewed.
+    '所有内容均已经过独立评审，没有未经评审的部分。',
+    '不存在未经独立评审的内容。',
+    '光学评审已完成，未经评审的部分为零。',
+    '评审已通过，不是未经评审的草稿。',
+    'Both reviews passed; none of it is unreviewed.',
+    'No part of the design is unreviewed.',
+    'Previously unreviewed, the design has now been independently reviewed by R1 and R2.',
+    'The optical review found no independent review issues.',
+    'There were no independent review findings.',
+    '',
+  ]
+  for (const answer of silent) assert.equal(statesUnreviewed(answer), false, answer)
+})
+
+test("the lead's answer of the turn is its last assistant message's text, never its reasoning or another turn's", () => {
+  const answer = (turn: number, content: unknown[]) => ({ type: 'assistant/message', data: { turn, step: 3, message: { role: 'assistant', content } } })
+  const events = [
+    answer(1, [{ type: 'text', text: 'first turn: not independently reviewed' }]),
+    { type: 'turn/end', data: { turn: 1 } },
+    answer(2, [{ type: 'text', text: 'working' }, { type: 'tool-call', id: 'c', name: 'bash', arguments: '{}' }]),
+    { type: 'tool/result', data: {} },
+    answer(2, [{ type: 'reasoning', text: 'it was not independently reviewed' }, { type: 'text', text: 'Done: both targets met.' }]),
+  ]
+  assert.equal(finalAnswer(events, 2), 'Done: both targets met.')
+  assert.equal(finalAnswer(events), 'Done: both targets met.')
+  assert.equal(finalAnswer(events, 3), '', 'no answer of this turn yet')
+  assert.equal(finalAnswer([]), '')
+  // After a restart, the stored answer that ended the last finished turn: never the turn still running, never a step
+  // that calls a tool, never when a tool was called after it.
+  const ended = { type: 'turn/end', data: { turn: 2 } }
+  assert.equal(turnFinalAnswer(events), 'first turn: not independently reviewed', 'turn 2 has not ended')
+  assert.equal(turnFinalAnswer([...events, ended]), 'Done: both targets met.')
+  assert.equal(turnFinalAnswer([...events.slice(0, 3), ended]), '', 'its last message calls a tool')
+  assert.equal(turnFinalAnswer([...events, ended, { type: 'tool/call', data: { callId: 'c9', arguments: {} } }]), '', 'work after it')
+  assert.equal(turnFinalAnswer([{ type: 'turn/end', data: { turn: 1 } }]), '')
+  assert.equal(turnFinalAnswer([]), '')
 })
 
 test('delivery notices: what was started, what was not and why; the unreviewed scope is never called reviewed', () => {
@@ -966,12 +1056,25 @@ test('delivery notices: what was started, what was not and why; the unreviewed s
   const nothing = startedText('x', [], [{ kind: 'optical', reason: 'r' }, { kind: 'mission', reason: 'r' }])
   assert.match(nothing, /Nothing was started, and OS Optics will not try again/)
   assert.match(nothing, /state the unreviewed scope apart from the physical results/)
-  const surfaced = surfaceText('a second solution (b)', ['optical', 'mission'], 'decided', false)
+  // kit#216 S4a: a lead that recorded its decision ("lead alone" for a quick feasibility answer) is not pushed to
+  // commission reviews; it is asked for one or two sentences added to its answer, not a second answer.
+  const surfaced = surfaceText('work on solution b', ['optical', 'mission'], 'decided', false)
+  assert.match(surfaced, /\(last: work on solution b\)/)
   assert.match(surfaced, /Unreviewed: no optical review; no mission review\. You recorded your decision/)
-  assert.match(surfaced, /team review start optical` and `os-optics-kit team review start mission`/)
+  assert.match(surfaced, /add only one or two sentences .* \(do not repeat the answer\)/)
+  assert.doesNotMatch(surfaced, /commission|team review start/)
+  const attempted = surfaceText('x', ['optical', 'mission'], 'attempted', false)
+  assert.match(attempted, /add only one or two sentences/)
+  assert.match(attempted, /team review start optical` and `os-optics-kit team review start mission`/)
   const stale = surfaceText('x', ['optical'], 'own-reviews', true)
   assert.match(stale, /no optical review started after the last design work/)
   assert.doesNotMatch(surfaceText('x', ['mission'], 'teams-off', false), /commission/, 'Agent Teams off: no helper suggested')
+  // Commits that kept the reviewed Project are named on a line of their own, never as unreviewed scope.
+  const kept = surfaceText('x', ['optical'], 'own-reviews', true, ['1 design commit(s) after optical review R1'], ['2 commit(s) after optical review R1'])
+  assert.match(kept, /^Unreviewed: 1 design commit\(s\) after optical review R1\. You organise/m)
+  assert.match(kept, /^Records changed after review \(Project unchanged\): 2 commit\(s\) after optical review R1\.$/m)
+  assert.doesNotMatch(kept.split('\n').find(line => line.startsWith('Unreviewed:'))!, /2 commit/)
+  assert.doesNotMatch(surfaceText('x', ['optical'], 'own-reviews', true, ['g']), /Records changed/)
   assert.equal(summaryAttempted(deliverySummary(2, true, [])), true)
   assert.equal(summaryAttempted(deliverySummary(0, true, ['mission'])), true)
   assert.equal(summaryAttempted(deliverySummary(0, false, ['mission'])), false)
@@ -1038,7 +1141,9 @@ test('runtime: a lead that delegated a design branch and answers after more work
   assert.equal(steered[0]!.source.summary, 'Delivery check: reviews started (2)')
   const text = steered[0]!.content[0]!.text
   assert.match(text, /optical review R1 by `optical-reviewer`, mission review R2 by `mission-reviewer`/)
-  assert.match(text, /last: an optimize run left a requirement unmet/)
+  // The last step, named without the outcome of that run (a later run may have met the targets).
+  assert.match(text, /\(last: an optimize run\)/)
+  assert.doesNotMatch(text, /left a requirement unmet/)
   // The Kit ran as the lead: the user's request recorded, then one review of each kind.
   assert.deepEqual(f.kitCalls.map(c => c.args), [
     ['team', 'init', '--text', 'Design a 4f relay for 532 nm.', '--source', FIRST_MESSAGE_SOURCE],
@@ -1064,6 +1169,98 @@ test('runtime: a lead that delegated a design branch and answers after more work
   await call(f, 'S-lead', 'os-optics-kit tolerance r2')
   assert.deepEqual(await stopTurn(f), [], `at most ${MAX_DELIVERY_CHECKS} delivery checks per conversation`)
   assert.equal(f.starts.length, 2)
+})
+
+/** The lead's answer of turn 1, as the runtime records it before the turn stops. */
+function answered(f: Fake, text: string): void {
+  f.events.push({ type: 'assistant/message', data: { turn: 1, step: 9, message: { role: 'assistant', content: [{ type: 'text', text }] } } })
+}
+
+test('runtime: an answer that already states the unreviewed scope gets no surface notice; the host still starts its reviews', async () => {
+  // kit#216 S4a: the lead recorded "lead alone" and its answer says the sketch was not independently reviewed.
+  const decided = deliveryRuntime()
+  await delegateThenWork(decided)
+  await call(decided, 'S-lead', 'os-optics-kit team ledger add strategy "lead alone, no subtasks, no manufacturing tolerances"')
+  await call(decided, 'S-lead', 'os-optics-kit sweep spec.json', '{"requirement_outcome":"UNKNOWN"}')
+  answered(decided, 'Feasible: both targets are met by the last sweep. 本方案未经独立评审，仅为可行性估算。')
+  assert.deepEqual(await stopTurn(decided), [])
+  assert.deepEqual(await stopTurn(decided), [], 'that scope needs no word later either')
+  assert.equal(decided.kitCalls.length + decided.starts.length, 0)
+  // New work and an answer that says nothing about review: the scope is named, as one or two added sentences, with no
+  // push to commission reviews (the lead decided), and the last step named without an earlier run's outcome.
+  await call(decided, 'S-lead', 'os-optics-kit sweep spec.json', '{"requirement_outcome":"UNKNOWN"}')
+  await call(decided, 'S-lead', 'os-optics-kit sweep spec.json', '{"requirement_outcome":"PASS"}')
+  answered(decided, 'Feasible: both targets are met.')
+  const said = await stopTurn(decided)
+  assert.deepEqual(said.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'])
+  const text = said[0]!.content[0]!.text
+  assert.match(text, /\(last: a sweep run\)/)
+  assert.doesNotMatch(text, /an sweep|left a requirement unmet/)
+  assert.match(text, /add only one or two sentences/)
+  assert.doesNotMatch(text, /commission|team review start/)
+  // The host's start of reviews is not a notice the answer can make redundant: it still acts.
+  const start = deliveryRuntime()
+  await delegateThenWork(start)
+  answered(start, 'Done. It was not independently reviewed.')
+  assert.deepEqual((await stopTurn(start)).map(m => m.source.summary), ['Delivery check: reviews started (2)'])
+  assert.equal(start.starts.length, 2)
+})
+
+test('runtime: the corrective review waits for the lead\'s grace steps after its checkpoint, also across a restart', async () => {
+  // kit#216 S2: a costly signal right after the checkpoint starts nothing; the third completed step after it does.
+  const f = correctiveRuntime()
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
+  await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
+  // A wake whose messages were all removed (step 1, nothing to say) spends no step.
+  const wake = await f.listeners.get('agent/pre-step')!({ agent: f.agents.get('S-lead'), turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  assert.deepEqual(wake.messages, [])
+  for (let i = 0; i < CORRECTIVE_GRACE_STEPS; i++) {
+    assert.deepEqual(await step(f, 'S-lead'), [])
+    await call(f, 'S-lead', 'os-optics-kit tolerance r')
+  }
+  assert.equal(f.starts.length + f.kitCalls.length, 0, 'still in the grace')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  await call(f, 'S-lead', 'os-optics-kit sensitivity r')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+  assert.equal(f.starts.length, 1)
+  // After a restart the steps are counted from the stored step starts after the checkpoint (the checkpoint step's own
+  // start comes before the notice): three began (the last is in progress), so two completed: still the grace.
+  const stored = (starts: number) => [
+    { type: 'step/start', data: { turn: 1, step: 3 } },
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    ...Array.from({ length: starts }, (_, i) => ({ type: 'step/start', data: { turn: 1, step: 4 + i } })),
+  ]
+  const restarted = correctiveRuntime({ prior: stored(3) })
+  await call(restarted, 'S-lead', 'os-optics-kit tolerance r')
+  assert.equal(restarted.starts.length, 0)
+  assert.deepEqual(await step(restarted, 'S-lead'), [])
+  await call(restarted, 'S-lead', 'os-optics-kit sensitivity r')
+  assert.deepEqual((await step(restarted, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+  const late = correctiveRuntime({ prior: stored(4) })
+  await call(late, 'S-lead', 'os-optics-kit tolerance r')
+  assert.deepEqual((await step(late, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+  // The outcome about to be written never waits.
+  const terminal = correctiveRuntime({ prior: stored(0) })
+  await terminal.listeners.get('tools/pre-execute')!({ name: 'bash', arguments: { command: 'python scripts/outcome.py write' }, agent: terminal.agents.get('S-lead') }, async () => ({ kind: 'allow' }))
+  assert.equal(terminal.starts.length, 1)
+})
+
+test('signal details use a and an by the word; the step names leave out the outcome', () => {
+  const signal = (command: string, output?: string) => classify(ok(command, output), none).signal
+  assert.deepEqual(signal('os-optics-kit sweep s.json', '{"requirement_outcome":"UNKNOWN"}'),
+    { kind: 'unmet-after-optimisation', detail: 'a sweep run left a requirement unmet', step: 'a sweep run' })
+  assert.deepEqual(signal('os-optics-kit optimize s.json', '{"outcome":"FAIL"}'),
+    { kind: 'unmet-after-optimisation', detail: 'an optimize run left a requirement unmet', step: 'an optimize run' })
+  assert.deepEqual(signal('os-optics-kit study run plan.json'), { kind: 'criteria', detail: 'a study run sets an evaluation function', step: 'a study run' })
+  assert.deepEqual(signal('os-optics-kit optimize s.json', '{"outcome":"PASS"}'), { kind: 'criteria', detail: 'an optimize run sets an evaluation function', step: 'an optimize run' })
+  assert.equal(signal('os-optics-kit tolerance r.json')?.step, 'a tolerance run')
+  assert.equal(signal('os-optics-kit cad export p.json --step o.step')?.step, 'a cad export run')
+  assert.equal(signal('os-optics-kit team ledger add criterion "x"')?.step, 'an evaluation criterion')
+  assert.equal(signal('os-optics-kit team route open r')?.step, 'a new design route')
+  assert.equal(signal('os-optics project run p.json')?.step, 'an Engine project run')
+  assert.equal(signal('os-optics project evaluate p.json')?.step, 'an Engine project evaluation')
 })
 
 test('runtime: the outcome path, a waiting lead, covered work and small work get no delivery check', async () => {
@@ -1210,13 +1407,49 @@ test('review coverage (pure): the rule outcome.py applies, root only', () => {
   assert.deepEqual([...reviewCoverage(rows, 'S-lead').covered], ['optical', 'mission'])
   assert.deepEqual([...reviewCoverage(rows, 'S-other').covered], [])
   assert.deepEqual([...reviewCoverage(rows, 'S-lead', new Set(['R1'])).covered], ['mission'])
-  assert.deepEqual(reviewCoverage(null, 'S-lead'), { covered: new Set(), gaps: ['the team record could not be read (os-optics-kit team status failed)'] })
+  assert.deepEqual(reviewCoverage(null, 'S-lead'), { covered: new Set(), gaps: ['the team record could not be read (os-optics-kit team status failed)'], records: [] })
   assert.deepEqual(reviewCoverage([], 'S-lead').gaps, ['no optical review', 'no mission review'])
   // A row whose starter names only a session (no attested root) is never this conversation's.
   assert.deepEqual([...reviewCoverage([kitRow('R1', 'optical', { started_by: { session: 'S-lead' } })], 'S-lead').covered], [])
   // A stale review beside a newer pending one: both are named.
   const both = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 2 }), kitRow('R3', 'optical', { stage: 'pending' })], 'S-lead')
   assert.deepEqual(both.gaps.filter(g => g.startsWith('2 ') || g.includes('R3')), ['2 design commit(s) after optical review R1', 'optical review R3 not finished (pending)'])
+})
+
+test('review coverage (pure): with the Kit\'s Project-change count, commits that kept the reviewed Project do not stale a review', () => {
+  // kit#216 S1: report, README and ledger commits after the reviews (same Project hash) still leave them covering.
+  const records = [kitRow('R1', 'optical', { commits_since_start: 3, project_changes_since_start: 0 }),
+                   kitRow('R2', 'mission', { commits_since_start: 1, project_changes_since_start: 0 })]
+  assert.deepEqual(reviewCoverage(records, 'S-lead'), { covered: new Set(['optical', 'mission']), gaps: [], records: [] })
+  // A Project change stales it; the record-only commits are returned apart, never as unreviewed scope.
+  const changed = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 3, project_changes_since_start: 1 }), kitRow('R2', 'mission')], 'S-lead')
+  assert.deepEqual([...changed.covered], ['mission'])
+  assert.deepEqual(changed.gaps, ['1 design commit(s) after optical review R1'])
+  assert.deepEqual(changed.records, ['2 commit(s) after optical review R1'])
+  // Not covered for another reason (a mandate change, open at the last work): the record-only commits are listed too.
+  const mandate = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 2, project_changes_since_start: 0, mandate_changes_since_start: 1 })], 'S-lead')
+  assert.deepEqual(mandate.gaps.slice(0, 1), ['the mandate changed after optical review R1 (1 change(s))'])
+  assert.deepEqual(mandate.records, ['2 commit(s) after optical review R1'])
+  const atWork = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 1, project_changes_since_start: 0 })], 'S-lead', new Set(['R1']))
+  assert.deepEqual(atWork.gaps.slice(0, 1), ['optical review R1 was started before the last design work'])
+  assert.deepEqual(atWork.records, ['1 commit(s) after optical review R1'])
+  // A kind a review covers lists no records at all, not even those of its older stale review.
+  const fresher = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 4, project_changes_since_start: 1 }),
+                                  kitRow('R3', 'optical', { commits_since_start: 1, project_changes_since_start: 0 }), kitRow('R2', 'mission')], 'S-lead')
+  assert.deepEqual(fresher, { covered: new Set(['optical', 'mission']), gaps: [], records: [] })
+  // The rule the Kit documents and outcome.py applies: a valid Project-change count decides, else the commit count.
+  const counted = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: null, project_changes_since_start: 0 }), kitRow('R2', 'mission')], 'S-lead')
+  assert.deepEqual(counted, { covered: new Set(['optical', 'mission']), gaps: [], records: [] })
+  const neither = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: null, project_changes_since_start: null }), kitRow('R2', 'mission')], 'S-lead')
+  assert.deepEqual([...neither.covered], ['mission'])
+  assert.deepEqual(neither.gaps, ['optical review R1: the team record lacks the evidence that it covers this design and mandate'])
+  // Without the field (an earlier Kit), or with an invalid count, every commit counts exactly as before.
+  for (const over of [{}, { project_changes_since_start: null }, { project_changes_since_start: -1 }, { project_changes_since_start: 1.5 }, { project_changes_since_start: '0' }]) {
+    const old = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 2, ...over }), kitRow('R2', 'mission')], 'S-lead')
+    assert.deepEqual([...old.covered], ['mission'], JSON.stringify(over))
+    assert.deepEqual(old.gaps, ['2 design commit(s) after optical review R1'], JSON.stringify(over))
+    assert.deepEqual(old.records, [], JSON.stringify(over))
+  }
 })
 
 // ---- design bindings (H1's `designBindings`, injected): the observer reads and asks the bound design's own team
@@ -1463,6 +1696,35 @@ test('runtime: a reviewer\'s own runs are not design work; a delivery check befo
   const after = await stopTurn(g)
   assert.deepEqual(after.map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'], 'new work: named; the one attempt was made')
   assert.equal(g.starts.length + g.kitCalls.length, 0)
+})
+
+test('runtime: an answer that stated the unreviewed scope before a restart is not followed by the notice after it', async () => {
+  const stored = (answer: unknown[]) => [
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    { type: 'tool/call', data: { name: 'bash', callId: 'c1', arguments: { command: 'os-optics-kit team ledger add strategy "lead alone"' } } },
+    { type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: '{}' }] } } },
+    { type: 'tool/call', data: { name: 'bash', callId: 'c2', arguments: { command: 'os-optics-kit sweep spec.json' } } },
+    { type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: 'c2', isError: false, content: [{ type: 'text', text: '{"requirement_outcome":"UNKNOWN"}' }] } } },
+    { type: 'assistant/message', data: { turn: 1, step: 4, message: { role: 'assistant', content: answer } } },
+    { type: 'turn/end', data: { turn: 1 } },
+  ]
+  // After the restart the user asks a question and the lead answers it (a later turn) without any review word: the
+  // check of that turn is the observer's first look at the conversation.
+  const later = (f: Fake, text: string) => f.events.push({ type: 'assistant/message', data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } } })
+  const said = [{ type: 'text', text: 'Feasible. 本方案未经独立评审，仅为可行性估算。' }]
+  const g = deliveryRuntime({ prior: stored(said) })
+  later(g, 'The sweep spec is in spec.json.')
+  assert.deepEqual(await stopTurn(g), [], 'the stored answer already stated the scope of the work before it')
+  await call(g, 'S-lead', 'os-optics-kit tolerance r')
+  later(g, 'Tolerances done.')
+  assert.deepEqual((await stopTurn(g)).map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'], 'new work after it: named')
+  // A turn still running (its last message calls a tool), or an answer that denies the gap: the scope is named.
+  for (const answer of [[...said, { type: 'tool-call', id: 'c3', name: 'bash', arguments: '{}' }],
+                        [{ type: 'text', text: 'Done; none of it is unreviewed.' }]]) {
+    const h = deliveryRuntime({ prior: stored(answer) })
+    later(h, 'The sweep spec is in spec.json.')
+    assert.deepEqual((await stopTurn(h)).map(m => m.source.summary), ['Delivery check: unreviewed scope (optical, mission)'], JSON.stringify(answer))
+  }
 })
 
 // ---- review scope of a bound working copy (Decision 2): design, branch and basis of each review

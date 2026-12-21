@@ -247,13 +247,15 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const text = JSON.stringify(checkpoints[0]!.data.content)
     assert.match(text, /a second solution \(b\)/)
     assert.match(text, /os-optics-staff/)
-    // The lead ignored it (no helper, no review, no strategy) and ran an unmet optimisation: the host acted, once.
+    // The lead ignored it (no helper, no review, no strategy) and kept doing costly work (an unmet optimisation,
+    // tolerance, sensitivity, a criterion): after its grace (three completed steps after the checkpoint step) the next
+    // costly signal, the third route, made the host act, once.
     const corrective = notices(trace, CORRECTIVE_KIND)
     assert.equal(corrective.length, 1, 'exactly one corrective notice')
-    assert.ok(corrective[0]!.seq > bash[2]!.seq && corrective[0]!.seq < bash[3]!.seq, 'at the step after the optimisation')
+    assert.ok(corrective[0]!.seq > bash[6]!.seq && corrective[0]!.seq < bash[7]!.seq, 'at the step after the third route, not before')
     const said = JSON.stringify(corrective[0]!.data.content)
     assert.match(said, /checkpoint got no decision/)
-    assert.match(said, /an optimize run left a requirement unmet/)
+    assert.match(said, /another solution \(c\)/)
     assert.match(said, /Kit review R1, reviewer `optical-reviewer`/)
     assert.match(said, /You keep strategic control/)
     // Exactly one real child Session: the staff preset, the Kit's prompt verbatim as its task.
@@ -458,7 +460,21 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(delivery.length, 1)
     const said = JSON.stringify(delivery[0]!.data.content)
     assert.match(said, /Unreviewed: no optical review; no mission review\. You recorded your decision/)
-    assert.match(said, /state the unreviewed scope apart from the physical results/)
+    assert.match(said, /add only one or two sentences that state this unreviewed scope apart from the physical results/)
+    assert.doesNotMatch(said, /commission/, 'its recorded decision: no push to commission reviews')
+    assert.match(said, /\(last: an optimize run\)/)
+    assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
+    assert.ok(shimLog(ws).every(e => e.argv.slice(0, 2).join(' ') !== 'team review'), 'no review opened')
+    assert.deepEqual(await audit(rt, id), [])
+  })
+
+  test('the same lead whose answer already says it was not independently reviewed gets no second message', async () => {
+    const ws = await workspace(rt, 'delegate-final-stated')
+    const id = await start(rt, ws, 'team-delegate-final-stated')
+    const trace = await settled(rt, id, /delivered alone, as recorded; it was not independently reviewed/)
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    assert.equal(notices(rt.sessionTrace(id), DELIVERY_KIND).length, 0)
+    assert.equal(notices(trace, CHECKPOINT_KIND).length, 1)
     assert.deepEqual(rt.childTraces(id).map(c => c.trace[0]?.agentPreset), ['os-optics-commander'])
     assert.ok(shimLog(ws).every(e => e.argv.slice(0, 2).join(' ') !== 'team review'), 'no review opened')
     assert.deepEqual(await audit(rt, id), [])

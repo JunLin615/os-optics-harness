@@ -30,9 +30,11 @@
  *    still reach any file.
  *
  * 4. **One host-started review when the checkpoint is ignored.** In Autonomous mode, when the root lead got the
- *    checkpoint, took a step, made no decision (no helper, no Kit task or review, no in-flight dispatch, no
- *    `team ledger add strategy`) and then does further costly work (another non-terminal signal, or is about to write
- *    the outcome), the host starts ONE independent optical review itself, through the same paths a lead would use: the
+ *    checkpoint, made no decision (no helper, no Kit task or review, no in-flight dispatch, no
+ *    `team ledger add strategy`) and then does further costly work (another non-terminal signal once
+ *    `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, so the lead has time to organise; or,
+ *    without waiting, it is about to write the outcome), the host starts ONE independent optical review itself,
+ *    through the same paths a lead would use: the
  *    Kit (`os-optics-kit team init --text <the user's first message, verbatim>` when there is no team record, then
  *    `team review start optical`, run in the conversation's workspace with the lead's attested identity; in the
  *    packaged app always its own Kit, never one found on PATH: `resolveKitCommand`) and the
@@ -40,7 +42,8 @@
  *    result delivered to the lead). The lead gets one notice (`os-optics-team-corrective`) naming what was started
  *    and why; it keeps strategic control. When that is impossible (no Kit, a Kit refusal, no user brief, no staff
  *    preset, no capacity, a runtime refusal) nothing is started and the notice names the concrete reason instead. At
- *    most one attempt per conversation, never retried, and the notice is found again after a restart.
+ *    most one attempt per conversation, never retried, and the notice is found again after a restart (the grace's
+ *    steps are counted again from the root Session's stored `step/start` events after its checkpoint).
  *
  * 5. **One delivery reassessment per scope of unreviewed work** (`delivery-review.ts`). A design helper satisfies the
  *    checkpoint, so promise 4 never comes, and promise 2 needs an `outcome.py write`. So when the root lead in
@@ -51,8 +54,12 @@
  *    stands. When the conversation never opened a review, the lead recorded no decision, Agent Teams is on and the
  *    host's one attempt (shared with promise 4) is unused, the host first starts fresh optical and mission reviews,
  *    each its own `os-optics-staff` child through the same Kit and subagent paths; else (or when a start is
- *    impossible) the notice names the unreviewed scope and asks the lead to state it apart from the physical results.
- *    At most once per scope and `MAX_DELIVERY_CHECKS` per conversation; a design helper's work never counts as review.
+ *    impossible) the notice names the unreviewed scope and asks the lead for one or two sentences that add it to the
+ *    answer it already wrote (no review commissioning when the lead recorded its decision). When that answer already
+ *    states plainly that the work was not independently reviewed (`statesUnreviewed`), no such notice is sent, also
+ *    after a restart (the stored answer of the last finished turn is read); the host's start of reviews still happens.
+ *    The notice names the last design step neutrally (`Signal.step`), never the outcome of an earlier run. At most once
+ *    per scope and `MAX_DELIVERY_CHECKS` per conversation; a design helper's work never counts as review.
  *
  * Every intervention respects `ObserverOptions.isStopped`: a design tree the user stopped gets no checkpoint, review
  * check, failed-helper notice, host-started review or delivery check, and notices queued for it are dropped.
@@ -70,7 +77,7 @@ import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
-  summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
+  statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
 import { BINDING_ENV, DESIGNS_DIR, DESIGN_ID_PATTERN, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
@@ -113,7 +120,17 @@ declare module '@deepseek-ai/dsh-llm' {
 // ------------------------------------------------------------------------------------------------ signals
 
 export type SignalKind = 'routes' | 'criteria' | 'unmet-after-optimisation' | 'manufacturing' | 'engine' | 'terminal'
-export interface Signal { readonly kind: SignalKind; readonly detail: string }
+export interface Signal {
+  readonly kind: SignalKind
+  /** What the call showed (the checkpoint and corrective notices name it), its outcome included. */
+  readonly detail: string
+  /** The step itself, named neutrally without its outcome ("a sweep run", "an optimize run"): the delivery notice
+   *  names the last step this way, since a later run may have changed what the last signal's outcome said. */
+  readonly step?: string
+}
+
+/** "a" or "an" before a word, by its first letter. */
+const article = (word: string): string => (/^[aeiou]/i.test(word) ? `an ${word}` : `a ${word}`)
 
 /** One finished shell call, as the classifier sees it. */
 export interface ShellCall { readonly command: string; readonly ok: boolean; readonly output: string }
@@ -221,28 +238,41 @@ export function withoutHelp(command: string): string {
 function classifyCommand(call: ShellCall, branches: readonly string[], seen: ReadonlySet<string>): Signal | undefined {
   const command = withoutHelp(call.command)
   const { output } = call
-  if (OUTCOME_WRITE.test(command) && WRITTEN.test(output)) return { kind: 'terminal', detail: 'the outcome was written' }
+  if (OUTCOME_WRITE.test(command) && WRITTEN.test(output)) {
+    return { kind: 'terminal', detail: 'the outcome was written', step: 'the outcome write' }
+  }
   const optimise = OPTIMISE_OR_SWEEP.exec(command)
   if (optimise !== null && NOT_MET.test(output)) {
-    return { kind: 'unmet-after-optimisation', detail: `an ${optimise[1]} run left a requirement unmet` }
+    const step = `${article(optimise[1]!)} run`
+    return { kind: 'unmet-after-optimisation', detail: `${step} left a requirement unmet`, step }
   }
   const all = new Set(seen)
   for (const branch of branches) {
     if (!all.has(branch)) {
       all.add(branch)
-      if (all.size >= 2) return { kind: 'routes', detail: `a second solution (${branch})` }
+      if (all.size >= 2) {
+        const which = all.size === 2 ? 'a second solution' : 'another solution'
+        return { kind: 'routes', detail: `${which} (${branch})`, step: `work on solution ${branch}` }
+      }
     }
   }
-  if (ROUTE_OPEN.test(command)) return { kind: 'routes', detail: 'a design route was opened' }
-  if (CRITERION.test(command)) return { kind: 'criteria', detail: 'an evaluation criterion was recorded' }
+  if (ROUTE_OPEN.test(command)) return { kind: 'routes', detail: 'a design route was opened', step: 'a new design route' }
+  if (CRITERION.test(command)) return { kind: 'criteria', detail: 'an evaluation criterion was recorded', step: 'an evaluation criterion' }
   const run = OPTIMISE_OR_STUDY.exec(command)
-  if (run !== null) return { kind: 'criteria', detail: `an ${run[1]} run sets an evaluation function` }
+  if (run !== null) {
+    const step = `${article(run[1]!)} run`
+    return { kind: 'criteria', detail: `${step} sets an evaluation function`, step }
+  }
   const made = MANUFACTURING.exec(command)
   if (made !== null) {
-    return { kind: 'manufacturing', detail: `manufacturing-side work started (${made[1]!.replace(/\s+/g, ' ')} work)` }
+    const work = made[1]!.replace(/\s+/g, ' ')
+    return { kind: 'manufacturing', detail: `manufacturing-side work started (${work} work)`, step: `${article(work)} run` }
   }
   const engine = ENGINE_RUN.exec(command)
-  if (engine !== null) return { kind: 'engine', detail: `an Engine project ${engine[1]} of the design` }
+  if (engine !== null) {
+    return { kind: 'engine', detail: `an Engine project ${engine[1]} of the design`,
+             step: engine[1] === 'run' ? 'an Engine project run' : 'an Engine project evaluation' }
+  }
   return undefined
 }
 
@@ -361,16 +391,27 @@ export interface CorrectiveFacts {
   readonly helpers: number
   /** Kit reviews and tasks in the team record. */
   readonly kitHelp: number
+  /** Lead steps completed after the step that delivered the checkpoint (the step in progress not counted). */
+  readonly steps: number
 }
+
+/**
+ * Lead steps that must complete after the checkpoint step before a further costly signal starts the corrective review:
+ * time for the lead to organise the work (kit#216 S2: a review one minute after the checkpoint judged an early design
+ * that then changed). The outcome about to be written does not wait: it is the last moment.
+ */
+export const CORRECTIVE_GRACE_STEPS = 3
 
 export type CorrectiveVerdict =
   | { act: true }
   | { act: false; why: 'mode' | 'preset' | 'not-root' | 'no-signal' | 'no-checkpoint' | 'not-delivered' | 'attempted'
-      | 'decided' | 'help-exists' }
+      | 'decided' | 'help-exists' | 'grace' }
 
 /**
  * Whether the host starts the one corrective review now. Only for the root lead in Autonomous mode, after a delivered
  * checkpoint and a further costly signal, once, and only when the lead neither organised help nor recorded a decision.
+ * A costly signal waits until `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step; the outcome
+ * about to be written (`terminal`) never waits.
  */
 export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.mode !== 'autonomous') return { act: false, why: 'mode' }
@@ -383,6 +424,7 @@ export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.attempted) return { act: false, why: 'attempted' }
   if (f.decided) return { act: false, why: 'decided' }
   if (f.helpers > 0 || f.kitHelp > 0) return { act: false, why: 'help-exists' }
+  if (f.signal.kind !== 'terminal' && f.steps < CORRECTIVE_GRACE_STEPS) return { act: false, why: 'grace' }
   return { act: true }
 }
 
@@ -557,6 +599,44 @@ export function deliveryTarget(outcome: unknown, solution: string, tree: Deliver
   if (project.path !== undefined) return { project: project.path }
   const head = tree.head !== undefined && NODE_ID_PATTERN.test(tree.head) ? tree.head : undefined
   return head !== undefined && holdsDelivered(nodes.find(node => node.id === head), delivered) !== false ? { node: head } : undefined
+}
+
+/**
+ * The lead's answer in turn `turn` (any turn when unknown): the text parts (not its reasoning) of the Session's last
+ * assistant message, or '' when that message belongs to another turn or there is none.
+ */
+export function finalAnswer(events: readonly { readonly type: string; readonly data?: unknown }[], turn?: number): string {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type !== 'assistant/message') continue
+    const data = event.data as { turn?: unknown; message?: { content?: unknown } } | undefined
+    if (turn !== undefined && typeof data?.turn === 'number' && data.turn !== turn) return ''
+    const content = data?.message?.content
+    if (!Array.isArray(content)) return ''
+    return content.filter((part): part is { type: 'text'; text: string } =>
+      (part as { type?: unknown })?.type === 'text' && typeof (part as { text?: unknown }).text === 'string')
+      .map(part => part.text).join('\n')
+  }
+  return ''
+}
+
+/**
+ * The stored answer that ended the last finished turn (`turn/end`): the text of that turn's last assistant message.
+ * Empty when there is none, when that message calls a tool, or when a tool was called after the turn ended (later work
+ * that answer cannot have stated). The turn a restart lands in has no `turn/end` yet and is never read.
+ */
+export function turnFinalAnswer(events: readonly { readonly type: string; readonly data?: unknown }[]): string {
+  const end = events.findLastIndex(event => event.type === 'turn/end')
+  if (end < 0 || events.slice(end + 1).some(event => event.type === 'tool/call')) return ''
+  for (let i = end - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'turn/end') return ''
+    if (event.type !== 'assistant/message') continue
+    const content = (event.data as { message?: { content?: unknown } } | undefined)?.message?.content
+    if (!Array.isArray(content) || content.some(part => (part as { type?: unknown })?.type === 'tool-call')) return ''
+    return finalAnswer([event])
+  }
+  return ''
 }
 
 /** The text of a user message: its text parts, verbatim, joined. */
@@ -840,7 +920,7 @@ export interface ObserverContext {
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<PreDecision>) => Promise<PreDecision>): unknown
   on(event: 'tools/post-execute', listener: (exec: ExecutionLike, result: ResultLike, next: () => Promise<unknown>) => Promise<unknown>): unknown
-  on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal },
+  on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal; turn?: number; step?: number },
                                         next: () => Promise<StepDecision>) => Promise<StepDecision>,
      options?: { prepend?: boolean }): unknown
   on(event: 'subagent/end', listener: (info: { id: string; parentSessionId: string; stopReason?: string }) => void): unknown
@@ -1102,9 +1182,10 @@ interface RootState {
   corrective: 'none' | 'running' | 'done'
   /** The lead recorded `team ledger add strategy` after its checkpoint. */
   decided: boolean
-  /** Consequential design signals so far (the lead's and non-reviewer helpers'), and the last one's detail. */
+  /** Consequential design signals so far (the lead's and non-reviewer helpers'), and the last one's step, named
+   *  neutrally (`Signal.step`). */
   work: number
-  workDetail: string
+  workStep: string
   /** `work` when the root last wrote an outcome (-1: never), and when the last delivery check was made. */
   workAtOutcome: number
   checkedWork: number
@@ -1148,6 +1229,11 @@ export class TeamObserver {
   /** Design work count per root (a synchronous mirror of `RootState.work`), and its value when the checkpoint arrived. */
   private readonly workCount = new Map<string, number>()
   private readonly checkpointWork = new Map<string, number>()
+  /**
+   * Steps the root lead began after the step that delivered its checkpoint (promise 4's grace), per root; set when the
+   * checkpoint is delivered, rebuilt from the stored `step/start` events after a restart.
+   */
+  private readonly leadSteps = new Map<string, number>()
 
   private readonly ctx: ObserverContext
   private readonly options: ObserverOptions
@@ -1223,21 +1309,27 @@ export class TeamObserver {
   private async seed(root: string): Promise<RootState> {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
-      work: 0, workDetail: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
+      work: 0, workStep: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
       deliveryMarks: new Set(), boundSolutions: new Set(),
     }
     const own = await this.ownEvents(root)
+    let stepsAfterCheckpoint: number | undefined
+    let checkpointAt: number | undefined
     for (const [index, event] of own.entries()) {
       if (event.type !== 'user/message') continue
       const message = event.data as { source?: { kind?: unknown }; content?: unknown } | undefined
       const kind = message?.source?.kind
       if (kind === CHECKPOINT_KIND) {
         state.checkpoint = 'queued'
+        checkpointAt ??= index
         state.substantive = true
         this.substantive.add(root)
         // A checkpoint in the Session was delivered; a strategy recorded after it is the lead's decision.
         this.delivered.add(root)
         if (storedShellCalls(own.slice(index + 1)).some(isStrategyDecision)) state.decided = true
+        // The steps the lead began after its checkpoint step (the runtime records a step's start before the
+        // messages it delivers, so the checkpoint step's own start comes before the notice).
+        stepsAfterCheckpoint = own.slice(index + 1).filter(later => later.type === 'step/start').length
       }
       // The one corrective attempt was made before a restart: never again.
       if (kind === CORRECTIVE_KIND) state.corrective = 'done'
@@ -1269,14 +1361,20 @@ export class TeamObserver {
         }
         if (!reviewer) {
           state.work++
-          state.workDetail = signal.detail
+          state.workStep = signal.step ?? signal.detail
         }
       }
     }
-    // A delivery check made before the restart covers the work done before it.
+    // A delivery check made before the restart covers the work done before it; so does the answer that ended the last
+    // finished turn after the checkpoint when it already stated the unreviewed scope (in memory that answer set
+    // `checkedWork`: the notice is not sent again).
     if (state.deliveryChecks > 0) state.checkedWork = state.work
+    if (checkpointAt !== undefined && statesUnreviewed(turnFinalAnswer(own.slice(checkpointAt + 1)))) {
+      state.checkedWork = state.work
+    }
     this.workCount.set(root, state.work)
     if (this.delivered.has(root) && !this.checkpointWork.has(root)) this.checkpointWork.set(root, 0)
+    if (stepsAfterCheckpoint !== undefined && !this.leadSteps.has(root)) this.leadSteps.set(root, stepsAfterCheckpoint)
     return state
   }
 
@@ -1521,7 +1619,7 @@ export class TeamObserver {
   private async recordWork(agent: LiveAgent, root: string, state: RootState, signal: Signal): Promise<void> {
     if (isSubagent(agent.session.header) && (await this.binding(agent.id))?.review !== undefined) return
     state.work++
-    state.workDetail = signal.detail
+    state.workStep = signal.step ?? signal.detail
     this.workCount.set(root, state.work)
     // Every review in the record now (bound: also another conversation's of the same design) predates this work.
     state.reviewsAtWork = new Set((await this.journal(agent)).reviews.keys())
@@ -1557,6 +1655,8 @@ export class TeamObserver {
         helpers: (await this.descendants(root)).length + (this.dispatching.get(root)?.size ?? 0),
         // only help this conversation opened: a shared workspace also holds other conversations' reviews and tasks
         kitHelp: ownKitHelp(journal, root),
+        // the step in progress (this signal's) has not completed
+        steps: Math.max(0, (this.leadSteps.get(root) ?? 0) - 1),
       })
       act = verdict.act
       if (!act) return
@@ -1936,27 +2036,38 @@ export class TeamObserver {
 
   // ---- agent/pre-step
 
-  /** Hand the notices queued for `agentId` to its step; a stopped tree (`root`) gets none, and they are dropped. */
-  deliver(agentId: string, decision: StepDecision, root: string = agentId): StepDecision {
+  /**
+   * Hand the notices queued for `agentId` to its step; a stopped tree (`root`) gets none, and they are dropped. Counts
+   * the root lead's steps after its checkpoint step (`position.step`: the step's number in its turn, when known).
+   */
+  deliver(agentId: string, decision: StepDecision, root: string = agentId, position: { step?: number } = {}): StepDecision {
     if (decision.kind !== 'enter') return decision
-    const notices = this.pending.get(agentId)
-    if (notices === undefined || notices.length === 0) return decision
-    this.pending.delete(agentId)
-    if (this.stopped(root)) return decision
-    if (notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)) {
+    const queued = this.pending.get(agentId) ?? []
+    if (queued.length > 0) this.pending.delete(agentId)
+    const notices = queued.length > 0 && this.stopped(root) ? [] : queued
+    const checkpoint = notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)
+    if (checkpoint) {
       this.delivered.add(agentId)
       if (!this.checkpointWork.has(agentId)) this.checkpointWork.set(agentId, this.workCount.get(agentId) ?? 0)
+      if (!this.leadSteps.has(agentId)) this.leadSteps.set(agentId, 0)
+    } else if (agentId === root) {
+      // A wake whose messages were all removed spends no step.
+      const steps = this.leadSteps.get(root)
+      if (steps !== undefined && !(position.step === 1 && decision.messages.length + notices.length === 0)) {
+        this.leadSteps.set(root, steps + 1)
+      }
     }
+    if (notices.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...notices] }
   }
 
   // ---- agent/turn-stopping (promise 5)
 
   /**
-   * The root lead is about to end its turn: the delivery check (`delivery-review.ts`). Returns the notice to steer
-   * into the turn, or undefined. Never throws.
+   * The root lead is about to end its turn (`turn`, when known): the delivery check (`delivery-review.ts`). Returns the
+   * notice to steer into the turn, or undefined. Never throws.
    */
-  async atStop(agent: LiveAgent, abort: AbortSignal | undefined): Promise<unknown> {
+  async atStop(agent: LiveAgent, abort: AbortSignal | undefined, turn?: number): Promise<unknown> {
     const cancelled = (): boolean => abort?.aborted === true
     if (isSubagent(agent.session.header) || cancelled()) return undefined
     const root = agent.id
@@ -1966,17 +2077,20 @@ export class TeamObserver {
     try {
       const journal = await this.journal(agent)
       const own = ownReviewKinds(journal, root)
+      const events = await this.ownEvents(root)
       const facts: DeliveryFacts = {
         mode: await this.options.modeInForce(), preset: this.preset(agent), isRoot: true, aborted: cancelled(),
         stopped: this.stopped(root), checkpointDelivered: this.delivered.has(root),
         workAfterCheckpoint: state.work > (this.checkpointWork.get(root) ?? Number.POSITIVE_INFINITY),
         unchecked: state.work > state.checkedWork, outcomeAfterWork: state.workAtOutcome === state.work,
         waiting: await this.waiting(root), checks: state.deliveryChecks, covered: new Set(), ownReviews: own.size,
-        attempted: state.corrective !== 'none', decided: state.decided, teamsOff: teamsSwitchedOff(await this.ownEvents(root)),
+        attempted: state.corrective !== 'none', decided: state.decided, teamsOff: teamsSwitchedOff(events),
+        stated: statesUnreviewed(finalAnswer(events, turn)),
       }
       // Coverage is the Kit's judgement of finished reviews (`reviewCoverage`), never "a review was opened". The Kit
       // is asked only when this conversation opened a review and every other guard lets the check through.
       let gaps: string[] | undefined
+      let records: string[] = []
       let covered: ReadonlySet<ReviewKind> = new Set()
       if (own.size > 0) {
         const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
@@ -1988,8 +2102,16 @@ export class TeamObserver {
         if (cancelled()) return undefined
         covered = coverage.covered
         gaps = coverage.gaps
+        records = coverage.records
       }
       const verdict = deliveryDecision({ ...facts, covered })
+      if (verdict.act === 'none' && verdict.why === 'stated') {
+        // The answer already states the unreviewed scope: this scope needs no word (after an app restart the seed
+        // reads it back from the stored answer of the last finished turn, `turnFinalAnswer`).
+        state.checkedWork = state.work
+        this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: the answer states the unreviewed scope`)
+        return undefined
+      }
       if (verdict.act === 'none') return undefined
       // Once per scope: this work is checked whatever comes of it.
       state.checkedWork = state.work
@@ -1997,7 +2119,7 @@ export class TeamObserver {
       if (verdict.act === 'surface') {
         this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: unreviewed ${verdict.missing.join(', ')} (${verdict.why})`)
         return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, verdict.missing),
-          surfaceText(state.workDetail, verdict.missing, verdict.why, own.size > 0, gaps))
+          surfaceText(state.workStep, verdict.missing, verdict.why, own.size > 0, gaps, records))
       }
       // The host's one review attempt of this conversation (shared with the corrective review).
       state.corrective = 'done'
@@ -2010,7 +2132,7 @@ export class TeamObserver {
         this.ctx.logger?.info?.(`os-optics team observer: started delivery reviews ${started.map(r => `${r.review} (${r.name})`).join(', ')} for conversation ${root}`)
       }
       return noticeMessage(DELIVERY_KIND, deliverySummary(started.length, true, failed.map(miss => miss.kind)),
-        startedText(state.workDetail, started, failed.map(miss => ({ kind: miss.kind, reason: limitReason(miss.limit) }))))
+        startedText(state.workStep, started, failed.map(miss => ({ kind: miss.kind, reason: limitReason(miss.limit) }))))
     } finally {
       state.delivering = false
     }
@@ -2065,13 +2187,13 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     if (payload.signal?.aborted === true) return decision
     let root = payload.agent.id
     try { root = rootSessionId(payload.agent.session.header, id => observer.header(id)) } catch { /* the agent's own id */ }
-    return observer.deliver(payload.agent.id, decision, root)
+    return observer.deliver(payload.agent.id, decision, root, { step: payload.step })
   }, { prepend: true })
   // Before the root lead's answer stands: one delivery check per scope of unreviewed work (promise 5). A notice is
   // steered into the turn, so the lead reads it before the turn closes.
   ctx.on('agent/turn-stopping', async (payload) => {
     let message: unknown
-    try { message = await observer.atStop(payload.agent, payload.signal) } catch (error) { warn('delivery check', error) }
+    try { message = await observer.atStop(payload.agent, payload.signal, payload.turn) } catch (error) { warn('delivery check', error) }
     if (message === undefined || payload.signal?.aborted === true) return
     if (typeof payload.agent.steer === 'function') payload.agent.steer(message)
     else payload.agent.send?.(message, 'next-step', true)
