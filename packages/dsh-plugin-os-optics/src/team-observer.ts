@@ -7,8 +7,9 @@
  *
  * 1. **One organisation checkpoint per conversation.** Successful shell calls are classified into design signals
  *    (`classify`): a second solution or a Kit route, an evaluation criterion or an optimisation/study run, an
- *    optimisation whose requirement is still unmet, manufacturing work (tolerance, sensitivity, DFX, CAD export,
- *    catalog candidates, lens search), and the terminal `outcome.py write`. At the root lead's first non-terminal
+ *    optimisation whose requirement is still unmet, manufacturing work (tolerance, sensitivity, DFX, CAD export), and
+ *    the terminal `outcome.py write`. A help request and a catalog or lens lookup (`candidates`, `os-optics-lens`)
+ *    are no signal: a quick catalog check is made of them (kit#216). At the root lead's first non-terminal
  *    signal, in Autonomous mode, the lead gets ONE notice (source kind `os-optics-team-checkpoint`) naming the signal
  *    and asking it to decide now: delegate, commission independent reviews from fresh staff, or continue alone and
  *    record why. Helpers never get it; User-Directed mode and other presets get none. The notice is found again in
@@ -128,7 +129,13 @@ const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
 const OPTIMISE_OR_STUDY = new RegExp(`${KIT}(optimize|study)\\b`)
 const OPTIMISE_OR_SWEEP = new RegExp(`${KIT}(optimize|sweep)\\b`)
 const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF_MODEL)"|"(?:assessment|status)"\s*:\s*"UNMET"|"UNMET"/
-const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx|candidates|cad\\s+export)\\b|\\bos-optics-lens\\b`)
+/** Manufacturing work. A catalog `candidates` query or an `os-optics-lens` search is a lookup (a quick catalog check is
+ * made of them), so it is no signal (kit#216). */
+const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx|cad\\s+export)\\b`)
+/** A help request (`--help`, `-h`, or the Kit's `help` command) asks how a command works and runs nothing. */
+const HELP = new RegExp(String.raw`(?:^|\s)(?:--help|-h)(?=\s|$)|${KIT}help\b`)
+/** A command line's commands, split at the shell's separators (`;`, `&&`, `||`, `|`, newlines). */
+const SEPARATORS = /;|&&|\|\||\||\n/
 const OUTCOME_WRITE = /\boutcome\.py\s+write\b/
 /** The Engine itself on a Project: `os-optics project run|evaluate` or `python -m os_optics project run|evaluate`. */
 const ENGINE_RUN = /(?:(?:^|[\s;&|(/\\'"])os-optics(?:\.exe)?|\s-m\s+os_optics)\s+project\s+(run|evaluate)\b/
@@ -205,8 +212,15 @@ export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bou
   return signal === undefined ? { branches } : { signal, branches }
 }
 
+/** A command line without its help requests: `os-optics-kit optimize --help; os-optics-kit candidates --help` is
+ * reading, not an optimisation or a catalog query (kit#216: help calls set off the checkpoint). */
+export function withoutHelp(command: string): string {
+  return command.split(SEPARATORS).filter(part => !HELP.test(part)).join(' ; ')
+}
+
 function classifyCommand(call: ShellCall, branches: readonly string[], seen: ReadonlySet<string>): Signal | undefined {
-  const { command, output } = call
+  const command = withoutHelp(call.command)
+  const { output } = call
   if (OUTCOME_WRITE.test(command) && WRITTEN.test(output)) return { kind: 'terminal', detail: 'the outcome was written' }
   const optimise = OPTIMISE_OR_SWEEP.exec(command)
   if (optimise !== null && NOT_MET.test(output)) {
@@ -225,8 +239,7 @@ function classifyCommand(call: ShellCall, branches: readonly string[], seen: Rea
   if (run !== null) return { kind: 'criteria', detail: `an ${run[1]} run sets an evaluation function` }
   const made = MANUFACTURING.exec(command)
   if (made !== null) {
-    const what = made[1] === undefined ? 'a lens catalog search' : `${made[1].replace(/\s+/g, ' ')} work`
-    return { kind: 'manufacturing', detail: `manufacturing-side work started (${what})` }
+    return { kind: 'manufacturing', detail: `manufacturing-side work started (${made[1]!.replace(/\s+/g, ' ')} work)` }
   }
   const engine = ENGINE_RUN.exec(command)
   if (engine !== null) return { kind: 'engine', detail: `an Engine project ${engine[1]} of the design` }
@@ -256,8 +269,9 @@ export function wantsCheckpoint(input: {
 /** The checkpoint notice: it names the signal and asks for a decision; it is not an order. */
 export function checkpointText(signal: Signal, state: TeamState): string {
   const lines = [
-    `OS Optics team checkpoint (once per conversation): ${signal.detail}. This design is no longer a quick one. `
-      + 'Decide now how it is organised, and record the decision.',
+    `OS Optics team checkpoint (once per conversation): ${signal.detail}. `
+      + 'Decide now how it is organised, and record the decision. How deep the design goes is your call from the '
+      + "user's intent (workflows/delivery-depth.md); this notice does not raise it: a quick check stays quick.",
   ]
   const init = state.team ? '' : '`os-optics-kit team init --text "<the user\'s request>"`, '
   if (state.helpers === 0 || state.reviews === 0) {

@@ -37,8 +37,14 @@ test('the classifier maps design work to signal classes', () => {
     [ok('os-optics-kit sensitivity run.json'), none, 'manufacturing'],
     [ok('os-optics-kit dfx check project.json'), none, 'manufacturing'],
     [ok('os-optics-kit cad export project.json --step out.step'), none, 'manufacturing'],
-    [ok('os-optics-kit candidates --requirement r.json'), none, 'manufacturing'],
-    [ok('os-optics-lens query --focal 50'), none, 'manufacturing'],
+    // kit#216: a catalog or lens lookup is how a quick check is made, not manufacturing work.
+    [ok('os-optics-kit candidates --requirement r.json'), none, undefined],
+    [ok('os-optics-lens query --focal 50'), none, undefined],
+    // kit#216: a help request runs nothing, alone or among other commands.
+    [ok('os-optics-kit candidates --help; os-optics-kit optimize --help; node --help'), none, undefined],
+    [ok('os-optics-kit study -h && os-optics-kit help tolerance'), none, undefined],
+    [ok('os-optics-kit optimize --help; os-optics-kit tolerance run.json'), none, 'manufacturing'],
+    [ok('os-optics-kit team ledger add criterion "help the user align it"'), none, 'criteria'],
     [ok('python scripts/outcome.py write --status DELIVERED', '{"status":"WRITTEN","review":"UNREVIEWED"}'), none, 'terminal'],
     // Plain work is no signal.
     [ok('os-optics-kit node commit -m "first"'), none, undefined],
@@ -125,6 +131,9 @@ test('the checkpoint names the signal, offers the three choices with exact comma
     'subagent_fork', 'team ledger add strategy', 'team init', 'decision from the user', 'will not be repeated']) {
     assert.ok(text.includes(words), words)
   }
+  // kit#216: the notice asks how the work is organised; it does not declare the design deep.
+  assert.ok(!text.includes('no longer a quick one'))
+  assert.ok(text.includes('workflows/delivery-depth.md') && text.includes('a quick check stays quick'))
   // Helpers and reviews already exist: no delegation lecture.
   const organised = checkpointText(routes, { helpers: 2, reviews: 1, team: true })
   assert.ok(!organised.includes('team task open'))
