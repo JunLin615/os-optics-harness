@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Mon, 21 Dec 2026 12:00:00 +0300
+Subject: [PATCH 25/25] Out of memory: a Host that ran out of memory says so in the
+ recovery dialog and the crash report
+
+---
+ apps/desktop/src/crash-report.ts   |   3 +
+ apps/desktop/src/fatal-recovery.ts |  25 +++--
+ apps/desktop/src/host-process.ts   |   6 +-
+ apps/desktop/src/locale.ts         |   6 +-
+ apps/desktop/src/main.ts           |   4 +
+ apps/desktop/src/oso-host-exit.ts  | 154 +++++++++++++++++++++++++++++
+ 6 files changed, 187 insertions(+), 11 deletions(-)
+ create mode 100644 apps/desktop/src/oso-host-exit.ts
+
+diff --git a/apps/desktop/src/crash-report.ts b/apps/desktop/src/crash-report.ts
+index b4c01408483463d404198affe6d90d586fd7098d..5a07841e088952b8e1f0df0ec02157579f5c2e1f 100644
+--- a/apps/desktop/src/crash-report.ts
++++ b/apps/desktop/src/crash-report.ts
+@@ -34,6 +34,8 @@ export interface CrashReportInput {
+   readonly source: CrashReportSource
+   readonly phase: CrashReportPhase
+   readonly error: unknown
++  /** OS Optics: what the failure means and what to do, as the report's first section (an out-of-memory exit). */
++  readonly summary?: string
+   /** The Host's own inspected error when it reported the failure over IPC before exiting. */
+   readonly hostDiagnostic?: string
+   /** Recent renderer console lines at error level, oldest first. */
+@@ -119,6 +121,7 @@ export function renderCrashReport(input: CrashReportInput): string {
+     ? '(no error-level renderer console output was captured)'
+     : input.rendererConsole.join('\n')
+   return [
++    ...(input.summary === undefined ? [] : ['--- summary ---', input.summary, '']),
+     header.join('\n'),
+     '',
+     '--- error ---',
+diff --git a/apps/desktop/src/fatal-recovery.ts b/apps/desktop/src/fatal-recovery.ts
+index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..6d68314d0cae30da3c3fe80153a6dbc2b675f013 100644
+--- a/apps/desktop/src/fatal-recovery.ts
++++ b/apps/desktop/src/fatal-recovery.ts
+@@ -2,7 +2,8 @@
+ 
+ import type { MessageBoxOptions, MessageBoxReturnValue } from 'electron'
+ import type { CrashReportSource } from './crash-report.ts'
+-import { formatDesktopMessage, type DesktopMessages } from './locale.ts'
++import { formatDesktopMessage, type DesktopMessages as UpstreamDesktopMessages } from './locale.ts'
++import { osoOutOfMemoryAdvice, osoOutOfMemoryFailure, type OsoHostExitMessages } from './oso-host-exit.ts'
+ import { desktopErrorState } from './startup-error.ts'
+ 
+ interface RecoveryOperations {
+@@ -18,6 +19,9 @@ interface RecoveryOperations {
+   writeReport(error: unknown, source: CrashReportSource): Promise<string | undefined>
+ }
+ 
++/** OS Optics: the dictionaries carry the out-of-memory copy too. */
++type DesktopMessages = UpstreamDesktopMessages & OsoHostExitMessages
++
+ type ReportState = { kind: 'pending' } | { kind: 'failed' } | { kind: 'ready'; path: string }
+ 
+ /** Upper bound on waiting for the crash report before the dialog opens. */
+@@ -31,14 +35,18 @@ const DETAIL_TAIL_LINES = 8
+ 
+ /** At most eight error-tail lines; status, advice and truncation notice share the detail character budget.
+  * The message heading has its own field.
++ * OS Optics: an out-of-memory failure leads with what to do, then the evidence (the exit code) and the error under
++ * the technical-details label; the reinstall advice does not apply to it.
+  */
+-function dialogDetail(error: string, messages: DesktopMessages, reportState: ReportState): string {
+-  const advice = `\n\n${messages.startupReinstallAdvice}`
++function dialogDetail(error: string, messages: DesktopMessages, reportState: ReportState, outOfMemory?: string): string {
++  const lead = outOfMemory === undefined ? ''
++    : `${osoOutOfMemoryAdvice(messages)}\n\n${messages.osoTechnicalDetails}\n${outOfMemory}\n`
++  const advice = outOfMemory === undefined ? `\n\n${messages.startupReinstallAdvice}` : ''
+   const report = reportLine(messages, reportState)
+   const tail = error.split(/\r\n|[\n\r\u2028\u2029]/u).slice(-DETAIL_TAIL_LINES).join('\n')
+-  const budget = DETAIL_BUDGET - advice.length - report.length - messages.diagnosticTruncated.length - 1
++  const budget = DETAIL_BUDGET - lead.length - advice.length - report.length - messages.diagnosticTruncated.length - 1
+   const shortened = tail.slice(-budget).replace(/^[\uDC00-\uDFFF]/u, '')
+-  return `${shortened === error ? error : `${messages.diagnosticTruncated}\n${shortened}`}${report}${advice}`
++  return `${lead}${shortened === error ? error : `${messages.diagnosticTruncated}\n${shortened}`}${report}${advice}`
+ }
+ 
+ function reportLine(messages: DesktopMessages, state: ReportState): string {
+@@ -73,7 +81,9 @@ export class DesktopFatalRecovery {
+     const report = this.persist(error, source)
+     await this.waitForReport(report)
+     let detail = desktopErrorState(error).message
+-    let message = messages.fatalSummary
++    // OS Optics: an out-of-memory Host exit says so instead of quoting the Host's last log line as the cause.
++    let outOfMemory = osoOutOfMemoryFailure(error)
++    let message = outOfMemory === undefined ? messages.fatalSummary : messages.osoOutOfMemorySummary
+     for (;;) {
+       const addressInUse = /\blisten EADDRINUSE\b/u.test(detail)
+       const buttons = addressInUse
+@@ -87,7 +97,7 @@ export class DesktopFatalRecovery {
+         message,
+         detail: addressInUse
+           ? `${messages.startupAddressInUse}${reportLine(messages, this.reportState)}`
+-          : dialogDetail(detail, messages, this.reportState),
++          : dialogDetail(detail, messages, this.reportState, outOfMemory),
+         buttons,
+         defaultId: 1,
+         cancelId: 0,
+@@ -120,6 +130,7 @@ export class DesktopFatalRecovery {
+         console.error(failure)
+         message = messages.recoveryOperationFailed
+         detail = desktopErrorState(failure).message
++        outOfMemory = undefined
+       }
+     }
+   }
+diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
+index 3eac24036c0b14817a436011a1fa01b4ddf2af57..9a69793388edc3fac128328fef2aa55edd7e30d8 100644
+--- a/apps/desktop/src/host-process.ts
++++ b/apps/desktop/src/host-process.ts
+@@ -6,6 +6,7 @@ import { join } from 'node:path'
+ import { z } from 'zod'
+ import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
+ import { desktopNodeEnvironment } from './node-environment.ts'
++import { osoClassifyHostExit } from './oso-host-exit.ts'
+ import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
+ 
+ /** The parts of a spawned Host process a {@link DesktopHostChannel} uses; a `ChildProcess` satisfies it. */
+@@ -330,8 +331,9 @@ export class DesktopHostProcess {
+     this.exitPromise = new Promise<void>((resolve) => {
+       child.once('close', (code) => {
+         const suffix = this.stderr.trim() === '' ? '' : `: ${this.stderr.trim()}`
+-        if (code !== 0 && code !== null) this.fail(new Error(`dsh desktop host exited with ${String(code)}${suffix}`))
+-        else this.fail(new Error(`dsh desktop host stopped${suffix}`))
++        // OS Optics: an out-of-memory exit carries its cause, so the recovery dialog and the crash report lead with it.
++        if (code !== 0 && code !== null) this.fail(osoClassifyHostExit(new Error(`dsh desktop host exited with ${String(code)}${suffix}`), code, this.stderr))
++        else this.fail(osoClassifyHostExit(new Error(`dsh desktop host stopped${suffix}`), code, this.stderr))
+         resolve()
+       })
+     })
+diff --git a/apps/desktop/src/locale.ts b/apps/desktop/src/locale.ts
+index 20e7a04c8981255d90e3354a94077e48f122bd3b..8c0090aba8e7755a3fe3de77f6d1d5d65ec618f6 100644
+--- a/apps/desktop/src/locale.ts
++++ b/apps/desktop/src/locale.ts
+@@ -1,5 +1,6 @@
+ /** Typed shell copy for every shipped language owned by the Electron shell. */
+ import { osoDictionaries, type OsoDesktopMessages } from './oso-locale.ts'
++import { osoHostExitDictionaries, type OsoHostExitMessages } from './oso-host-exit.ts'
+ 
+ export const en = {
+   cliCommandMenu: 'Manage dsh Command…',
+@@ -1555,12 +1556,13 @@ export const pt = {
+ } satisfies DesktopMessages
+ 
+ // OS Optics: product name and welcome copy over the upstream dictionaries.
+-const dictionaries = osoDictionaries({ en, zh, ja, es, fr, de, ru, pt })
++// OS Optics: and the out-of-memory copy of the recovery dialog and the crash report.
++const dictionaries = osoHostExitDictionaries(osoDictionaries({ en, zh, ja, es, fr, de, ru, pt }))
+ 
+ /** Locale payload exposed to the Desktop-owned renderer. */
+ export interface DesktopLocale {
+   readonly id: 'en' | 'zh-CN' | 'ja' | 'es' | 'fr' | 'de' | 'ru' | 'pt'
+-  readonly messages: OsoDesktopMessages
++  readonly messages: OsoDesktopMessages & OsoHostExitMessages
+ }
+ 
+ /** Resolve Electron's locale to one shipped Desktop dictionary. */
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 11bfc3d5b2d9d404cca83473950fec54f116ca58..a2926721aed30faa2c094d4b7ece0932d2d8db18 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -79,6 +79,7 @@ import {
+   type OsoThemeSource,
+ } from './oso-startup.ts'
+ import { OSO_STARTUP_IPC } from './oso-startup-ipc.ts'
++import { osoOutOfMemoryReportSummary } from './oso-host-exit.ts'
+ import { DesktopUpdateDialog, type UpdateDialogOptions } from './update-dialog.ts'
+ import { readDesktopRuntime } from './runtime-tree.ts'
+ import { DesktopBrowserGuests } from './browser-guests.ts'
+@@ -168,9 +169,12 @@ async function waitForOperationReports(): Promise<void> {
+ 
+ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
+   const directory = app.getPath('logs')
++  // OS Optics: an out-of-memory Host exit opens the report with that cause and what to do.
++  const summary = osoOutOfMemoryReportSummary(error, currentDesktopLocale().messages, resolveDesktopLocale('en').messages)
+   const report = writeCrashReport(directory, {
+     operationHistoryPlanned: !shuttingDown && !operationReportsStopping,
+     source,
++    ...(summary === undefined ? {} : { summary }),
+     phase: backendReady ? 'running' : 'startup',
+     error,
+     ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
+diff --git a/apps/desktop/src/oso-host-exit.ts b/apps/desktop/src/oso-host-exit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf14b9c2225fa1bd1dd9852b82b993e37823437c
+--- /dev/null
++++ b/apps/desktop/src/oso-host-exit.ts
+@@ -0,0 +1,154 @@
++/**
++ * OS Optics: an out-of-memory Host exit says that it ran out of memory.
++ *
++ * Upstream reports every Host exit as "dsh desktop host exited with <code>: <the Host's stderr tail>". When the Host
++ * runs out of memory its last stderr line is whatever it logged before (a model listing, a key check), so the
++ * recovery dialog and the crash report read like a model or key problem. The Host process marks such an exit
++ * ({@link osoClassifyHostExit}); the recovery dialog then leads with "OS Optics ran out of memory" and what to do, and
++ * the crash report starts with the same summary. The exit code and the stderr tail stay in the dialog's details and in
++ * the report. Every other exit reads as before.
++ */
++import { OSO_PRODUCT_DATA } from './oso-product.ts'
++
++/** Exit codes that mean the process ran out of memory, with what they are. */
++const OUT_OF_MEMORY_EXIT_CODES: ReadonlyMap<number, string> = new Map([
++  // Chromium's out-of-memory exception code (base::win::kOomExceptionCode): the Host is Electron in Node mode.
++  [0xE0000008, '0xE0000008, the Chromium/Electron out-of-memory code'],
++  // Windows STATUS_NO_MEMORY.
++  [0xC0000017, '0xC0000017, Windows STATUS_NO_MEMORY'],
++])
++
++/** V8's and Node's own fatal out-of-memory reports; an ordinary log line that mentions memory is not one. */
++const FATAL_OUT_OF_MEMORY: readonly RegExp[] = [
++  /\bJavaScript heap out of memory\b/iu,
++  /\bFATAL ERROR:.*\bout of memory\b/iu,
++  /\bFatal (?:process|JavaScript) out of memory\b/iu,
++  /\bFatal process OOM\b/iu,
++]
++
++/** Stderr lines from the end that may hold the fatal report (V8 prints a short stack after it). */
++const STDERR_TAIL_LINES = 40
++
++/** Longest stderr line quoted as the evidence. */
++const EVIDENCE_LINE_CHARS = 300
++
++/**
++ * @param code - The Host's exit code (`null` when a signal ended it).
++ * @param stderr - The Host's retained stderr tail.
++ * @returns What shows the Host ran out of memory (the exit code, or V8's fatal report), else `undefined`.
++ */
++export function osoHostOutOfMemory(code: number | null, stderr: string): string | undefined {
++  if (code === 0) return undefined
++  if (code !== null && Number.isInteger(code)) {
++    // Windows exit codes are unsigned 32-bit values; read a signed one the same way.
++    const known = OUT_OF_MEMORY_EXIT_CODES.get(code >>> 0)
++    if (known !== undefined) return `exit code ${String(code >>> 0)} (${known})`
++  }
++  const lines = stderr.split(/\r\n|[\n\r]/u).slice(-STDERR_TAIL_LINES)
++  const fatal = lines.find(line => FATAL_OUT_OF_MEMORY.some(pattern => pattern.test(line)))
++  if (fatal === undefined) return undefined
++  const quoted = fatal.trim().slice(0, EVIDENCE_LINE_CHARS)
++  return `${code === null ? '' : `exit code ${String(code)}, `}the Host reported "${quoted}"`
++}
++
++/** The property an out-of-memory Host failure carries; the crash report's inspected error shows it. */
++const MARK = 'osoOutOfMemory'
++
++/**
++ * Mark a Host exit error when the exit was out of memory; any other exit leaves the error as it was.
++ * @param error - The Host exit error as upstream words it.
++ * @param code - The Host's exit code.
++ * @param stderr - The Host's retained stderr tail.
++ * @returns The same error.
++ */
++export function osoClassifyHostExit(error: Error, code: number | null, stderr: string): Error {
++  const evidence = osoHostOutOfMemory(code, stderr)
++  if (evidence !== undefined) Object.assign(error, { [MARK]: evidence })
++  return error
++}
++
++/**
++ * @param error - A fatal failure: the Host's error, or an aggregate or cause chain that holds it.
++ * @param depth - Nesting already walked; the walk stops after eight levels.
++ * @returns The out-of-memory evidence of a marked Host failure, else `undefined`.
++ */
++export function osoOutOfMemoryFailure(error: unknown, depth = 0): string | undefined {
++  if (depth > 8 || typeof error !== 'object' || error === null) return undefined
++  const evidence = (error as { readonly [MARK]?: unknown })[MARK]
++  if (typeof evidence === 'string') return evidence
++  if (error instanceof AggregateError) {
++    for (const item of error.errors) {
++      const found = osoOutOfMemoryFailure(item, depth + 1)
++      if (found !== undefined) return found
++    }
++  }
++  return 'cause' in error ? osoOutOfMemoryFailure(error.cause, depth + 1) : undefined
++}
++
++/** Out-of-memory copy every OS Optics Desktop dictionary carries ({@link osoHostExitDictionaries}). */
++export interface OsoHostExitMessages {
++  /** The dialog's headline. */
++  readonly osoOutOfMemorySummary: string
++  /** What to do; `{restart}` is the Restart button's label. */
++  readonly osoOutOfMemoryAdvice: string
++  /** The label above the exit code and the Host's own words. */
++  readonly osoTechnicalDetails: string
++}
++
++const product = OSO_PRODUCT_DATA.productName
++
++/** English and Chinese copy; the other languages use the English copy, as for the welcome. */
++export const OSO_HOST_EXIT_COPY: Readonly<Record<'en' | 'zh', OsoHostExitMessages>> = {
++  en: {
++    osoOutOfMemorySummary: `${product} ran out of memory and stopped.`,
++    osoOutOfMemoryAdvice: `The computer did not have enough free memory for ${product}. Close the conversations you are not using and other programs, then choose {restart}. Your conversations are kept: to continue one that was interrupted, send it a new message.`,
++    osoTechnicalDetails: 'Technical details:',
++  },
++  zh: {
++    osoOutOfMemorySummary: `${product} 内存不足，已停止运行。`,
++    osoOutOfMemoryAdvice: `电脑的可用内存不足以运行 ${product}。请关闭暂时不用的对话和其他程序，然后选择“{restart}”。对话都会保留：被中断的对话，发送一条新消息即可继续。`,
++    osoTechnicalDetails: '技术详情：',
++  },
++}
++
++/**
++ * @param dictionaries - The Desktop dictionaries keyed by primary language.
++ * @returns The same dictionaries with the out-of-memory copy: Chinese for `zh`, English for every other language.
++ */
++export function osoHostExitDictionaries<Id extends string, Messages extends object>(
++  dictionaries: Readonly<Record<Id, Messages>>,
++): Readonly<Record<Id, Messages & OsoHostExitMessages>> {
++  return Object.fromEntries((Object.entries(dictionaries) as [Id, Messages][]).map(([id, messages]) => [id, {
++    ...messages,
++    ...(id === 'zh' ? OSO_HOST_EXIT_COPY.zh : OSO_HOST_EXIT_COPY.en),
++  }])) as Record<Id, Messages & OsoHostExitMessages>
++}
++
++/**
++ * The advice with the Restart button's label in place.
++ * @param messages - The app's dictionary.
++ * @returns The advice text.
++ */
++export function osoOutOfMemoryAdvice(messages: OsoHostExitMessages & { readonly restartApplication: string }): string {
++  return messages.osoOutOfMemoryAdvice.replaceAll('{restart}', messages.restartApplication)
++}
++
++/**
++ * The crash report's opening summary for an out-of-memory failure: the app's language, then English when the app
++ * shows another language, then the evidence.
++ * @param error - The fatal failure.
++ * @param messages - The app's dictionary.
++ * @param english - The English dictionary.
++ * @returns The summary text, or `undefined` for any other failure.
++ */
++export function osoOutOfMemoryReportSummary(
++  error: unknown,
++  messages: OsoHostExitMessages & { readonly restartApplication: string },
++  english: OsoHostExitMessages & { readonly restartApplication: string },
++): string | undefined {
++  const evidence = osoOutOfMemoryFailure(error)
++  if (evidence === undefined) return undefined
++  const copy = (dictionary: typeof messages) => [dictionary.osoOutOfMemorySummary, osoOutOfMemoryAdvice(dictionary)]
++  const lines = messages.osoOutOfMemorySummary === english.osoOutOfMemorySummary ? copy(english) : [...copy(messages), ...copy(english)]
++  return [...lines, `Cause: ${evidence}. The full error and the Host's stderr tail follow below.`].join('\n')
++}
