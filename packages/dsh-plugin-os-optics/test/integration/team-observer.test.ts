@@ -255,7 +255,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.ok(corrective[0]!.seq > bash[6]!.seq && corrective[0]!.seq < bash[7]!.seq, 'at the step after the third route, not before')
     const said = JSON.stringify(corrective[0]!.data.content)
     assert.match(said, /checkpoint got no decision/)
-    assert.match(said, /a second solution \(c\)/)
+    assert.match(said, /another solution \(c\)/)
     assert.match(said, /Kit review R1, reviewer `optical-reviewer`/)
     assert.match(said, /You keep strategic control/)
     // Exactly one real child Session: the staff preset, the Kit's prompt verbatim as its task.

@@ -56,10 +56,10 @@
  *    each its own `os-optics-staff` child through the same Kit and subagent paths; else (or when a start is
  *    impossible) the notice names the unreviewed scope and asks the lead for one or two sentences that add it to the
  *    answer it already wrote (no review commissioning when the lead recorded its decision). When that answer already
- *    states plainly that the work was not independently reviewed (`statesUnreviewed`), no such notice is sent; the
- *    host's start of reviews still happens. The notice names the last design step neutrally (`Signal.step`), never the
- *    outcome of an earlier run. At most once per scope and `MAX_DELIVERY_CHECKS` per conversation; a design helper's
- *    work never counts as review.
+ *    states plainly that the work was not independently reviewed (`statesUnreviewed`), no such notice is sent, also
+ *    after a restart (the stored answer of the last finished turn is read); the host's start of reviews still happens.
+ *    The notice names the last design step neutrally (`Signal.step`), never the outcome of an earlier run. At most once
+ *    per scope and `MAX_DELIVERY_CHECKS` per conversation; a design helper's work never counts as review.
  *
  * Every intervention respects `ObserverOptions.isStopped`: a design tree the user stopped gets no checkpoint, review
  * check, failed-helper notice, host-started review or delivery check, and notices queued for it are dropped.
@@ -250,7 +250,10 @@ function classifyCommand(call: ShellCall, branches: readonly string[], seen: Rea
   for (const branch of branches) {
     if (!all.has(branch)) {
       all.add(branch)
-      if (all.size >= 2) return { kind: 'routes', detail: `a second solution (${branch})`, step: `work on solution ${branch}` }
+      if (all.size >= 2) {
+        const which = all.size === 2 ? 'a second solution' : 'another solution'
+        return { kind: 'routes', detail: `${which} (${branch})`, step: `work on solution ${branch}` }
+      }
     }
   }
   if (ROUTE_OPEN.test(command)) return { kind: 'routes', detail: 'a design route was opened', step: 'a new design route' }
@@ -613,6 +616,25 @@ export function finalAnswer(events: readonly { readonly type: string; readonly d
     return content.filter((part): part is { type: 'text'; text: string } =>
       (part as { type?: unknown })?.type === 'text' && typeof (part as { text?: unknown }).text === 'string')
       .map(part => part.text).join('\n')
+  }
+  return ''
+}
+
+/**
+ * The stored answer that ended the last finished turn (`turn/end`): the text of that turn's last assistant message.
+ * Empty when there is none, when that message calls a tool, or when a tool was called after the turn ended (later work
+ * that answer cannot have stated). The turn a restart lands in has no `turn/end` yet and is never read.
+ */
+export function turnFinalAnswer(events: readonly { readonly type: string; readonly data?: unknown }[]): string {
+  const end = events.findLastIndex(event => event.type === 'turn/end')
+  if (end < 0 || events.slice(end + 1).some(event => event.type === 'tool/call')) return ''
+  for (let i = end - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'turn/end') return ''
+    if (event.type !== 'assistant/message') continue
+    const content = (event.data as { message?: { content?: unknown } } | undefined)?.message?.content
+    if (!Array.isArray(content) || content.some(part => (part as { type?: unknown })?.type === 'tool-call')) return ''
+    return finalAnswer([event])
   }
   return ''
 }
@@ -1292,12 +1314,14 @@ export class TeamObserver {
     }
     const own = await this.ownEvents(root)
     let stepsAfterCheckpoint: number | undefined
+    let checkpointAt: number | undefined
     for (const [index, event] of own.entries()) {
       if (event.type !== 'user/message') continue
       const message = event.data as { source?: { kind?: unknown }; content?: unknown } | undefined
       const kind = message?.source?.kind
       if (kind === CHECKPOINT_KIND) {
         state.checkpoint = 'queued'
+        checkpointAt ??= index
         state.substantive = true
         this.substantive.add(root)
         // A checkpoint in the Session was delivered; a strategy recorded after it is the lead's decision.
@@ -1341,8 +1365,13 @@ export class TeamObserver {
         }
       }
     }
-    // A delivery check made before the restart covers the work done before it.
+    // A delivery check made before the restart covers the work done before it; so does the answer that ended the last
+    // finished turn after the checkpoint when it already stated the unreviewed scope (in memory that answer set
+    // `checkedWork`: the notice is not sent again).
     if (state.deliveryChecks > 0) state.checkedWork = state.work
+    if (checkpointAt !== undefined && statesUnreviewed(turnFinalAnswer(own.slice(checkpointAt + 1)))) {
+      state.checkedWork = state.work
+    }
     this.workCount.set(root, state.work)
     if (this.delivered.has(root) && !this.checkpointWork.has(root)) this.checkpointWork.set(root, 0)
     if (stepsAfterCheckpoint !== undefined && !this.leadSteps.has(root)) this.leadSteps.set(root, stepsAfterCheckpoint)
@@ -2061,6 +2090,7 @@ export class TeamObserver {
       // Coverage is the Kit's judgement of finished reviews (`reviewCoverage`), never "a review was opened". The Kit
       // is asked only when this conversation opened a review and every other guard lets the check through.
       let gaps: string[] | undefined
+      let records: string[] = []
       let covered: ReadonlySet<ReviewKind> = new Set()
       if (own.size > 0) {
         const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
@@ -2072,11 +2102,12 @@ export class TeamObserver {
         if (cancelled()) return undefined
         covered = coverage.covered
         gaps = coverage.gaps
+        records = coverage.records
       }
       const verdict = deliveryDecision({ ...facts, covered })
       if (verdict.act === 'none' && verdict.why === 'stated') {
-        // The answer already states the unreviewed scope: this scope needs no word (in memory: after an app restart
-        // a later answer is judged again).
+        // The answer already states the unreviewed scope: this scope needs no word (after an app restart the seed
+        // reads it back from the stored answer of the last finished turn, `turnFinalAnswer`).
         state.checkedWork = state.work
         this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: the answer states the unreviewed scope`)
         return undefined
@@ -2088,7 +2119,7 @@ export class TeamObserver {
       if (verdict.act === 'surface') {
         this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: unreviewed ${verdict.missing.join(', ')} (${verdict.why})`)
         return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, verdict.missing),
-          surfaceText(state.workStep, verdict.missing, verdict.why, own.size > 0, gaps))
+          surfaceText(state.workStep, verdict.missing, verdict.why, own.size > 0, gaps, records))
       }
       // The host's one review attempt of this conversation (shared with the corrective review).
       state.corrective = 'done'
