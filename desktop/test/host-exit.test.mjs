@@ -102,9 +102,11 @@ test('the copy says OS Optics ran out of memory and what to do, in English and C
   const en = { ...OSO_HOST_EXIT_COPY.en, restartApplication: 'Restart' }
   const zh = { ...OSO_HOST_EXIT_COPY.zh, restartApplication: '重启' }
   assert.match(en.osoOutOfMemorySummary, new RegExp(`^${product.productName} ran out of memory`, 'u'))
-  assert.match(osoOutOfMemoryAdvice(en), /Close the conversations you are not using and other programs, then choose Restart\./u)
+  assert.match(osoOutOfMemoryAdvice(en), new RegExp(`^${product.productName} used all the memory available to it\\. Close other programs you do not need, then choose Restart\\. After the restart, keep fewer conversations working at the same time\\.`, 'u'))
+  assert.ok(!/free memory|did not have enough/u.test(osoOutOfMemoryAdvice(en)), 'a heap-limit exit can happen with memory free')
   assert.ok(zh.osoOutOfMemorySummary.startsWith(product.productName) && zh.osoOutOfMemorySummary.includes('内存不足'))
-  assert.match(osoOutOfMemoryAdvice(zh), /关闭暂时不用的对话和其他程序，然后选择“重启”/u)
+  assert.ok(osoOutOfMemoryAdvice(zh).startsWith(`${product.productName} 已用尽可用内存。请关闭不需要的其他程序，然后选择“重启”。重启后，请减少同时工作的对话。`))
+  assert.ok(!/电脑的可用内存|关闭暂时不用的对话/u.test(osoOutOfMemoryAdvice(zh)), 'the advice asks for nothing the stopped Host would need')
   for (const copy of [en, zh]) {
     assert.ok(!/\{restart\}|DeepSeek|Harness|\bDSH\b/u.test(osoOutOfMemoryAdvice(copy) + copy.osoOutOfMemorySummary))
   }
@@ -165,7 +167,7 @@ test('the tree\'s recovery dialog leads with out of memory and keeps the exit co
   const long = `${Array.from({ length: 400 }, (_, index) => `[host] line ${String(index)} ${'x'.repeat(40)}`).join('\n')}`
   const { shown: [dialog], messages } = await recoveryDialogs(osoClassifyHostExit(new Error(`dsh desktop host exited with ${String(TRIAL_CODE)}: ${long}`), TRIAL_CODE, long), 'en')
   assert.ok(dialog.detail.length <= 1200, String(dialog.detail.length))
-  assert.match(dialog.detail, /^The computer did not have enough free memory[\s\S]*\nexit code 3758096392 \(0xE0000008[\s\S]*line 399/u)
+  assert.match(dialog.detail, new RegExp(`^${product.productName} used all the memory available to it\\.[\\s\\S]*\\nexit code 3758096392 \\(0xE0000008[\\s\\S]*line 399`, 'u'))
   assert.ok(dialog.detail.includes(messages.diagnosticTruncated))
 })
 

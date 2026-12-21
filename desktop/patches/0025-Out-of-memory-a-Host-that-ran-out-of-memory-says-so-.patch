@@ -10,8 +10,8 @@ Subject: [PATCH 25/25] Out of memory: a Host that ran out of memory says so in t
  apps/desktop/src/host-process.ts   |   6 +-
  apps/desktop/src/locale.ts         |   6 +-
  apps/desktop/src/main.ts           |   4 +
- apps/desktop/src/oso-host-exit.ts  | 154 +++++++++++++++++++++++++++++
- 6 files changed, 187 insertions(+), 11 deletions(-)
+ apps/desktop/src/oso-host-exit.ts  | 159 +++++++++++++++++++++++++++++
+ 6 files changed, 192 insertions(+), 11 deletions(-)
  create mode 100644 apps/desktop/src/oso-host-exit.ts
 
 diff --git a/apps/desktop/src/crash-report.ts b/apps/desktop/src/crash-report.ts
@@ -188,10 +188,10 @@ index 11bfc3d5b2d9d404cca83473950fec54f116ca58..a2926721aed30faa2c094d4b7ece0932
      ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
 diff --git a/apps/desktop/src/oso-host-exit.ts b/apps/desktop/src/oso-host-exit.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf14b9c2225fa1bd1dd9852b82b993e37823437c
+index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987ed3093569
 --- /dev/null
 +++ b/apps/desktop/src/oso-host-exit.ts
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,159 @@
 +/**
 + * OS Optics: an out-of-memory Host exit says that it ran out of memory.
 + *
@@ -283,7 +283,12 @@ index 0000000000000000000000000000000000000000..bf14b9c2225fa1bd1dd9852b82b993e3
 +export interface OsoHostExitMessages {
 +  /** The dialog's headline. */
 +  readonly osoOutOfMemorySummary: string
-+  /** What to do; `{restart}` is the Restart button's label. */
++  /**
++   * What to do; `{restart}` is the Restart button's label. The first sentence holds for both kinds of evidence: an
++   * out-of-memory exit code does not show the computer was short of memory (V8 can reach its heap limit with memory
++   * free). The Host is down while the dialog shows, so the advice asks only for what can be done then; fewer
++   * conversations at once comes after the restart.
++   */
 +  readonly osoOutOfMemoryAdvice: string
 +  /** The label above the exit code and the Host's own words. */
 +  readonly osoTechnicalDetails: string
@@ -295,12 +300,12 @@ index 0000000000000000000000000000000000000000..bf14b9c2225fa1bd1dd9852b82b993e3
 +export const OSO_HOST_EXIT_COPY: Readonly<Record<'en' | 'zh', OsoHostExitMessages>> = {
 +  en: {
 +    osoOutOfMemorySummary: `${product} ran out of memory and stopped.`,
-+    osoOutOfMemoryAdvice: `The computer did not have enough free memory for ${product}. Close the conversations you are not using and other programs, then choose {restart}. Your conversations are kept: to continue one that was interrupted, send it a new message.`,
++    osoOutOfMemoryAdvice: `${product} used all the memory available to it. Close other programs you do not need, then choose {restart}. After the restart, keep fewer conversations working at the same time. Your conversations are kept: to continue one that was interrupted, send it a new message.`,
 +    osoTechnicalDetails: 'Technical details:',
 +  },
 +  zh: {
 +    osoOutOfMemorySummary: `${product} 内存不足，已停止运行。`,
-+    osoOutOfMemoryAdvice: `电脑的可用内存不足以运行 ${product}。请关闭暂时不用的对话和其他程序，然后选择“{restart}”。对话都会保留：被中断的对话，发送一条新消息即可继续。`,
++    osoOutOfMemoryAdvice: `${product} 已用尽可用内存。请关闭不需要的其他程序，然后选择“{restart}”。重启后，请减少同时工作的对话。对话都会保留：被中断的对话，发送一条新消息即可继续。`,
 +    osoTechnicalDetails: '技术详情：',
 +  },
 +}
