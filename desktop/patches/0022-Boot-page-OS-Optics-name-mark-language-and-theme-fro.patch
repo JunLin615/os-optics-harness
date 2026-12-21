@@ -179,7 +179,7 @@ index c28097cf8cd6d47fc1b74749c63352aa19d9d415..18579d4350e68042f7b4fe25773cab37
    --dsh-boot-label-tertiary: #81858c;
    --dsh-boot-border: rgb(0 0 0 / 10%);
 -  --dsh-boot-brand: #0f1115;
-+  --dsh-boot-brand: #1f3b73;
++  --dsh-boot-brand: #2f66e6;
 +  --dsh-boot-field: #f9fafb;
  
 +  position: relative;
@@ -199,7 +199,7 @@ index c28097cf8cd6d47fc1b74749c63352aa19d9d415..18579d4350e68042f7b4fe25773cab37
 +    --dsh-boot-label-secondary: #cfd3d6;
 +    --dsh-boot-label-tertiary: #adb2b8;
 +    --dsh-boot-border: rgb(255 255 255 / 12%);
-+    --dsh-boot-brand: #8fb4ff;
++    --dsh-boot-brand: #4f86f7;
 +    --dsh-boot-field: #1b1b1c;
 +
 +    color-scheme: dark;
@@ -213,7 +213,7 @@ index c28097cf8cd6d47fc1b74749c63352aa19d9d415..18579d4350e68042f7b4fe25773cab37
    --dsh-boot-label-tertiary: #adb2b8;
    --dsh-boot-border: rgb(255 255 255 / 12%);
 -  --dsh-boot-brand: #f9fafb;
-+  --dsh-boot-brand: #8fb4ff;
++  --dsh-boot-brand: #4f86f7;
 +  --dsh-boot-field: #1b1b1c;
 +
 +  color-scheme: dark;

@@ -459,8 +459,8 @@ index 0000000000000000000000000000000000000000..f92935e6efc0079ad6ef5bbf14d98b71
 +
 +/** The startup palette; the same values as the boot page's fallbacks and the client's boot theme backgrounds. */
 +export const OSO_STARTUP_COLORS = {
-+  light: { background: '#ffffff', text: '#0f1115', muted: '#61666b', faint: '#81858c', border: 'rgb(0 0 0 / 10%)', arc: '#1f3b73', field: '#f9fafb' },
-+  dark: { background: '#151517', text: '#f9fafb', muted: '#cfd3d6', faint: '#adb2b8', border: 'rgb(255 255 255 / 12%)', arc: '#8fb4ff', field: '#1b1b1c' },
++  light: { background: '#ffffff', text: '#0f1115', muted: '#61666b', faint: '#81858c', border: 'rgb(0 0 0 / 10%)', arc: '#2f66e6', field: '#f9fafb' },
++  dark: { background: '#151517', text: '#f9fafb', muted: '#cfd3d6', faint: '#adb2b8', border: 'rgb(255 255 255 / 12%)', arc: '#4f86f7', field: '#1b1b1c' },
 +} as const
 +
 +function escapeHtml(text: string): string {
