@@ -272,7 +272,12 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
     })
   })
 
-  // ---- 3. Agent Teams mode for new root Sessions ----
+  installTeamMode(ctx, teamMode)
+  return { checkPreset: () => checkPreset() }
+}
+
+/** Shared session policy. The CLI never selects or migrates a workbench default. */
+export function installTeamMode(ctx: PolicyHostContext, teamMode: () => ResolvedMode['mode']): void {
   ctx.inject<{ agentTeams: AgentTeams; agentPresets: AgentPresets; subagents: Subagents; agents: Agents }>(
     ['agentTeams', 'agentPresets', 'subagents', 'agents'], (child) => {
     /** New root Sessions created in this Host that have not started a turn: the preset they were decided for. */
@@ -335,5 +340,4 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
       })()
     })
   })
-  return { checkPreset: () => checkPreset() }
 }

@@ -1,0 +1,85 @@
+/** OS Optics runtime for all front ends. Requires no browser, settings UI or HTTP connection. */
+import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
+import { installTrial, readTrial } from './farema.ts'
+import { currentMode } from './policy.ts'
+import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
+import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
+import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, type ObserverContext } from './team-observer.ts'
+import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner, type KitHostRunner } from './design-binding.ts'
+import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
+
+interface SkillsService {
+  registerProvider(factory: (control: Control) => ProjectSkillProvider): unknown
+}
+
+export interface RuntimeContext {
+  readonly skills: SkillsService
+  readonly logger: Logger & { warn(message: string, ...args: unknown[]): void }
+  on(event: 'fs/observed', listener: (target: { displayPath?: string }, observation: unknown,
+                                      actor: { name?: unknown } | undefined) => void): unknown
+  inject(names: string[], callback: (ctx: {
+    agentPresets: { composedPreset(ctx: unknown): string | undefined }
+    effect(execute: () => () => void): unknown
+  }) => void): unknown
+}
+
+/** `os-optics-kit node log HEAD` in a workspace, through the same Kit the team observer runs (never a shell). */
+function kitNodeLog(hostEnv: NodeJS.ProcessEnv): KitHeadRunner {
+  return async (workspace, env) => {
+    const command = await resolveKitCommand({ env: hostEnv })
+    if ('missing' in command) return { exit: 'KIT_NOT_FOUND', stdout: '' }
+    const done = await runKitProcess(command.file, [...command.args, 'node', 'log', 'HEAD', '--workspace', workspace],
+      { cwd: workspace, env: kitProcessEnv(env, command) })
+    return { exit: done.exit, stdout: done.stdout }
+  }
+}
+
+/** One Kit command in a workspace, through the same Kit the team observer runs (never a shell). */
+function kitHost(hostEnv: NodeJS.ProcessEnv): KitHostRunner {
+  return async (args, workspace, env) => {
+    const command = await resolveKitCommand({ env: hostEnv })
+    if ('missing' in command) return { exit: 'KIT_NOT_FOUND', stdout: '', stderr: '' }
+    return runKitProcess(command.file, [...command.args, ...args], { cwd: workspace, env: kitProcessEnv(env, command) })
+  }
+}
+
+export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) => boolean = () => false) {
+  const trial = readTrial(process.env)
+  if (trial) installTrial(ctx as unknown as ProgressHostContext & IdentityContext, trial)
+  let provider: ProjectSkillProvider | undefined
+  if (trial?.effective.method_inheritance !== false) {
+    ctx.skills.registerProvider((control) => {
+      provider = new ProjectSkillProvider(ctx.logger, control)
+      return provider
+    })
+  }
+  let presets: { composedPreset(ctx: unknown): string | undefined } | undefined
+  installAutonomyGuard(ctx as unknown as GuardContext, policySources(process.env, (agent) => {
+    const agentCtx = (agent as { ctx?: unknown }).ctx
+    return agentCtx === undefined ? undefined : presets?.composedPreset(agentCtx)
+  }))
+  // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
+  installProgressUpdates(ctx as unknown as ProgressHostContext)
+  // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,
+  // route, the choice or the automatic registration before the first write); its shell calls and the host's Kit calls
+  // carry it (`DSH_OSO_DESIGN_*`) and run in its working folder (`working-directory/access`).
+  installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env), kit: kitHost(process.env) })
+  // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
+  // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
+  const team = installTeamObserver(ctx as unknown as ObserverContext, {
+    trial, modeInForce: () => currentMode(process.env), isStopped, bindings: designBindings,
+  })
+  installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
+  ctx.on('fs/observed', (target, _observation, actor) => {
+    const tool = actor !== undefined && 'name' in actor ? actor.name : undefined
+    if ((tool === 'write' || tool === 'edit') && typeof target?.displayPath === 'string') {
+      provider?.observeMutation(target.displayPath)
+    }
+  })
+
+  ctx.inject(['agentPresets'], (child) => {
+    presets = child.agentPresets
+    child.effect(() => () => { if (presets === child.agentPresets) presets = undefined })
+  })
+  return trial
+}

@@ -23,6 +23,9 @@
     "common": [
       "os-optics.patch.yml"
     ],
+    "headless": [
+      "os-optics-headless.patch.yml"
+    ],
     "gui": [
       "os-optics-gui.patch.yml",
       "os-optics-team-gui.patch.yml"
@@ -45,6 +48,7 @@
   },
   "overlayOrder": [
     "common",
+    "headless",
     "gui",
     "desktop",
     "lanOnly",

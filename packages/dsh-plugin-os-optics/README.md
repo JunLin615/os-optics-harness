@@ -92,6 +92,28 @@ The agent the user talks to is asked to write short progress updates while it wo
 - **Upgrading the runtime.** `npm run test:smoke` (group f) fails once the pinned runtime ships upstream's section. Then delete the backport and `NOTICE.md`, and decide two things: where the continuation sentence goes, and whether commanders and secretaries keep the upstream row they would inherit from `standard`. A runtime row of the same name in a preset's scope wins over this global one, so the guidance is never sent twice in the meantime.
 - Tests: `test/unit/progress-updates.test.ts` (who gets the text; the pinned system-prompt service: one section after the persona, empty for staff, a same-named scoped row wins, disposal), `test/integration/progress-updates.test.ts` (a real `dsh web` with the product composition: lead and standard guided once per request with the workspace instructions once; Chat, Creator and PTC not; staff, commander and secretary children not, and their reports reach the lead; a helper on the lead's preset inherits it; an update with a tool call continues to the final answer; negative control: an update without a tool call ends the turn) and `test/e2e/progress-updates.spec.ts` (below).
 
+## Command-line runtime
+
+The OS Optics launcher loads `os-optics-headless.patch.yml` and the adjacent
+`os-optics-headless.mjs` from the private app. The packager copies both files from the plugin’s `lib/` directory. The overlay disables DSH's generic
+one-shot runner and keeps its argument parser, providers, sandbox and session store.
+The driver mounts the role before the first model request, waits for the whole tree
+including delivery reviews, and uses DSH's JSON projection for `--json`.
+The web and desktop entry adds the graphical controls to the same [runtime](src/runtime.ts).
+No UI server or plugin installation in a user's DSH profile is required.
+
+The overlay generator reads the pinned standard preset and the existing OS Optics role
+declarations. Only role-specific tools move out of the base profile. The LAN-only layer
+still controls network tools. Shell calls carry role, session, experiment and design identity.
+Independent staff retain their shell for Kit checks. Tool masks do not sandbox shell contents.
+
+Run commands through `launch.sh --headless` or `launch.cmd --headless` in an OS Optics
+bundle with these files. Keep the same workspace, data directory, role and assignment
+when using `--session-id`. A generic pre-upgrade CLI session without a preset can join
+once outside experiments. The driver rejects child sessions and a change of experiment
+before sending another prompt. Its assignment digest lives in a DSH plugin record.
+The GUI provider profile remains separate.
+
 ## Controlled FAREMA experiments
 
 The usual autonomous design mode keeps all components available. To run a trial, set

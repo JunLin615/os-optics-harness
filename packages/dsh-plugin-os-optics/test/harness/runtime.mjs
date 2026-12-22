@@ -45,8 +45,8 @@ export function compositionOverlays(composition) {
   for (const g of groups) {
     if (!Object.hasOwn(contract.overlays, g)) throw new Error(`compositionOverlays: unknown overlay group ${g}`)
   }
-  return contract.overlayOrder.filter(g => groups.includes(g)).flatMap(g => contract.overlays[g])
-    .map(file => join(COMPOSITION_DIR, file))
+  return contract.overlayOrder.filter(g => groups.includes(g))
+    .flatMap(g => contract.overlays[g].map(f => join(g === 'headless' ? join(PKG_DIR, 'lib') : COMPOSITION_DIR, f)))
 }
 
 /** Parse a JSONL file into an array of records (blank lines skipped; a torn last line throws). */
@@ -112,7 +112,7 @@ function mockRoute(id, displayName, baseURL, keyRef = MOCK_KEY_ENV) {
  * `probes` adds one route per connection probe of the mock (`probe-<name>`, see PROBES in the mock), and `refused`
  * one at a loopback port nothing listens on.
  */
-function profilePatch(mockBaseURL, { modelRoute = true, probes = [], refusedBaseURL } = {}) {
+export function profilePatch(mockBaseURL, { modelRoute = true, probes = [], refusedBaseURL, gui = true } = {}) {
   const routes = [
     ...(modelRoute === false ? [] : [mockRoute(MOCK_PROVIDER, 'OS Optics Mock', mockBaseURL, modelRoute === 'keyless' ? LATE_KEY_REF : MOCK_KEY_ENV)]),
     ...probes.map(name => mockRoute(`probe-${name}`, `Probe ${name}`,
@@ -131,14 +131,14 @@ ${routes.join('')}`}${modelRoute !== false ? `- id: agent-default-model
   config:
     root: !!js dshHomePath('sessions')
     compression: none
-- id: ui-settings-general
+${gui ? `- id: ui-settings-general
   name: "@deepseek-ai/dsh-client-ui-settings-general"
   config:
     welcomeNoticeVersion: ${WELCOME_NOTICE_VERSION}
 - id: ui-settings-models
   config:
     credentialOnboarding: false
-`
+` : ''}`
 }
 
 /** The launch token is a per-process credential: keep it out of files and returned log text. */
@@ -171,7 +171,7 @@ function findSessionTrace(sessionsRoot, sessionId) {
 }
 
 /** Every Session trace file under the store, with its header line. */
-function listSessionHeaders(sessionsRoot) {
+export function listSessionHeaders(sessionsRoot) {
   const out = []
   if (!existsSync(sessionsRoot)) return out
   const stack = [sessionsRoot]

@@ -549,6 +549,8 @@ export function systemFacts(body) {
   const system = systemMessages.map(m => contentText(m.content)).join('\n')
   const all = messages.map(m => contentText(m?.content)).join('\n')
   return {
+    osRole: system.match(/You are (?:the |a |an )?(lead|temporary staff|tactical commander|secretary) (?:on|of) an OS Optics optical design team/i)?.[1] ?? null,
+    trial: system.match(/OS Optics FAREMA assignment ([a-f0-9]{64})/)?.[1] ?? null,
     progressCount: system.split(PROGRESS_SENTENCE).length - 1,
     progressAt: system.indexOf(PROGRESS_SENTENCE),
     personaAt: system.search(/powered by the .* model/),
