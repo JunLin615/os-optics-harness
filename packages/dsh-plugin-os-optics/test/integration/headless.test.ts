@@ -190,10 +190,10 @@ for (const guard of [true, false]) {
       }
       const calls: Row[] = readJsonl(join(workspace, '.oso-shim/kit.jsonl'))
       const starts = calls.filter(row => row.argv.slice(0, 4).join(' ') === 'team review start optical')
-      assert.equal(starts.length, count)
+      assert.equal(starts.length, count, JSON.stringify(result.trace.filter(row => row.data?.source?.kind === CORRECTIVE_KIND)))
       assert.equal(result.children.length, count)
       assert.ok(calls.length > 3)
-      for (const row of calls) assert.equal(JSON.parse(row.env.DSH_OSO_FAREMA).host_guard, guard)
+      for (const row of calls) assert.equal(JSON.parse(row.env.DSH_OSO_FAREMA).host_guard, guard, row.argv.join(' '))
       if (guard) {
         const staff = calls.find(row => row.env.DSH_OSO_PRESET === 'os-optics-staff')!
         assert.equal(staff.env.DSH_OSO_CONTEXT, 'fresh')
@@ -203,3 +203,20 @@ for (const guard of [true, false]) {
       }
     })
 }
+
+test('a different Kit assignment blocks corrective dispatch before review creation',
+  { skip: windows && 'POSIX Kit shim' }, async t => {
+    const { run, workspace } = await fixture(t)
+    mkdirSync(join(workspace, '.oso-shim'))
+    writeFileSync(join(workspace, '.oso-shim/wrong-assignment'), 'mismatch')
+    mkdirSync(join(workspace, 'scripts'))
+    writeFileSync(join(workspace, 'scripts/_common.py'), '# managed workspace marker\n')
+    copyFileSync(join(shim, 'outcome.py'), join(workspace, 'scripts/outcome.py'))
+    const result = await run('[os-optics-mock-team:team-solo]', { trial: '{}' })
+    result.ok()
+    const calls: Row[] = readJsonl(join(workspace, '.oso-shim/kit.jsonl'))
+    assert.ok(calls.some(row => row.argv.join(' ') === 'mode farema'))
+    assert.ok(!calls.some(row => row.argv.slice(0, 3).join(' ') === 'team review start'))
+    assert.ok(JSON.stringify(result.trace).includes('FAREMA_PROFILE_MISMATCH'))
+    assert.equal(result.children.length, 0)
+  })
