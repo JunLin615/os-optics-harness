@@ -74,6 +74,7 @@ import { constants } from 'node:fs'
 import { access, readFile, readdir, stat } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
+import { DEFAULT_POLICY, FAREMA_ENV, SHELL_TRIAL, earlyHistory, readTrial, reviewEnabled, type Policy, type Trial } from './farema.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
@@ -297,7 +298,7 @@ export function wantsCheckpoint(input: {
 }
 
 /** The checkpoint notice: it names the signal and asks for a decision; it is not an order. */
-export function checkpointText(signal: Signal, state: TeamState): string {
+export function checkpointText(signal: Signal, state: TeamState, kinds: readonly ReviewKind[] = REVIEW_KINDS): string {
   const lines = [
     `OS Optics team checkpoint (once per conversation): ${signal.detail}. `
       + 'Decide now how it is organised, and record the decision. How deep the design goes is your call from the '
@@ -310,13 +311,14 @@ export function checkpointText(signal: Signal, state: TeamState): string {
         + '`os-optics-kit team brief tactical-commander --task NAME`, then `subagent` with '
         + `\`agent_preset: "${COMMANDER_PRESET}"\` and only the prompt the brief returned.`)
     }
-    lines.push(`- Commission independent reviews: ${state.helpers === 0 ? '' : init}`
-      + '`os-optics-kit team review start optical` (and `mission`), then `subagent` with '
+    if (kinds.length) lines.push(`- Commission independent reviews: ${state.helpers === 0 ? '' : init}`
+      + (kinds.length === 2 ? '`os-optics-kit team review start optical` (and `mission`)' : '`os-optics-kit team review start ' + kinds[0] + '`')
+      + ', then `subagent` with '
       + `\`agent_preset: "${STAFF_PRESET}"\` and only the returned prompt. A review you write yourself or start `
       + 'through `subagent_fork` is not independent.')
   } else {
     lines.push(`- You already started ${state.helpers} helper(s) and ${state.reviews} review(s): check that every `
-      + 'open part has an owner and that the final design will get fresh optical and mission reviews.')
+      + 'open part has an owner' + (kinds.length ? ' and that the final design will get fresh ' + kinds.join(' and ') + ' reviews.' : '.'))
   }
   lines.push('- Or continue alone: record why with `os-optics-kit team ledger add strategy "..."`.')
   lines.push('An explicit decision from the user about how to organise the work wins over this checkpoint. '
@@ -325,10 +327,11 @@ export function checkpointText(signal: Signal, state: TeamState): string {
 }
 
 /** The delivery review notice for one outcome document, or undefined when its review needs no word. */
-export function reviewCheckText(outcome: unknown, digest: string): string | undefined {
+export function reviewCheckText(outcome: unknown, digest: string, kinds: readonly ReviewKind[] = REVIEW_KINDS): string | undefined {
   const review = (outcome as { review?: unknown } | null)?.review as
     { status?: unknown; unreviewed_scope?: unknown } | undefined
   const status = review?.status
+  if (kinds.length === 0) return undefined
   if (status !== 'UNREVIEWED' && status !== 'PARTIAL') return undefined
   const scope = Array.isArray(review?.unreviewed_scope)
     ? review.unreviewed_scope.filter((item): item is string => typeof item === 'string').slice(0, 6)
@@ -336,7 +339,9 @@ export function reviewCheckText(outcome: unknown, digest: string): string | unde
   return [
     `OS Optics review check (outcome ${digest}): the outcome you wrote says its review is ${status}.`
       + (scope.length > 0 ? ` Unreviewed: ${scope.join('; ')}.` : ''),
-    '- To review it: `os-optics-kit team review start optical` (and/or `mission`), then `subagent` with '
+    ...(kinds.length === 1 ? ['- Only consider the enabled review if it is still missing. Never repeat it for an excluded kind.'] : []),
+    (kinds.length === 2 ? '- To review it: `os-optics-kit team review start optical` (and/or `mission`)'
+      : '- To review it: `os-optics-kit team review start ' + kinds[0] + '`') + ', then `subagent` with '
       + `\`agent_preset: "${STAFF_PRESET}"\` and only the returned prompt; write the outcome again when they finish.`,
     '- Otherwise finish now: in your final message state the unreviewed scope apart from the physical results, and '
       + 'never call the work reviewed.',
@@ -478,14 +483,15 @@ function ignored(signal: Signal): string {
 }
 
 /** The notice after the host started the review. */
-export function correctiveText(signal: Signal, started: { name: string; review: string }): string {
+export function correctiveText(signal: Signal, started: { name: string; review: string }, mission = true): string {
   return [
     `${ignored(signal)} So OS Optics started one independent optical review of the design as it stands: Kit review `
       + `${started.review}, reviewer \`${started.name}\` (an ${STAFF_PRESET} helper with its own fresh context and only the `
       + "Kit's review brief).",
     `- Its result comes to you when it finishes; \`send_message\` to ${started.name} reaches it meanwhile.`,
-    '- You keep strategic control: decide what to do with the review, start any other help yourself (for example a '
-      + 'mission review), or record your decision with `os-optics-kit team ledger add strategy "..."`.',
+    '- You keep strategic control: decide what to do with the review, start any other help yourself'
+      + (mission ? ' (for example a mission review)' : '')
+      + ', or record your decision with `os-optics-kit team ledger add strategy "..."`.',
     'OS Optics starts no other helper in this conversation.',
   ].join('\n')
 }
@@ -708,10 +714,11 @@ function deny(code: string, reason: string, once?: string): GuardDecision {
  */
 export function dispatchDecision(input: {
   tool: string; binding: Binding; agentPreset: string | undefined; staffOffered: boolean; inFlight: boolean
+  roleIsolation?: boolean; taskPersistence?: boolean; hostGuard?: boolean
   bound: readonly BoundHelper[]; deniedOnce: ReadonlySet<string>
 }): GuardDecision {
   const { binding } = input
-  if (binding.review !== undefined) {
+  if (binding.review !== undefined && input.roleIsolation !== false) {
     if (input.tool.includes('fork')) {
       return deny('REVIEW_NOT_INDEPENDENT', `Review ${binding.review} must come from a fresh helper: a forked helper `
         + `inherits your context, so its review is not independent. Call \`subagent\` with \`agent_preset: `
@@ -722,6 +729,10 @@ export function dispatchDecision(input: {
         + `again with \`agent_preset: "${STAFF_PRESET}"\` and the same prompt.`)
     }
   }
+  if (input.taskPersistence === false && binding.task !== undefined && (input.bound.length || input.inFlight)) {
+    return deny('FAREMA_DISABLED', 'This trial assigns each mandate to one instance. Open a new task for new work.')
+  }
+  if (input.hostGuard === false) return { kind: 'allow' }
   const what = binding.review !== undefined ? `review ${binding.review}` : binding.task !== undefined
     ? `task ${binding.task}` : `brief ${binding.path}`
   if (input.inFlight) {
@@ -993,6 +1004,7 @@ export function withBinding(source: BindingSource | undefined, base: NodeJS.Proc
 }
 
 export interface ObserverOptions {
+  trial?: Trial
   /** The design mode in force (`policy.ts` `currentMode()`). */
   modeInForce(): Promise<DesignMode>
   /** The Host process environment (PATH finds the Kit); `process.env` by default. */
@@ -1237,10 +1249,16 @@ export class TeamObserver {
 
   private readonly ctx: ObserverContext
   private readonly options: ObserverOptions
+  private readonly trial?: Trial
+  private readonly policy: Policy
+  private readonly required: readonly ReviewKind[]
 
   constructor(ctx: ObserverContext, options: ObserverOptions) {
     this.ctx = ctx
     this.options = options
+    this.trial = options.trial ?? readTrial(options.env ?? {})
+    this.policy = this.trial?.effective ?? DEFAULT_POLICY
+    this.required = REVIEW_KINDS.filter(kind => reviewEnabled(this.policy, kind))
   }
 
   /** Whether the conversation did substantive design work (`DSH_OSO_REVIEW_EXPECTED`). */
@@ -1502,6 +1520,7 @@ export class TeamObserver {
     if (binding?.review === undefined) return { kind: 'allow' }
     const review = (await this.journal(agent)).reviews.get(binding.review)
     if (review === undefined || review.stages.has('initial')) return { kind: 'allow' }
+    if (earlyHistory(this.policy, review.kind)) return { kind: 'allow' }
     const reason = isolationDenial(exec.name, exec.arguments, { id: binding.review, kind: review.kind, brief: binding.path })
     return reason === undefined ? { kind: 'allow' } : deny('REVIEW_STAGE_ONE', reason)
   }
@@ -1512,6 +1531,14 @@ export class TeamObserver {
     const root = this.rootOf(agent)
     const slot = `${root}\n${binding.key}`
     const facts = await this.journal(agent)
+    const kind = binding.review === undefined ? undefined : facts.reviews.get(binding.review)?.kind
+    if (this.policy.team_arch !== 'farema' || (binding.role === 'secretary' && !this.policy.secretary_handoff)
+      || (binding.role === 'optical-staff' && !this.policy.optical_review)
+      || (binding.role === 'mission-staff' && this.policy.mission_review === 'off')
+      || (binding.review !== undefined && this.required.length < REVIEW_KINDS.length
+        && !this.required.some(enabled => enabled === kind))) {
+      return deny('FAREMA_DISABLED', 'This Kit assignment is disabled by the trial. Do not dispatch a replacement.')
+    }
     const agents = this.service<{ get(id: string): LiveAgent | undefined }>('agents')
     const bound: BoundHelper[] = []
     for (const entry of await this.descendants(root)) {
@@ -1526,6 +1553,8 @@ export class TeamObserver {
     const offered = presetChoices(exec.definition?.parameters).includes(STAFF_PRESET)
     const decision = dispatchDecision({
       tool: exec.name, binding, staffOffered: offered,
+      roleIsolation: this.policy.role_isolation, taskPersistence: this.policy.task_persistence,
+      hostGuard: this.policy.host_guard,
       agentPreset: (exec.arguments as { agent_preset?: unknown }).agent_preset as string | undefined,
       inFlight: (this.inFlight.get(slot) ?? 0) > 0, bound,
       deniedOnce: new Set([...this.deniedOnce].filter(k => k.startsWith(`${slot}\n`)).map(k => k.slice(slot.length + 1))),
@@ -1594,9 +1623,10 @@ export class TeamObserver {
     if (isSubagent(agent.session.header)) return
     if (signal.kind === 'terminal') {
       try { await this.markDelivered(agent, state) } catch (error) { this.ctx.logger?.warn(`os-optics team observer: delivery mark: ${errorText(error)}`) }
-      await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
+      if (this.policy.host_guard && this.required.length) await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
       return
     }
+    if (!this.policy.host_guard) return
     if (state.checkpoint !== 'none') {
       await this.correct(agent, state, signal, exec.signal)
       return
@@ -1607,7 +1637,7 @@ export class TeamObserver {
     state.checkpoint = 'queued'
     const facts = await this.journal(agent)
     const helpers = (await this.descendants(root)).length
-    const text = checkpointText(signal, { helpers, reviews: facts.reviews.size, team: facts.exists })
+    const text = checkpointText(signal, { helpers, reviews: facts.reviews.size, team: facts.exists }, this.required)
     this.queue(agent.id, noticeMessage(CHECKPOINT_KIND, `Team checkpoint: ${signal.detail}`, text))
   }
 
@@ -1641,6 +1671,7 @@ export class TeamObserver {
    * the conversation's one attempt (start the review, or say why it cannot be started). Never throws.
    */
   private async correct(agent: LiveAgent, state: RootState, signal: Signal, abort: AbortSignal | undefined): Promise<void> {
+    if (!this.policy.host_guard || !this.policy.optical_review) return
     if (state.corrective !== 'none' || abort?.aborted === true) return
     const root = agent.id
     if (this.stopped(root)) return
@@ -1665,7 +1696,7 @@ export class TeamObserver {
       const message = 'limit' in outcome
         ? noticeMessage(CORRECTIVE_KIND, `Team: no review started (${outcome.limit.code})`, limitText(signal, outcome.limit))
         : noticeMessage(CORRECTIVE_KIND, `Team: OS Optics started review ${outcome.review} (${outcome.name})`,
-                        correctiveText(signal, outcome))
+                        correctiveText(signal, outcome, this.policy.mission_review !== 'off'))
       if ('limit' in outcome) {
         this.ctx.logger?.warn(`os-optics team observer: no corrective review for conversation ${root}: ${limitReason(outcome.limit)}`)
       } else {
@@ -1693,6 +1724,9 @@ export class TeamObserver {
    */
   private async startReviews(agent: LiveAgent, journal: JournalFacts, kinds: readonly ReviewKind[], abort: AbortSignal | undefined):
   Promise<{ started: StartedReview[]; failed: { kind: ReviewKind; limit: CorrectiveLimit }[] }> {
+    if (!this.policy.host_guard) return { started: [], failed: [] }
+    kinds = kinds.filter(kind => this.required.includes(kind))
+    if (!kinds.length) return { started: [], failed: [] }
     const all = (limit: CorrectiveLimit) => ({ started: [], failed: kinds.map(kind => ({ kind, limit })) })
     const subagents = this.service<SubagentsLike>('subagents')
     // Runtime preconditions first, so the Kit opens no review that nobody could take.
@@ -1733,6 +1767,14 @@ export class TeamObserver {
     const made = await this.kitFor(agent, cwd, binding)
     if ('limit' in made) return all(made.limit)
     const kit = made.kit
+    if (this.trial) {
+      const probe = await kit(['mode', 'farema'])
+      if (probe.limit) return all(probe.limit)
+      if (probe.answer?.active !== true || !this.matchesTrial(probe.answer)) {
+        return all({ code: 'KIT_FAILED', command: KIT_COMMAND + ' mode farema', exit: 0,
+          kitCode: 'FAREMA_PROFILE_MISMATCH', message: 'The Kit did not confirm this FAREMA assignment.' })
+      }
+    }
     // The review judges against this conversation's own request: recorded as the requirement when its team record
     // has none, else (another conversation recorded the workspace's requirement) quoted verbatim as the review's
     // focus. A bound design's requirement is that design's own (a continuing conversation shares it): no focus.
@@ -1765,9 +1807,9 @@ export class TeamObserver {
       if (opened.limit !== undefined) { failed.push({ kind, limit: opened.limit }); continue }
       const id = opened.answer?.id
       const prompt = opened.answer?.prompt
-      if (typeof id !== 'string' || typeof prompt !== 'string' || prompt === '') {
+      if (typeof id !== 'string' || typeof prompt !== 'string' || prompt === '' || !this.matchesTrial(opened.answer)) {
         failed.push({ kind, limit: { code: 'KIT_FAILED', command: `${KIT_COMMAND} team review start ${kind}`, exit: 0,
-                                     message: 'its answer has no review id or prompt' } })
+                                     message: 'missing review id, prompt or matching FAREMA receipt' } })
         continue
       }
       // One fresh staff child of the lead per review, exactly as the `subagent` tool starts one; its result goes to the
@@ -1817,6 +1859,7 @@ export class TeamObserver {
     const identity = hostCallEnv(env, { header: agent.session.header, root: agent.id, preset: LEAD_PRESET,
                                         reviewExpected: this.reviewExpected(agent.id) })
     const kitEnv = kitProcessEnv(withBinding(this.options.bindings, identity, binding), command, platform)
+    if (this.trial) kitEnv[FAREMA_ENV] = kitEnv[SHELL_TRIAL] = JSON.stringify(this.trial.requested)
     const run = this.options.runKit ?? runKitProcess
     const kit = async (args: string[]): Promise<{ answer?: Record<string, unknown>; limit?: CorrectiveLimit }> => {
       let done: KitRun
@@ -1837,6 +1880,10 @@ export class TeamObserver {
     return { kit }
   }
 
+  private matchesTrial(answer: Record<string, unknown> | undefined): boolean {
+    return !this.trial || (answer?.farema as { sha256?: unknown } | null)?.sha256 === this.trial.sha256
+  }
+
   /**
    * The Kit's own review rows for this conversation's team record (`team status --workspace <ws>`, run as the lead
    * with its design binding), or null when they cannot be read (no Kit, a refusal, no `observations.reviews`).
@@ -1849,7 +1896,7 @@ export class TeamObserver {
     if ('limit' in made) return null
     const status = await made.kit(['team', 'status', '--workspace', cwd])
     const rows = (status.answer?.observations as { reviews?: unknown } | undefined)?.reviews
-    return status.limit === undefined && Array.isArray(rows) ? rows : null
+    return status.limit === undefined && this.matchesTrial(status.answer) && Array.isArray(rows) ? rows : null
   }
 
   /** The conversation's first message from the user, verbatim (its text parts), or undefined. */
@@ -2002,7 +2049,7 @@ export class TeamObserver {
     if (state.reviewDigests.has(digest)) return
     let outcome: unknown
     try { outcome = JSON.parse(bytes.toString('utf8')) } catch { return }
-    const text = reviewCheckText(outcome, digest)
+    const text = reviewCheckText(outcome, digest, this.required)
     if (text === undefined) return
     state.reviewDigests.add(digest)
     const status = String((outcome as { review: { status: string } }).review.status)
@@ -2012,6 +2059,7 @@ export class TeamObserver {
   // ---- subagent/end
 
   async afterHelper(info: { id: string; parentSessionId: string; stopReason?: string }): Promise<void> {
+    if (!this.policy.host_guard) return
     if (info.stopReason === undefined || !FAILED_STOPS.has(info.stopReason) || this.failed.has(info.id)) return
     this.failed.add(info.id)
     const binding = await this.binding(info.id)
@@ -2027,7 +2075,9 @@ export class TeamObserver {
       }
     } catch { /* keep the id */ }
     const message = noticeMessage(CHILD_FAILED_KIND, `Helper ${name} stopped (${info.stopReason})`,
-      childFailedText(name, binding, info.stopReason))
+      binding.task !== undefined && !this.policy.task_persistence
+        ? `Helper ${name} stopped. Keep its evidence and close task ${binding.task} without a successor.`
+        : childFailedText(name, binding, info.stopReason))
     // A starter that is idle is woken with it (as a helper's completion wakes it); a running one gets it at its next step.
     const starter = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(info.parentSessionId)
     if (starter?.status === 'idle' && typeof starter.send === 'function') starter.send(message, 'next-turn', true)
@@ -2068,6 +2118,7 @@ export class TeamObserver {
    * notice to steer into the turn, or undefined. Never throws.
    */
   async atStop(agent: LiveAgent, abort: AbortSignal | undefined, turn?: number): Promise<unknown> {
+    if (!this.policy.host_guard || !this.required.length) return undefined
     const cancelled = (): boolean => abort?.aborted === true
     if (isSubagent(agent.session.header) || cancelled()) return undefined
     const root = agent.id
@@ -2079,6 +2130,7 @@ export class TeamObserver {
       const own = ownReviewKinds(journal, root)
       const events = await this.ownEvents(root)
       const facts: DeliveryFacts = {
+        required: this.required,
         mode: await this.options.modeInForce(), preset: this.preset(agent), isRoot: true, aborted: cancelled(),
         stopped: this.stopped(root), checkpointDelivered: this.delivered.has(root),
         workAfterCheckpoint: state.work > (this.checkpointWork.get(root) ?? Number.POSITIVE_INFINITY),
@@ -2098,7 +2150,7 @@ export class TeamObserver {
         // Bound: the design's reviews of this working copy's branch (`reviewCoverage` scope).
         const bound = await this.designOf(agent)
         const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork,
-          bound === undefined ? undefined : { design: bound.design, variant: bound.variant })
+          bound === undefined ? undefined : { design: bound.design, variant: bound.variant }, this.required)
         if (cancelled()) return undefined
         covered = coverage.covered
         gaps = coverage.gaps

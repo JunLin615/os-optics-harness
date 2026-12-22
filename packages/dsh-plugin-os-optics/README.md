@@ -92,6 +92,22 @@ The agent the user talks to is asked to write short progress updates while it wo
 - **Upgrading the runtime.** `npm run test:smoke` (group f) fails once the pinned runtime ships upstream's section. Then delete the backport and `NOTICE.md`, and decide two things: where the continuation sentence goes, and whether commanders and secretaries keep the upstream row they would inherit from `standard`. A runtime row of the same name in a preset's scope wins over this global one, so the guidance is never sent twice in the meantime.
 - Tests: `test/unit/progress-updates.test.ts` (who gets the text; the pinned system-prompt service: one section after the persona, empty for staff, a same-named scoped row wins, disposal), `test/integration/progress-updates.test.ts` (a real `dsh web` with the product composition: lead and standard guided once per request with the workspace instructions once; Chat, Creator and PTC not; staff, commander and secretary children not, and their reports reach the lead; a helper on the lead's preset inherits it; an update with a tool call continues to the final answer; negative control: an update without a tool call ends the turn) and `test/e2e/progress-updates.spec.ts` (below).
 
+## Controlled FAREMA experiments
+
+The usual autonomous design mode keeps all components available. To run a trial, set
+`OS_OPTICS_FAREMA` to the **contents** of one [Kit profile](https://github.com/JunLin615/os-optics-kit/tree/main/docs/farema)
+before starting the host. Use a fresh process, workspace and user profile for each assignment.
+Check `os-optics-kit mode farema` in the same environment. Clear the variable after the run.
+The host snapshots this assignment for shell tools in `DSH_OSO_FAREMA` and checks the Kit receipt before
+starting reviewers. The two components must support the same settings.
+
+- `off` blocks built-in delegation and workflows that can start helpers. Numerical tools remain available.
+  `conventional_ma` keeps ordinary delegation without the FAREMA team protocol.
+- In `farema`, disabling a review excludes it from automatic starts. The delivered review record still shows
+  actual coverage. Disabling host reminders does not change stop, permission or question handling.
+- These controls apply to the OS Optics host and Kit. They cannot prevent copying methods by hand or invoking
+  external tools. Record actual calls and any intervention alongside the [assignment](https://github.com/JunLin615/os-optics-kit/blob/main/docs/en/farema.md).
+
 ## Team: who did the work, and independent reviews
 
 Two Host modules make the OS Optics design team real at runtime. They add no thresholds on steps, time or agent count. The lead decides how the work is organised; the host starts helpers itself only once per conversation: as the corrective review below, when the lead ignored its checkpoint, or as the delivery check's reviews, when the lead answers after design work nobody reviewed.

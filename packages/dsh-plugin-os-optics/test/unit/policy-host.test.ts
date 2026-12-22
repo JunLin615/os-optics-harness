@@ -15,9 +15,9 @@ type Listener = (...args: any[]) => any
 
 /** A runtime double: the settings rows, the preset registry, Agent Teams, and the Host events. */
 function runtime(options: { selected?: string; designMode?: string; policyPreset?: string; lead?: boolean;
-                            failTeams?: boolean; file?: string } = {}) {
+                            trial?: object; failTeams?: boolean; file?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'oso-policy-host-'))
-  const env = { OS_OPTICS_USER_SETTINGS: join(dir, 'settings.json') }
+  const env = { ...(options.trial ? { OS_OPTICS_FAREMA: JSON.stringify(options.trial) } : {}), OS_OPTICS_USER_SETTINGS: join(dir, 'settings.json') }
   // The settings file as it is when the Host starts (the first check runs at start).
   if (options.file !== undefined) writeFileSync(env.OS_OPTICS_USER_SETTINGS, options.file)
   const own: Record<string, unknown> = {}
@@ -108,6 +108,25 @@ function runtime(options: { selected?: string; designMode?: string; policyPreset
 }
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('FAREMA control arms leave the generic preset and respect a user selection', async () => {
+  for (const arch of ['off', 'conventional_ma']) {
+    const trial = { team_arch: arch }
+    const rt = runtime({ trial, selected: LEAD_PRESET, policyPreset: LEAD_PRESET })
+    try {
+      await rt.host.checkPreset()
+      assert.equal(rt.registry.selectedDefault, undefined)
+      const agent = rt.newSession('lead', LEAD_PRESET)
+      await rt.emit('agent/created', { agent, source: 'startup' })
+      assert.deepEqual(rt.teamCalls, [])
+    } finally { rt.close() }
+    const custom = runtime({ trial, selected: 'custom' })
+    try {
+      await custom.host.checkPreset()
+      assert.equal(custom.registry.selectedDefault, 'custom')
+    } finally { custom.close() }
+  }
+})
 
 test('first start: Autonomous makes the lead the default and records that the policy wrote it; no file is created', async () => {
   const rt = runtime()

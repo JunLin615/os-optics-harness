@@ -161,3 +161,42 @@ describe('User-Directed mode keeps the interactive question', { timeout: TIMEOUT
     await ended(rt, sessionId)
   })
 })
+
+for (const team_arch of ['off', 'conventional_ma']) {
+  test('FAREMA ' + team_arch + ' controls delegation and workflow children in the running host', { timeout: TIMEOUT }, async () => {
+    const rt = await startWorkbenchRuntime({
+      label: 'farema-' + team_arch, pluginTarball: tarball(), composition: true,
+      env: { OS_OPTICS_FAREMA: JSON.stringify({ team_arch }) },
+    }) as Runtime
+    try {
+      for (const scenario of ['subagent-ask', 'workflow-ask']) {
+        const id = await start(rt, 'Check the aperture. [os-optics-mock:' + scenario + ']')
+        const trace = await ended(rt, id)
+        assertCompleted(trace, scenario)
+        const children = rt.childTraces(id)
+        if (team_arch === 'off') {
+          assert.equal(children.length, 0)
+          assert.ok(trace.some(r => r.type === 'tool/result' && r.data?.error?.code === 'FAREMA_DISABLED'))
+        } else {
+          assert.ok(children.length > 0, scenario)
+          assertDenied(children[0]!.trace, scenario)
+        }
+      }
+    } finally { await rt.stop() }
+  })
+}
+
+test('FAREMA can enable questions without switching out of autonomous design mode', { timeout: TIMEOUT }, async () => {
+  const rt = await startWorkbenchRuntime({
+    label: 'farema-interactive', pluginTarball: tarball(),
+    env: { OS_OPTICS_FAREMA: '{"unattended":false}' },
+  }) as Runtime
+  try {
+    const id = await start(rt, 'Check the aperture. [os-optics-mock:ask-user]')
+    await rt.waitForTrace(id, r => r.some(x => x.type === 'turn/start'), { timeoutMs: 30_000 })
+    const waited = await rt.api('session', 'wait', { sessionId: id, timeoutMs: 45_000 })
+    assert.equal(waited.reason, 'input-required')
+    await rt.api('session', 'cancel', { sessionId: id })
+    await ended(rt, id)
+  } finally { await rt.stop() }
+})

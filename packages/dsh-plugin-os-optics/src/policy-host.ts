@@ -13,6 +13,7 @@
  *    again (`blankPresetChanged`). Resumed and running Sessions and the user's own toggle are left alone; a failure is
  *    logged and never fails the Agent's creation. `agent-team.defaultEnabled` stays unset.
  */
+import { readTrial } from './farema.ts'
 import {
   LEAD_PRESET, defaultPresetPlan, blankPresetChanged, legacyMarker, legacyModeMigration, modeNow, newRootTeamMode,
   normalizeMode, readSettings, settingsPath, writeSettings, type ResolvedMode, type TeamSelection,
@@ -136,6 +137,10 @@ export async function savedTeamSelection(session: Session): Promise<{ saved: boo
 export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
                               env: NodeJS.ProcessEnv = process.env): { checkPreset(): Promise<void> } {
   const warn = onceLogger(ctx.logger)
+  const arch = readTrial(env)?.effective.team_arch ?? 'farema'
+  // In the controls return only the policy's own preset selection to the standard deployment
+  // default. Preserve explicit picks and never change the person's design mode.
+  const teamMode = (): ResolvedMode['mode'] => arch === 'farema' ? resolve().mode : 'user-directed'
   const resolve = (): ResolvedMode => {
     const resolved = modeNow(env)
     for (const message of resolved.warnings) warn(message)
@@ -234,7 +239,7 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
       if (!migrated) await migrate()
       const current = selected()
       if (current === null || disposed) return
-      const mode = resolve().mode
+      const mode = teamMode()
       const plan = defaultPresetPlan({ mode, selected: current, marker: marker(),
                                        leadAvailable: mode === 'autonomous' && current === undefined ? await lead() : true })
       if (plan === undefined || disposed) return
@@ -297,7 +302,7 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
         const preset = presetOf(agent)
         blank.set(agent.id, { preset })
         const { saved } = await savedTeamSelection(agent.session)
-        const action = newRootTeamMode({ mode: resolve().mode, preset, source, origin, saved })
+        const action = newRootTeamMode({ mode: teamMode(), preset, source, origin, saved })
         if (action === 'enable') await apply(agent, true, signal)
       } catch (error) {
         // A default, not a precondition: the Session starts with Team mode off.
@@ -320,7 +325,7 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
           const selection: TeamSelection = seq === undefined && saved === undefined
             ? 'none'
             : seq !== undefined && seq === ours.get(agent.id) ? (saved === true ? 'ours-on' : 'ours-off') : 'user'
-          const action = blankPresetChanged({ mode: resolve().mode, preset, selection })
+          const action = blankPresetChanged({ mode: teamMode(), preset, selection })
           // Decided against a turn that has started meanwhile: leave it.
           if (action === 'leave' || blank.get(sessionId) !== entry || entry.preset !== preset) return
           await apply(agent, action === 'enable')

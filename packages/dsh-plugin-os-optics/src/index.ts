@@ -26,6 +26,7 @@
  */
 import z from '@deepseek-ai/schemastery'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
+import { installTrial, readTrial } from './farema.ts'
 import { MODES, currentMode } from './policy.ts'
 import { installPolicy, type PolicyHostContext } from './policy-host.ts'
 import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
@@ -101,11 +102,15 @@ function kitHost(hostEnv: NodeJS.ProcessEnv): KitHostRunner {
 }
 
 export function apply(ctx: HostContext, config: HostConfig): void {
+  const trial = readTrial(process.env)
+  if (trial) installTrial(ctx as unknown as ProgressHostContext & IdentityContext, trial)
   let provider: ProjectSkillProvider | undefined
-  ctx.skills.registerProvider((control) => {
-    provider = new ProjectSkillProvider(ctx.logger, control)
-    return provider
-  })
+  if (trial?.effective.method_inheritance !== false) {
+    ctx.skills.registerProvider((control) => {
+      provider = new ProjectSkillProvider(ctx.logger, control)
+      return provider
+    })
+  }
   // "Use for new chats" (Start view) sets the default model only after Test connection passed for it here.
   const passes = new RecentPasses()
   installConnectionTest(ctx as unknown as ConnectionHostContext, process.env, (result) => { passes.record(result) })
@@ -140,7 +145,7 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
   const team = installTeamObserver(ctx as unknown as ObserverContext, {
-    modeInForce: () => currentMode(process.env), isStopped: isDesignStopped, bindings: designBindings,
+    trial, modeInForce: () => currentMode(process.env), isStopped: isDesignStopped, bindings: designBindings,
   })
   installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })
   ctx.on('fs/observed', (target, _observation, actor) => {
