@@ -12,6 +12,7 @@
 // null), and `team status` reports one Kit-like review row per review (`observations.reviews`, with that basis): final
 // once a `final` judgement was submitted, independent when its writer is not the starter, no commits or mandate
 // changes counted.
+import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -33,7 +34,19 @@ const append = (event) => {
   const actor = env.DSH_SESSION_ID === undefined ? {} : { actor: { session: env.DSH_SESSION_ID, ...(env.DSH_OSO_ROOT_SESSION_ID === undefined ? {} : { root: env.DSH_OSO_ROOT_SESSION_ID }), ...(design === undefined ? {} : { design }), ...(variant === undefined ? {} : { variant }) } }
   appendFileSync(journal, JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, seq: events() + 1, ...event, ...actor }) + '\n')
 }
-const say = value => process.stdout.write(JSON.stringify(value) + '\n')
+// The host sends a fully expanded snapshot. Compute a receipt from the actual
+// Kit process environment, independently of the value the observer expects.
+const policy = env.DSH_OSO_FAREMA && JSON.parse(env.DSH_OSO_FAREMA)
+const effective = !policy || policy.team_arch === 'farema' ? policy : {
+  team_arch: policy.team_arch, unattended: policy.unattended,
+  role_isolation: false, secretary_handoff: false, task_persistence: false,
+  optical_review: false, mission_review: 'off', host_guard: false, method_inheritance: false,
+}
+const receipt = effective ? { farema: {
+  sha256: existsSync(join(logRoot, '.oso-shim', 'wrong-assignment')) ? '0'.repeat(64)
+    : createHash('sha256').update(JSON.stringify(effective, Object.keys(effective).sort())).digest('hex'),
+} } : {}
+const say = value => process.stdout.write(JSON.stringify({ ...value, ...receipt }) + '\n')
 const read = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : [])
 const headNode = () => {
   for (const dir of [cwd, env.DSH_OSO_DESIGN_WORKSPACE ?? cwd]) {
@@ -58,7 +71,9 @@ const reviewRows = () => {
 }
 const [group, action, ...rest] = argv
 
-if (group === 'optimize') {
+if (group === 'mode' && action === 'farema') {
+  say({ status: 'COMPLETED', active: Boolean(policy) })
+} else if (group === 'optimize') {
   say({ status: 'COMPLETED', outcome: 'FAIL', targets: [{ target: 'spot_radius', assessment: 'UNMET' }] })
 } else if (group === 'team' && action === 'init') {
   mkdirSync(teamDir, { recursive: true })
@@ -82,8 +97,18 @@ if (group === 'optimize') {
   say({ status: 'COMPLETED', id, path: `${teamRel}/reviews/${id}/brief-initial.md`,
         prompt: `Read ${teamRel}/reviews/${id}/brief-initial.md and follow it. Work in ${cwd}. [os-optics-mock-team:${script}]` })
 } else if (group === 'team' && action === 'review' && rest[0] === 'submit') {
-  append({ type: 'review', action: 'submit', id: rest[1], stage: rest[2] })
-  say({ status: 'COMPLETED', id: rest[1], stage: rest[2] })
+  // Match Kit's required --stage flag and positional report file. A
+  // positional stage with --file would leave a real review pending.
+  const flag = rest.indexOf('--stage')
+  const stage = rest[flag + 1]
+  const args = rest.filter((_, index) => index !== flag && index !== flag + 1)
+  if (flag < 1 || !['initial', 'final'].includes(stage) || args.length !== 3 || args[2].startsWith('-')) {
+    process.stderr.write('usage: team review submit ID --stage initial|final FILE\n')
+    process.exitCode = 4
+  } else {
+    append({ type: 'review', action: 'submit', id: args[1], stage })
+    say({ status: 'COMPLETED', id: args[1], stage })
+  }
 } else if (group === 'team' && action === 'status') {
   say({ status: 'COMPLETED', ...(design === undefined ? {} : { design }), observations: { reviews: reviewRows() } })
 } else if (group === 'team' && action === 'task' && rest[0] === 'instance') {

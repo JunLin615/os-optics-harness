@@ -1,10 +1,11 @@
 // Build the Host module (Node ESM: the project skill provider) and the browser bundle (a lazy-CJS factory
 // registered through window.__ModuleLoader__, the format DSH client modules use).
 import { build } from 'esbuild'
-import { readFileSync, rmSync, mkdirSync } from 'node:fs'
+import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { headlessPatch } from './headless-patch.mjs'
 import { PLATFORM_MODULES } from './platform-modules.mjs'
 import { LOCAL_KINDS, presetFromPatch } from '../src/client/local-presets.ts'
 
@@ -34,6 +35,22 @@ await build({
   banner: { js: "import { createRequire as __osoCreateRequire } from 'node:module';const require=__osoCreateRequire(import.meta.url);" },
 })
 
+// The command-line entry is installed beside its overlay in the private app.
+// Keep DSH services external so every registration shares the launcher's registry.
+await build({
+  absWorkingDir: root,
+  entryPoints: ['src/headless.ts'],
+  outfile: 'lib/os-optics-headless.mjs',
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node22',
+  packages: 'external',
+  alias: { '@deepseek-ai/dsh-headless/src/json-stream.ts': join(root, 'node_modules/@deepseek-ai/dsh-headless/src/json-stream.ts') },
+  legalComments: 'none',
+})
+writeFileSync(join(root, 'lib/os-optics-headless.patch.yml'), headlessPatch(join(root, '../../dsh/composition')))
+
 await build({
   absWorkingDir: root,
   entryPoints: ['src/client/index.tsx'],
@@ -55,4 +72,4 @@ await build({
   footer: { js: 'return module.exports}});' },
   logLevel: 'warning',
 })
-console.log(`built ${pkg.name}@${pkg.version}: lib/index.js, lib/client.js`)
+console.log(`built ${pkg.name}@${pkg.version}: lib/index.js, lib/client.js, headless module and overlay`)

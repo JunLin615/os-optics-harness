@@ -296,7 +296,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(lead.at(-1)!.env.DSH_OSO_REVIEW_EXPECTED, '1')
     // The reviewer's own Kit call: a fresh staff helper of the same conversation, not the starter.
     const own = log.filter(entry => entry.env.DSH_SESSION_ID === child.sessionId)
-    assert.deepEqual(own.map(entry => entry.argv.slice(0, 5).join(' ')), ['team review submit R1 initial'])
+    assert.deepEqual(own.map(entry => entry.argv.join(' ')), ['team review submit R1 --stage initial judgement.md'])
     for (const entry of own) {
       assert.equal(entry.env.DSH_OSO_PRESET, 'os-optics-staff')
       assert.equal(entry.env.DSH_OSO_CONTEXT, 'fresh')
@@ -440,9 +440,10 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.deepEqual(host.map(e => e.argv.slice(0, 4).join(' ')), ['team init --text Design the optics. [os-optics-mock-team:team-delegate-final]', 'team review start optical', 'team review start mission'])
     for (const e of host) assert.equal(e.env.DSH_OSO_PRESET, 'os-optics-lead')
     const reviewers = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff')
-    const submitted = reviewers.map(c => log.filter(e => e.env.DSH_SESSION_ID === c.sessionId).map(e => [e.argv.slice(0, 5).join(' '), e.env.DSH_OSO_AGENT_NAME, e.env.DSH_OSO_CONTEXT, e.env.DSH_OSO_PARENT_SESSION_ID]))
+    const submitted = reviewers.map(c => log.filter(e => e.env.DSH_SESSION_ID === c.sessionId).map(e => [e.argv.join(' '), e.env.DSH_OSO_AGENT_NAME, e.env.DSH_OSO_CONTEXT, e.env.DSH_OSO_PARENT_SESSION_ID]))
     assert.deepEqual(submitted.flat().sort(), [
-      ['team review submit R1 initial', 'optical-reviewer', 'fresh', id], ['team review submit R2 initial', 'mission-reviewer', 'fresh', id],
+      ['team review submit R1 --stage initial judgement.md', 'optical-reviewer', 'fresh', id],
+      ['team review submit R2 --stage initial judgement.md', 'mission-reviewer', 'fresh', id],
     ])
     assert.notEqual(reviewers[0]!.sessionId, reviewers[1]!.sessionId)
     const journal = readFileSync(join(ws.path, teamRel(ws.path), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
@@ -992,8 +993,8 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
   function reviewed(ws: string, root: string, variant?: string): void {
     for (const kind of ['optical', 'mission']) {
       const id = shim(ws, { session: root, root }, ['team', 'review', 'start', kind], variant).id
-      shim(ws, { session: `${root}-${kind}-reviewer`, root }, ['team', 'review', 'submit', id, 'initial'], variant)
-      shim(ws, { session: `${root}-${kind}-reviewer`, root }, ['team', 'review', 'submit', id, 'final'], variant)
+      shim(ws, { session: `${root}-${kind}-reviewer`, root }, ['team', 'review', 'submit', id, '--stage', 'initial', 'first.md'], variant)
+      shim(ws, { session: `${root}-${kind}-reviewer`, root }, ['team', 'review', 'submit', id, '--stage', 'final', 'last.md'], variant)
     }
   }
 
@@ -1071,7 +1072,7 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
     // the baseline reviews that predate its work do not.
     const next = await lead(ws, 'S-next')
     const own = shim(ws, { session: 'S-next', root: 'S-next' }, ['team', 'review', 'start', 'optical']).id
-    shim(ws, { session: 'S-next-r', root: 'S-next' }, ['team', 'review', 'submit', own, 'final'])
+    shim(ws, { session: 'S-next-r', root: 'S-next' }, ['team', 'review', 'submit', own, '--stage', 'final', 'last.md'])
     shim(ws, { session: 'S-next', root: 'S-next' }, ['team', 'review', 'start', 'mission'])
     reviewed(ws, 'S-first')
     assert.deepEqual(await next.stop(), [])

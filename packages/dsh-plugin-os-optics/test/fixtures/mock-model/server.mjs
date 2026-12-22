@@ -225,7 +225,7 @@ export const SCRIPTS = Object.freeze({
   'host-review': {
     steps: [
       { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
-      sh('os-optics-kit team review submit R1 initial --file judgement.md'),
+      sh('os-optics-kit team review submit R1 --stage initial judgement.md'),
     ],
     final: 'MOCK-FINAL: host-started review R1: initial judgement submitted.',
   },
@@ -319,11 +319,11 @@ export const SCRIPTS = Object.freeze({
   },
   // Host-started reviewers of a workspace's second and third Kit review (the Kit shim names the script by review id).
   'host-review-r2': {
-    steps: [sh('os-optics-kit team review submit R2 initial --file judgement.md')],
+    steps: [sh('os-optics-kit team review submit R2 --stage initial judgement.md')],
     final: 'MOCK-FINAL: host-started review R2: initial judgement submitted.',
   },
   'host-review-r3': {
-    steps: [sh('os-optics-kit team review submit R3 initial --file judgement.md')],
+    steps: [sh('os-optics-kit team review submit R3 --stage initial judgement.md')],
     final: 'MOCK-FINAL: host-started review R3: initial judgement submitted.',
   },
   'team-simple': {
@@ -363,7 +363,7 @@ export const SCRIPTS = Object.freeze({
   'staff-review': {
     steps: [
       { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
-      sh('os-optics-kit team review submit R1 initial --file judgement.md'),
+      sh('os-optics-kit team review submit R1 --stage initial judgement.md'),
       { tool: 'read', args: { file_path: '.os-optics/team/journal.jsonl' } },
     ],
     final: 'MOCK-FINAL: review R1 initial judgement submitted.',
@@ -549,6 +549,8 @@ export function systemFacts(body) {
   const system = systemMessages.map(m => contentText(m.content)).join('\n')
   const all = messages.map(m => contentText(m?.content)).join('\n')
   return {
+    osRole: system.match(/You are (?:the |a |an )?(lead|temporary staff|tactical commander|secretary) (?:on|of) an OS Optics optical design team/i)?.[1] ?? null,
+    trial: system.match(/OS Optics FAREMA assignment ([a-f0-9]{64})/)?.[1] ?? null,
     progressCount: system.split(PROGRESS_SENTENCE).length - 1,
     progressAt: system.indexOf(PROGRESS_SENTENCE),
     personaAt: system.search(/powered by the .* model/),

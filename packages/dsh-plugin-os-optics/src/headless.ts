@@ -1,0 +1,207 @@
+/**
+ * One-shot OS Optics driver on the private, pinned DSH runtime. Uses DSH's
+ * headless argument parser, session lease, tool loop, and JSON projection.
+ * Unlike the generic driver it mounts the same real role presets on creation
+ * and resume. No HTTP server, GUI profile, or user-installed DSH is involved.
+ * Adapted from @deepseek-ai/dsh-headless 0.3.0-rc.2 (MIT, see NOTICE.md).
+ */
+import { randomUUID } from 'node:crypto'
+import { text as readText } from 'node:stream/consumers'
+import type { Context } from '@deepseek-ai/cordis'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import { installModelSelection, type Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-agent-team'
+import type {} from '@deepseek-ai/dsh-cmdline'
+import type {} from '@deepseek-ai/dsh-fs'
+import type {} from '@deepseek-ai/dsh-headless/startup'
+import type {} from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type {} from '@deepseek-ai/dsh-session-query'
+import type {} from '@deepseek-ai/dsh-subagent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
+import { boundJsonLine, projectJsonRun } from '@deepseek-ai/dsh-headless/src/json-stream.ts'
+import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { LEAD_PRESET, modeNow } from './policy.ts'
+import { installTeamMode, savedTeamSelection, type PolicyHostContext } from './policy-host.ts'
+import { installRuntime, type RuntimeContext } from './runtime.ts'
+
+export const name = 'os-optics-headless'
+export const inject = ['headlessStartup', 'skills', 'agentPresets', 'agents', 'sessions', 'agentDefaultModel',
+  'fs', 'subagents', 'agentTeams', 'sessionQuery', 'permissionPresets', 'approval']
+
+interface Assignment {
+  v: 1
+  preset: string
+  sha256: string | null
+}
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    'plugin:os-optics/headless': Assignment
+  }
+}
+
+/** Joining a pre-existing team or a different experiment would contaminate the run. */
+function validateRoot(header: { cwd?: string; origin?: string }, cwd: string, preset: string | null | undefined,
+                      expected: Assignment) {
+  if (header.origin === 'subagent') throw new Error('Cannot drive a helper as the lead')
+  if (header.cwd !== cwd) throw new Error('The requested session belongs to a different workspace')
+  if (preset !== expected.preset && !(preset === null && expected.sha256 === null)) {
+    throw new Error('Session preset differs from this OS Optics run. Start a new session.')
+  }
+}
+
+async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promise<Agent> {
+  const resume = ctx.headlessStartup.sessionId
+  const id = (resume ?? 'session-' + randomUUID()) as SessionId
+  const selection = ctx.agentDefaultModel.currentSelection()
+  let legacy = false
+  const setup = async (scope: Context, agent: Agent) => {
+    if (resume !== undefined) {
+      // Validate again on the actual writer lease, before appending anything.
+      const preset = ctx.agentPresets.presetForSession(agent.session)
+      validateRoot(agent.session.header, cwd, preset, expected)
+      const records = (await agent.session.readEvents()).map(pluginRecordOf)
+        .filter(record => record?.type === 'plugin:os-optics/headless')
+      const previous = records[0]?.data as Partial<Assignment> | undefined
+      legacy = preset === null && expected.sha256 === null && records.length === 0
+      if (!legacy && (records.length !== 1 || previous?.v !== 1 || previous.sha256 !== expected.sha256
+        || previous.preset !== expected.preset)) {
+        throw new Error('FAREMA assignment differs from the saved headless session. Start a new session.')
+      }
+    }
+    await ctx.agentPresets.mount(scope, expected.preset)
+    if (resume !== undefined) {
+      const last = agent.model.current()
+      const configured = { ...selection }
+      if (configured.reasoningEffort === undefined && last?.provider === selection.provider
+          && last.model === selection.model && last.reasoningEffort !== undefined) {
+        configured.reasoningEffort = last.reasoningEffort
+      }
+      agent.model.select(configured)
+    }
+    installModelSelection(scope)
+    if (resume === undefined || legacy) {
+      appendPluginRecord(agent.session, 'plugin:os-optics/headless', expected)
+    }
+  }
+  if (resume === undefined) {
+    return (await ctx.agents.create({ sessionId: id, meta: { cwd, agentPreset: expected.preset },
+      agentOptions: { ...selection }, setup })).agent
+  }
+  if (!id.trim() || ctx.agents.get(id)) throw new Error('Expected a saved, idle session ID')
+  if (!ctx.get('sessionPersistence') || !ctx.get('sessionQuery')) throw new Error('Session persistence unavailable')
+  using observation = await ctx.sessionQuery.observeSession(id)
+  validateRoot(observation.header, cwd, observation.projections?.values.agentPreset, expected)
+  const { agent } = await ctx.agents.resume({ resumeSessionId: id, agentOptions: { ...selection }, setup })
+  // The first OS Optics turn of an old unassigned CLI session is a resume to DSH.
+  // Give it the new lead default once, preserving any explicit team selection.
+  if (legacy && expected.preset === LEAD_PRESET && (await savedTeamSelection(agent.session)).saved === undefined) {
+    await ctx.agentTeams.setEnabled(agent, true)
+  }
+  return agent
+}
+
+/** Finish only after the answer survives the delivery check and every helper wake. */
+async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Promise<number> {
+  const json = ctx.headlessStartup.json
+  const projection = json ? projectJsonRun(ctx, agent, process.stdout, { cwd }) : undefined
+  let answer = ''
+  let reason: SessionEvent<'turn/end'>['data']['reason'] | undefined
+  let failure: { error: unknown; seq: number } | undefined
+  let streaming = false
+  const endStream = () => {
+    if (streaming) process.stderr.write('\n')
+    streaming = false
+  }
+  const stopStream = json ? undefined : ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
+    if (subject !== agent) return
+    if (frame.type !== 'chunk' || frame.chunk.type !== 'reasoning-delta') return endStream()
+    if (!streaming) process.stderr.write('dsh: reasoning:\n')
+    process.stderr.write(frame.chunk.text)
+    streaming = true
+  })
+  const stopErrors = ctx.on('agent/error', ({ agent: subject, error }) => {
+    if (subject === agent) failure = { error, seq: agent.session.seq }
+  })
+  const start = agent.session.seq
+  let started = false
+  const stop = agent.ctx.on('session/event', (session, event) => {
+    if (session !== agent.session || event.seq < start) return
+    if (event.type === 'turn/start') { started = true; reason = undefined; answer = '' }
+    if (!started) return
+    if (event.type === 'assistant/message') {
+      const text = extractTextContent(event.data.message.content)
+      if (text) answer = text
+    }
+    if (event.type === 'turn/end') {
+      reason = event.data.reason
+      if (failure && event.seq >= failure.seq) failure = undefined
+    }
+  })
+  try {
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: task }], source: { kind: 'user' } }))
+    for (;;) {
+      await agent.whenIdle()
+      const seq = agent.session.seq
+      if (!await ctx.subagents.waitForTreeWork(agent) && agent.status === 'idle' && seq === agent.session.seq) break
+    }
+    await ctx.sessions.flush(agent.session)
+    if (failure) throw failure.error
+    if (projection) projection.finish(answer, reason)
+    else process.stdout.write(answer + '\n')
+    if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
+    return reason?.kind === 'completed' ? 0 : 1
+  } finally {
+    stop()
+    stopErrors()
+    stopStream?.()
+    endStream()
+    projection?.dispose()
+  }
+}
+
+async function run(ctx: Context): Promise<number> {
+  const trial = installRuntime(ctx as unknown as RuntimeContext)
+  const farema = (trial?.effective.team_arch ?? 'farema') === 'farema'
+  const mode = farema ? modeNow(process.env).mode : 'user-directed'
+  installTeamMode(ctx as unknown as PolicyHostContext, () => mode)
+  await ctx.get('loader')?.await()
+  for (const service of ['systemPrompt', 'shellEnv', 'tools'] as const) {
+    if (!ctx.get(service)) throw new Error('Missing OS Optics runtime service: ' + service)
+  }
+  const { task, permissionMode, approvalPolicy, additionalWritableRoots } = ctx.headlessStartup
+  if (permissionMode !== undefined) ctx.permissionPresets.resolve(permissionMode)
+  if (additionalWritableRoots?.some(root => !ctx.get('sandboxPolicy')?.additionalWritableRoots?.includes(root))) {
+    throw new Error('Unrecognized --add-dir grant')
+  }
+  const prompt = task === undefined || task === '-' ? await readText(process.stdin) : task
+  if (!prompt.trim()) throw new Error('A task is required')
+  const preset = mode === 'autonomous' ? LEAD_PRESET : 'standard'
+  const cwd = ctx.fs.processPath(await ctx.fs.resolve('.'))
+  const agent = await openRoot(ctx, { v: 1, preset, sha256: trial?.sha256 ?? null }, cwd)
+  await agent.whenIdle()
+  if (!ctx.headlessStartup.sessionId && preset === LEAD_PRESET && !ctx.agentTeams.isEnabled(agent)) {
+    throw new Error('OS Optics lead started without the shared team board')
+  }
+  if (permissionMode !== undefined) ctx.permissionPresets.set(agent.session, permissionMode)
+  if (approvalPolicy !== undefined && ctx.approval.overrideOf(agent.session) !== approvalPolicy) {
+    setApprovalPolicy(agent.session, approvalPolicy)
+  }
+  return drive(ctx, agent, cwd, prompt)
+}
+
+export function apply(ctx: Context): void {
+  const exit = ctx.get('appExit')
+  if (!exit) throw new Error('OS Optics headless requires the DSH launcher')
+  const json = ctx.headlessStartup.json
+  void run(ctx).then(exit, (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error)
+    if (json) process.stdout.write(boundJsonLine({ type: 'error', message }) + '\n')
+    process.stderr.write('OS Optics: ' + message + '\n')
+    exit(1)
+  })
+}

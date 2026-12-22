@@ -1,5 +1,9 @@
 # Third-party notice
 
+`lib/os-optics-headless.mjs` includes the JSON event projection from `@deepseek-ai/dsh-headless` 0.3.0-rc.2
+(`src/json-stream.ts`). The one-shot driver in `src/headless.ts` adapts that package's runner for preset-aware
+sessions. The license below covers both. The progress section is included in both runtime entries.
+
 `lib/index.js` of this package contains a prompt section adapted from `@deepseek-ai/dsh-progress-updates`
 (DeepSeek Harness, `packages/context/progress-updates`, commit `4ed4fe5b48`, merged in `e5327f90c57f`). The adapted
 source is `src/progress-updates.ts`: the upstream guidance sentence is kept verbatim; OS Optics adds one sentence and

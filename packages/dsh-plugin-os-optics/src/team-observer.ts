@@ -878,7 +878,7 @@ const NODE_HISTORY = new RegExp(`${KIT}node\\s+(log|show)\\b`)
  */
 export function isolationDenial(tool: string, args: unknown, review: { id: string; kind: string; brief: string }): string | undefined {
   const reason = `Review ${review.id} judges the design before it sees the team's records. Until you submit your `
-    + `initial judgement (\`os-optics-kit team review submit ${review.id} initial ...\`), read only your brief, the `
+    + `initial judgement (\`os-optics-kit team review submit ${review.id} --stage initial FILE\`), read only your brief, the `
     + 'project files and your own runs; stage two then gives you the history. (This keeps the first judgement '
     + 'independent; it is not a sandbox.)'
   const record = args as Record<string, unknown> | null

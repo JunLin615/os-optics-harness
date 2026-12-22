@@ -16,6 +16,8 @@
   },
   "files": [
     "lib/index.js",
+    "lib/os-optics-headless.mjs",
+    "lib/os-optics-headless.patch.yml",
     "lib/client.js",
     "lib/client.js.map",
     "cordis.patch.yml",
