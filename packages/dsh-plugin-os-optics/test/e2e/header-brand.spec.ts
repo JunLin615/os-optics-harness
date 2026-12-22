@@ -285,9 +285,11 @@ test.describe('header and Viewer layout', () => {
         expect(mark.paths.map(p => p.d)).toEqual([...OS_OPTICS_MARK_PATHS])
         // currentColor: the glyph takes the colour of the text around it, in light and dark alike.
         for (const p of mark.paths) expect(p.fill).toBe(mark.color)
-        // The glyph fills the crop (60 units): it reads at the size the slot gives it.
-        expect(mark.glyph[3]).toBeGreaterThan(54)
       }
+      // The glyph fills the crop (60 units) of every mark on screen (the minimized pill's is not displayed here).
+      const shown = marks.filter(mark => mark.size[0] > 0 && mark.size[1] > 0)
+      expect(shown.length, 'header, sidebar and About marks on screen').toBeGreaterThanOrEqual(3)
+      for (const mark of shown) expect(mark.glyph[3]).toBeGreaterThan(54)
       // No earlier mark and no runtime fallback (the DeepSeek fish) anywhere in the document.
       const html = await page.content()
       expect(html).not.toContain('M18 3c5 4 7.5 9 7.5 15')
