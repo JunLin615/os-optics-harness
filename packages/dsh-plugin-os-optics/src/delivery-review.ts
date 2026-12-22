@@ -61,6 +61,8 @@ export interface DeliveryFacts {
    * started (`reviewCoverage`). Opening a review covers nothing.
    */
   readonly covered: ReadonlySet<ReviewKind>
+  /** Only the requested kinds can trigger work. Coverage remains evidence of completed reviews alone. */
+  readonly required?: readonly ReviewKind[]
   /** Reviews this conversation opened at all (the lead or the host). */
   readonly ownReviews: number
   /** The host's one review attempt of this conversation was already made. */
@@ -102,7 +104,7 @@ export function deliveryDecision(f: DeliveryFacts): DeliveryVerdict {
   if (f.outcomeAfterWork) return { act: 'none', why: 'outcome' }
   if (!f.workAfterCheckpoint) return { act: 'none', why: 'before-checkpoint' }
   if (f.waiting) return { act: 'none', why: 'waiting' }
-  const missing = REVIEW_KINDS.filter(kind => !f.covered.has(kind))
+  const missing = (f.required ?? REVIEW_KINDS).filter(kind => !f.covered.has(kind))
   if (missing.length === 0) return { act: 'none', why: 'covered' }
   if (f.checks >= MAX_DELIVERY_CHECKS) return { act: 'none', why: 'checks' }
   const surface = (why: SurfaceWhy): DeliveryVerdict => (f.stated ? { act: 'none', why: 'stated' } : { act: 'surface', missing, why })
@@ -233,7 +235,7 @@ function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): stri
  * `rows === null` (the record could not be read): nothing is covered.
  */
 export function reviewCoverage(rows: readonly unknown[] | null, root: string, atWork: ReadonlySet<string> = new Set(),
-                               scope?: ReviewScope):
+                               scope?: ReviewScope, required: readonly ReviewKind[] = REVIEW_KINDS):
 { covered: Set<ReviewKind>; gaps: string[]; records: string[] } {
   const covered = new Set<ReviewKind>()
   const gaps: string[] = []
@@ -245,7 +247,7 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
   const ours = (row: KitReviewRow): boolean => (scope === undefined
     ? typeof row.started_by?.root === 'string' && row.started_by.root === root
     : typeof row.started_by?.design === 'string' && row.started_by.design === scope.design)
-  for (const kind of REVIEW_KINDS) {
+  for (const kind of required) {
     const everyone = all.filter(row => row.kind === kind)
     const mine = everyone.filter(ours)
     const good = mine.filter(row => row.stage === 'final' && row.independent === true

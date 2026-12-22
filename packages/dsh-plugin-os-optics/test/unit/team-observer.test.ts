@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { FAREMA_ENV, SHELL_TRIAL, readTrial } from '../../src/farema.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -2067,4 +2068,115 @@ test('P4.4 runtime: a Kit without the mark command is tolerated (no error, not a
   await flaky.write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' }, summary: 'again' })
   assert.equal(flaky.marks().length, 2)
   assert.ok(infos.some(m => /marked node abcdef12/.test(m)))
+})
+
+function trialFor(params: object) {
+  return readTrial({ [FAREMA_ENV]: JSON.stringify(params) })!
+}
+
+function trialKit(sha256: string): (args: readonly string[]) => KitRun {
+  return args => {
+    const id = args[3] === 'mission' ? 'R2' : 'R1'
+    const prompt = 'Read .os-optics/team/reviews/' + id + '/brief-initial.md and follow it.'
+    const data = { status: 'COMPLETED', active: true, farema: { sha256 }, id, prompt }
+    return { exit: 0, stdout: JSON.stringify(data) + '\n', stderr: '' }
+  }
+}
+
+test('FAREMA delivery only commissions enabled reviews, after a Kit handshake with the same assignment', async () => {
+  for (const params of [{ optical_review: false }, { mission_review: 'off' }, { mission_review: 'full_history' },
+    { optical_review: false, mission_review: 'off' }]) {
+    const trial = trialFor(params)
+    const f = deliveryRuntime({ options: { trial, platform: 'linux' }, kit: trialKit(trial.sha256) })
+    await delegateThenWork(f)
+    await stopTurn(f)
+    const enabled = [params.optical_review !== false && 'optical', params.mission_review !== 'off' && 'mission'].filter(Boolean)
+    assert.deepEqual(f.kitCalls.filter(c => c.args[1] === 'review').map(c => c.args[3]), enabled)
+    assert.equal(f.starts.length, enabled.length)
+    if (enabled.length === 0) assert.equal(f.kitCalls.length, 0)
+    else assert.deepEqual(f.kitCalls[0]!.args, ['mode', 'farema'])
+    for (const call of f.kitCalls) {
+      assert.deepEqual(JSON.parse(call.env[FAREMA_ENV]!), trial.requested)
+      assert.equal(call.env[FAREMA_ENV], call.env[SHELL_TRIAL])
+    }
+  }
+})
+
+test('FAREMA mismatched Kit does not get to open a journal or start a reviewer', async () => {
+  const f = deliveryRuntime({ options: { trial: trialFor({}), platform: 'linux' }, kit: trialKit('different') })
+  await delegateThenWork(f)
+  const notices = await stopTurn(f)
+  assert.equal(f.starts.length, 0)
+  assert.deepEqual(f.kitCalls.map(c => c.args), [['mode', 'farema']])
+  assert.match(JSON.stringify(notices), /FAREMA/)
+})
+
+test('FAREMA host guard off never steers, wakes or starts a helper, and still observes design work', async () => {
+  for (const params of [{ host_guard: false }, { team_arch: 'off' }, { team_arch: 'conventional_ma' }]) {
+    const f = correctiveRuntime({ options: { trial: trialFor(params) } })
+    for (const branch of ['a', 'b', 'c', 'd']) {
+      await call(f, 'S-lead', 'os-optics-kit node commit --branch ' + branch)
+      assert.deepEqual(await step(f, 'S-lead'), [])
+    }
+    await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
+    assert.equal(f.observer.reviewExpected('S-lead'), true)
+    assert.deepEqual(await stopTurn(f), [])
+    assert.equal(f.starts.length, 0)
+    assert.equal(f.kitCalls.length, 0)
+  }
+})
+
+test('FAREMA optical ablation suppresses the corrective path independently of mission review', async () => {
+  const f = correctiveRuntime({ options: { trial: trialFor({ optical_review: false }) } })
+  assert.deepEqual(await ignoreCheckpoint(f), [])
+  assert.equal(f.kitCalls.length, 0)
+  assert.equal(f.starts.length, 0)
+  const signal: Signal = { kind: 'routes', detail: 'branch' }
+  assert.doesNotMatch(checkpointText(signal, { helpers: 0, reviews: 0, team: false }, ['mission']), /start optical/)
+  assert.doesNotMatch(reviewCheckText({ review: { status: 'PARTIAL' } }, 'id', ['optical'])!, /mission/)
+  assert.equal(reviewCheckText({ review: { status: 'PARTIAL' } }, 'id', []), undefined)
+})
+
+test('FAREMA isolation, host reminders and task continuity are separate dispatch decisions', () => {
+  assert.equal(guard({ binding: review, tool: 'subagent_fork', hostGuard: false }).kind, 'deny')
+  assert.equal(guard({ binding: review, tool: 'subagent_fork', roleIsolation: false }).kind, 'allow')
+  assert.equal(guard({ binding: task, bound: [helper({ ended: true })], taskPersistence: false, hostGuard: false }).kind, 'deny')
+  assert.equal(guard({ binding: task, bound: [helper({ ended: true })], taskPersistence: true }).kind, 'allow')
+  const rows = reviewCoverage([], 'S-lead', new Set(), undefined, ['mission'])
+  assert.equal(rows.covered.size, 0)
+  assert.doesNotMatch(JSON.stringify(rows.gaps), /optical/)
+})
+
+test('FAREMA notices omit disabled reviews and respect completed work', () => {
+  const signal: Signal = { kind: 'routes', detail: 'branch' }
+  assert.doesNotMatch(correctiveText(signal, { name: 'staff', review: 'R1' }, false), /mission/)
+  const partial = reviewCheckText({ review: { status: 'PARTIAL' } }, 'id', ['mission'])!
+  assert.match(partial, /only consider the enabled review if it is still missing/i)
+  assert.doesNotMatch(partial, /optical/)
+})
+
+test('FAREMA initial reviewer history access follows the assigned kind and timing', async () => {
+  for (const [kind, shared, full, expected] of [
+    ['optical', false, false, 'deny'], ['optical', true, false, 'allow'],
+    ['mission', false, false, 'deny'], ['mission', true, false, 'deny'], ['mission', false, true, 'allow'],
+  ] as const) {
+    const trial = trialFor({ optical_review: kind === 'optical', role_isolation: !shared,
+      mission_review: kind === 'optical' ? 'off' : full ? 'full_history' : 'staged' })
+    const f = deliveryRuntime({ options: { trial, platform: 'linux' }, kit: trialKit(trial.sha256) })
+    await delegateThenWork(f)
+    await stopTurn(f)
+    assert.equal(f.starts.length, 1)
+    const team = join(f.workspace, '.os-optics/team')
+    mkdirSync(team, { recursive: true })
+    writeFileSync(join(team, 'journal.jsonl'), JSON.stringify({
+      schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', action: 'start',
+      id: kind === 'mission' ? 'R2' : 'R1', kind, actor: { session: 'S-lead', root: 'S-lead' },
+    }) + '\n')
+    f.agents.set('S-review', { id: 'S-review', status: 'running', session: { header: {
+      id: 'S-review', origin: 'subagent', parentSession: 'S-lead', agentPreset: STAFF_PRESET,
+    } }, ctx: {} })
+    const decision = await f.observer.beforeCall({ agent: f.agents.get('S-review'), name: 'bash',
+      arguments: { command: 'os-optics-kit team status' } })
+    assert.equal(decision.kind, expected, JSON.stringify(trial.effective))
+  }
 })

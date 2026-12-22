@@ -17,6 +17,7 @@
  * The mode in force is the policy's (`currentMode`: `OS_OPTICS_DESIGN_MODE`, else the Kit settings file, else
  * autonomous), read at each question, so a change in the header or with `os-optics-kit mode` applies at once.
  */
+import { readTrial, type Trial } from './farema.ts'
 import { STAFF_PRESET, currentMode, type DesignMode } from './policy.ts'
 
 /** Tools that suspend the turn until a human answers. */
@@ -63,6 +64,7 @@ export function decideRole(tool: string, preset: string | undefined): RoleDecisi
 }
 
 export interface ModeSources {
+  readonly trial?: Trial
   /** The design mode in force (the policy's `currentMode`). */
   mode(): Promise<DesignMode>
   /** The preset an agent is composed under, when the preset registry runs. */
@@ -72,10 +74,10 @@ export interface ModeSources {
 /** The policy's own sources: the mode from `env` and the Kit settings file. */
 export function policySources(env: NodeJS.ProcessEnv = process.env,
                               presetOf?: (agent: unknown) => string | undefined): ModeSources {
-  return { mode: () => currentMode(env), ...(presetOf === undefined ? {} : { presetOf }) }
+  return { trial: readTrial(env), mode: () => currentMode(env), ...(presetOf === undefined ? {} : { presetOf }) }
 }
 
-interface Execution { readonly name: string; readonly agent?: unknown }
+interface Execution { readonly name: string; readonly arguments?: unknown; readonly agent?: unknown }
 type PreDecision = { kind: 'allow' } | { kind: 'deny'; reason: string; info?: { name: string; code: string } }
   | { kind: 'cancel' } | { kind: 'ask'; reason?: string }
 
@@ -91,11 +93,25 @@ export interface GuardContext {
  */
 export function installAutonomyGuard(ctx: GuardContext, sources: ModeSources): void {
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (BOARD_TOOL.test(exec.name)) {
+    const policy = sources.trial?.effective
+    if (policy) {
+      const helper = exec.name.startsWith('subagent')
+      const preset = (exec.arguments as { agent_preset?: unknown } | null)?.agent_preset
+      // Workflow scripts can start children directly. Nested calls from run_code pass this same gate.
+      const single = policy.team_arch === 'off' && (helper || exec.name === 'workflow'
+        || BOARD_TOOL.test(exec.name) || ['wait_agent', 'interrupt_agent', 'send_message', 'list_agents'].includes(exec.name))
+      const masked = helper && typeof preset === 'string' && (
+        (policy.team_arch !== 'farema' && preset.startsWith('os-optics-'))
+        || (!policy.secretary_handoff && preset === 'os-optics-secretary')
+        || (!policy.optical_review && policy.mission_review === 'off' && preset === STAFF_PRESET))
+      if (single || masked) return { kind: 'deny', info: { name: 'OsOpticsFarema', code: 'FAREMA_DISABLED' },
+        reason: 'This delegation is disabled by the experiment. Continue with the permitted tools.' }
+    }
+    if (BOARD_TOOL.test(exec.name) && policy?.role_isolation !== false) {
       const role = decideRole(exec.name, exec.agent === undefined ? undefined : sources.presetOf?.(exec.agent))
       if (role.kind === 'deny') return role
     }
-    if (!BLOCKING_TOOLS.has(exec.name)) return next()
+    if (!BLOCKING_TOOLS.has(exec.name) || policy?.unattended === false) return next()
     const decision = decide(exec.name, await sources.mode())
     return decision.kind === 'deny' ? decision : next()
   }, { prepend: true })
