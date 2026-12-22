@@ -13,7 +13,8 @@
  *   expanded) nor the copied diagnostics names the runtime or shows the runtime's version;
  * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics only (no "Built on
  *   DeepSeek Harness" line, no runtime version), and the default workspace is named in the user's language while a
- *   title the user chose stays.
+ *   title the user chose stays;
+ * - every OS Optics mark in the app (header, sidebar brand, About) is the glyph of `icon.svg` (#06) in the text colour.
  *
  * Full-window screenshots go to OS_OPTICS_HO_EVIDENCE when set, else to the test's output folder.
  */
@@ -26,6 +27,7 @@ import { en as wbEn, zh as wbZh } from '../../src/client/locales.ts'
 import { EVENTS_PATH, LAYOUT_REASON_MAX } from '../../src/client/layout-events.ts'
 import { DEFAULT_WORKSPACE_TITLES } from '../../src/client/brand-logic.ts'
 import { DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY } from '../../src/client/viewer-layout.ts'
+import { OS_OPTICS_MARK_PATHS, OS_OPTICS_MARK_VIEWBOX } from '../../src/client/mark.ts'
 
 const PRODUCT_VERSION = '1.1.0-rc.1'
 /** The plugin's manifest: its version (About's details) and the runtime it is pinned to (`engines.dsh`, never shown). */
@@ -258,6 +260,42 @@ test.describe('header and Viewer layout', () => {
       }
     })
   }
+
+  test('every OS Optics mark in the app is mark #06, drawn in the text colour and at full size', async ({ browser }, info) => {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      const page = await newPage(browser, { colorScheme, size: SIZES[0] })
+      await openWorkbench(page, rt)
+      await expect(page.locator('[data-os-optics-header] .osw-brand > svg[data-os-optics-mark="06"]')).toHaveCount(1)
+      // The sidebar's brand slot draws the plugin's mark: without it the runtime would draw its own fallback there.
+      await expect.poll(async () => await page.locator('svg[data-os-optics-mark="06"]').count()).toBeGreaterThanOrEqual(2)
+      await page.locator('[data-os-optics-about]').click()
+      await expect(page.locator('[data-os-optics-about-panel] .osw-about-title > svg[data-os-optics-mark="06"]')).toHaveCount(1)
+      const marks = await page.evaluate(() => [...document.querySelectorAll('svg[data-os-optics-mark]')].map(svg => {
+        const r = svg.getBoundingClientRect()
+        const glyph = (svg as SVGSVGElement).getBBox()
+        return {
+          viewBox: svg.getAttribute('viewBox'), hidden: svg.getAttribute('aria-hidden'), size: [r.width, r.height],
+          paths: [...svg.querySelectorAll('path')].map(p => ({ d: p.getAttribute('d'), fill: getComputedStyle(p).fill })),
+          color: getComputedStyle(svg).color, glyph: [glyph.x, glyph.y, glyph.width, glyph.height],
+        }
+      }))
+      for (const mark of marks) {
+        expect(mark.viewBox).toBe(OS_OPTICS_MARK_VIEWBOX)
+        expect(mark.hidden).toBe('true')
+        expect(mark.paths.map(p => p.d)).toEqual([...OS_OPTICS_MARK_PATHS])
+        // currentColor: the glyph takes the colour of the text around it, in light and dark alike.
+        for (const p of mark.paths) expect(p.fill).toBe(mark.color)
+        // The glyph fills the crop (60 units): it reads at the size the slot gives it.
+        expect(mark.glyph[3]).toBeGreaterThan(54)
+      }
+      // No earlier mark and no runtime fallback (the DeepSeek fish) anywhere in the document.
+      const html = await page.content()
+      expect(html).not.toContain('M18 3c5 4 7.5 9 7.5 15')
+      expect(html).not.toContain('M22.9168 1.43018')
+      await page.screenshot({ path: shotPath(`mark-06-${colorScheme}`, info.outputDir) })
+      await page.context().close()
+    }
+  })
 
   test('the About panel opens below the header and inside the window', async ({ browser }, info) => {
     for (const locale of ['en-US', 'zh-CN']) {
