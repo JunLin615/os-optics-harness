@@ -35,6 +35,7 @@ import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mod
 import type { OnboardingControls } from './onboarding-controller.ts'
 import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
 import { StartView } from './StartView.tsx'
+import { OS_OPTICS_MARK_PATHS, OS_OPTICS_MARK_VIEWBOX } from './mark.ts'
 import {
   acceptsLayout, declinedLayout, layoutMessage, layoutStorage, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, viewShowsViewer, WORKBENCH_VIEWS,
   writeViewerLayout, type PostedLayout, type WorkbenchView,
@@ -168,13 +169,15 @@ function HeaderIcon({ name }: { name: keyof typeof ICON_PATHS }): ReactNode {
   )
 }
 
-/** OS Optics mark: a biconvex lens on an optical axis. */
+/**
+ * OS Optics mark (#06): the glyph of the package's `icon.svg` (two arcs and two offset bars) in `currentColor`,
+ * without the app icon's dark tile, cropped to the glyph (see `mark.ts`). Decorative: the product name beside it,
+ * or the slot's own label, carries the text.
+ */
 export function OsOpticsMark({ size }: { size: number }): ReactNode {
   return (
-    <svg width={size} height={size} viewBox="0 0 36 36" aria-hidden="true" focusable="false">
-      <path d="M18 3c5 4 7.5 9 7.5 15S23 29 18 33c-5-4-7.5-9-7.5-15S13 7 18 3z" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinejoin="round" />
-      <path d="M2 18h32" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-      <circle cx="18" cy="18" r="2.6" fill="currentColor" />
+    <svg width={size} height={size} viewBox={OS_OPTICS_MARK_VIEWBOX} aria-hidden="true" focusable="false" data-os-optics-mark="06">
+      {OS_OPTICS_MARK_PATHS.map(d => <path key={d} d={d} fill="currentColor" />)}
     </svg>
   )
 }
