@@ -287,7 +287,7 @@ test.describe('header and Viewer layout', () => {
         for (const p of mark.paths) expect(p.fill).toBe(mark.color)
       }
       // The glyph fills the crop (60 units) of every mark on screen (the minimized pill's is not displayed here).
-      const shown = marks.filter(mark => mark.size[0] > 0 && mark.size[1] > 0)
+      const shown = marks.filter(mark => (mark.size[0] ?? 0) > 0 && (mark.size[1] ?? 0) > 0)
       expect(shown.length, 'header, sidebar and About marks on screen').toBeGreaterThanOrEqual(3)
       for (const mark of shown) expect(mark.glyph[3]).toBeGreaterThan(54)
       // No earlier mark and no runtime fallback (the DeepSeek fish) anywhere in the document.
