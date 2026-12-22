@@ -198,7 +198,7 @@ for (const guard of [true, false]) {
         const staff = calls.find(row => row.env.DSH_OSO_PRESET === 'os-optics-staff')!
         assert.equal(staff.env.DSH_OSO_CONTEXT, 'fresh')
         assert.equal(staff.env.DSH_OSO_PARENT_SESSION_ID, result.id)
-        assert.equal(staff.argv.slice(0, 5).join(' '), 'team review submit R1 initial')
+        assert.equal(staff.argv.join(' '), 'team review submit R1 --stage initial judgement.md')
         assert.ok(JSON.stringify(readJsonl(result.children[0]!.file)).includes('REVIEW_STAGE_ONE'))
       }
     })
