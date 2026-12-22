@@ -11,7 +11,8 @@ Subject: [PATCH 25/25] Out of memory: a Host that ran out of memory says so in t
  apps/desktop/src/locale.ts         |   6 +-
  apps/desktop/src/main.ts           |   4 +
  apps/desktop/src/oso-host-exit.ts  | 159 +++++++++++++++++++++++++++++
- 6 files changed, 192 insertions(+), 11 deletions(-)
+ apps/desktop/tsconfig.client.json  |   3 +-
+ 7 files changed, 194 insertions(+), 12 deletions(-)
  create mode 100644 apps/desktop/src/oso-host-exit.ts
 
 diff --git a/apps/desktop/src/crash-report.ts b/apps/desktop/src/crash-report.ts
@@ -351,3 +352,17 @@ index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987e
 +  const lines = messages.osoOutOfMemorySummary === english.osoOutOfMemorySummary ? copy(english) : [...copy(messages), ...copy(english)]
 +  return [...lines, `Cause: ${evidence}. The full error and the Host's stderr tail follow below.`].join('\n')
 +}
+diff --git a/apps/desktop/tsconfig.client.json b/apps/desktop/tsconfig.client.json
+index d094b63eb0311ce2387bd8611b0a239507ba8328..e787124a173b8687f0aa2a392c180fd0354be619 100644
+--- a/apps/desktop/tsconfig.client.json
++++ b/apps/desktop/tsconfig.client.json
+@@ -9,7 +9,8 @@
+     "src/welcome-api.ts",
+     "src/locale.ts",
+     "src/oso-locale.ts",
+-    "src/oso-product.ts"
++    "src/oso-product.ts",
++    "src/oso-host-exit.ts"
+   ],
+   "references": [
+     {

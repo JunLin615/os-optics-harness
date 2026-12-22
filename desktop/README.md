@@ -350,6 +350,9 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   and `crash-report.ts` (transformed with `node:module` `stripTypeScriptTypes`, since they use parameter properties):
   the dialog for the kit#216 exit in English and Chinese, a long stderr tail, an ordinary exit and a failed restart
   as upstream, the copy in every dictionary, the report's summary and raw error, and the Host and main wiring.
+  The client-project test (`test/client-tsconfig.test.mjs`) follows, in the applied tree, the relative imports of
+  every file `apps/desktop/tsconfig.client.json` lists and fails on a module the list leaves out, which the desktop
+  build reports as TS6307 (patch 25 first left `oso-host-exit.ts`, imported by `locale.ts`, out).
   The plugin-install tests (`test/plugin-install.test.mjs`) run patch 5's `installOsoPlugin` from the series with a
   stand-in CLI that keeps a same-version package folder the way the package manager does: tar reading (ustar, pax,
   GNU long names), the file comparison, the manifest and lockfile check, upgrade, repair of a profile whose marker
