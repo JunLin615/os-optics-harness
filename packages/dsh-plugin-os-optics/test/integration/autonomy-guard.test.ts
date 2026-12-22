@@ -173,13 +173,18 @@ for (const team_arch of ['off', 'conventional_ma']) {
         const id = await start(rt, 'Check the aperture. [os-optics-mock:' + scenario + ']')
         const trace = await ended(rt, id)
         assertCompleted(trace, scenario)
-        const children = rt.childTraces(id)
         if (team_arch === 'off') {
-          assert.equal(children.length, 0)
+          assert.equal(rt.childTraces(id).length, 0)
           assert.ok(trace.some(r => r.type === 'tool/result' && r.data?.error?.code === 'FAREMA_DISABLED'))
         } else {
-          assert.ok(children.length > 0, scenario)
-          assertDenied(children[0]!.trace, scenario)
+          // A background helper can still be starting after the lead's first turn ends.
+          // Check the actual child turn, including its tool result and completion.
+          await rt.waitForTrace(id, () => rt.childTraces(id).length > 0, { timeoutMs: 30_000 })
+          const [child] = rt.childTraces(id)
+          assert.ok(child, scenario)
+          const childTurn = await ended(rt, child.sessionId)
+          assertDenied(childTurn, scenario)
+          assertCompleted(childTurn, scenario)
         }
       }
     } finally { await rt.stop() }
