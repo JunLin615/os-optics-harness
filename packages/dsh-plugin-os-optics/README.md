@@ -169,7 +169,8 @@ mission review, shared reviewer context and disabled handoffs are refused.
   A tool that asks for approval gets the same answer. Running jobs continue. The host sends no reminders, starts no reviewers
   and does not continue a finished run.
 - **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
-  cumulative CPU receipts. The shell then only handles files. With `manual`, nothing is metered and the shell is unrestricted.
+  cumulative CPU receipts. The shell then only handles files and Kit records. A Kit command that runs the Engine, such as
+  `node reproduce`, needs a job too. With `manual`, nothing is metered and the shell is unrestricted.
 - **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
   provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing. The
   process then leaves, even if the provider still holds a program of its own. That program is the provider's to stop.

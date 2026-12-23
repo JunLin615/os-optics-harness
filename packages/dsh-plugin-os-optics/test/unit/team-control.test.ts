@@ -135,7 +135,12 @@ describe('shell rules', () => {
     for (const command of ['ls -la', 'cat > run.py <<EOF\nprint(1)\nEOF', 'os-optics-kit node log HEAD', 'mkdir -p out && cp a out/', 'echo "$(date) hello"',
       "sed -n '1,5p' a.txt", "sed -i 's/one/some/g' a.txt", 'git -C sub log -3', 'git switch -c route-b', 'git add config',
       'git diff -- config', 'git config user.name', 'sed -n "1,20p" src/pipe', 'sed -i "s/x/y/" a/me', 'sed -ne 1p -e 2p a/e', 'command -v python3',
-      'case "$x" in a|b) ls;; (c) cat y;; esac', 'for i in 1 2; do ls; break; done', 'a=(1 2); echo x >| y', "echo $'it\\'s'; ls", "cat > notes.md <<'EOF'\nuse $(python3 x)\nEOF"]) {
+      'case "$x" in a|b) ls;; (c) cat y;; esac', 'for i in 1 2; do ls; break; done', 'a=(1 2); echo x >| y',
+      '[[ -f a && -d b ]] && echo yes', 'if [[ -f a || ( x =~ ^(a|b)$ ) ]]; then ls; fi', 'case $x in a) ls;; b|c) cat y;; (d|e) ls ;; esac; ls',
+      'if true; then case $x in a|b) ls;; esac; fi', '(case x in a) ls;; b) ls;; esac)', 'case x in\n  a)\n    ls\n    ;;\n  *)\n    cat y\nesac\nls',
+      'git -c core.quotepath=off status', 'git -c user.name=x commit -m y', 'seq 3 | tac', 'os-optics-kit skills show', 'os-optics-kit skills list',
+      'os-optics-kit cases show x', 'os-optics-kit -V', 'os-optics-kit summary run', 'os-optics-kit node verify', 'os-optics-kit node --help',
+      'os-optics-kit node solution list', 'os-optics-kit node show reproduce', 'python3 -m os_optics_kit node log', 'os-optics-kit node portfolio status', "echo $'it\\'s'; ls", "cat > notes.md <<'EOF'\nuse $(python3 x)\nEOF"]) {
       assert.equal(metered(command), undefined, command)
     }
     for (const command of ['python3 run.py', 'FOO=1 ./solve', 'ls; os-optics-kit optimize x.json', 'find . -exec python {} +', 'xargs python',
@@ -143,7 +148,11 @@ describe('shell rules', () => {
       'cat <<EOF\n$(python3 -c "print(1)")\nEOF', 'echo "see << EOF"\npython3 x.py', 'echo $(( $(python3 x) ))', 'cat <(python3 x)',
       "sed '1e python3 x' a", "sed 's/a/python3 x/e' a", "git -c alias.x='!python3 x' x", 'rg --pre python3 x', "sed -n -e 's/a/b/e' x", 'git rebase -x "python3 x" main',
       'git submodule foreach "python3 x"', "git config alias.x '!python3 x'", "echo $'\\'' ; python3 a", 'case x in x) python3 a;; esac',
-      'echo $(case x in x) python3 a;; esac)', 'a=($(python3 x))', 'command python3 x', 'sort --compress-program=python3 x']) {
+      'echo $(case x in x) python3 a;; esac)', 'a=($(python3 x))', 'command python3 x', 'os-optics-kit node reproduce HEAD; echo ran', 'python3 -m os_optics_kit node reproduce HEAD',
+      'os-optics-kit cases verify x', 'os-optics-kit node teleport', 'python3 -m os_optics_kit optimize x', 'python3 x -m os_optics_kit node log',
+      '[[ -f a ]] && python3 x', '[[ -f a ]]; python3 x', '[[ -n $(python3 x) && y ]]', 'echo [[ ; python3 x', "'[[' a ; python3 x", 'case x in a|b) ls;; c|d) python3 x;; esac',
+      'case x in a) ls;; esac; python3 x', 'case x in a) ls;; esac | python3 x', 'case x in esac; python3 x', 'case x in $(python3 x)) ls;; esac',
+      'case x in a) ls;; esac\npython3 x', 'echo case x in; python3 x', "git -c diff.external='python3 x' diff", 'git config diff.external x', 'sort --compress-program=python3 x']) {
       assert.equal(metered(command), 'NUMERICAL_ROUTE_REQUIRED', command)
     }
     assert.equal(shellRefusal('python3 run.py', { owner: true, metered: false }), undefined)
@@ -286,7 +295,7 @@ describe('controller', () => {
 
   test('cumulative receipts are charged once, and a transient failure is repeated once', async () => {
     const attempts: number[] = []
-    const { controller, of } = setup({}, { async run(request, { onReceipt }) {
+    const { controller, events, of } = setup({}, { async run(request, { onReceipt }) {
       attempts.push(request.attempt)
       const running = receiptOf(request, { status: 'running', user_us: 20, system_us: 4 })
       delete (running as any).reconciled
@@ -299,6 +308,7 @@ describe('controller', () => {
     const result = await controller.runJob('root', JOB, never)
     assert.deepEqual([attempts, result.charged_us, result.output], [[1, 2], 70, 'text'])
     assert.equal(of('retry').length, 1)
+    assert.equal(events.find(event => event.action === 'retry')?.role, 'lead')
     assert.equal(of('receipt').length, 4)
     assert.equal(controller.report().spent_us, 70)
     assert.ok(controller.report().qualified)
@@ -422,11 +432,28 @@ describe('controller', () => {
     assert.equal(told?.aborted, true)
   })
 
+  test('a reading that arrives while a provider prepares a review is reported as late', async () => {
+    const { controller, events, starts, of } = setup({ arm: 'Full' })
+    let ready = (): void => {}
+    controller.providePackets({ name: 'slow', freeze: () => new Promise((resolve) => { ready = () => resolve({ initial: { x: 1 } }) }) })
+    await controller.runJob('root', JOB, never)
+    const review = controller.review('root', { kind: 'optical' }, never)
+    await controller.runJob('root', JOB, never)
+    ready()
+    while (starts.length === 0) await new Promise(resolve => setImmediate(resolve))
+    starts[0]!.end()
+    assert.deepEqual((await review as any).results_after_the_cut, ['job-2'])
+    const reading = events.findLast(event => event.action === 'receipt')!
+    assert.deepEqual(of('review-late'), [{ review: 'review-1', receipt: reading.source_id }])
+  })
+
   test('a fresh instance gets the whole task with a follow-up, and names never clash', async () => {
     const { controller, starts } = setup({ arm: 'Full' })
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'Explore.' }, never)
     await controller.replace('root', { post: 'lens-designer' }, never)
     assert.equal(starts[1]!.name, 'lens-designer-2')
+    assert.throws(() => controller.message('root', 'lens-designer', 'Hello.'), /now held by lens-designer-2/)
+    controller.message('root', 'lens-designer-2', 'Hello.')
     await assert.rejects(controller.reorganize('root', { action: 'add-post', post: 'lens-designer-2' }, never), code('POST_INVALID'))
     await controller.reorganize('root', { action: 'add-post', post: 'lens-designer-3' }, never)
     await controller.replace('root', { post: 'lens-designer' }, never)

@@ -2,14 +2,19 @@
  * What a managed run refuses in a shell command or a numerical job. These rules stop ordinary mistakes at the tool
  * boundary. They read the command text and are no sandbox: a program can still do what its name does not say.
  */
+import { KIT_TREE_COMMANDS } from '../design-binding.ts'
 
 /** Programs that only move, show or compare files. A metered run lets the shell run these and nothing else. */
 const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cmp', 'comm', 'cp', 'cut', 'date', 'diff', 'dirname',
   'du', 'echo', 'false', 'file', 'find', 'git', 'grep', 'head', 'jq', 'ln', 'ls', 'mkdir', 'mktemp', 'mv', 'paste', 'printf', 'pwd',
   'readlink', 'realpath', 'rg', 'rm', 'rmdir', 'sed', 'sha256sum', 'sort', 'stat', 'tail', 'tee', 'test', '[', '[[', 'read', 'touch', 'tr', 'tree',
-  'true', 'uniq', 'wc', 'which', ':', 'sleep', 'exit', 'set', 'export', 'break', 'chmod', 'continue', 'local', 'return', 'shift', 'type', 'unset', 'wait'])
-/** Kit commands that keep records and compute no optics. */
-const KIT_RECORDS: ReadonlySet<string> = new Set(['node', 'mode', 'team', 'requirement', 'skill', 'help', '--help', '-h', '--version'])
+  'true', 'uniq', 'wc', 'which', ':', 'sleep', 'exit', 'set', 'export', 'break', 'chmod', 'continue', 'local', 'return', 'shift', 'type', 'unset', 'wait',
+  'md5sum', 'nl', 'seq', 'tac'])
+/** Kit commands that keep or read records and compute no optics. `node` and `cases` have rules of their own. */
+const KIT_RECORDS: ReadonlySet<string> = new Set(['mode', 'team', 'requirement', 'skills', 'summary', 'compare', 'help', '--help', '-h', '--version', '-V'])
+/** `verify` re-reads and validates stored designs. `reproduce` runs the Engine, so it needs a numerical job. */
+const KIT_NODE: ReadonlySet<string> = new Set([...Object.keys(KIT_TREE_COMMANDS.node).filter(name => name !== 'reproduce'), 'portfolio'])
+const KIT_CASES: ReadonlySet<string> = new Set(['list', 'show', 'copy', 'vocabulary'])
 const KEYWORDS: ReadonlySet<string> = new Set(['command', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'time', '!', '{', '}'])
 /** Changes to the delivery portfolio, which only the owner may make. */
 const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(['init', 'add', 'remove', 'replace', 'restore', 'close', 'export'])
@@ -31,7 +36,8 @@ const STARTS: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
 function gitStarts(args: readonly string[]): boolean {
   let at = 0
   for (; args[at]?.startsWith('-') === true; at++) {
-    // `-c` and `--config-env` can define an alias that runs a program. `-c` after the subcommand is something else.
+    // `-c` can define an alias that runs a program. After the subcommand it is something else.
+    if (args[at] === '-c' && /^(?:user\.(?:name|email)|core\.(?:quotepath|autocrlf)|color\.\w+|init\.defaultbranch|commit\.gpgsign)=/i.test(args[at + 1] ?? '')) { at++; continue }
     if (/^(?:-c|--config-env|--exec-path=)/.test(args[at]!)) return true
     if (/^(?:-C|--git-dir|--work-tree|--namespace)$/.test(args[at]!)) at++
   }
@@ -40,7 +46,7 @@ function gitStarts(args: readonly string[]): boolean {
     case 'rebase': return rest.some(word => /^(?:-x|--exec)/.test(word))
     case 'bisect': return rest[0] === 'run'
     case 'submodule': return rest.includes('foreach')
-    case 'config': return rest.some(word => /^(?:alias\.|core\.(?:pager|editor|sshcommand|fsmonitor|hookspath)|.*\.(?:cmd|textconv|command|driver|process|clean|smudge)$)/i.test(word))
+    case 'config': return rest.some(word => /^(?:alias\.|pager\.|diff\.external$|core\.(?:pager|editor|sshcommand|fsmonitor|hookspath)|.*\.(?:cmd|helper|program|editor|textconv|command|driver|process|clean|smudge)$)/i.test(word))
     case 'difftool': case 'mergetool': case 'filter-branch': return true
     default: return rest.some(word => /^--(?:upload-pack|receive-pack)(?:=|$)/.test(word))
   }
@@ -181,9 +187,19 @@ function parse(source: string): Parsed {
   let word = ''
   let quoted = false
   let quote = ''
-  let depth = 0
+  /** Inside `[[ ... ]]`, where `&&`, `|` and `(` separate no commands. */
+  let test = false
+  /** Where a pattern of a `case` stands, up to its `)`. */
+  let pattern = false
   const endWord = (): void => {
+    const plain = !quoted
     if (word !== '' || quoted) words.push(word)
+    if (plain && word === '[[' && words.slice(0, -1).every(before => KEYWORDS.has(before))) test = true
+    if (plain && word === ']]') test = false
+    if (plain && word === 'in' && words.at(-3) === 'case' && words.slice(0, -3).every(before => KEYWORDS.has(before))) {
+      pattern = true
+      words = []
+    }
     word = ''
     quoted = false
   }
@@ -243,15 +259,17 @@ function parse(source: string): Parsed {
       i = end
       continue
     }
-    if (c === ')') {
-      // Without an open parenthesis this ends a pattern of a `case`.
-      if (depth === 0) { word = ''; quoted = false; words = []; continue }
-      depth--
-    } else if (c === '(') {
-      // A pattern of a `case` may start with a parenthesis of its own.
-      if ((words[0] === 'case' && words.at(-1) === 'in') || (words.length === 0 && word === '' && /;;&?\s*$/.test(source.slice(Math.max(0, i - 200), i)))) continue
-      depth++
+    if (pattern) {
+      if (word === 'esac' && !quoted && /[\s;&|)]/.test(c)) pattern = false
+      else {
+        if (c === ')') pattern = false
+        word = /[\s()|]/.test(c) ? '' : word + c
+        quoted = false
+        continue
+      }
     }
+    if (test && word === ']]' && !quoted) endWord()
+    if (test && !/\s/.test(c)) { word += c; continue }
     if (c === '<') {
       const found = heredocAt(source, i)
       if (found !== undefined) {
@@ -263,6 +281,11 @@ function parse(source: string): Parsed {
     }
     if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) {
       endCommand()
+      if (c === ';' && /[;&]/.test(source[i + 1] ?? '')) {
+        // `;;`, `;&` and `;;&` end a branch of a `case`.
+        while (/[;&]/.test(source[i + 1] ?? '')) i++
+        pattern = true
+      }
       if (c === '\n' && docs.length > 0) {
         const read = heredocBodies(source, i + 1, docs)
         if (read !== undefined) {
@@ -358,11 +381,22 @@ function portfolioRule(words: readonly string[], owner: boolean): Refusal | unde
   return undefined
 }
 
+function kitRecords(args: readonly string[]): boolean {
+  const [command, ...rest] = args
+  if (command === undefined || KIT_RECORDS.has(command)) return true
+  const known = command === 'node' ? KIT_NODE : command === 'cases' ? KIT_CASES : undefined
+  if (known === undefined) return false
+  // The options before a subcommand may have values, so the first word that names a subcommand counts.
+  const names = rest.filter(word => !word.startsWith('-'))
+  const sub = names.find(word => known.has(word) || word === 'reproduce' || word === 'verify')
+  return names.length === 0 || (sub !== undefined && known.has(sub))
+}
+
 /** Whether a metered run lets the shell run this command. Anything that may compute goes through a numerical job. */
 function meteredRefusal(words: readonly string[]): Refusal | undefined {
   const program = programOf(words[0]!)
-  const kit = program === 'os-optics-kit' ? words[1] : undefined
-  const allowed = program === 'os-optics-kit' ? kit === undefined || KIT_RECORDS.has(kit)
+  const module = /^python[\d.]*$/.test(program) && (words[1] === '-mos_optics_kit' || (words[1] === '-m' && words[2] === 'os_optics_kit'))
+  const allowed = program === 'os-optics-kit' || module ? kitRecords(kitArguments(words)!)
     : FILE_PROGRAMS.has(program) && STARTS[program]?.(words.slice(1)) !== true
   return allowed ? undefined : {
     code: 'NUMERICAL_ROUTE_REQUIRED',

@@ -25,7 +25,7 @@ const question = { tool: 'ask_user_question', args: { questions: [{ id: 'q', hea
   options: [{ label: 'Short', description: 'a' }, { label: 'Long', description: 'b' }], multi_select: false }] } }
 const wait = { tool: 'wait_agent', args: { timeout_ms: 30_000 } }
 
-async function managed(t: TestContext, change: Partial<RunManifest> = {}, 
+async function managed(t: TestContext, change: Partial<RunManifest> = {},
                        { probe = true, observe = true, rejects = 'null', patch = (text: string) => text } = {}) {
   const manifest = { ...MANIFEST, ...change }
   let events = ''
@@ -117,7 +117,7 @@ test('B0 works alone: denied delegation, parallel jobs under serial calls, a neu
   assert.ok(toolResults(run.trace).includes('User unavailable.'))
   assert.equal(run.requests.length, 4, 'nothing continues the run after its answer')
   assert.deepEqual([run.report?.qualified, run.report?.missing, run.report?.calls], [true, [], 4])
-  assert.deepEqual(run.log.at(-1)?.args, { fatal: false, hard: false, pending: false, authority_ended: null, waiting: null, returned: true, reason: 'returned' })
+  assert.deepEqual(run.log.at(-1)?.args, { fatal: false, hard: false, pending: false, authority_ended: false, waiting: null, returned: true, reason: 'returned' })
 })
 
 const B1 = script([

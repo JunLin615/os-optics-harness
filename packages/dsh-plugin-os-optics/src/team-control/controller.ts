@@ -265,7 +265,7 @@ export class RunController {
     for (const call of [...this.calls.values()]) this.endCall(call, 'unfinished')
     this.emit('run-state', {
       fatal: failed && this.closed === undefined ? null : false, hard: this.closed !== undefined, pending: this.jobs.size > 0,
-      authority_ended: null, waiting: null, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
+      authority_ended: failed && this.closed === undefined ? null : false, waiting: null, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
     })
     this.finished = true
     return this.report()
@@ -579,7 +579,9 @@ export class RunController {
     if (!this.rights.delegate) throw this.refuse(actor, 'message', 'CAPABILITY_ABSENT', 'This run has a single designer.')
     const to = [...this.instances.values()].find(instance => instance.name === target || instance.id === target)
     if (to === undefined || to.review !== undefined || !to.live) {
-      throw this.refuse(actor, 'message', 'RECIPIENT_UNKNOWN', 'Message a post that has a live instance.', target)
+      const holder = this.instances.get(this.posts.get(to?.role ?? target)?.instance ?? '')
+      throw this.refuse(actor, 'message', 'RECIPIENT_UNKNOWN', holder?.live === true && to?.review === undefined
+        ? `The post ${holder.role} is now held by ${holder.name}. Send the message to that name.` : 'Message a post that has a live instance.', target)
     }
     this.record(sender.role, `message to ${to.role}`, text)
   }
@@ -669,7 +671,7 @@ export class RunController {
         // One repeat, and only of an attempt whose cost is settled and that left nothing behind.
         if (receipt.status === 'transient' && attempt === 1 && receipt.result_sha256 === undefined
             && receipt.measurements === undefined && !stop.aborted) {
-          last = this.emit('retry', { job: id }, { causes: [last] })
+          last = this.emit('retry', { job: id }, { actor, causes: [last] })
           job.terminal = false
           continue
         }
@@ -794,7 +796,10 @@ export class RunController {
       packets: { initial: canonicalJson(frozen.initial), ...(mission ? { disclosure: canonicalJson(frozen.disclosure) } : {}) },
     }
     // Readings that arrived while a provider froze its packet are not in it either.
-    for (const item of this.evidence.slice(cut.length)) review.late.push(item.job)
+    for (const item of this.evidence.slice(cut.length)) {
+      review.late.push(item.job)
+      this.emit('review-late', { review: id, receipt: item.event }, { causes: [item.event, invite] })
+    }
     this.reviews.set(id, review)
     this.instances.set(reviewer, { id: reviewer, role: input.kind, name: id, review, live: true, lastEvent: invite })
     try {
