@@ -96,6 +96,12 @@ test('test support counts for the browser only when a browser spec loads it, dir
   assert.deepEqual([run('support/other.ts').browser, run('support/other.ts').integration], [false, true])
   assert.equal(run('fixtures/unused/data.json').browser, false)
   assert.deepEqual(run('fixtures/unused/data.json', {}).specs, specs, 'unknown use counts as use')
+  // A folder named in separate strings is found; a name the file does not write out makes the whole answer unknown.
+  write('support/joined.ts', "join(import.meta.dirname, '..', 'fixtures', 'joined')")
+  write('e2e/b.spec.ts', "import '../support/joined.ts'")
+  assert.ok(browserSupport(root).has('fixtures/joined'))
+  write('support/joined.ts', "join(import.meta.dirname, '..', 'fixtures', folder)")
+  assert.equal(browserSupport(root), undefined)
   assert.ok(support.has('fixtures/mock-model') && support.has('fixtures/viewer-stub') && !support.has('fixtures/kit-shim'))
 })
 

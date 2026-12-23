@@ -248,16 +248,26 @@ export const existingSpecs = (root = ROOT) => readdirSync(join(root, SPEC_DIR))
 /** `support/<name>` or `fixtures/<folder>` of a path below test/, without the extension. */
 const supportEntry = (path) => /(?:^|\/)((?:support|fixtures)\/[\w-]+)/.exec(path)?.[1]
 
-/** The test support files and fixture folders the browser specs load, directly or through each other. */
+/**
+ * The test support files and fixture folders the browser specs load, directly or through each other. Undefined when
+ * a loaded file builds such a path from a name it does not write out (`join(dir, 'fixtures', name)`): then nobody
+ * knows what it loads, and every support change counts as used.
+ */
 export function browserSupport(root = ROOT) {
   const test = join(root, PLUGIN, 'test')
   const files = readdirSync(test, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name))
   const found = new Set()
+  let unknown = false
   const read = (paths) => {
     for (const file of paths.filter((path) => /\.(?:[cm]?[jt]sx?|py)$/.test(path))) {
       const text = readFileSync(file, 'utf8')
       const named = [...text.matchAll(/(?:support|fixtures)\/[\w-]+/g)].map(([name]) => name)
+      // join(..., 'fixtures', 'name'): the folder and its name as separate strings; without a written name it is unknown.
+      for (const [, folder, name] of text.matchAll(/['"`](support|fixtures)['"`](?:\s*,\s*['"`]([\w-]+)['"`])?/g)) {
+        if (name === undefined) unknown = true
+        else named.push(`${folder}/${name}`)
+      }
       const relative = [...text.matchAll(/['"`](\.{1,2}\/[^'"`]+)/g)].map(([, path]) => supportEntry(join(dirname(file), path).slice(test.length)))
       for (const entry of [...named, ...relative]) {
         if (entry === undefined || found.has(entry)) continue
@@ -267,7 +277,7 @@ export function browserSupport(root = ROOT) {
     }
   }
   read(files.filter((path) => /^[\\/](?:e2e|harness)[\\/]/.test(path.slice(test.length))))
-  return found
+  return unknown ? undefined : found
 }
 
 function markdown(p) {
