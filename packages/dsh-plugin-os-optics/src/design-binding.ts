@@ -1006,6 +1006,10 @@ export function unavailableMessage(workspace: string, targets: readonly string[]
     + 'was changed.'
 }
 
+/** What a requirement that the Host registers is called and says. */
+export interface RequirementFields { readonly name: string; readonly statement: string }
+type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<DesignBinding | undefined>
+
 /** The Host's design bindings, by Session id. */
 export class DesignBindings {
   private readonly own = new Map<string, DesignBinding>()
@@ -1339,20 +1343,21 @@ export class DesignBindings {
     }
   }
 
-  private registrar: ((agent: AgentRef) => Promise<DesignBinding | undefined>) | undefined
+  private registrar: DesignRegistrar | undefined
 
   /** How {@link ensureDesign} registers a design (set by `installDesignBinding`). */
-  useRegistrar(registrar: ((agent: AgentRef) => Promise<DesignBinding | undefined>) | undefined): void { this.registrar = registrar }
+  useRegistrar(registrar: DesignRegistrar | undefined): void { this.registrar = registrar }
 
   /**
    * The agent's binding, registering a new design for its conversation first when it has none: for design work the
    * Host itself starts on a conversation's behalf (a host-started review), exactly as the gate does before an
    * agent's first design write. Without the Host wiring (unit tests): `ensureBinding`.
+   * @param fields - the name and statement of a new design (default: from the conversation's first message).
    */
-  async ensureDesign(agent: AgentRef): Promise<DesignBinding | undefined> {
+  async ensureDesign(agent: AgentRef, fields?: RequirementFields): Promise<DesignBinding | undefined> {
     const bound = await this.ensureBinding(agent)
     if (bound !== undefined || this.registrar === undefined) return bound
-    return this.registrar(agent)
+    return this.registrar(agent, fields)
   }
 
   /** Record a Session's own binding (persisted). */
@@ -1416,13 +1421,15 @@ export type KitCommandKind = 'read' | 'write'
  * Every subcommand of the Kit's tree commands (`os-optics-kit node ...`, `os-optics-kit requirement ...`), classified on
  * purpose: a `read` runs in a conversation that has no requirement yet without creating or asking for one; a `write` is
  * its first write. A subcommand that is not here is a write. `test/unit/requirement-tree.test.ts` fails when the Kit's
- * `node_tool.py` or `requirement_tool.py` gains a subcommand this table does not know.
+ * `node_tool.py`, `requirement_tool.py` or `delivery/` gains a subcommand this table does not know.
  *
  * - `node status`, `verify`, `log`, `lineage`, `show`, `diff`, `schema`, `solution list`, and `requirement list`: lookups.
  * - `node reproduce`: runs the Engine on a private checkout of a node and compares; it never writes to the tree.
  * - `node commit`, `mark`, `unmark`, `ref`, `gc`, `solution start|status|title`: they change the tree.
  * - `node checkout`: writes a Project file into the working folder (and outside a host moves HEAD).
  * - `node layout`: journals a hint in the tree's event log.
+ * - `node portfolio list|snapshot|replay`: lookups; `init`, `add`, `remove`, `replace`, `restore`, `close` and `event` change
+ *   the delivery ledger, `export` writes files.
  * - `requirement new|use|set`: they change the workspace's requirements (refused by the Kit inside a host).
  */
 export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly<Record<string, KitCommandKind | Readonly<Record<string, KitCommandKind>>>>>> = Object.freeze({
@@ -1430,6 +1437,10 @@ export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly
     commit: 'write', status: 'read', mark: 'write', unmark: 'write', verify: 'read', log: 'read', lineage: 'read', show: 'read',
     diff: 'read', checkout: 'write', ref: 'write', gc: 'write', layout: 'write', schema: 'read', reproduce: 'read',
     solution: Object.freeze({ start: 'write', list: 'read', status: 'write', title: 'write' }),
+    portfolio: Object.freeze({
+      init: 'write', add: 'write', remove: 'write', replace: 'write', restore: 'write', close: 'write', event: 'write', export: 'write',
+      list: 'read', snapshot: 'read', replay: 'read',
+    }),
   }),
   requirement: Object.freeze({ list: 'read', new: 'write', use: 'write', set: 'write' }),
 })
@@ -3067,13 +3078,14 @@ export function autoFields(firstMessage: string | undefined, now: Date): { title
  * Before a write of an unbound conversation: register a new requirement for it (fallback fields) and bind its lead to
  * the requirement's first solution (`auto`).
  * @param unanswered - the conversation was asked to choose a requirement and wrote again without choosing.
+ * @param given - the name and statement, when the Host knows them.
  */
 export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessage: () => Promise<string | undefined>,
-                                   unanswered = false): Promise<DesignBinding | undefined> {
+                                   unanswered = false, given?: RequirementFields): Promise<DesignBinding | undefined> {
   const existing = deps.store.bindingFor(caller.id)
   if (existing !== undefined) return existing
   if (caller.workspace === undefined || !isAbsolute(caller.workspace)) return undefined
-  const fields = autoFields(await firstMessage(), deps.now())
+  const fields = given ?? autoFields(await firstMessage(), deps.now())
   // Bound while the first message was read (the person chose in the workbench, or the lead did): that choice stands.
   const chosen = deps.store.bindingFor(caller.id)
   if (chosen !== undefined) return chosen
@@ -3789,10 +3801,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
    */
   const routing = new Map<string, Promise<void>>()
   // One registration per conversation, even when two of its agents (or the Host) write at once.
-  const register = async (caller: Caller, unanswered = false): Promise<DesignBinding | undefined> => {
+  const register = async (caller: Caller, unanswered = false, given?: RequirementFields): Promise<DesignBinding | undefined> => {
     let pending = registering.get(caller.root)
     if (pending === undefined) {
-      pending = autoRegister(deps, caller, () => firstMessage(caller.root), unanswered).finally(() => registering.delete(caller.root))
+      pending = autoRegister(deps, caller, () => firstMessage(caller.root), unanswered, given).finally(() => registering.delete(caller.root))
       registering.set(caller.root, pending)
     }
     const bound = await pending
@@ -3801,7 +3813,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     }
     return bound
   }
-  store.useRegistrar(async agent => register(callerOf(agent as LiveAgent)))
+  store.useRegistrar(async (agent, fields) => register(callerOf(agent as LiveAgent), false, fields))
 
   const deny = (code: DesignGateCode | 'DESIGN_ENV_RESERVED', reason: string): PreDecision =>
     ({ kind: 'deny', reason, info: { name: DENIAL_INFO_NAME, code } })

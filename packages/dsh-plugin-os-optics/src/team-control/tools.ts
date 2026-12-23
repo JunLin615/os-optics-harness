@@ -1,12 +1,14 @@
 /** The model tools of a managed run. Each checks nothing itself: the controller decides, reports and acts. */
+import { statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { relative, resolve } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { canonicalDigest, sha256 } from './canonical.ts'
+import { insideFolder, realExisting } from '../design-binding.ts'
+import { canonicalDigest, canonicalJson, sha256 } from './canonical.ts'
 import { JOB_KINDS, RunControlError } from './contract.ts'
 import type { Capabilities } from './capabilities.ts'
-import type { RunController } from './controller.ts'
+import type { JobInput, JobTicket, RunController } from './controller.ts'
 
 const output = { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] }
 const say = async (value: object | Promise<object>): Promise<string> => JSON.stringify(await value)
@@ -27,21 +29,39 @@ export function toolNames(rights: Capabilities, metered: boolean): { owner: stri
   }
 }
 
-async function inputDigest(command: readonly string[], inputs: readonly string[], cwd: string): Promise<string> {
-  const files = []
-  for (const name of inputs) {
-    const path = resolve(cwd, name)
-    const local = relative(cwd, path)
-    if (local === '' || local.startsWith('..') || isAbsolute(local)) {
-      throw new RunControlError('JOB_INVALID', `Input ${JSON.stringify(name)} is not a file in your working folder.`)
-    }
-    const data = await readFile(path).catch(() => { throw new RunControlError('JOB_INVALID', `Cannot read input ${JSON.stringify(name)}.`) })
-    files.push({ path: local.replaceAll('\\', '/'), sha256: sha256(data) })
-  }
-  return canonicalDigest({ command, files })
+/** Whether `path` names a regular file of the folder. A link that leads out of it does not. */
+function isInput(cwd: string, path: string): boolean {
+  if (!insideFolder(cwd, path) || !insideFolder(realExisting(cwd), realExisting(path))) return false
+  try { return statSync(path).isFile() } catch { return false }
 }
 
-export function teamTools(controller: RunController, folderOf: (agent: Agent, signal: AbortSignal) => Promise<string>): ToolDefinition[] {
+/**
+ * What a job reads and the digest that covers it, by the rule of `NumericalRequest`. A command word that names a file of the
+ * folder counts as an input, so a program the agent wrote is covered without being declared.
+ */
+export async function jobInputs(command: readonly string[], declared: readonly string[], cwd: string):
+    Promise<Pick<JobInput, 'input_sha256' | 'input_document' | 'inputs'>> {
+  const stray = declared.find(name => !isInput(cwd, resolve(cwd, name)))
+  if (stray !== undefined) throw new RunControlError('JOB_INVALID', `Input ${JSON.stringify(stray)} is not a file in your working folder.`)
+  const inputs = [...new Set([...declared, ...command].map(name => resolve(cwd, name)))].filter(path => isInput(cwd, path))
+  const input_document = canonicalJson({ command, inputs: inputs.map(path => relative(cwd, path).replaceAll('\\', '/')) })
+  const digests = [sha256(input_document)]
+  for (const path of inputs) {
+    digests.push(sha256(await readFile(path).catch(() => { throw new RunControlError('JOB_INVALID', `Cannot read input ${JSON.stringify(relative(cwd, path))}.`) })))
+  }
+  return { input_document, inputs, input_sha256: digests.length === 1 ? digests[0]! : canonicalDigest(digests) }
+}
+
+/** What the tools need from the runtime. */
+export interface ToolHost {
+  folderOf(agent: Agent, signal: AbortSignal): Promise<string>
+  /** The managed variables of a shell call. */
+  environmentOf(exec: object): Readonly<Record<string, string>>
+  /** The ticket a `numerical_job` got when it was allowed. */
+  ticketOf(exec: object): JobTicket | undefined
+}
+
+export function teamTools(controller: RunController, host: ToolHost): ToolDefinition[] {
   const { moveTasks } = controller.rights
   return [
     defineTool({
@@ -127,18 +147,19 @@ export function teamTools(controller: RunController, folderOf: (agent: Agent, si
       parameters: {
         kind: { type: 'string', required: true, enum: [...JOB_KINDS], description: 'What the program computes.' },
         command: { type: 'array', items: { type: 'string' }, required: true, description: 'The program and its arguments, one item each.' },
-        inputs: { type: 'array', items: { type: 'string' }, description: 'Files in your working folder that the program reads.' },
+        inputs: { type: 'array', items: { type: 'string' }, description: 'Files in your working folder that the program reads. Files the command names count without being listed.' },
         task_id: { type: 'string', description: 'The unfinished task of your post this job serves. Needed when your post has several.' },
       },
       async execute(args, exec) {
         const actor = caller(exec)
         if (args.command.length === 0) throw controller.invalidJob(actor, new RunControlError('JOB_INVALID', 'The command is empty.'))
-        const cwd = await folderOf(exec.agent!, exec.signal)
-        const input_sha256 = await inputDigest(args.command, args.inputs ?? [], cwd)
-          .catch((error: unknown) => { throw controller.invalidJob(actor, error) })
-        const { job, receipt, output: result, charged_us } = await controller.runJob(actor, {
-          kind: args.kind as typeof JOB_KINDS[number], argv: args.command, cwd, ...(args.task_id === undefined ? {} : { task_id: args.task_id }),
-          input_sha256,
+        // The mandate was fixed when the call was allowed. The team may have changed since.
+        const ticket = host.ticketOf(exec)
+        if (ticket === undefined) throw controller.invalidJob(actor, new RunControlError('JOB_INVALID', 'This job was never allowed.'))
+        const cwd = await host.folderOf(exec.agent!, exec.signal)
+        const input = await jobInputs(args.command, args.inputs ?? [], cwd).catch((error: unknown) => { throw controller.invalidJob(actor, error) })
+        const { job, receipt, output: result, charged_us } = await controller.runJob(ticket, {
+          kind: args.kind as typeof JOB_KINDS[number], argv: args.command, cwd, environment: host.environmentOf(exec), ...input,
         }, exec.signal)
         return say({ job, status: receipt.status, ...(receipt.verified ? {} : { verified: false }), charged_us, ...(receipt.measurements === undefined ? {} : { readings: receipt.measurements }),
                      ...(result === undefined ? {} : { output: result }) })

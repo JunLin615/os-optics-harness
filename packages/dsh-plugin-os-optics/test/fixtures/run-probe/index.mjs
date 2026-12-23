@@ -4,8 +4,11 @@
 // The job's command is `synthetic MODE [MS]`: `ok` succeeds after MS, `transient` fails once without a result and then
 // succeeds, `fail` fails, `loose` returns readings in a receipt that is not reconciled, `rewind` sends a counter that
 // goes backwards, `silent` never returns, not even when it is told to stop, and keeps a program running for MS.
+//
+// With `delivery` it also stands in for the keeper of a delivery ledger: it writes what it is asked for to that file.
 import { spawn } from 'node:child_process'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 export const name = 'run-probe'
 export const inject = ['osOpticsRunControl']
@@ -15,6 +18,31 @@ export function apply(ctx, config) {
   if (config.events) control.observe(event => { appendFileSync(config.events, JSON.stringify(event) + '\n') })
   if (config.rejects) control.observe(async event => { if (event.action === config.rejects) throw new Error('the sink failed') })
   if (config.meter) control.provideNumerical(syntheticProvider(config.jobs))
+  if (config.delivery) control.provideDelivery(syntheticDelivery(control, config.delivery, config.refuses))
+}
+
+/** The delivery counts as closed once the test's `os-optics-kit` has run `node portfolio close`. */
+function syntheticDelivery(control, file, refuses) {
+  let last
+  let workspace
+  control.observe(event => { last = event.action })
+  const log = (step, more = {}) => { appendFileSync(file, JSON.stringify({ step, after: last ?? null, ...more }) + '\n') }
+  return {
+    name: 'synthetic-delivery',
+    async issue(start) {
+      if (refuses) throw new Error(refuses)
+      workspace = start.environment.DSH_OSO_DESIGN_WORKSPACE
+      log('issue', { start })
+    },
+    async enter() { log('enter') },
+    async leave() {
+      const calls = join(workspace, '.oso-shim/kit.jsonl')
+      const closed = existsSync(calls) && readFileSync(calls, 'utf8').includes('"portfolio","close"')
+      log('leave', { closed })
+      return { closed }
+    },
+    async finish() { log('finish') },
+  }
 }
 
 /** @param {string} [jobs] - a file that gets the folder of every job, one line each. */
@@ -23,7 +51,7 @@ export function syntheticProvider(jobs) {
   return {
     name: 'synthetic', meter: 'synthetic',
     async run(request, { signal, onReceipt }) {
-      if (jobs) appendFileSync(jobs, JSON.stringify({ job: request.job, cwd: request.cwd }) + '\n')
+      if (jobs) appendFileSync(jobs, JSON.stringify({ job: request.job, cwd: request.cwd, inputs: request.inputs, environment: request.environment }) + '\n')
       const [, mode = 'ok', ms = '0'] = request.argv
       const base = {
         run_id: request.run_id, job: request.job, attempt: request.attempt, execution: `exec-${++executions}`,

@@ -156,7 +156,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
       if (!await ctx.subagents.waitForTreeWork(agent) && agent.status === 'idle' && seq === agent.session.seq) break
     }
     ended = true
-    if (control) await reportRun(control, failure !== undefined || reason?.kind !== 'completed')
+    if (control) await reportRun(control, failure !== undefined || reason?.kind !== 'completed', answer)
     await ctx.sessions.flush(agent.session)
     if (failure) throw failure.error
     if (projection) projection.finish(answer, reason)
@@ -174,8 +174,8 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
 }
 
 /** One line for the person who launched the run. The final answer stays the last line of the output. */
-async function reportRun(control: RunControl, failed: boolean): Promise<void> {
-  process.stderr.write('OS Optics managed run: ' + JSON.stringify(await control.finish(failed)) + '\n')
+async function reportRun(control: RunControl, failed: boolean, answer?: string): Promise<void> {
+  process.stderr.write('OS Optics managed run: ' + JSON.stringify(await control.finish(failed, answer)) + '\n')
 }
 
 /** Leave after a managed run even if a provider still holds a process or a timer. The launcher itself only waits. */
@@ -218,6 +218,7 @@ async function run(ctx: Context): Promise<number> {
   if (approvalPolicy !== undefined && ctx.approval.overrideOf(agent.session) !== approvalPolicy) {
     setApprovalPolicy(agent.session, approvalPolicy)
   }
+  await control?.prepare(agent, prompt)
   return drive(ctx, agent, cwd, prompt, control)
 }
 
