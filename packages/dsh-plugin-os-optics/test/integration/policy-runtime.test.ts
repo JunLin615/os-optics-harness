@@ -214,9 +214,10 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
   test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', async (t) => {
     const fetches = 12
     const delay = 1500
+    // Whole nanoseconds, cut to milliseconds here: `date +%3N` of uutils coreutils drops leading zeros (57 ms is "570").
     const shell = (label: string) => ({ tool: 'bash', args: {
       description: `Timed step ${label}`,
-      command: `s=$(date +%s%3N); sleep 1; e=$(date +%s%3N); echo "${label} $s $e" >> policy-shell-times.txt`,
+      command: `s=$(date +%s%N); sleep 1; e=$(date +%s%N); echo "${label} $s $e" >> policy-shell-times.txt`,
     } })
     const script = scriptMarker({ steps: [[
       ...Array.from({ length: fetches }, (_, i) => ({ tool: 'web_fetch', args: { url: `${rt.mock.origin}/slow/${delay}?n=${i}` } })),
@@ -242,7 +243,7 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     const written = folders.map(name => join(rt.workspace, 'designs', name, 's1', 'policy-shell-times.txt')).filter(file => existsSync(file))
     assert.equal(written.length, 1, JSON.stringify(folders))
     const times = readFileSync(written[0]!, 'utf8').trim().split('\n')
-      .map(line => line.split(' ')).map(([label, s, e]) => ({ label, start: Number(s), end: Number(e) }))
+      .map(line => line.split(' ')).map(([label, s, e]) => ({ label, start: Number(s!.slice(0, 13)), end: Number(e!.slice(0, 13)) }))
       .sort((x, y) => x.start - y.start)
     assert.equal(times.length, 2, JSON.stringify(times))
     assert.ok(times[1]!.start >= times[0]!.end, `shell calls ran one at a time: ${JSON.stringify(times)}`)

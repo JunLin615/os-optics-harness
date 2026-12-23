@@ -88,10 +88,19 @@ async function expandWorkspace(page: Page, ws: WorkspaceHandle): Promise<void> {
   await expect(row).toHaveAttribute('aria-expanded', 'true')
 }
 
+/**
+ * Move the pointer off the sidebar. The host opens a hover card over the composer when the pointer rests on a row, so a
+ * click that comes late (a busy machine) would find the composer covered, and a still pointer never closes the card.
+ */
+async function leaveSidebar(page: Page): Promise<void> {
+  await page.mouse.move(0, 0)
+}
+
 /** Switch focus with the host's session row; the workbench must follow without being reopened by hand. */
 async function focusSession(page: Page, ws: WorkspaceHandle, sessionId: string): Promise<void> {
   await expandWorkspace(page, ws)
   await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+  await leaveSidebar(page)
   await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
 }
 
@@ -102,6 +111,7 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<string> {
   const button = page.locator(`button[aria-label="New session in ${ws.name}"]`)
   await page.locator(`[data-row-key="workspace:${ws.workspaceId}"]`).hover()
   await button.click()
+  await leaveSidebar(page)
   const workbench = page.locator('[data-os-optics-workbench]')
   await expect(workbench).not.toHaveAttribute('data-session-id', before ?? '')
   await expect(workbench).not.toHaveAttribute('data-session-id', '')
