@@ -185,7 +185,8 @@ export class RunState {
     if (record.missing_causes) this.problem(record, 'CAUSE_MISSING')
     // Nobody in the team can attest its own spend, stop or answer. Such a claim is listed and changes nothing.
     if (HOST_ONLY.has(action) && record.role !== 'host') return this.problem(record, 'HOST_REQUIRED', false)
-    if (this.stop && BEGINS.has(action)) this.problem(record, 'AFTER_STOP', false)
+    // The conversation that closed the delivery still says so in one more answer.
+    if (this.stop && BEGINS.has(action) && !(action === 'call-start' && this.stop.kind === 'closed')) this.problem(record, 'AFTER_STOP', false)
     this.link(record)
     const text = (key: string): string | null => (typeof args[key] === 'string' ? args[key] as string : null)
     switch (action) {

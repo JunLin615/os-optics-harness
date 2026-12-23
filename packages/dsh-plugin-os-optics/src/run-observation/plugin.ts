@@ -12,8 +12,9 @@
  */
 import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import { ObservationError, checkManifest, isObject, type Observe, type ObservedEvent, type RunManifest, type SourceInfo } from './contract.ts'
+import { ObservationError, checkManifest, isObject, type Observe, type ObservedEvent, type RunManifest, type SourceInfo, type StreamRecord } from './contract.ts'
 import { createObserver, monotonicClock, ndjsonFile, type Observer } from './observer.ts'
+import type { RunReport } from './report.ts'
 import { SESSION_SOURCE, connectSessions, sessionSource, type SessionHost } from './session-source.ts'
 
 export const name = 'os-optics-run-observation'
@@ -67,25 +68,34 @@ function deferred(ctx: SessionHost, overdue: (held: number) => boolean, expire: 
   }
 }
 
-function start(ctx: ObservationHost, config: Config): void {
-  if (!isAbsolute(config.output)) throw new ObservationError('OUTPUT_INVALID', 'output must be an absolute path')
-  const manifest: RunManifest | undefined = config.manifest === undefined ? undefined : checkManifest(JSON.parse(readFileSync(config.manifest, 'utf8')))
-  const signals = config.control !== true
-  const sources = [...(config.control ? [CONTROL_SOURCE] : []), sessionSource({ signals })]
+/** Where the records of one run go. */
+export interface Recording {
+  readonly runId: string
+  readonly manifest?: RunManifest
+  /** Records with local content, in order. */
+  write(record: StreamRecord): void
+  /** Called once, after the last record. */
+  close(report: RunReport): void
+}
+
+/** Record until the process exits. `open` is called when the run's time origin is known. */
+export function startRecording(ctx: ObservationHost, control: boolean, open: () => Recording, warn: (error: unknown) => void): void {
+  const signals = !control
+  const sources = [...(control ? [CONTROL_SOURCE] : []), sessionSource({ signals })]
   const local = monotonicClock()
   const loadedMs = Date.now()
   let origin = 0
   const now = (): number => Math.max(0, local() + origin)
   let observer: Observer | undefined
-  let file: ReturnType<typeof ndjsonFile> | undefined
+  let recording: Recording | undefined
   let failed = false
   let controlled = false
   const sessions = deferred(ctx, held => held > HOLD_EVENTS || Date.now() - loadedMs > HOLD_MS, () => contained(guess))
   /** `at_us` 0 is this instant for every source. */
   const begin = (startedMs: number): Observer => {
     origin = Math.round((loadedMs - startedMs) * 1000)
-    const output = file = ndjsonFile(config.output)
-    observer = createObserver({ runId: config.runId, ...(manifest ? { manifest } : {}), startedUtc: new Date(startedMs).toISOString(), sources, now,
+    const { runId, manifest, ...output } = recording = open()
+    observer = createObserver({ runId, ...(manifest ? { manifest } : {}), startedUtc: new Date(startedMs).toISOString(), sources, now,
       record: record => output.write(record) })
     connectSessions(sessions.host, observer, { startedMs, signals, now })
     sessions.release()
@@ -99,12 +109,12 @@ function start(ctx: ObservationHost, config: Config): void {
   const guess = (): void => { begin(loadedMs).gap(SESSION_SOURCE, 'ORIGIN_UNKNOWN', 'messages') }
   const finish = (): void => contained(() => {
     if (!observer) begin(loadedMs)
-    if (config.control && !controlled) observer!.gap(CONTROL_SOURCE.name, 'SOURCE_ABSENT')
+    if (control && !controlled) observer!.gap(CONTROL_SOURCE.name, 'SOURCE_ABSENT')
     observer!.end()
-    file?.close()
+    recording!.close(observer!.report())
   })
   // Session notifications can precede the controller's first event, so they are collected from here on.
-  if (!config.control) contained(() => { begin(loadedMs) })
+  if (!control) contained(() => { begin(loadedMs) })
   else ctx.inject([CONTROL], scope => {
     scope[CONTROL].observe((event: ObservedEvent) => contained(() => {
       const utc = isObject(event?.args) && event.action === 'run-start' ? Date.parse(String(event.args.utc)) : NaN
@@ -127,5 +137,9 @@ function warn(error: unknown): void {
 }
 
 export function apply(ctx: ObservationHost, config: Config): void {
-  try { start(ctx, config) } catch (error) { warn(error) }
+  try {
+    if (!isAbsolute(config.output)) throw new ObservationError('OUTPUT_INVALID', 'output must be an absolute path')
+    const manifest = config.manifest === undefined ? undefined : checkManifest(JSON.parse(readFileSync(config.manifest, 'utf8')))
+    startRecording(ctx, config.control === true, () => ({ runId: config.runId, ...(manifest ? { manifest } : {}), ...ndjsonFile(config.output) }), warn)
+  } catch (error) { warn(error) }
 }

@@ -54,7 +54,7 @@ function sessions(runId: string, startedUtc: string, files: readonly string[]): 
   lines(records)
 }
 
-function main([command, file, ...options]: readonly string[]): void {
+export function main([command, file, ...options]: readonly string[]): void {
   if (!file) return usage()
   const rest = [...options]
   if (command === 'sessions') return rest.length < 2 ? usage() : sessions(file, rest[0]!, rest.slice(1))
@@ -71,8 +71,11 @@ function main([command, file, ...options]: readonly string[]): void {
   print({ ledger_run_id: state.ledgerRunId, committed: Object.fromEntries(state.committed), pending: state.pending, withheld: plan.withheld, ...nextSubmission(state) })
 }
 
-try { main(process.argv.slice(2)) } catch (error) {
+export function refuse(error: unknown): void {
   const code = error instanceof ObservationError ? error.code : isObject(error) && typeof error.code === 'string' ? error.code : 'FAILED'
   process.stderr.write(JSON.stringify({ error: { code, message: error instanceof ObservationError ? error.message : 'cannot read this run' } }) + '\n')
   process.exitCode = 1
 }
+
+// The same commands are part of the built host plugin, which calls `main` itself.
+if (process.argv[1]?.endsWith('cli.ts')) try { main(process.argv.slice(2)) } catch (error) { refuse(error) }
