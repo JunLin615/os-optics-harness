@@ -285,8 +285,8 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   let next = 0
   /** The ledger can end or settle without these, so the host may have left one out. */
   const optional = ({ action, boundary }: Submission): boolean => action === 'settle' || (action === 'boundary' && !stops(boundary))
-  /** A settlement that follows from the whole run answers to no single event. */
-  const passSettle = (): void => { while (plan.settled && hostEvents[next]?.action === 'settle') next++ }
+  /** A settlement can answer to no single event, and later events can change the report. The ledger has checked it. */
+  const passSettle = (): void => { while (hostEvents[next]?.action === 'settle') next++ }
   /** Submissions up to the last committed host event. An optional one among them that is missing was left out. */
   let passed = 0
   for (const [index, submission] of plan.submissions.entries()) {

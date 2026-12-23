@@ -130,8 +130,9 @@ This needs a Kit with `node portfolio replay`. Without it the command answers `K
 - A `retry` or `cancel` comes from a design post. Reported by the host, it is withheld with the receipts of the second attempt.
 - The observer keeps the records of its run in memory. After a record that could not be stored it stores no more.
 - In text, reasoning is recognised as JSON, up to four levels of quoting, and as a printed Python dictionary or JavaScript
-  object. Not covered: YAML, printed class instances in general, event names of other providers, JSON inside a printed
-  Python string, reasoning that quotes a serialized reasoning block, and output that begins in the middle of a block.
+  object. Not covered: YAML, printed class instances in general, event names of other providers, JSON or a
+  printed object inside a printed Python or JavaScript string, reasoning that quotes a serialized reasoning block, and
+  output that begins in the middle of a block.
 - Presented files are named without a digest, because the runtime does not report one.
 - The runtime reports no provider-side time. It stays `null`.
 - An incremental host submits an instant once it is complete, because a fault at the instant of a limit goes first.

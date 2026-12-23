@@ -215,6 +215,12 @@ test('a ledger that ended without the word that nothing is pending is offered it
   assert.equal(ask.action, 'signal')
   assert.equal(next([...settled, entry('i6', 'signal', ask.data, host)], [late]).next, null)
   assert.equal(next([...base, limit, entry('i5', 'signal', ask.data, host)], [late]).next?.action, 'settle')
+  // What comes to light later can unsettle the report, but not the settlement that the ledger accepted.
+  for (const more of [event('run-state', { fatal: false, hard: false, pending: true, authority_ended: null, waiting: null, returned: false }, at('m')), boundary({ pending: null }, at('m')), { ...receipt('running', 5), at_us: -1 },
+    event('job', { job: 'job-7', kind: 'optics', input_sha256: INPUT }, { ...at('m'), ...lead }), receipt('running', 9, { job: 'job-7', execution: 'exec-7', verified: false }, at('m')),
+    receipt('failed', 9, { job: 'job-7', execution: 'exec-7', started_us: 1_900_000 }, at('m'))]) {
+    assert.equal(next(settled, [more, late]).next?.action, 'signal', JSON.stringify(more))
+  }
   assert.equal(next([...base, limit, entry('i5', 'call-start', { call: 'c7', model: 'mock', started_us: 1 })]).reason, 'WORK_OPEN')
 })
 

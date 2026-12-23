@@ -116,7 +116,10 @@ function valueEnd(text: string, from: number): number | null {
     const opening = OPENING.exec(text)
     if (!opening || (level !== null && opening[1]!.length !== level)) return end
     level = opening[1]!.length
-    end = stringEnd(text, OPENING.lastIndex, level, opening[2]!)
+    const piece = stringEnd(text, OPENING.lastIndex, level, opening[2]!)
+    // The quoted name of the next member is no piece of this value.
+    if (end !== null && /^[ \t]{0,16}(?:=>|:)/.test(text.slice(piece, piece + 20))) return end
+    end = piece
     JOINED.lastIndex = end
     if (!JOINED.test(text)) return end
     at = JOINED.lastIndex
@@ -233,7 +236,8 @@ function scrubEncoded(text: string, notes: Notes, depth = 0): string {
         copied = end
       }
     }
-    from = end
+    // A stray quote can put the pairs out of step, so an end that closed nothing may open the next string.
+    from = copied === end ? end : Math.max(from + 1, end - 1)
   }
   return out + text.slice(copied)
 }
@@ -343,7 +347,7 @@ const words = (text: string): ReadonlySet<string> => new Set(text.trim().split(/
 /** Fields of the known records that hold an identifier, a code or a digest. All other text is content. */
 const OPEN = words(`run_id job attempt execution input_sha256 result_sha256 delivery_sha256 status kind logical_id transmission recipient sender request_id
   call task_id post previous instance review stage verdict rank decision revises operation allowed code target utc clock arm owner posts model_ref reason purpose outcome
-  reasoning_effort source sha256 cut receipt finish parent preset origin message direction attribution stop_reason cancelled_by phase compaction child mode run tool
+  reasoning_effort source sha256 request_sha256 omits cut receipt finish parent preset origin message direction attribution stop_reason cancelled_by phase compaction child mode run tool
   error retry_id task blocked_by inserted approval cause provider model requested_provider requested_model quantity unit axis key node_id project_hash branch
   observer numerical review_packets physical_cores capacity inputs`)
 /** Objects of the contract whose own members follow the same list. */
@@ -351,7 +355,7 @@ const NESTED = words('coverage max_calls candidate measurements')
 /** Other member names of the known records, whose values are numbers, flags or content. */
 const KNOWN = words(`text input output label name subject description file finding rules explanations verified reconciled started_us user_us system_us wall_us ended_us provider_us
   step turn requested effective waited_us late fatal hard pending authority_ended waiting returned value field wavelength_nm before_start opens_turn replaces_history
-  first_token_us interrupted input_tokens output_tokens cache_read_tokens tool_calls withheld_blocks nested is_error denied retry max_retries delay_us http_status removed
+  first_token_us interrupted input_tokens output_tokens cache_read_tokens tool_calls withheld_blocks nested delivered is_error denied retry max_retries delay_us http_status removed
   cancelled replaced_events replaced_tokens failed producer_reported revision`)
 /** A model or provider route (`org/model:tag`), and a gated operation (`tool:bash`, `node portfolio close`). */
 const readable = (key: string, value: string): boolean => TOKEN.test(value) || UTC.test(value)
