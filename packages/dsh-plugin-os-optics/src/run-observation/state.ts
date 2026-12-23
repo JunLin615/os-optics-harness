@@ -50,7 +50,7 @@ const READING: ReadonlySet<string> = new Set(['quantity', 'unit', 'value', 'fiel
 const readings = (value: unknown): boolean => Array.isArray(value) && value.every(item => isObject(item) && Object.keys(item).every(key => READING.has(key))
   && typeof item.quantity === 'string' && typeof item.unit === 'string' && (item.value === null || typeof item.value === 'number'))
 
-interface Job { status: string; attempt: number; execution: string | null; input: string | null }
+interface Job { status: string; attempt: number; execution: string | null; input: string | null; /** End of the first attempt. */ ready?: number }
 interface Execution { job: string; attempt: number; started: number; user: number; system: number; wall: number; status: string }
 interface Call { actor: string; model: string | null; started_us: number; ended_us: number | null; provider_us: number | null }
 interface Logical { kind: string; body: string; request: string | null; sender: string | null; at_us: number; transmissions: number }
@@ -82,6 +82,8 @@ const CHANNEL_OF: Readonly<Record<string, Channel>> = Object.freeze({
 const CONTEXT: ReadonlySet<string> = new Set(['run-start', 'session', 'turn-start', 'turn-end', 'step-start', 'agent-status', 'approval', 'command'])
 
 const HOST_ONLY: ReadonlySet<string> = new Set([...HOST_ACTIONS, 'run-state'])
+/** The post that owns the portfolio, alone or as the head of a team. */
+const OWNERS: ReadonlySet<string> = new Set(['designer', 'lead'])
 const EVIDENCE: ReadonlySet<string> = new Set(['receipt', 'tool-result'])
 const READERS: ReadonlySet<string> = new Set(['observe', 'model-response'])
 const DECISIONS: ReadonlySet<string> = new Set(['decision', 'tool-call', 'message'])
@@ -212,7 +214,8 @@ export class RunState {
         break
       case 'call-end': {
         const call = this.calls.get(text('call') ?? '')
-        if (!call || call.ended_us !== null || !isMicros(args.ended_us) || args.ended_us < call.started_us) this.problem(record, 'CALL_INVALID')
+        // Only the caller or the host can say that a call is over.
+        if (!call || (call.actor !== actor && record.role !== 'host') || call.ended_us !== null || !isMicros(args.ended_us) || args.ended_us < call.started_us) this.problem(record, 'CALL_INVALID')
         else { call.ended_us = args.ended_us; call.provider_us = isMicros(args.provider_us) ? args.provider_us : null }
         break
       }
@@ -225,8 +228,9 @@ export class RunState {
         else { this.externalPending = false; this.scheduler = 'settled' }
         break
       case 'close':
-        if (this.stop) break
-        if (this.reconciled) this.end(record, 'closed')
+        if (!OWNERS.has(record.role ?? '')) this.problem(record, 'OWNER_REQUIRED', false)
+        else if (this.stop) break
+        else if (this.reconciled) this.end(record, 'closed')
         else this.problem(record, 'WORK_PENDING', false)
         break
       case 'candidate': {
@@ -284,6 +288,7 @@ export class RunState {
     if (job.status === 'transient' && job.attempt === 1 && attempt === 2) Object.assign(job, { status: 'pending', attempt: 2, execution: null })
     if (!ACTIVE.has(job.status) || job.attempt !== attempt) return this.problem(record, 'ATTEMPT_INVALID')
     if (job.input !== null && job.input !== input) return this.problem(record, 'INPUT_CHANGED')
+    if (job.ready !== undefined && started < job.ready) return this.problem(record, 'INTERVAL_INVALID')
     const before = this.executions.get(key)
     if (before ? job.execution !== key || before.job !== name || before.attempt !== attempt || before.started !== started || before.status !== 'running'
       : job.execution !== null) return this.problem(record, 'EXECUTION_REUSED')
@@ -293,6 +298,7 @@ export class RunState {
     this.executions.set(key, { job: name, attempt, started, ...now, status: status as string })
     job.execution = key
     if (terminal || job.status !== 'cancelling') job.status = status as string
+    if (status === 'transient') job.ready = started + now.wall
     this.jobs.set(name, job)
     this.charged += charge
     if (this.stop && charge > 0 && record.at_us < this.stop.at_us) {

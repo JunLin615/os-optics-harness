@@ -68,10 +68,11 @@ export function createObserver(options: ObserverOptions): Observer {
   let failing = false
   const emit = (record: StreamRecord): void => {
     state.apply(record)
+    if (failing) return
     try { options.record?.(record) } catch {
-      // The stream on disk is now incomplete. Say so once in the report, which the host reads from memory.
-      if (!failing) state.apply({ type: 'gap', source: 'observer', channel: null, code: 'RECORD_FAILED', count: 1 })
+      // Nothing follows a lost record, so what is stored stays a readable beginning. The report in memory names the loss.
       failing = true
+      state.apply({ type: 'gap', source: 'observer', channel: null, code: 'RECORD_FAILED', count: 1 })
     }
   }
   emit(header)

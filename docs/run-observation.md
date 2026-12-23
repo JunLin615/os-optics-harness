@@ -59,7 +59,8 @@ observer.observe({ run_id, source_id, at_us, actor, role, action, args, causes }
 
 - `source_id` is unique in the run. The same event again is ignored. Another event under that id invalidates the run.
 - `causes` names earlier events. A cause never seen is recorded as `missing_causes`.
-- Only `role: "host"` attests signals, boundaries, receipts and settlement. From the team they are listed as problems.
+- Only `role: "host"` attests signals, boundaries, receipts and settlement. Only the `designer` or `lead` closes a
+  delivery, and only the caller or the host ends a call. Other claims are listed as problems and change nothing.
 - `at_us` is the host's run-relative time in microseconds. `times` keeps generation, delivery and observation apart.
 - Actions with the Kit's ledger names keep that meaning. `authorize` (`{operation, allowed, code?}`), `run-start`,
   `run-state` and the records of the Session source are diagnostics. An unknown action is kept and counted.
@@ -85,10 +86,10 @@ reply.
 
 ## What a record contains
 
-The local stream keeps visible messages, tool inputs and tool outputs. Known credential formats, model reasoning,
-machine paths and mail addresses are removed before anything is written. System prompts and tool schemas are not copied.
-The file is new, readable by its owner only, and belongs outside the team's workspace. Its patterns catch known
-formats, so treat it as private.
+The local stream keeps visible messages, tool inputs and tool outputs. Known credential formats, model reasoning
+(also as serialized blocks in a tool's output), machine paths and mail addresses are removed before anything is
+written. System prompts and tool schemas are not copied. The file is new, readable by its owner only, and belongs
+outside the team's workspace. Its patterns catch known formats, so treat it as private.
 
 The shared stream (`stream`) has identifiers, digests, numbers and the text of public signals: requests, replies, final
 answers and automatic continuations. Every other content is replaced by the digest and length of its cleaned form. A
@@ -98,9 +99,10 @@ short or predictable text can be guessed from its digest. The output of `plan` c
 
 The bridge proposes `signal`, `boundary`, `receipt` and `settle` in the ledger's own terms. The host instance named in
 the ledger submits them, one writer for each transition. The ledger is the only journal: after an interruption `plan
---ledger` compares the committed events with the plan and gives the `next` host event, or the team event it waits for as
-`blocked_by`. It refuses a ledger that differs. An event the Kit refused stays pending: report it, do not repeat it.
-Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
+--ledger` compares the committed events with the plan and gives the `next` host event, or the event it waits for as
+`blocked_by`. A job, call or charge that the ledger lacks holds back every later host event (`waits_for`), also when the
+plan had to withhold it. Otherwise the ledger could close at the wrong charge. It refuses a ledger that differs.
+An event the Kit refused stays pending: report it, do not repeat it. Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
 `differences` lists facts on which the run and the ledger disagree.
 
 This needs a Kit with `node portfolio replay`. Without it the command answers `KIT_UNSUPPORTED`.
@@ -108,9 +110,10 @@ This needs a Kit with `node portfolio replay`. Without it the command answers `K
 ## Limits
 
 - The package build does not contain these files yet. Use them from a source checkout.
-- A ledger `job` needs exactly one `decision` as its cause. A job reported without one is withheld with its receipts,
-  unless the ledger already holds the job.
+- A ledger `job` needs exactly one `decision` as its cause. A job reported without one is withheld with its receipts, and
+  later host events wait, unless the ledger already holds the job.
 - A `retry` or `cancel` comes from a design post. Reported by the host, it is withheld with the receipts of the second attempt.
+- The observer keeps the records of its run in memory. After a record that could not be stored it stores no more.
 - Presented files are named without a digest, because the runtime does not report one.
 - The runtime reports no provider-side time. It stays `null`.
 - An incremental host submits an instant once it is complete, because a fault at the instant of a limit goes first.

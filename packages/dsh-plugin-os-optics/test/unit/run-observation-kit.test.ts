@@ -107,7 +107,7 @@ test('a fault at the instant of the limit reaches the ledger first', () => {
 test('a retry cites the receipt it follows, a mirror and private text stay out', () => {
   const lead = { actor: 'lead-1', role: 'lead' }
   const { plan, held } = plans([
-    receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, { ...at('again'), ...lead }), receipt('failed', 5, { attempt: 2, execution: 'exec-2' }, at('r2')),
+    receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, { ...at('again'), ...lead }), receipt('failed', 5, { attempt: 2, execution: 'exec-2', started_us: 100 }, at('r2')),
     signal('request', 'q1', {}, at('q1')), signal('request', 'q1', {}, at('same-transmission')), signal('internal', 'i1', { text: 'private' }, at('i1')),
   ])
   assert.deepEqual(plan.submissions.find(item => item.source_id === 'again')?.causes, ['r1'])
@@ -131,6 +131,25 @@ test('a host event waits for the team events it builds on', () => {
   assert.throws(() => reconcile(plan, { events: [init, started, early], head: 'i2' }), { code: 'LEDGER_DIVERGED' })
 })
 
+test('no host event overtakes work or a charge that the ledger lacks', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const entry = (id: string, action: string, args: Record<string, unknown>, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [] as string[], ...over })
+  const init = entry('i0', 'init', { config: { run_id: 'ledger-run' } })
+  const next = (events: readonly unknown[], ledger: LedgerDocument) => { const plan = planSubmissions(runOf(events), ledgerWork(ledger)); return { plan, ...nextSubmission(reconcile(plan, ledger)) } }
+  // Committed now, the return would close the ledger at 0 us, and it takes no job after a stop.
+  const events = [event('job', { job: 'job-1', kind: 'optics', input_sha256: INPUT }, { ...at('job'), ...lead }), receipt('succeeded', 24, {}, at('paid')), signal('request', 'q1', {}, at('ask')), boundary({ returned: true }, at('stop'))]
+  const early = next(events, { events: [init], head: 'i0' })
+  assert.deepEqual([early.next, early.blocked_by], [null, 'job'])
+  assert.deepEqual(early.plan.submissions.map(item => [item.source_id, item.waits_for]), [['ask', 'job'], ['stop', 'job']])
+  const issued = next(events, { events: [init, entry('i1', 'job', { job: 'job-1' })], head: 'i1' })
+  assert.deepEqual([issued.next?.action, issued.blocked_by, issued.plan.submissions.some(item => item.waits_for)], ['receipt', null, false])
+  assert.equal(next([receipt('failed', 24, {}, at('paid')), boundary({ returned: true }, at('stop'))], { events: [init], head: 'i0' }).blocked_by, 'paid')
+  // The same for a second attempt that no design post dispatched, and for a call reported by the host.
+  const { plan } = plans([receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, at('again')), boundary({ returned: true }, at('b'))])
+  assert.deepEqual(plan.submissions.map(item => [item.source_id, item.waits_for]), [['r1', undefined], ['b', 'again']])
+  assert.equal(plans([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, at('call')), boundary({ returned: true }, at('b'))]).plan.submissions[0]?.waits_for, 'call')
+})
+
 test('equal team events are matched by what caused them', () => {
   const lead = { actor: 'lead-1', role: 'lead' }
   const { plan } = plans([receipt('succeeded', 5, {}, at('r1')), event('observe', {}, { ...at('oA', ['r1']), ...lead }), event('observe', {}, { ...at('oB', ['r1', 'oA']), ...lead }),
@@ -143,7 +162,7 @@ test('equal team events are matched by what caused them', () => {
 
 test('only a design post can dispatch again', () => {
   const { held } = plans([receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, at('again')),
-    receipt('failed', 5, { attempt: 2, execution: 'exec-2' }, at('r2'))])
+    receipt('failed', 5, { attempt: 2, execution: 'exec-2', started_us: 100 }, at('r2'))])
   assert.deepEqual(held, ['POST_REQUIRED:again', 'RETRY_UNCOMMITTED:r2'])
 })
 

@@ -85,7 +85,7 @@ test('one execution is charged once, whatever is delivered twice', () => {
   const reused = reportOf([receipt('running', 100), receipt('succeeded', 100, { job: 'job-2', input_sha256: 'c'.repeat(64) })])
   assert.equal(reused.coverage.charged_us, 100)
   assert.deepEqual([reused.spent_us, reused.coverage.accounting], [null, 'partial'])
-  const second = reportOf([receipt('transient', 40), receipt('succeeded', 60, { attempt: 2, execution: 'exec-2' }), boundary({ returned: true })])
+  const second = reportOf([receipt('transient', 40), receipt('succeeded', 60, { attempt: 2, execution: 'exec-2', started_us: 100 }), boundary({ returned: true })])
   assert.equal(second.spent_us, 100)
 })
 
@@ -176,6 +176,26 @@ test('a member of the team attests neither spend, nor a stop, nor a human answer
   assert.deepEqual(result.coverage.problems.map(item => item.code), Array(4).fill('HOST_REQUIRED'))
 })
 
+test('only the owner closes a delivery, and only the caller or the host ends a call', () => {
+  const work = [receipt('running', 100), receipt('failed', 200)]
+  for (const role of ['mission', 'staff', 'host']) {
+    const result = reportOf([receipt('failed', 100), event('close', {}, { actor: 'x-1', role }), receipt('failed', 300, { job: 'job-2', execution: 'exec-2' }), boundary({ returned: true })])
+    assert.deepEqual([result.first_stop, result.stop_spent_us, result.coverage.problems.map(item => item.code)], ['other_return', 400, ['OWNER_REQUIRED']], role)
+  }
+  assert.equal(reportOf([...work, event('close', {}, { actor: 'lead-1', role: 'lead' })]).first_stop, 'closed')
+
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const end = (who: object) => reportOf([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, lead), event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, who), boundary({ returned: true })])
+  assert.deepEqual([end({ actor: 'staff-1', role: 'staff' }).first_stop, end({ actor: 'staff-1', role: 'staff' }).coverage.problems.map(item => item.code)], [null, ['CALL_INVALID']])
+  assert.deepEqual([end(lead).first_stop, end({}).first_stop], ['other_return', 'other_return'])
+})
+
+test('a second attempt cannot start before the first one ended', () => {
+  const again = (started_us: number) => reportOf([receipt('transient', 50), receipt('failed', 5, { attempt: 2, execution: 'exec-2', started_us }), boundary({ returned: true })])
+  assert.deepEqual([again(51).status, again(51).spent_us], ['settled', 55])
+  assert.deepEqual([again(50).status, again(50).coverage.problems.map(item => item.code)], ['unknown', ['INTERVAL_INVALID']])
+})
+
 test('work the host reports after the stop reopens the accounting, not the stop', () => {
   const stop = [receipt('succeeded', 1100)]
   for (const pending of [true, null]) {
@@ -249,7 +269,8 @@ test('secrets are found by their name in text, headers, flags and objects', () =
     `Authorization: token ${S}`, `curl -H "Authorization: ApiKey ${S}" x`, `Cookie: theme=dark; session=${S}; id=${S}`, `{\\"api_key\\":\\"${S}\\"}`,
     `{"password":"ab\\"${S}"}`, `DB_PASS=${S}`, `GITHUB_PAT=${S}`, `mysql --password ${S} -h db`, `curl -u bob:${S} x`, `redis://:${S}@h/0`, `sk_live_${S}`,
     `-----BEGIN PGP PRIVATE KEY BLOCK-----\n${S}\n-----END PGP PRIVATE KEY BLOCK-----`, `password: |\n  ${S}\nuser: x`, `client_secret = '${S}'`,
-    `{"reasoning_content":"${S} \\"quoted\\" more"}`,
+    `{"reasoning_content":"${S} \\"quoted\\" more"}`, `os.environ["API_KEY"] = "${S}"`, `apiKey => "${S}"`, `AccountKey=${S};x`, `https://h/b?sv=1&sig=${S}`,
+    `npm_${S}abcdefghijk`, `pypi-${S}abcdefghijk`, `ya29.${S}abcdefghijk`, `SG.${S}abcdefghijk.${S}abcdefghijk`,
   ].map(output => ({ output }))
   const objects = [{ input: { password: 81818181 } }, { input: { credentials: { value: S } } }, { input: { secrets: [S] } },
     { input: { headers: [{ name: 'Authorization', value: S }] } }, { input: { argv: ['x', '--password', S] } },
@@ -257,6 +278,24 @@ test('secrets are found by their name in text, headers, flags and objects', () =
   for (const args of [...leaks, ...objects]) assert.ok(!/Zx81value|81818181/.test(recorded(args).local), JSON.stringify(args))
   const kept = 'The secretary wrote: tokens 512, max_tokens=4096. Reasoning: the crown element is stronger. Basic optics.'
   assert.ok(recorded({ output: kept }).local.includes(kept))
+})
+
+test('reasoning blocks printed by a tool are removed, what surrounds them stays', () => {
+  const S = 'Zx81value'
+  const block = { type: 'reasoning', text: `${S} "quoted" } ] \\ it's\n${S}`, meta: { a: [S] } }
+  const session = JSON.stringify({ type: 'assistant/message', data: { content: [{ type: 'text', text: 'kept-1' }, block, { type: 'text', text: 'kept-2' }] } })
+  const last = JSON.stringify({ a: 'kept-1', content: [{ text: `${S} { [`, id: 'x', type: 'redacted_thinking' }], b: 'kept-2' })
+  const outputs = [session, last, `$ cat log\nkept-1\n${session}\n${last}\nkept-2`, JSON.stringify({ out: session, b: 'kept-2' }), JSON.stringify([JSON.stringify([session, last])]),
+    `kept-1 {'type': 'thinking', 'text': "it's ${S}", 'n': ['${S}']} kept-2`, `kept-1 { type: 'reasoning-delta', delta: '${S} }' } kept-2`,
+    `kept-1\n${S}","type":"reasoning"}\nkept-2`, `kept-1 kept-2 {"type":"reasoning","text":"${S}`]
+  for (const output of outputs) {
+    const { local } = recorded({ output })
+    assert.ok(!local.includes(S), `${output} -> ${local}`)
+    assert.ok(local.includes('kept-1') && local.includes('kept-2'), `${output} -> ${local}`)
+  }
+  for (const kept of ['The "type":"reasoning" member marks a block, others stay.', 'type: reasoning, then answer', '{"type":"text","text":"reasoning"}']) {
+    assert.ok(JSON.parse(recorded({ output: kept }).local).local?.output === kept || recorded({ output: kept }).local.includes(JSON.stringify(kept)), kept)
+  }
 })
 
 test('user names in paths do not stay', () => {
@@ -279,12 +318,13 @@ test('the shared tier opens fields by name, never by how a value looks', () => {
 
 test('the recorder answers quickly on hostile text and shared references', () => {
   const size = 1 << 20
-  const texts = ['0123456789abcdef', '-', 'a-', 'a.', 'a@a.', 'password', 'password=\\', '"', '/a', '\\', 'eyJaaaaaaaaa-', 'Basic ', ' '].map(part => part.repeat(Math.ceil(size / part.length)))
+  const texts = ['0123456789abcdef', '-', 'a-', 'a.', 'a@a.', 'password', 'password=\\', '"', '/a', '\\', 'eyJaaaaaaaaa-', 'Basic ', ' ', 'type":"reasoning"}', '{"type":"reasoning",', '"type":"thinking",', 'type\\', '\\"'].map(part => part.repeat(Math.ceil(size / part.length)))
   let nested: unknown = 'leaf'
   for (let depth = 0; depth < 31; depth++) nested = [nested, nested]
   const cycle: Record<string, unknown> = {}
   Object.assign(cycle, { a: cycle, b: cycle })
-  for (const output of [...texts, nested, cycle]) {
+  const numbers = Object.fromEntries(Array.from({ length: 300_000 }, (_, index) => [`member-${index}`, index]))
+  for (const output of [...texts, nested, cycle, numbers]) {
     const from = performance.now()
     recorded({ output })
     const took = performance.now() - from
@@ -303,6 +343,16 @@ test('a failing recorder and a malformed event never reach the host', () => {
   const { status, coverage } = observer.report()
   assert.equal(status, 'unknown')
   assert.ok(coverage.problems.some(item => item.code === 'RECORD_FAILED') && coverage.problems.some(item => item.code === 'EVENT_INVALID'))
+})
+
+test('nothing follows a record that could not be stored', () => {
+  const stored: StreamRecord[] = []
+  let calls = 0
+  const observer = createObserver({ runId: RUN, sources: [], record(record) { calls++; if (calls === 3) throw new Error('disk full'); stored.push(record) } })
+  for (let count = 0; count < 4; count++) observer.observe(boundary())
+  observer.end()
+  assert.deepEqual(stored.map(record => record.type), ['run', 'event'])
+  assert.equal(observer.report().coverage.problems.filter(item => item.code === 'RECORD_FAILED').length, 1)
 })
 
 test('an event changed by its host after delivery stays as it was recorded', () => {

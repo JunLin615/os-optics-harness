@@ -24,6 +24,8 @@ const CREDENTIALS: readonly RegExp[] = [
   /\b[rsp]k_(?:live|test)_[A-Za-z0-9]{8,}/g,
   /\b(?:ghp|gho|ghu|ghs|ghr|glpat|xox[abprs]|hf|oat)[_-][A-Za-z0-9_-]{12,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{12,}/g,
+  /\b(?:npm_|pypi-|ya29\.)[A-Za-z0-9_-]{16,}/g,
+  /\bSG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g,
   /\bA(?:KIA|SIA)[A-Z0-9]{16}\b/g,
   /\bAIza[A-Za-z0-9_-]{30,}/g,
   /(?<![\w-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g,
@@ -32,14 +34,16 @@ const CREDENTIALS: readonly RegExp[] = [
   /(?<=(?:^|\s)(?:-u|--user)[ =])[^\s:]{1,256}:\S+/g,
 ]
 /** Names whose value is a secret. `secretary` is a role, and `tokens` counts. */
-const SECRET = /api_?key|access_?key|secrets?(?![a-z])|passw(?:or)?d|passphrase|(?:^|_)(?:pass|pwd|pat)$|credential|authorization|private_?key|cookie|(?:^|_)token$|(?:auth|access|refresh|bearer)_?token/i
+const SECRET = /api_?key|access_?key|account_?key|(?:^|_)sig$|secrets?(?![a-z])|passw(?:or)?d|passphrase|(?:^|_)(?:pass|pwd|pat)$|credential|authorization|private_?key|cookie|(?:^|_)token$|(?:auth|access|refresh|bearer)_?token/i
 /** Their value runs to the end of the line. */
 const HEADER = /authorization|cookie/i
 const REASONING = /^(?:reasoning|reasoning_?(?:content|text|details|summary)|thinking|chain_?of_?thought|private_?reasoning|scratchpad|replay_?state)$/i
 /** Content blocks and stream chunks of the model's reasoning. */
 const REASONING_TYPE = /^(?:reasoning|thinking|redacted[_-]thinking)(?:-|$)/i
+/** The member that marks a serialized block: JSON at any depth of quoting, or a printed Python or JavaScript object. */
+const BLOCK_TYPE = /(?<![\w-])type\\{0,15}["']?[ \t]{0,16}:\s{0,16}(\\{0,15})(["'])(?:reasoning|thinking|redacted[_-]thinking)(?:-[\w-]{0,64})?\\{0,15}["']\s{0,16}(?=[,}]|$)/gi
 const NAME = /(?<![\w-])[\w-]{3,64}(?![\w-])/g
-const ASSIGN = /\\{0,8}["']?[ \t]{0,16}[=:]\s{0,16}/y
+const ASSIGN = /\\{0,8}["']?\]?[ \t]{0,16}(?:=>|[=:])\s{0,16}/y
 const QUOTED = /\\{1,8}"[\s\S]*?(?:\\{1,8}"|$)|"(?:[^"\\]|\\[\s\S])*(?:"|$)|'[^'\n]*(?:'|$)/y
 const BLOCK = /[|>][+-]?[ \t]*\r?\n(?:[ \t]+[^\n]*(?:\n|$))+/y
 const LINE = /(?:[^\r\n"']|"[^"\r\n]*"(?=;))+/y
@@ -71,6 +75,56 @@ export interface ScrubOptions {
 }
 
 const snake = (key: string): string => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replaceAll('-', '_')
+
+/**
+ * Remove every serialized object whose `type` marks model reasoning. A quote belongs to the object's own level when the
+ * run of backslashes before it fits that level. A longer run is content, a shorter one ends the text that holds the
+ * object. If the object's start is cut off, its line goes. No character is read twice in one direction.
+ */
+function scrubBlocks(text: string, notes: Notes): string {
+  let out = ''
+  let copied = 0
+  BLOCK_TYPE.lastIndex = 0
+  for (let match = BLOCK_TYPE.exec(text); match; match = BLOCK_TYPE.exec(text)) {
+    const level = match[1]!.length
+    const single = match[2] === "'"
+    const mark = (at: number): 'quote' | 'outer' | null => {
+      if (text[at] !== '"' && !(single && text[at] === "'")) return null
+      let run = 0
+      while (at - run > copied && text[at - run - 1] === '\\') run++
+      return run < level && !single ? 'outer' : run % (2 * level + 2) === level ? 'quote' : null
+    }
+    let end = BLOCK_TYPE.lastIndex
+    for (let depth = 0, quote = ''; end < text.length; end++) {
+      const char = text[end]!
+      const kind = mark(end)
+      if (kind === 'outer') break
+      if (kind === 'quote' && (quote === '' || quote === char)) quote = quote ? '' : char
+      if (quote) continue
+      if (char === '{' || char === '[') depth++
+      else if ((char === '}' || char === ']') && depth-- === 0) { end++; break }
+    }
+    // The key's own opening quote is not the end of an earlier string.
+    let at = match.index - 1
+    if (at >= copied && /["']/.test(text[at]!)) at--
+    let line = copied
+    let start: number | null = null
+    for (let depth = 0, quote = ''; at >= copied; at--) {
+      const char = text[at]!
+      const kind = mark(at)
+      if (kind === 'outer') { if (line === copied) line = at + 1; break }
+      if (kind === 'quote' && (quote === '' || quote === char)) quote = quote ? '' : char
+      if (char === '\n' && line === copied) line = at + 1
+      if (quote) continue
+      if (char === '}' || char === ']') depth++
+      else if ((char === '{' || char === '[') && depth-- === 0) { start = at; break }
+    }
+    out += text.slice(copied, start ?? line) + '<reasoning>'
+    note(notes, 'reasoning')
+    copied = BLOCK_TYPE.lastIndex = end
+  }
+  return out + text.slice(copied)
+}
 
 /** Remove the value of every `name=value`, `"name": "value"`, `Name: value` and `--name value` with a secret name. */
 function scrubAssigned(text: string, notes: Notes): string {
@@ -120,6 +174,7 @@ export function scrubText(text: string, notes: Notes, options: ScrubOptions = {}
     while (open > LOCAL_TEXT_CHARS - 4096 && /\S/.test(out[open - 1]!)) open--
     out = out.slice(0, open)
   }
+  out = scrubBlocks(out, notes)
   for (const pattern of CREDENTIALS) out = out.replace(pattern, () => { note(notes, 'credential'); return '<credential>' })
   out = scrubAssigned(out, notes)
   if (options.workspace && options.workspace.length > 1) out = out.replaceAll(options.workspace, '<workspace>')
@@ -141,6 +196,8 @@ export function scrub(value: unknown, notes: Notes, options: ScrubOptions = {}):
     // A header or variable list names the secret in one member and holds it in another.
     const named = entries.some(([key, item]) => /^(?:name|key|header)$/i.test(key) && typeof item === 'string' && SECRET.test(snake(item)))
     for (const [key, item] of entries) {
+      if (full()) break
+      chars += key.length
       const name = snake(key)
       if (REASONING.test(name) && typeof item !== 'number' && item !== null) { note(notes, 'reasoning'); continue }
       if (secret(name, item) || (named && /^value$/i.test(key))) { note(notes, 'credential'); continue }
@@ -162,8 +219,8 @@ export function scrub(value: unknown, notes: Notes, options: ScrubOptions = {}):
     return visit(item) ?? null
   })
   const visit = (item: unknown): unknown => {
+    nodes++
     if (typeof item === 'string') {
-      nodes++
       chars += Math.min(item.length, LOCAL_TEXT_CHARS)
       return full() ? null : scrubText(item, notes, options)
     }
@@ -175,7 +232,6 @@ export function scrub(value: unknown, notes: Notes, options: ScrubOptions = {}):
     if (item === null || typeof item === 'boolean') return item
     if (typeof item !== 'object') return undefined
     if (above.size >= MAX_DEPTH || above.has(item)) { note(notes, 'depth'); return null }
-    nodes++
     if (full()) return null
     if ('type' in item && typeof item.type === 'string' && REASONING_TYPE.test(item.type)) { note(notes, 'reasoning'); return null }
     above.add(item)
