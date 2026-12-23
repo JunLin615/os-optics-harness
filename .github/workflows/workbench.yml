@@ -1,7 +1,11 @@
-# OS Optics workbench DSH plugin: build, typecheck, unit, DSH pin smoke, and real `dsh web` end-to-end tests.
+# OS Optics workbench DSH plugin: build, typecheck, unit, DSH pin smoke, integration and real `dsh web` browser tests.
 #
 # Owner CI policy: CI runs only for pull requests and once after a REAL merge to main (the `closed` event of a
 # merged pull request, checked out at its merge commit). No push, schedule or workflow_dispatch triggers.
+#
+# scripts/ci-plan.mjs chooses from the changed paths which browser specs run and whether the integration tests do;
+# its choice and every skip are in the run's summary. The last job fails unless each chosen job passed. The run after
+# a merge adds the specs the pull request skipped. Rules, budgets and exceptions: docs/ci.md.
 name: workbench
 
 on:
@@ -17,6 +21,8 @@ on:
       # The product composition, which the browser and integration tests can load (startWorkbenchRuntime composition).
       - dsh/composition/**
       - dsh/scripts/**
+      # The example routes the plugin's build puts into the Start view.
+      - dsh/examples/providers/**
 
 permissions:
   contents: read
@@ -27,11 +33,40 @@ concurrency:
   cancel-in-progress: ${{ github.event.action != 'closed' }}
 
 jobs:
-  workbench:
-    name: workbench plugin (build, unit, smoke, e2e)
+  plan:
+    name: plan
     if: github.event.action != 'closed' || github.event.pull_request.merged == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 5
+    outputs:
+      integration: ${{ steps.plan.outputs.integration }}
+      browser: ${{ steps.plan.outputs.browser }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
+          persist-credentials: false
+          # The merge commit and its parents: the first parent is the base the change is compared with.
+          fetch-depth: 2
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Exact, like model-access.yml; scripts/check-runtime-pins.mjs checks it against the runtime's engines.node.
+          node-version: '24.23.0'
+
+      - name: Pin checker and plan unit tests
+        run: node --test 'scripts/test/*.test.mjs'
+
+      - name: Choose the tests of this change
+        id: plan
+        run: node scripts/ci-plan.mjs --base HEAD^1 ${{ github.event.action == 'closed' && '--landing' || '' }}
+
+  checks:
+    name: build, types, unit, smoke, integration
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: packages/dsh-plugin-os-optics
@@ -45,14 +80,9 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # Exact, like model-access.yml; scripts/check-runtime-pins.mjs checks it against the runtime's engines.node.
           node-version: '24.23.0'
           cache: npm
           cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
-
-      - name: Runtime pin checker unit tests
-        working-directory: .
-        run: node --test 'scripts/test/*.test.mjs'
 
       - name: Install dependencies
         run: npm ci
@@ -74,19 +104,65 @@ jobs:
         run: npm run test:smoke
 
       - name: Integration tests (Kit parts skip unless OS_OPTICS_KIT_* point at a Kit; Autonomous guard on a real dsh web)
+        if: needs.plan.outputs.integration == 'true'
         run: npm run test:integration
 
+      - name: Upload test evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbench-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}-checks-${{ github.run_attempt }}
+          path: |
+            packages/dsh-plugin-os-optics/.e2e-runtime/**/*.jsonl
+            packages/dsh-plugin-os-optics/.e2e-runtime/**/logs/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
+  browser:
+    # Not after `checks`: the two run side by side, so a browser failure is known as early as a unit failure.
+    name: browser ${{ matrix.shard.name }}
+    needs: plan
+    if: needs.plan.outputs.browser == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    defaults:
+      run:
+        working-directory: packages/dsh-plugin-os-optics
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+          cache: npm
+          cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+        # The tests run headless: the headless shell is the browser they start.
+        run: npx playwright install --with-deps --only-shell chromium
 
       - name: End-to-end tests (real dsh web)
-        run: npm run test:e2e
+        env:
+          SPECS: ${{ matrix.shard.files }}
+        # Unquoted on purpose: one argument per spec file; the plan passes only names of letters, digits, _ and -.
+        run: npm run test:e2e -- $SPECS
 
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workbench-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}-${{ github.run_attempt }}
+          name: workbench-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}-browser-${{ matrix.shard.id }}-${{ github.run_attempt }}
           path: |
             packages/dsh-plugin-os-optics/test-results
             packages/dsh-plugin-os-optics/playwright-report
@@ -95,3 +171,21 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
+
+  workbench:
+    # The one result of this workflow, under the name its single job used to have. It runs whatever happened before it.
+    name: workbench plugin (build, unit, smoke, e2e)
+    needs: [plan, checks, browser]
+    if: always() && (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
+          persist-credentials: false
+
+      - name: Every chosen job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-plan.mjs --gate
