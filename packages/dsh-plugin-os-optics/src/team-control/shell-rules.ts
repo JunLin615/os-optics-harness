@@ -2,7 +2,7 @@
  * What a managed run refuses in a shell command or a numerical job. These rules stop ordinary mistakes at the tool
  * boundary. They read the command text and are no sandbox: a program can still do what its name does not say.
  */
-import { KIT_TREE_COMMANDS } from '../design-binding.ts'
+import { KIT_TREE_COMMANDS, readOnlyCommand } from '../design-binding.ts'
 
 /** Programs that only move, show or compare files. A metered run lets the shell run these and nothing else. */
 const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cmp', 'comm', 'cp', 'cut', 'date', 'diff', 'dirname',
@@ -428,4 +428,46 @@ export function shellRefusal(command: string, options: { owner: boolean; metered
     if (unmetered !== undefined) return unmetered
   }
   return undefined
+}
+
+/** Kit commands that select or publish a design as it is. The first one keeps a copy of a project file under a digest. */
+const SELECTS: ReadonlySet<string> = new Set(['commit', 'mark', 'unmark', 'verify'])
+const selects = (args: readonly string[]): boolean => args[0] === 'node'
+  && (SELECTS.has(args[1] ?? '') || (args[1] === 'portfolio' && args.some(word => word !== 'event' && PORTFOLIO_CHANGES.has(word))))
+
+/**
+ * The rule for a member that directs or keeps records and executes nothing: its shell only reads, and the owner's may also
+ * select designs that exist.
+ */
+export function inspectionRefusal(command: string, options: { owner: boolean; pwsh: boolean }): Refusal | undefined {
+  const refusal = shellRefusal(command, { owner: options.owner, metered: true })
+  if (refusal !== undefined && refusal.code !== 'NUMERICAL_ROUTE_REQUIRED') return refusal
+  if (refusal === undefined && readOnlyCommand(command, { pwsh: options.pwsh, ...(options.owner ? { alsoKit: selects } : {}) })) return undefined
+  return { code: 'EXECUTION_RESERVED', reason: options.owner
+    ? 'In this run you direct and select, and a post does the work. Your shell only reads files and records, and commits, marks or selects designs as they are, one plain command each. Delegate the rest.'
+    : 'You keep the record of this team. Your shell only reads files and records.' }
+}
+
+/** Words of the command trees of the Kit and the Engine. Anything else in a command line, such as a name, is never reported. */
+const VOCABULARY: ReadonlySet<string> = new Set([...Object.keys(KIT_TREE_COMMANDS), ...Object.values(KIT_TREE_COMMANDS).flatMap(tree =>
+  Object.entries(tree).flatMap(([name, sub]) => [name, ...(typeof sub === 'object' ? Object.keys(sub) : [])])),
+...('summary edit sweep compare plot report sensitivity tolerance candidates measurements fans field sfr study image mtf field-points optimize architecture zos zoom render '
+  + 'present view live import-prescription export modulator cad dfx jobs team mode cases skills contrib figure init run resume inspect aggregate imaging evaluate budget create '
+  + 'profile profiles rules metrics validate schema catalog project assembly doctor capabilities layout results surface resolve resolve-parts products native interop workspace '
+  + 'update check describe targets exposures ghosts focal-field freshness arrivals paraxial pupil cavity solids example copy list show status').split(' ')])
+
+const PROGRAMS: Readonly<Record<string, string>> = { 'os-optics-kit': 'os-optics-kit', os_optics_kit: 'os-optics-kit', 'os-optics': 'os-optics', os_optics: 'os-optics',
+  'os-optics-lens': 'os-optics-lens', os_optics_lens: 'os-optics-lens' }
+
+/** What a command line starts, in words that are safe to report: `[os-optics-kit, study, imaging, evaluate]`, `[python]` or `[other]`. */
+export function launched(command: string | readonly string[]): string[] {
+  const lines = [...typeof command === 'string' ? textLines(command) : commandLines(command)]
+  for (const words of lines) {
+    const at = words.findIndex((word, i) => Object.hasOwn(PROGRAMS, programOf(word)) && (!word.includes('_') || words[i - 1] === '-m'))
+    if (at < 0) continue
+    const rest = words.slice(at + 1)
+    const end = rest.findIndex(word => !VOCABULARY.has(word))
+    return [PROGRAMS[programOf(words[at]!)]!, ...rest.slice(0, end < 0 ? undefined : end)]
+  }
+  return [lines.some(words => /^python[\d.]*$/.test(programOf(words[0] ?? ''))) ? 'python' : 'other']
 }

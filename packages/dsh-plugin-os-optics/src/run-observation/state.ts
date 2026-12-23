@@ -68,7 +68,7 @@ export interface EvidenceUse {
 
 const CHANNEL_OF: Readonly<Record<string, Channel>> = Object.freeze({
   authorize: 'authorization', signal: 'signals', 'question-text': 'signals', boundary: 'boundary', 'run-state': 'boundary', settle: 'boundary', receipt: 'receipts',
-  job: 'team', cancel: 'team', retry: 'team',
+  job: 'team', cancel: 'team', retry: 'team', 'job-source': 'team', record: 'team', 'kit-command': 'tools',
   assign: 'team', delegate: 'team', reassign: 'team', 'finish-task': 'team', task: 'team', 'call-start': 'model-calls', 'call-end': 'model-calls',
   invite: 'reviews', packet: 'reviews', judgment: 'reviews', init: 'delivery', add: 'delivery', remove: 'delivery', replace: 'delivery',
   restore: 'delivery', close: 'delivery', candidate: 'delivery', decision: 'delivery', observe: 'delivery',

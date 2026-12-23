@@ -187,6 +187,28 @@ test('a team: overlapping work, a failed job, a successor whose predecessor\'s j
   assert.equal(replay.status, 0, replay.stderr)
 })
 
+test('a post that the lead adds, and one that gets a second task later, are in the ledger and in a complete record', { skip }, async (t) => {
+  const { start } = await managed(t, { arm: 'Full', assignment: { schema: 'os-optics.assignment.v1', roster: 'flexible', execution: 'posts', reviews: [], secretary: true } })
+  const delegate = (post: string, task_id: string, steps: object[]) => ({ tool: 'team_delegate', args: { post, task_id, brief: scriptMarker({ steps, final: 'Reported.' }) } })
+  const finish = (task_id: string) => ({ tool: 'team_finish_task', args: { task_id, result: 'Done.' } })
+  const wait = { tool: 'wait_agent', args: { timeout_ms: 20_000 } }
+  const run = await start(scriptMarker({ steps: [
+    [job('none')], // refused: this lead executes nothing
+    [{ tool: 'team_reorganize', args: { action: 'add-post', post: 'thermal-check' } }],
+    [delegate('thermal-check', 'heat', [[PREPARE], [job(0.2)], [finish('heat')]])], [wait],
+    [delegate('thermal-check', 'heat-2', [[job(0.2)], [finish('heat-2')]])], [wait],
+    [delegate('secretary', 'notes', [[{ tool: 'team_record', args: { decisions: 'Keep the first form.' } }], [finish('notes')]])], [wait],
+    [sh(`${KIT} close --expect 0`)],
+  ], final: 'Handed over.' }))
+  run.ok()
+  assert.deepEqual([run.control?.qualified, run.control?.missing, run.delivery?.state, run.report?.first_stop], [true, [], 'settled', 'closed'], run.why)
+  assert.deepEqual([run.report?.coverage.complete, run.report?.coverage.problems], [true, []], run.why)
+  assert.deepEqual(run.ledger.filter(event => event.action === 'delegate').map(event => event.args), [{ task_id: 'heat', post: 'thermal-check' }, { task_id: 'heat-2', post: 'thermal-check' },
+    { task_id: 'notes', post: 'secretary' }])
+  assert.equal(run.ledger.filter(event => event.action === 'job').length, 2)
+  assert.ok(run.stream.some(row => row.action === 'authorize' && row.role === 'lead' && row.args.code === 'EXECUTION_RESERVED'))
+})
+
 test('a host that is killed leaves an interrupted run, which is never reported as settled', { skip }, async (t) => {
   const { start, at, base } = await managed(t)
   const run = await start({ lead: { steps: [[PREPARE], [job(0.2)], [job(60)]], final: 'Never said.' } }, (proc) => {

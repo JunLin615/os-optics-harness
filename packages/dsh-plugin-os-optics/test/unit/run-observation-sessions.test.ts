@@ -166,6 +166,15 @@ test('live notifications and the stored log give the same events, and a broken o
   for (const item of later) emit('session/event', { header: { id: 'session-resumed' } }, item)
   for (const item of later) emit('session/event', { header: { id: 'session-fork', isSeeded: true, origin: 'subagent' } }, item)
   assert.deepEqual(observer.state.gaps.map(gap => gap.code), ['HISTORY_UNSEEN'])
+  // Opened again for its next task, a helper's log gets one marker that nobody is told of. Any other missing event is a gap.
+  const again = (seq: number, firstLiveSeq: number): void => emit('session/event', { header: { id: 'session-again' }, firstLiveSeq }, { type: 'step/end', seq, time: START, data: {} })
+  again(0, 0)
+  again(2, 1)
+  again(3, 1)
+  assert.equal(observer.state.gaps.length, 1)
+  for (const [seq, first] of [[5, 1], [8, 6], [10, 8]] as const) again(seq, first)
+  assert.deepEqual(observer.state.gaps.slice(1).map(gap => gap.code), ['SEQUENCE_GAP', 'SEQUENCE_GAP', 'SEQUENCE_GAP'])
+  observer.state.gaps.length = 1
   // Read back from its log, the earlier run's task is not this run's.
   const old = log([['agent-preset/selected', { agentPreset: 'os-optics-commander' }], ['turn/start', { turn: 1 }], user('Earlier task.'),
     ['turn/end', { turn: 1, reason: { kind: 'completed' } }]], START - 100)

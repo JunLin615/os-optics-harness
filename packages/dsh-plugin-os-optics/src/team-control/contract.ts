@@ -20,6 +20,24 @@ export type Arm = typeof ARMS[number]
 export const METERS = Object.freeze(['manual', 'host', 'synthetic'] as const)
 export type Meter = typeof METERS[number]
 
+/**
+ * Who does what in one run, as choices that do not depend on each other. With it `arm` selects no rights. It only has to fit
+ * the roster, for readers that know nothing else.
+ */
+export const ASSIGNMENT_SCHEMA = 'os-optics.assignment.v1'
+export const ROSTERS = Object.freeze({ single: 'B0', fixed: 'B1', flexible: 'Full' } as const)
+export interface Assignment {
+  readonly schema: typeof ASSIGNMENT_SCHEMA
+  /** One designer, a lead with posts that stay, or a lead who may add and dissolve posts and move tasks. */
+  readonly roster: keyof typeof ROSTERS
+  /** `posts`: the lead edits, measures and optimizes nothing itself. It directs, inspects, selects and closes. */
+  readonly execution: 'owner' | 'posts'
+  /** Independent reviews that may be asked for. */
+  readonly reviews: readonly ReviewKind[]
+  /** A post that keeps the brief, the decisions and the open items on record. */
+  readonly secretary: boolean
+}
+
 export interface RunManifest {
   readonly schema: typeof RUN_SCHEMA
   readonly run_id: string
@@ -32,6 +50,7 @@ export interface RunManifest {
   readonly max_calls: number
   readonly model_ref: string
   readonly meter: Meter
+  readonly assignment?: Assignment
 }
 
 /** Short opaque ASCII identifier, as the Kit's ledger accepts it. */
@@ -58,7 +77,7 @@ export function parseManifest(value: unknown): RunManifest {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return bad('expected a JSON object')
   const record = value as Record<string, unknown>
   if (record.schema !== RUN_SCHEMA) return bad(`expected schema ${RUN_SCHEMA}`)
-  for (const key of Object.keys(record)) if (!(KEYS as readonly string[]).includes(key)) bad(`unknown field ${JSON.stringify(key)}`)
+  for (const key of Object.keys(record)) if (key !== 'assignment' && !(KEYS as readonly string[]).includes(key)) bad(`unknown field ${JSON.stringify(key)}`)
   for (const key of KEYS) if (!Object.hasOwn(record, key)) bad(`missing field ${key}`)
   for (const key of ['run_id', 'task', 'model_ref'] as const) {
     if (typeof record[key] !== 'string' || !TOKEN.test(record[key])) bad(`${key} must be a short opaque identifier`)
@@ -68,7 +87,24 @@ export function parseManifest(value: unknown): RunManifest {
   }
   if (!ARMS.includes(record.arm as Arm)) bad(`arm must be one of ${ARMS.join(', ')}`)
   if (!METERS.includes(record.meter as Meter)) bad(`meter must be one of ${METERS.join(', ')}`)
-  return Object.freeze({ ...record }) as unknown as RunManifest
+  return Object.freeze({ ...record, ...(Object.hasOwn(record, 'assignment') ? { assignment: parseAssignment(record.assignment, record.arm as Arm) } : {}) }) as unknown as RunManifest
+}
+
+function parseAssignment(value: unknown, arm: Arm): Assignment {
+  const bad = (why: string): never => { throw new RunControlError('RUN_MANIFEST_INVALID', `assignment: ${why}`) }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return bad('expected a JSON object')
+  const { schema, roster, execution, reviews, secretary, ...rest } = value as Record<string, unknown>
+  if (schema !== ASSIGNMENT_SCHEMA) bad(`expected schema ${ASSIGNMENT_SCHEMA}`)
+  if (Object.keys(rest).length > 0) bad(`unknown field ${JSON.stringify(Object.keys(rest)[0])}`)
+  if (typeof roster !== 'string' || !Object.hasOwn(ROSTERS, roster)) bad(`roster must be one of ${Object.keys(ROSTERS).join(', ')}`)
+  if (execution !== 'owner' && execution !== 'posts') bad('execution must be owner or posts')
+  if (!Array.isArray(reviews) || new Set(reviews).size !== reviews.length || !reviews.every(kind => kind === 'optical' || kind === 'mission')) {
+    bad('reviews must list optical, mission, both or neither')
+  }
+  if (typeof secretary !== 'boolean') bad('secretary must be true or false')
+  if (arm !== ROSTERS[roster as Assignment['roster']]) bad(`roster ${String(roster)} needs arm ${ROSTERS[roster as Assignment['roster']]}`)
+  if (roster === 'single' && (execution !== 'owner' || (reviews as unknown[]).length > 0 || secretary)) bad('a single designer executes alone, without reviews and secretary')
+  return Object.freeze({ schema, roster, execution, reviews: Object.freeze([...reviews as ReviewKind[]]), secretary }) as Assignment
 }
 
 // ---- events
@@ -154,7 +190,9 @@ export interface LedgerArgs {
 export interface DiagnosticArgs {
   /** First event. `utc` is the wall clock at `at_us` 0; `clock` names the source of every `at_us`. */
   'run-start': { utc: string; clock: 'process-monotonic'; arm: Arm; owner: DesignPost; posts: readonly DesignPost[]
-                 max_calls: { requested: number; effective: number }; model_ref: string; coverage: Coverage }
+                 max_calls: { requested: number; effective: number }; model_ref: string; coverage: Coverage
+                 /** What the host asked for and what is in force, if the manifest has an assignment. */
+                 assignment?: { requested: Assignment; effective: Omit<Assignment, 'schema'> & { reorganize: boolean } } }
   /** The decision on a gated operation, recorded before any side effect. An admitted model call shows as `call-start`. */
   authorize: { operation: string; allowed: boolean; code?: string; target?: string }
   /** The exact route of a call, and why it was made (`conversation`, `compaction`, ...). */
@@ -176,6 +214,16 @@ export interface DiagnosticArgs {
   /** A job that ended without an accepted final receipt. `charged_us` is all that was charged for it so far, also what
    *  no `receipt` shows. */
   'job-unsettled': { job: string; charged_us: number }
+  /**
+   * What a job was asked to run, beside its `job`. `call` is the tool call that asked. `launched` has only words of the command
+   * trees of the Kit and the Engine, or `python` or `other`: what was started, not why. `designs` are the SHA-256 digests of the
+   * project files among its inputs, so a file that changed under the same name is another design.
+   */
+  'job-source': { job: string; call: string | null; origin: 'team'; launched: readonly string[]; designs: readonly string[] }
+  /** A shell call used the Kit without a job, for example to read a record. Its CPU time is not metered. */
+  'kit-command': { call: string | null; launched: readonly string[] }
+  /** The secretary replaced one part of the team's record. */
+  record: { kind: RecordPart; sha256: string }
   /** The whole text of a question whose `signal` had to be cut to {@link PUBLIC_TEXT_MAX} characters. */
   'question-text': { logical_id: string; text: string }
   /**
@@ -187,10 +235,14 @@ export interface DiagnosticArgs {
                  waiting: boolean | null; returned: boolean | null; reason: string }
 }
 
+/** The parts of the team's record. */
+export const RECORD_PARTS = Object.freeze(['brief', 'decisions', 'open_items'] as const)
+export type RecordPart = typeof RECORD_PARTS[number]
+
 export type LedgerAction = keyof LedgerArgs
 export type DiagnosticAction = keyof DiagnosticArgs
 export const DIAGNOSTIC_ACTIONS: readonly DiagnosticAction[] = Object.freeze(['run-start', 'authorize', 'call-route', 'call-outcome', 'call-wait',
-  'review-material', 'review-late', 'job-unsettled', 'question-text', 'run-state'])
+  'review-material', 'review-late', 'job-unsettled', 'job-source', 'kit-command', 'record', 'question-text', 'run-state'])
 
 type ArgsOf = LedgerArgs & DiagnosticArgs
 export type RunEvent = { readonly [A in keyof ArgsOf]: {
@@ -237,6 +289,7 @@ export interface Coverage {
 export interface RunReport {
   readonly run_id: string
   readonly arm: Arm
+  readonly assignment?: Assignment
   /** Whether every control the manifest requires was present and working for the whole run. */
   readonly qualified: boolean
   readonly missing: readonly string[]

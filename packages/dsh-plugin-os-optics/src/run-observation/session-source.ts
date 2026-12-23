@@ -365,9 +365,11 @@ function deliver(observer: Observer, projector: SessionProjector, event: Session
 }
 
 interface Child { readonly runId?: unknown; readonly id?: unknown; readonly parentSessionId?: unknown; readonly provider?: unknown; readonly stopReason?: unknown }
+/** `firstLiveSeq`: the length of the log this instance was opened with. */
+interface LiveSession { readonly header: SessionHeader; readonly firstLiveSeq?: number }
 /** The part of the runtime's context this source uses. */
 export interface SessionHost {
-  on(event: 'session/event', listener: (session: { readonly header: SessionHeader }, event: SessionEvent) => void): unknown
+  on(event: 'session/event', listener: (session: LiveSession, event: SessionEvent) => void): unknown
   on(event: 'subagent/start' | 'subagent/end', listener: (info: Child) => void): unknown
   on(event: 'agent/status', listener: (payload: { readonly agent: { readonly session?: { readonly header: SessionHeader } }; readonly status: unknown }) => void): unknown
 }
@@ -398,7 +400,9 @@ export function connectSessions(ctx: SessionHost, observer: Observer, options: P
       // The runtime does not publish what a Session starts with. A fork's is its parent's, a resumed one's was never seen here.
       if (event.seq > 0 && session.header.isSeeded !== true) observer.gap(SESSION_SOURCE, 'HISTORY_UNSEEN', 'messages')
     }
-    if (event.seq !== known.next) observer.gap(SESSION_SOURCE, 'SEQUENCE_GAP', known.projector.channel, Math.abs(event.seq - known.next))
+    // A Session that is opened again, as for the next task of a helper, first writes one marker that the runtime does not publish.
+    const reopened = known.next === session.firstLiveSeq && event.seq === known.next + 1
+    if (event.seq !== known.next && !reopened) observer.gap(SESSION_SOURCE, 'SEQUENCE_GAP', known.projector.channel, Math.abs(event.seq - known.next))
     known.next = event.seq + 1
     deliver(observer, known.projector, event, true)
   }))

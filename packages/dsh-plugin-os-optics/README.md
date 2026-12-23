@@ -155,6 +155,24 @@ An arm is a preset over [independent capabilities](src/team-control/capabilities
 `task_persistence` a task ends where it began: no replacement and no move to another post. A full-history mission review, shared
 reviewer context and disabled handoffs are refused.
 
+A manifest can instead put a team together choice by choice. `arm` then selects no rights and only has to fit the roster:
+
+```json
+{"arm": "B1", "assignment": {"schema": "os-optics.assignment.v1", "roster": "fixed", "execution": "posts",
+  "reviews": ["optical", "mission"], "secretary": true}}
+```
+
+- `roster`: `single` (arm `B0`, one `designer`), `fixed` (`B1`, a `lead` and an `executor`) or `flexible` (`Full`, the same at the start, and
+  the lead may add and dissolve posts and move tasks). Nothing else differs between a fixed and a flexible team with the same other choices.
+- `execution`: with `posts` the lead directs, inspects, delegates, selects and closes, and executes nothing. It has no `numerical_job`.
+  Its shell reads files and records and may commit, mark or select a design as it is. It writes only Markdown notes, and any tool that is
+  not known to be harmless is refused (`EXECUTION_RESERVED`). With `owner` it may also do the work itself. A single designer needs `owner`.
+- `reviews`: the independent reviews the lead may ask for, in either roster.
+- `secretary`: a post that keeps the brief, the decisions and the open items with `team_record`. Everybody reads them, and a new instance
+  starts with them. It executes nothing.
+
+Nobody has to use a review or the secretary, and the host never asks for it. `run-start` reports the assignment as requested and in force.
+
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
   A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
   calls included.
@@ -163,8 +181,8 @@ reviewer context and disabled handoffs are refused.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
   post when a fresh instance takes over. The replaced instance can no longer call a model or a tool. A post other than the lead
   starts numerical jobs only for an unfinished task it holds now. When a task moves, its former holder stays on its post, is told
-  at its next step and is not woken for it. Jobs it had already started finish. A job that was asked for but has not started is
-  refused (`TASK_MOVED`), also when the post has another task by then.
+  at its next step and is not woken for it. Jobs that already run finish. A job that waits for a free place is withdrawn, and one that
+  was asked for but has not started is refused (`TASK_MOVED`), also when the post has another task by then.
 - **Reviews.** The lead decides whether to have any. A reviewer is a fresh session with one tool, `review_submit`. Its composition has no
   workspace instructions, runtime context or history. A mission reviewer first gets the brief, the public limits and every settled
   job under a neutral name, with its outcome and accepted readings. Rules, ranking, explanations and spend follow after its first
@@ -198,15 +216,18 @@ reviewer context and disabled handoffs are refused.
   process then leaves, even if the provider still holds a program of its own. That program is the provider's to stop.
 - **Events.** A `job` names its `decision`. A `decision` names the assignment or task it acts on and what its agent had observed: an
   `observe` event at a model call lists the verified results that agent has read since. A closing answer is a `signal` of kind
-  `final`.
+  `final`. A `job-source` names the tool call that asked for a job, what kind of command it started (words of the Kit's and the Engine's
+  own commands, `python` or `other`) and the digests of the project files it was given, so a file that changed under the same name is
+  another design. A `kit-command` is a shell call that used the Kit without a job, such as reading a report.
 - **Delivery.** With a connected delivery provider the run starts with a requirement, named after `task` in the manifest, whose
   statement is the assignment. The provider issues the delivery before time zero, and a refusal stops the run. It keeps its ledger
   still while a shell command uses the Kit. Once the lead has closed the portfolio, further jobs, tasks, team changes and reviews are
   refused (`DELIVERY_CLOSED`) and only the lead's closing answer follows. A provider that fails or cannot settle its ledger at the end
-  does not stop the work, but the run is not `qualified`.
+  does not stop the work, but the run is not `qualified`. A job asked for while the lead closes the portfolio waits for the outcome.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
-`provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
+`provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. A plugin that cannot do
+what the host set it up for calls `refuse(error)`, and the run does not start. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
 The runner ends with one line on standard error, `OS Optics managed run: {...}`, that says whether every required control
 was present (`qualified`), what was missing, which limit stopped the run (`stop`) and whether it ended without a completed
 answer (`failed`).

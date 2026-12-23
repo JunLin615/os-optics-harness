@@ -6,8 +6,9 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { insideFolder, realExisting } from '../design-binding.ts'
 import { canonicalDigest, canonicalJson, sha256 } from './canonical.ts'
-import { JOB_KINDS, READING_UNITS, RunControlError } from './contract.ts'
+import { JOB_KINDS, READING_UNITS, RECORD_PARTS, RunControlError } from './contract.ts'
 import type { Capabilities } from './capabilities.ts'
+import { launched } from './shell-rules.ts'
 import type { JobInput, JobTicket, RunController } from './controller.ts'
 
 const output = { schema: { type: 'string' as const }, render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] }
@@ -18,13 +19,14 @@ const caller = (exec: { readonly agent?: Agent }): string => {
 }
 
 /** Tools by who may see them. The controller still refuses a call by anybody else. */
-export function toolNames(rights: Capabilities, metered: boolean): { owner: string[]; member: string[]; reviewer: string[] } {
-  const common = [...(metered ? ['numerical_job'] : []), 'team_status']
-  const team = rights.delegate ? [...common, ...(rights.sharedHistory ? ['team_history'] : [])] : common
+export function toolNames(rights: Capabilities, metered: boolean): { owner: string[]; member: string[]; secretary: string[]; reviewer: string[] } {
+  const jobs = metered ? ['numerical_job'] : []
+  const team = ['team_status', ...(rights.delegate && rights.sharedHistory ? ['team_history'] : [])]
   return {
-    owner: [...team, ...(rights.delegate ? ['team_delegate'] : []), ...(rights.replace ? ['team_replace'] : []),
+    owner: [...(rights.ownerExecutes ? jobs : []), ...team, ...(rights.delegate ? ['team_delegate'] : []), ...(rights.replace ? ['team_replace'] : []),
       ...(rights.reorganize ? ['team_reorganize'] : []), ...(rights.reviews.length > 0 ? ['team_review'] : [])],
-    member: [...team, 'team_finish_task'],
+    member: [...jobs, ...team, 'team_finish_task'],
+    secretary: [...team, 'team_record', 'team_finish_task'],
     reviewer: ['review_submit'],
   }
 }
@@ -35,21 +37,30 @@ function isInput(cwd: string, path: string): boolean {
   try { return statSync(path).isFile() } catch { return false }
 }
 
+/** Whether a file holds a native project. */
+function isProject(path: string, data: Buffer): boolean {
+  if (!path.endsWith('.json') || data.length > 16 * 1024 * 1024) return false
+  try { return Object.hasOwn(JSON.parse(data.toString('utf8')), 'components') } catch { return false }
+}
+
 /**
  * What a job reads and the digest that covers it, by the rule of `NumericalRequest`. A command word that names a file of the
  * folder counts as an input, so a program the agent wrote is covered without being declared.
  */
 export async function jobInputs(command: readonly string[], declared: readonly string[], cwd: string):
-    Promise<Pick<JobInput, 'input_sha256' | 'input_document' | 'inputs'>> {
+    Promise<Pick<JobInput, 'input_sha256' | 'input_document' | 'inputs'> & { designs: string[] }> {
   const stray = declared.find(name => !isInput(cwd, resolve(cwd, name)))
   if (stray !== undefined) throw new RunControlError('JOB_INVALID', `Input ${JSON.stringify(stray)} is not a file in your working folder.`)
   const inputs = [...new Set([...declared, ...command].map(name => resolve(cwd, name)))].filter(path => isInput(cwd, path))
   const input_document = canonicalJson({ command, inputs: inputs.map(path => relative(cwd, path).replaceAll('\\', '/')) })
   const digests = [sha256(input_document)]
+  const designs: string[] = []
   for (const path of inputs) {
-    digests.push(sha256(await readFile(path).catch(() => { throw new RunControlError('JOB_INVALID', `Cannot read input ${JSON.stringify(relative(cwd, path))}.`) })))
+    const data = await readFile(path).catch(() => { throw new RunControlError('JOB_INVALID', `Cannot read input ${JSON.stringify(relative(cwd, path))}.`) })
+    digests.push(sha256(data))
+    if (isProject(path, data)) designs.push(digests.at(-1)!)
   }
-  return { input_document, inputs, input_sha256: digests.length === 1 ? digests[0]! : canonicalDigest(digests) }
+  return { designs, input_document, inputs, input_sha256: digests.length === 1 ? digests[0]! : canonicalDigest(digests) }
 }
 
 /** What the tools need from the runtime. */
@@ -126,6 +137,14 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
       execute: async (args, exec) => controller.finishTask(caller(exec), args),
     }),
     defineTool({
+      name: 'team_record', host: 'independent', output,
+      description: 'Keep the team\'s record. Each part you give replaces the one before. Everybody can read it.',
+      parameters: Object.fromEntries(RECORD_PARTS.map(part => [part, { type: 'string' as const, description: {
+        brief: 'What the assignment asks for, with its limits.', decisions: 'The decisions so far, each with its reason and evidence.',
+        open_items: 'What is unresolved: questions, doubts and missing evidence.' }[part] }])),
+      execute: async (args, exec) => controller.keepRecord(caller(exec), args),
+    }),
+    defineTool({
       name: 'team_review', host: 'independent', isConcurrencySafe: () => true, output,
       description: 'Ask for an independent read-only review and wait for it. Optical: a fresh reviewer reads the outcome and readings of every job and '
         + 'the technical history. Mission: a fresh reviewer first judges the original brief with those outcomes, readings, designs and conditions alone, then your rules, ranking and '
@@ -167,10 +186,11 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
         const ticket = host.ticketOf(exec)
         if (ticket === undefined) throw controller.invalidJob(actor, new RunControlError('JOB_INVALID', 'This job was never allowed.'))
         const cwd = await host.folderOf(exec.agent!, exec.signal)
-        const input = await jobInputs(args.command, args.inputs ?? [], cwd).catch((error: unknown) => { throw controller.invalidJob(actor, error) })
+        const { designs, ...input } = await jobInputs(args.command, args.inputs ?? [], cwd).catch((error: unknown) => { throw controller.invalidJob(actor, error) })
         const launch = await host.confine(exec.agent!, args.command, exec.signal)
         const { job, receipt, output: result, charged_us } = await controller.runJob(ticket, {
           kind: args.kind as typeof JOB_KINDS[number], argv: args.command, launch, cwd, environment: host.environmentOf(exec), ...input,
+          source: { call: exec.callId ?? null, launched: launched(args.command), designs },
         }, exec.signal)
         return say({ job, status: receipt.status, ...(receipt.verified ? {} : { verified: false }), charged_us, ...(receipt.measurements === undefined ? {} : { readings: receipt.measurements }),
                      ...(result === undefined ? {} : { output: result }) })

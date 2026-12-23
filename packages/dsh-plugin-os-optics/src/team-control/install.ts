@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -24,14 +24,14 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-shell-env'
-import { designBindings } from '../design-binding.ts'
+import { designBindings, realExisting, writtenPaths } from '../design-binding.ts'
 import type { Trial } from '../farema.ts'
 import { canonicalDigest } from './canonical.ts'
 import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
 import { parseManifest, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type Observe, type ReviewPacketProvider, type RunManifest,
   type RunReport } from './contract.ts'
 import { isReviewPrompt, NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobTicket, type Outbound } from './controller.ts'
-import { kitUse, portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
+import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
 import { teamTools, toolNames } from './tools.ts'
 
 /** What a plugin of the same profile can connect to while a managed run is on. */
@@ -77,6 +77,11 @@ const UNMANAGED_TOOLS = /^(?:subagent(?:_.*)?|list_subagent_models|workflow|ralp
 const EXTERNAL_TOOLS = /^(?:web_.*|mcp__.*|(?:list|read)_mcp_.*|cua(?:_.*)?)$/
 const MESSAGE_TOOLS: ReadonlySet<string> = new Set(['send_message', 'wait_agent', 'list_agents'])
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
+const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
+const REQUIREMENT_TOOLS: ReadonlySet<string> = new Set(['requirement', 'design'])
+/** All that a member without execution has beside the team tools. A tool that is not known here could do somebody else's work. */
+const INSPECTION_TOOLS: ReadonlySet<string> = new Set([...SHELL_TOOLS, ...WRITE_TOOLS, ...REQUIREMENT_TOOLS, ...MESSAGE_TOOLS, 'read', 'read_image', 'glob', 'grep', 'skill',
+  'todo_write', 'ask_user_question'])
 /** Texts the runtime adds on its own to push a model on. */
 const NUDGES: ReadonlySet<string> = new Set(['repeat-tool-reminder', 'todo-reminder', 'goal', 'tool-goal', 'session-auto-resume'])
 const TRANSIENT: ReadonlySet<string> = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
@@ -103,15 +108,28 @@ const ORGANIZATION = {
   reviews: 'You may ask for independent read-only reviews when warranted. Reviewers advise you and cannot act on the design.',
   member: 'You share the design history, can question prior conclusions and choose your methods within the assigned scope. The lead decides what '
     + 'the team delivers and when it closes. Finish a task with team_finish_task.',
+  inspects: 'You edit no design and no script and run no computation. The executor does. You read files, records and results, delegate, and commit, compare and '
+    + 'select designs that exist. You can keep notes in Markdown files.',
+  executes: 'You may also edit, measure and optimize yourself.',
+  secretary: 'You keep the record of the team: the brief, the decisions with their reasons and evidence, and the open items. Write it with team_record. You change no '
+    + 'design, run nothing and decide nothing. Finish a task with team_finish_task.',
   numerical: 'Run every computation with numerical_job. The shell only handles files.',
 }
 
-function organizationText(rights: Capabilities, metered: boolean, owner: boolean, capacity?: number): string {
+/** The owner's part in a team that the host put together choice by choice. */
+const assignedLead = (rights: Capabilities): string => ['You lead a team with an executor' + (rights.secretary ? ' and a secretary' : '')
+  + '. You set the direction, assign work, manage the shared budget, inspect the evidence, choose which designs to retain and decide when to close.',
+rights.ownerExecutes ? ORGANIZATION.executes : ORGANIZATION.inspects,
+...(rights.secretary ? ['The secretary can keep the brief, the decisions and the open items on record. Whether you use it is up to you.'] : []),
+rights.reorganize ? 'You may add or dissolve posts and move unfinished tasks between them.' : 'The posts and their tasks stay as they are.'].join(' ')
+
+function organizationText(rights: Capabilities, metered: boolean, part: { owner: boolean; executes: boolean; secretary: boolean; assigned: boolean }, capacity?: number): string {
+  const { owner } = part
   return [
-    !owner ? ORGANIZATION.member : !rights.delegate ? ORGANIZATION.designer : rights.reorganize ? ORGANIZATION.open : ORGANIZATION.fixed,
+    part.secretary ? ORGANIZATION.secretary : !owner ? ORGANIZATION.member : part.assigned && rights.delegate ? assignedLead(rights) : !rights.delegate ? ORGANIZATION.designer : rights.reorganize ? ORGANIZATION.open : ORGANIZATION.fixed,
     ...(owner && rights.delegate ? ['Assign work with team_delegate. The posts are listed by team_status.'] : []),
     ...(owner && rights.reviews.length > 0 ? [ORGANIZATION.reviews] : []),
-    ...(metered ? [ORGANIZATION.numerical] : []),
+    ...(metered && part.executes ? [ORGANIZATION.numerical] : []),
     // The same for the owner in every arm.
     ...(owner && capacity !== undefined ? [`The delivery is the set of designs in your portfolio, at most ${capacity}. It starts with the given design. Commit a design `
       + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work.'] : []),
@@ -236,7 +254,8 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   prompts.section({
     name: 'os-optics:run', order: 101, interpolate: false,
     text: ({ agent }) => agent === undefined || controller.roleOf(agent.id) === undefined ? ''
-      : organizationText(rights, controller.metered, controller.isOwner(agent.id), controller.delivers ? manifest.capacity : undefined),
+      : organizationText(rights, controller.metered, { owner: controller.isOwner(agent.id), executes: controller.executes(agent.id),
+        secretary: controller.isSecretary(agent.id), assigned: manifest.assignment !== undefined }, controller.delivers ? manifest.capacity : undefined),
   })
   /** Take the tools out of an agent's sight that this run does not have. */
   const masked = new Map<Agent, Set<string>>()
@@ -245,11 +264,13 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     const past = masked.get(agent) ?? new Set()
     masked.set(agent, past)
     const hidden = [...more, ...scoped.getAll(agent as never).map(tool => tool.name)
-      .filter(name => UNMANAGED_TOOLS.test(name) || EXTERNAL_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name)))]
+      .filter(name => UNMANAGED_TOOLS.test(name) || EXTERNAL_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name))
+        || (!controller.executes(agent.id) && !INSPECTION_TOOLS.has(name) && !teamToolNames.has(name)))]
       .filter(name => !past.has(name))
     for (const name of hidden) past.add(name)
     if (hidden.length > 0) scoped.restrict({ deny: hidden })
   }
+  const toolsOf = (id: string): readonly string[] => controller.isOwner(id) ? visible.owner : controller.isSecretary(id) ? visible.secretary : visible.member
   // A connected server may bring its tools later. Restricting an agent is a change too, and then finds nothing new.
   ctx.on('tools/change', () => { for (const agent of ctx.agents.list()) if (masked.has(agent)) hide(agent) })
   ctx.on('agent/created', ({ agent, source }) => {
@@ -269,7 +290,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       registry.set(agent, visible.reviewer)
       scoped.restrict({ allow: visible.reviewer })
     } else {
-      registry.set(agent, controller.isOwner(agent.id) ? visible.owner : visible.member)
+      registry.set(agent, toolsOf(agent.id))
       // The web tools appear when a backend becomes ready, which may be later than now.
       hide(agent, ['web_search', 'web_fetch'])
     }
@@ -316,6 +337,20 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
 
   // ---- tool calls
 
+  /** The rule for a member that executes nothing. */
+  const inspection = ({ name, arguments: args }: ToolExecution, agent: Agent, owner: boolean): Refusal | undefined => {
+    const reserved = (reason: string): Refusal => ({ code: 'EXECUTION_RESERVED', reason })
+    if (teamToolNames.has(name)) return undefined
+    if (!INSPECTION_TOOLS.has(name)) return reserved(`${name} is not part of your work in this run.`)
+    const { command, action } = (args ?? {}) as { command?: unknown; action?: unknown }
+    if (SHELL_TOOLS.has(name)) return inspectionRefusal(typeof command === 'string' ? command : '', { owner, pwsh: name === 'pwsh' })
+    if (REQUIREMENT_TOOLS.has(name) && !['current', 'list', 'show'].includes(String(action))) return reserved('You may only look up requirements in this run.')
+    if (!WRITE_TOOLS.has(name)) return undefined
+    const paths = writtenPaths(name, args)
+    const folder = folders.get(agent.session) ?? '.'
+    return (paths.length > 0 || command === 'view') && paths.every(path => /\.md$/i.test(path) && /\.md$/i.test(realExisting(resolve(folder, path)))) ? undefined
+      : reserved(`${owner ? 'A post edits designs and scripts in this run, not you' : 'You edit no designs and no scripts'}. You can write notes in Markdown files.`)
+  }
   const refusalOf = (exec: ToolExecution, agent: Agent): Refusal | undefined => {
     const { name } = exec
     if (controller.isReviewer(agent.id)) {
@@ -327,11 +362,13 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     const args = exec.arguments as { command?: unknown } | null
     const owner = controller.isOwner(agent.id)
     // A team tool the caller does not have still reaches this point, so the attempt is reported with its reason.
-    if (teamToolNames.has(name) && !(owner ? visible.owner : visible.member).includes(name)) {
+    if (teamToolNames.has(name) && !toolsOf(agent.id).includes(name)) {
       if (name === 'review_submit') return { code: 'REVIEWER_ONLY', reason: 'Only a reviewer seals a judgment.' }
+      if (name === 'numerical_job' && controller.metered) return { code: 'EXECUTION_RESERVED', reason: 'You run no numerical work in this run. A post that executes does.' }
       return visible.owner.includes(name) ? { code: 'OWNER_ONLY', reason: `Only the ${rights.owner} may do this.` }
         : { code: 'CAPABILITY_ABSENT', reason: `${name} is not part of your work in this run.` }
     }
+    if (!controller.executes(agent.id)) return inspection(exec, agent, owner)
     if (SHELL_TOOLS.has(name) && typeof args?.command === 'string') return shellRefusal(args.command, { owner, metered: controller.metered })
     if (name === 'numerical_job' && Array.isArray(args?.command)) return portfolioRefusal(args.command.map(String), owner)
     return undefined
@@ -349,6 +386,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     if (!job && !SHELL_TOOLS.has(exec.name)) return
     const use = typeof command === 'string' ? kitUse(command) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
     if (use === undefined) return
+    if (!job) controller.kitCommand(agent.id, exec.callId ?? null, launched(String(command)))
     const leave = await controller.enterDelivery(agent.id, use.closes && !job, exec.signal)
     // Its receipts have to reach the ledger while a job runs.
     if (job) await leave()

@@ -1783,7 +1783,7 @@ function readingBlock(masked: string, body: string): boolean {
 }
 
 /** Whether one segment of a command line (no `;`, `&&`, `||`, `|`, `&` or newline inside) is a read-only lookup. */
-function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
+function lookupSegment(segment: string, mask: string, pwsh: boolean, alsoKit?: (args: readonly string[]) => boolean): boolean {
   const shell = shellWords(segment, pwsh)
   const all = shell.map(word => word.text)
   if (all.length === 0) return true
@@ -1818,7 +1818,7 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
   else if (plain === 'os-optics') engine = rest
   else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics_kit') kit = rest.slice(2)
   else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics') engine = rest.slice(2)
-  if (kit !== undefined) return !kitWrites(kit.join(' '))
+  if (kit !== undefined) return !kitWrites(kit.join(' ')) || alsoKit?.(kit) === true
   if (engine !== undefined) return !engineWrites(engine.join(' '))
   if (PYTHON.test(plain) && rest[0] !== undefined && /(?:^|[\\/])outcome\.py$/.test(rest[0])) {
     return HELP.test(rest.slice(1).join(' ')) || words(rest.slice(1).join(' '))[0] !== 'write'
@@ -1858,9 +1858,9 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
  * `Add-Content`/`tee`. Anything else, an unknown program included, is a write.
  * It decides only in a workspace that has no requirement yet (whether a command registers the first one); it never
  * refuses anything.
- * @param options - `pwsh`: PowerShell (program names are case-insensitive).
+ * @param options - `pwsh`: PowerShell (program names are case-insensitive). `alsoKit`: other Kit commands that may run, by their words.
  */
-export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {}): boolean {
+export function readOnlyCommand(command: string, options: { pwsh?: boolean; alsoKit?: (args: readonly string[]) => boolean } = {}): boolean {
   const pwsh = options.pwsh === true
   if (command.includes('$(') || command.includes('`') || WRITERS.test(command)) return false
   const mask = unquoted(command, pwsh)
@@ -1882,7 +1882,7 @@ export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {
     start = separator.index + separator[0].length
   }
   segments.push([text.slice(start), cleaned.slice(start)])
-  return segments.every(([segment, segmentMask]) => lookupSegment(segment, segmentMask, pwsh))
+  return segments.every(([segment, segmentMask]) => lookupSegment(segment, segmentMask, pwsh, options.alsoKit))
 }
 
 const FILE_WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])

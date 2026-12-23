@@ -8,11 +8,11 @@ import { apply as applyWorkbench } from '../../src/index.ts'
 import { CallGate } from '../../src/team-control/call-gate.ts'
 import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts'
 import { canonicalDigest, canonicalJson, sha256 } from '../../src/team-control/canonical.ts'
-import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
+import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type Assignment, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
 import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
-import { kitUse, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
+import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
 import { jobInputs, teamTools } from '../../src/team-control/tools.ts'
 
 const MANIFEST: RunManifest = {
@@ -41,6 +41,82 @@ describe('run manifest', () => {
     assert.equal(readManagedRun(env)?.manifest.run_id, 'demo-01')
     assert.ok(!(RUN_ENV in env))
     for (const path of ['run.json', join(dir, 'missing.json')]) assert.throws(() => readManagedRun({ [RUN_ENV]: path }), code('RUN_MANIFEST_INVALID'))
+  })
+})
+
+const ASSIGNMENT: Assignment = { schema: 'os-optics.assignment.v1', roster: 'fixed', execution: 'posts', reviews: [], secretary: false }
+const TEAM = { arm: 'B1', assignment: ASSIGNMENT } as const
+const REVIEWS = ['optical', 'mission'] as const
+
+describe('assignment', () => {
+  const parsed = (assignment: unknown, arm = 'B1') => parseManifest({ ...MANIFEST, arm, assignment })
+  const rights = (change: Partial<Assignment>, arm: RunManifest['arm'] = 'B1', env = {}) => {
+    const manifest = { arm, max_calls: 4, assignment: { ...ASSIGNMENT, ...change } }
+    return capabilitiesOf(manifest, trialFor(manifest, env).effective)
+  }
+
+  test('is optional, complete and fits its arm', () => {
+    assert.ok(!Object.hasOwn(parseManifest(MANIFEST), 'assignment'))
+    assert.deepEqual(parsed({ ...ASSIGNMENT }).assignment, ASSIGNMENT)
+    const { secretary: _, ...short } = ASSIGNMENT
+    for (const bad of [null, {}, short, { ...ASSIGNMENT, more: 1 }, { ...ASSIGNMENT, schema: 'os-optics.assignment.v2' }, { ...ASSIGNMENT, roster: 'toString' },
+      { ...ASSIGNMENT, execution: 'nobody' }, { ...ASSIGNMENT, reviews: ['optical', 'optical'] }, { ...ASSIGNMENT, reviews: 'optical' }, { ...ASSIGNMENT, roster: 'flexible' }]) {
+      assert.throws(() => parsed(bad), code('RUN_MANIFEST_INVALID'), JSON.stringify(bad))
+    }
+    for (const bad of [{ execution: 'posts' }, { reviews: ['optical'] }, { secretary: true }]) {
+      assert.throws(() => parsed({ ...ASSIGNMENT, roster: 'single', execution: 'owner', ...bad }, 'B0'), code('RUN_MANIFEST_INVALID'))
+    }
+  })
+
+  test('gives six combinations, and a fixed and a flexible team with equal support differ in the roster alone', () => {
+    const show = ({ posts, delegate, reorganize, moveTasks, ownerExecutes, reviews, secretary }: ReturnType<typeof rights>) =>
+      [posts.join(' '), delegate, reorganize, moveTasks, ownerExecutes, reviews.length, secretary]
+    assert.deepEqual(show(rights({ roster: 'single', execution: 'owner' }, 'B0')), ['designer', false, false, false, true, 0, false])
+    assert.deepEqual(show(rights({})), ['lead executor', true, false, false, false, 0, false])
+    assert.deepEqual(show(rights({ reviews: REVIEWS })), ['lead executor', true, false, false, false, 2, false])
+    assert.deepEqual(show(rights({ secretary: true })), ['lead executor secretary', true, false, false, false, 0, true])
+    const [fixed, flexible] = [rights({ reviews: REVIEWS, secretary: true }), rights({ roster: 'flexible', reviews: REVIEWS, secretary: true }, 'Full')]
+    assert.deepEqual(show(fixed), ['lead executor secretary', true, false, false, false, 2, true])
+    assert.deepEqual({ ...flexible, reorganize: false, moveTasks: false }, fixed)
+    assert.ok(flexible.reorganize && flexible.moveTasks)
+    // The old arm of the same name still has its four posts, and the tag overrides no explicit choice.
+    assert.deepEqual(capabilitiesOf({ arm: 'B1', max_calls: 4 }, trialFor({ arm: 'B1' }, {}).effective).posts.length, 4)
+    assert.deepEqual(show(rights({ roster: 'flexible', reviews: ['mission'] }, 'Full')), ['lead executor', true, true, true, false, 1, false])
+  })
+
+  test('gives both teams one policy, and a policy of the host has to agree', () => {
+    const manifest = (roster: 'fixed' | 'flexible') => ({ arm: roster === 'fixed' ? 'B1' : 'Full', assignment: { ...ASSIGNMENT, roster, reviews: ['optical'], secretary: true } }) as const
+    assert.equal(trialFor(manifest('fixed'), {}).sha256, trialFor(manifest('flexible'), {}).sha256)
+    const host = { team_arch: 'farema', host_guard: false, method_inheritance: false, mission_review: 'off' }
+    trialFor(manifest('fixed'), { OS_OPTICS_FAREMA: JSON.stringify(host) })
+    for (const change of [{ mission_review: 'staged' }, { optical_review: false }, { secretary_handoff: false }, { task_persistence: false }, { team_arch: 'conventional_ma' }]) {
+      assert.throws(() => trialFor(manifest('fixed'), { OS_OPTICS_FAREMA: JSON.stringify({ ...host, ...change }) }), code('RUN_POLICY_CONFLICT'), JSON.stringify(change))
+    }
+  })
+
+  test('the shell of a member that executes nothing only reads, and the owner may select what exists', () => {
+    const rule = (command: string, owner: boolean) => inspectionRefusal(command, { owner, pwsh: false })?.code
+    for (const command of ['ls -la', 'cat project.json', "sed -n '1,5p' a.txt", 'jq .components project.json', 'os-optics-kit node show HEAD', 'os-optics-kit summary run',
+      'os-optics-kit node portfolio list', 'grep -c x a.json 2>/dev/null', 'cd out && ls | head']) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, undefined], command)
+    for (const command of ['os-optics-kit node commit project.json --message x', 'os-optics-kit node portfolio add HEAD --expect 0', 'os-optics-kit node mark HEAD chosen',
+      'ls && os-optics-kit node portfolio close --expect 1']) assert.equal(rule(command, true), undefined, command)
+    assert.equal(rule('os-optics-kit node commit project.json', false), 'EXECUTION_RESERVED')
+    assert.equal(rule('os-optics-kit node portfolio close', false), 'OWNER_ONLY')
+    for (const command of ['cat > project.json <<EOF\n{}\nEOF', 'echo {} > a.json', 'cp a.json project.json', 'mv a b', 'rm a', "sed -i 's/1/2/' project.json", 'touch run.py',
+      'python3 run.py', 'os-optics-kit edit project.json', 'os-optics-kit dfx project.json', 'os-optics-kit tolerance x', 'os-optics-kit node checkout HEAD',
+      'os-optics-kit node reproduce HEAD', 'os-optics project run project.json', 'bash -c "cp a b"', 'echo $(cp a b)', 'git checkout -- .', 'tee a', 'find . -delete', 'ln -s a b', 'mkdir x',
+      'os-optics-kit node commit $(python3 x)', 'os-optics-kit node commit a > project.json']) {
+      for (const owner of [true, false]) assert.equal(rule(command, owner), 'EXECUTION_RESERVED', command)
+    }
+  })
+
+  test('what a command starts is reported in words of the tools alone', () => {
+    for (const [command, words] of [
+      ['os-optics-kit study imaging evaluate secret.json --measure', ['os-optics-kit', 'study', 'imaging', 'evaluate']], ['python3 -m os_optics_kit tolerance my-spec.json', ['os-optics-kit', 'tolerance']],
+      ['os-optics project evaluate project.json', ['os-optics', 'project', 'evaluate']], ['python3 private_name.py', ['python']], ['./solve x', ['other']],
+      ['cd private && os-optics-kit node show n-1', ['os-optics-kit', 'node', 'show']]] as const) assert.deepEqual(launched(command), words)
+    assert.deepEqual(launched(['/opt/bin/os-optics-kit', 'dfx', 'project.json']), ['os-optics-kit', 'dfx'])
+    assert.deepEqual(launched(['bash', '-c', 'os-optics-kit sweep x']), ['os-optics-kit', 'sweep'])
   })
 })
 
@@ -245,6 +321,7 @@ function receiptOf(request: { run_id: string; job: string; attempt: number; inpu
     ...(change.status === undefined || change.status === 'succeeded' ? READINGS(request.job) : {}), ...change,
   }
 }
+const RUNNING = { status: 'running', user_us: 1, system_us: 0, wall_us: 1, reconciled: false } as const
 const READINGS = (job: string): Pick<Receipt, 'measurements'> => ({ measurements: [{ quantity: 'mtf', unit: '1', value: Number(job.slice(4)) / 10 }] })
 /** The request a reviewer's model gets, as the runtime builds it. */
 const requestOf = (prompt: string, tools: string[] = [], change: Partial<Outbound> = {}): Outbound => ({
@@ -297,6 +374,41 @@ describe('controller', () => {
     const denied = events.filter(event => event.action === 'authorize' && !event.args.allowed)
     assert.equal(denied.length, 5)
     assert.ok(!events.some(event => event.action === 'delegate' && event.actor === 's1'))
+  })
+
+  test('a lead without execution starts no job, its executor does, and only a flexible roster moves the task', async () => {
+    for (const [arm, roster] of [['B1', 'fixed'], ['Full', 'flexible']] as const) {
+      const { controller, of } = setup({ arm, assignment: { ...ASSIGNMENT, roster, reviews: REVIEWS, secretary: true } })
+      assert.deepEqual([controller.executes('root'), controller.metered], [false, true])
+      assert.throws(() => controller.checkJob('root', undefined), code('EXECUTION_RESERVED'))
+      await controller.delegate('root', { post: 'executor', task_id: 't1', brief: 'x' }, never)
+      await compute(controller, 's1', { ...JOB, source: { call: 'c1', launched: ['python'], designs: ['d'.repeat(64)] } }, never)
+      assert.deepEqual(of('job-source'), [{ job: 'job-1', origin: 'team', call: 'c1', launched: ['python'], designs: ['d'.repeat(64)] }])
+      await assert.rejects(controller.delegate('root', { post: 'helper', task_id: 't2', brief: 'x' }, never), code('POST_UNKNOWN'))
+      const move = controller.reorganize('root', { action: 'move-task', post: 'secretary', task_id: 't1' }, never)
+      if (roster === 'fixed') {
+        await assert.rejects(move, code('CAPABILITY_ABSENT'))
+        await assert.rejects(controller.reorganize('root', { action: 'add-post', post: 'helper' }, never), code('CAPABILITY_ABSENT'))
+      } else await move
+      assert.deepEqual(of('reassign'), roster === 'fixed' ? [] : [{ task_id: 't1', post: 'secretary' }])
+      const { requested, effective } = of('run-start')[0].assignment
+      assert.deepEqual([requested.roster, effective], [roster, { roster, execution: 'posts', reviews: ['optical', 'mission'], secretary: true, reorganize: roster === 'flexible' }])
+      assert.equal(controller.report().assignment?.roster, roster)
+    }
+  })
+
+  test('the secretary keeps a record that everybody and every new instance reads, and runs nothing', async () => {
+    const { controller, of, starts } = setup({ ...TEAM, assignment: { ...ASSIGNMENT, secretary: true } })
+    await controller.delegate('root', { post: 'secretary', task_id: 'notes', brief: 'Keep the record.' }, never)
+    assert.throws(() => controller.checkJob('s1', 'notes'), code('EXECUTION_RESERVED'))
+    assert.throws(() => controller.keepRecord('root', { brief: 'x' }), code('SECRETARY_ONLY'))
+    assert.throws(() => controller.keepRecord('s1', {}), code('RECORD_INVALID'))
+    controller.keepRecord('s1', { decisions: 'Keep the first form.', open_items: 'The edge.' })
+    assert.deepEqual(of('record').map(args => args.kind), ['decisions', 'open_items'])
+    await controller.delegate('root', { post: 'executor', task_id: 't1', brief: 'x' }, never)
+    assert.match(starts[1]!.prompt, /The team's record:\ndecisions: Keep the first form\.\nopen_items: The edge\./)
+    assert.ok(JSON.stringify(controller.readHistory('root')).includes('Keep the first form.'))
+    assert.ok(!setup(TEAM).controller.isSecretary('s1'))
   })
 
   test('Full can add, move and dissolve', async () => {
@@ -387,7 +499,10 @@ describe('controller', () => {
 
   test('a job in flight when its task moves is settled, but not repeated for the former holder', async () => {
     let end = (_change: Partial<Receipt>): void => {}
-    const { controller, of } = setup({ arm: 'Full' }, { run: request => new Promise((resolve) => { end = change => { resolve({ receipt: receiptOf(request, change) }) } }) })
+    const { controller, of } = setup({ arm: 'Full' }, { run: (request, { onReceipt }) => new Promise((resolve) => {
+      onReceipt(receiptOf(request, RUNNING))
+      end = change => { resolve({ receipt: receiptOf(request, change) }) }
+    }) })
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
     const job = compute(controller, 's1', JOB, never)
     assert.match(await controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never), /go on: job-1\./)
@@ -1025,7 +1140,7 @@ describe('the mandate of a job', () => {
   test('a job that still waits in the provider is withdrawn when its task moves or ends, and a started one goes on', async () => {
     const end: (() => void)[] = []
     const { controller, of } = setup({ arm: 'Full' }, { run: (request, { signal, onReceipt }) => new Promise((resolve) => {
-      if (request.job === 'job-1') { onReceipt(receiptOf(request, { status: 'running', user_us: 1 })); end.push(() => { resolve({ receipt: receiptOf(request, {}) }) }) }
+      if (request.job === 'job-1') { onReceipt(receiptOf(request, RUNNING)); end.push(() => { resolve({ receipt: receiptOf(request, {}) }) }) }
       signal.addEventListener('abort', () => { resolve({ receipt: receiptOf(request, { status: 'cancelled', user_us: 0, system_us: 0 }) }) })
     }) })
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
@@ -1359,7 +1474,7 @@ describe('the inputs of a job', () => {
     writeFileSync(join(cwd, 'data', 'a.json'), '{}')
     symlinkSync(join(root, 'outside.py'), join(cwd, 'link.py'))
     const none = await jobInputs(['solve', '--fast'], [], cwd)
-    assert.deepEqual(none, { input_document: '{"command":["solve","--fast"],"inputs":[]}', inputs: [], input_sha256: sha256(none.input_document) })
+    assert.deepEqual(none, { designs: [], input_document: '{"command":["solve","--fast"],"inputs":[]}', inputs: [], input_sha256: sha256(none.input_document) })
     const command = ['python3', 'run.py', 'data/a.json', 'data', 'link.py', '../outside.py']
     const some = await jobInputs(command, ['data/a.json', './data/a.json'], cwd)
     assert.deepEqual(some.inputs, [join(cwd, 'data', 'a.json'), join(cwd, 'run.py')])
@@ -1367,6 +1482,12 @@ describe('the inputs of a job', () => {
     assert.equal(some.input_sha256, canonicalDigest([sha256(some.input_document), sha256('{}'), sha256('print(1)')]))
     writeFileSync(join(cwd, 'run.py'), 'print(2)')
     assert.notEqual((await jobInputs(command, ['data/a.json'], cwd)).input_sha256, some.input_sha256, 'a changed program is another input')
+    const revisions = [] as string[]
+    for (const project of ['{"components":[]}', '{"components":[1]}']) {
+      writeFileSync(join(cwd, 'data', 'a.json'), project)
+      revisions.push(...(await jobInputs(command, [], cwd)).designs)
+    }
+    assert.deepEqual(revisions, ['{"components":[]}', '{"components":[1]}'].map(sha256), 'another design under the same name is another revision')
     for (const bad of ['link.py', '../outside.py', join(root, 'outside.py'), 'missing.json', 'data']) await assert.rejects(jobInputs(['x'], [bad], cwd), code('JOB_INVALID'), bad)
   })
 

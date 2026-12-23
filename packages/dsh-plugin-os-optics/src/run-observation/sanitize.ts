@@ -363,14 +363,14 @@ const OPEN = words(`run_id job attempt execution input_sha256 result_sha256 deli
   call task_id post previous instance review stage verdict rank decision revises operation allowed code target utc clock arm owner posts model_ref reason purpose outcome
   reasoning_effort source sha256 request_sha256 omits cut receipt finish parent preset origin message direction attribution stop_reason cancelled_by phase compaction child mode run tool
   error retry_id task blocked_by inserted approval cause provider model requested_provider requested_model quantity unit axis key node_id project_hash branch
-  observer numerical review_packets physical_cores capacity inputs`)
+  observer numerical review_packets physical_cores capacity inputs assignment schema roster execution reviews secretary launched designs`)
 /** Objects of the contract whose own members follow the same list. */
-const NESTED = words('coverage max_calls candidate measurements')
+const NESTED = words('coverage max_calls candidate measurements assignment requested effective')
 /** Other member names of the known records, whose values are numbers, flags or content. */
 const KNOWN = words(`text input output label name subject description file finding rules explanations verified reconciled started_us user_us system_us wall_us ended_us provider_us
   step turn requested effective waited_us late fatal hard pending authority_ended waiting returned value field wavelength_nm before_start opens_turn replaces_history
   first_token_us interrupted input_tokens output_tokens cache_read_tokens tool_calls withheld_blocks nested delivered is_error denied retry max_retries delay_us http_status removed
-  cancelled replaced_events replaced_tokens failed producer_reported revision`)
+  cancelled reorganize replaced_events replaced_tokens failed producer_reported revision`)
 /** A model or provider route (`org/model:tag`), and a gated operation (`tool:bash`, `node portfolio close`). */
 const readable = (key: string, value: string): boolean => TOKEN.test(value) || UTC.test(value)
   || (/^(?:requested_)?(?:model|provider)$/.test(key) && /^\w[\w.:/@+-]{0,127}$/.test(value))

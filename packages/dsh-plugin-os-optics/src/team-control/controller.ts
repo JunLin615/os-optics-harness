@@ -6,12 +6,12 @@
  * and reported here before its side effect.
  */
 import { CallGate, type Admission } from './call-gate.ts'
-import { canonicalDigest, canonicalJson, frozenCopy, sortedJson } from './canonical.ts'
-import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
+import { canonicalDigest, canonicalJson, frozenCopy, sha256, sortedJson } from './canonical.ts'
+import { RESERVED_POSTS, SECRETARY, type Capabilities } from './capabilities.ts'
 import {
   DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
   type Coverage, type DeliveryProvider, type DeliveryStart, type DesignPost, type DiagnosticArgs, type FrozenPackets, type JobKind, type LedgerArgs,
-  type NumericalProvider, type NumericalRequest, type Observe, type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
+  type NumericalProvider, type NumericalRequest, type Observe, type RecordPart, type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
 } from './contract.ts'
 import { buildPackets, checkPackets, PacketError, ranked, RUNTIME_OMITS, runtimeOmits, validReadings, type Evidence, type Material, type Packets } from './review-packet.ts'
 
@@ -96,6 +96,7 @@ interface Track {
 /** What a numerical job acts on, fixed before anything is prepared for it. No other task ever takes its place. */
 export interface JobTicket { readonly instance: string; /** Absent for the owner's own work. */ readonly task?: { readonly id: string } }
 export type JobInput = Pick<NumericalRequest, 'kind' | 'input_sha256' | 'input_document' | 'inputs' | 'environment' | 'argv' | 'launch' | 'cwd'>
+  & { readonly source?: Pick<DiagnosticArgs['job-source'], 'call' | 'launched' | 'designs'> }
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
@@ -164,6 +165,8 @@ export class RunController {
   private readonly notices = new Map<string, Set<string>>()
   private readonly events: RunEvent[] = []
   private readonly history: HistoryEntry[] = []
+  /** What the secretary keeps. */
+  private readonly records = new Map<RecordPart, string>()
   /** The receipt behind a history entry, by its seq. No agent sees it. */
   private readonly receipts = new Map<number, string>()
   private readonly calls = new Map<string, OpenCall>()
@@ -333,6 +336,9 @@ export class RunController {
       utc: new Date().toISOString(), clock: 'process-monotonic', arm: this.manifest.arm, owner: this.rights.owner,
       posts: [...this.posts.keys()], max_calls: { requested: this.manifest.max_calls, effective: this.gate.limit },
       model_ref: this.manifest.model_ref, coverage: this.coverage(),
+      ...(this.manifest.assignment === undefined ? {} : { assignment: { requested: this.manifest.assignment, effective: {
+        roster: this.manifest.assignment.roster, execution: this.rights.ownerExecutes ? 'owner' as const : 'posts' as const, reviews: this.rights.reviews,
+        secretary: this.rights.secretary, reorganize: this.rights.reorganize } } }),
     })
     const owner = this.instances.get(root)!
     owner.lastEvent = owner.assigned = this.emit('assign', { post: this.rights.owner, previous: null, instance: root }, { causes: [start] })
@@ -436,7 +442,7 @@ export class RunController {
     const missing = [...this.missing]
     if (this.observer !== 'attached') missing.unshift(`observer ${this.observer}`)
     return {
-      run_id: this.manifest.run_id, arm: this.manifest.arm, qualified: missing.length === 0, missing, coverage: this.coverage(),
+      run_id: this.manifest.run_id, arm: this.manifest.arm, ...(this.manifest.assignment === undefined ? {} : { assignment: this.manifest.assignment }), qualified: missing.length === 0, missing, coverage: this.coverage(),
       events: this.events.length, calls: this.counters.get('call-') ?? 0, spent_us: this.metered ? this.spent : null,
       stop: this.closed?.code ?? null, failed: this.failed,
     }
@@ -449,6 +455,9 @@ export class RunController {
   roleOf(instance: string): Role | undefined { return this.instances.get(instance)?.role }
   isReviewer(instance: string): boolean { return this.instances.get(instance)?.review !== undefined }
   isOwner(instance: string): boolean { return this.posts.get(this.rights.owner)?.instance === instance }
+  isSecretary(instance: string): boolean { return this.rights.secretary && this.roleOf(instance) === SECRETARY }
+  /** Whether a member edits designs and scripts and runs numerical work. */
+  executes(instance: string): boolean { return this.isOwner(instance) ? this.rights.ownerExecutes : !this.isSecretary(instance) }
 
   /** Refuse an operation by an agent that is not a live member. */
   private member(actor: string, operation: string): Instance {
@@ -636,6 +645,7 @@ export class RunController {
   private briefing(post: string, text: string, others: readonly Task[] = []): string {
     return [`You hold the post ${post}. The lead assigns your work and decides what the team delivers.`,
       ...(this.brief === '' ? [] : ['', 'The assignment, as the team received it:', this.brief]),
+      ...(this.records.size === 0 ? [] : ['', 'The team\'s record:', ...[...this.records].map(([part, kept]) => `${part}: ${kept}`)]),
       '', text,
       ...others.flatMap(task => ['', taskText(task)])].join('\n')
   }
@@ -720,7 +730,7 @@ export class RunController {
         throw this.refuse(actor, input.action, 'CAPABILITY_ABSENT', 'A task stays with the post that started it in this run.', input.post)
       }
       if (input.action === 'add-post') {
-        if (!POST_NAME.test(input.post) || RESERVED_POSTS.has(input.post)) {
+        if (!POST_NAME.test(input.post) || RESERVED_POSTS.has(input.post) || (this.manifest.assignment !== undefined && input.post === SECRETARY && !this.rights.secretary)) {
           throw this.refuse(actor, input.action, 'POST_INVALID', 'A post name has at most 32 lower-case letters, digits and hyphens.', input.post)
         }
         const known = this.posts.get(input.post)
@@ -774,6 +784,28 @@ export class RunController {
     this.emit('finish-task', { task_id: task.id }, { actor, causes: [cause, task.event] })
     this.record(task.post, `task ${task.id} finished`, input.result)
     return `Task ${task.id} is finished.`
+  }
+
+  /** Replace parts of the team's record. */
+  keepRecord(actor: string, parts: Partial<Record<RecordPart, string>>): string {
+    this.member(actor, 'record')
+    if (!this.isSecretary(actor)) throw this.refuse(actor, 'record', 'SECRETARY_ONLY', 'Only the secretary writes the team\'s record.')
+    const given = Object.entries(parts).filter(([, text]) => text !== undefined) as [RecordPart, string][]
+    if (given.length === 0 || given.some(([, text]) => text.length > PUBLIC_TEXT_MAX)) {
+      throw this.refuse(actor, 'record', 'RECORD_INVALID', `Give at least one part, each with at most ${PUBLIC_TEXT_MAX} characters.`)
+    }
+    const cause = this.authorize(actor, 'record')
+    for (const [kind, text] of given) {
+      this.records.set(kind, text)
+      this.emit('record', { kind, sha256: sha256(text) }, { actor, causes: [cause] })
+      this.record(SECRETARY, `record of ${kind}`, text)
+    }
+    return `Kept: ${given.map(([kind]) => kind).join(', ')}. Everybody finds it in team_history, and a new instance starts with it.`
+  }
+
+  /** A shell call uses the Kit without a job. */
+  kitCommand(actor: string, call: string | null, launched: readonly string[]): void {
+    this.emit('kit-command', { call, launched }, { actor, causes: [this.instances.get(actor)?.lastEvent] })
   }
 
   /** A message between members, which is part of the shared history. Reviewers send and receive none. */
@@ -866,6 +898,7 @@ export class RunController {
   checkJob(actor: string, task_id: string | undefined): JobTicket {
     const instance = this.member(actor, 'numerical-job')
     if (instance.review !== undefined) throw this.refuse(actor, 'numerical-job', 'REVIEWER_READ_ONLY', 'A reviewer cannot run numerical work.')
+    if (!this.executes(actor)) throw this.refuse(actor, 'numerical-job', 'EXECUTION_RESERVED', 'You run no numerical work in this run. A post that executes does.')
     this.undelivered(actor, 'numerical-job')
     const task = this.mandate(instance, task_id)
     return { instance: actor, ...(task === undefined ? {} : { task }) }
@@ -890,6 +923,7 @@ export class RunController {
     const event = this.emit('job', {
       job: id, kind: input.kind, input_sha256: input.input_sha256, ...(task === undefined ? {} : { task_id: task.id }),
     }, { actor, causes: [cause] })
+    if (input.source !== undefined) this.emit('job-source', { job: id, origin: 'team', ...input.source }, { actor, causes: [event] })
     const job: Job = { id, kind: input.kind, event, task: task?.id, terminal: false, charged: 0, started: false, withdrawn: new AbortController() }
     this.jobs.set(id, job)
     const withdrawn = job.withdrawn.signal
@@ -1035,8 +1069,11 @@ export class RunController {
     if (!['running', 'succeeded', 'failed', 'cancelled', 'transient'].includes(receipt.status) || typeof receipt.verified !== 'boolean') bad('a receipt has an invalid status')
     if (!forward) bad('a cumulative counter is invalid or went backwards')
     if (track.latest !== undefined && track.latest.status !== 'running') bad('a receipt followed the terminal one')
-    if (receipt.status === 'running' ? (receipt.reconciled ?? false) !== false || receipt.result_sha256 !== undefined || receipt.measurements !== undefined
-      : receipt.reconciled !== true) bad('only a terminal receipt is reconciled and carries a result')
+    if (receipt.status !== 'running') {
+      if (receipt.reconciled !== true) bad('the job ended, but its meter could not account for all of its CPU time')
+    } else if ((receipt.reconciled ?? false) !== false || receipt.result_sha256 !== undefined || receipt.measurements !== undefined) {
+      bad('only a terminal receipt is reconciled and carries a result')
+    }
     if ((receipt.status === 'succeeded') !== (receipt.result_sha256 !== undefined)
         || (receipt.result_sha256 !== undefined && (typeof receipt.result_sha256 !== 'string' || !DIGEST.test(receipt.result_sha256)))) {
       bad('a succeeded receipt, and no other, names the digest of its result')
