@@ -1758,11 +1758,13 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
     'os-optics-kit node reproduce abcdef12',
     'os-optics-kit node reproduce abcdef12 --keep out', 'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
     'os-optics-kit node diff a b --metrics-only', 'os-optics-kit node schema tree', 'python -m os_optics_kit requirement list',
+    'os-optics-kit node portfolio list', 'os-optics-kit node portfolio snapshot', 'os-optics-kit node portfolio replay x.jsonl',
     'os-optics-kit.exe node status', 'os-optics-kit node status | head -40', 'os-optics-kit requirement --help', 'os-optics-kit node solution --help']
   const writes = ['os-optics-kit requirement new --name x', 'os-optics-kit requirement use d-0123456789ab', 'os-optics-kit requirement set --name y',
     'os-optics-kit requirement', 'os-optics-kit requirement rename x', 'os-optics-kit node commit p.json', 'os-optics-kit node solution start b2',
     'os-optics-kit node solution status b2 abandoned --reason x', 'os-optics-kit node solution title b2 Asphere', 'os-optics-kit node solution',
     'os-optics-kit node mark HEAD delivery', 'os-optics-kit node unmark HEAD milestone', 'os-optics-kit node checkout s1 --out p.json',
+    'os-optics-kit node portfolio', ...['init', 'add', 'remove', 'replace', 'restore', 'close', 'event', 'export'].map(action => `os-optics-kit node portfolio ${action}`),
     'os-optics-kit node ref s1 abcdef12', 'os-optics-kit node gc', 'os-optics-kit node layout docked', 'os-optics-kit node teleport',
     'os-optics-kit node status > status.json', 'os-optics-kit node status && os-optics-kit node commit p.json']
   for (const command of reads) {
@@ -1802,13 +1804,34 @@ test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement
   for (const name of ['commit', 'status', 'solution', 'mark', 'unmark', 'verify', 'log', 'show', 'diff', 'checkout', 'ref', 'gc', 'layout', 'schema']) assert.ok(node.includes(name), `node ${name}`)
   assert.deepEqual([...solution].sort(), ['list', 'start', 'status', 'title'])
   assert.deepEqual([...requirement].sort(), ['list', 'new', 'set', 'use'])
+  // `node portfolio` has a module of its own: its edits are one list of the ledger, the other names stand in the parser's loop.
+  const quoted = (text = ''): string[] => [...text.matchAll(/"([a-z][a-z0-9_-]*)"/g)].map(match => match[1]!)
+  const source = (file: string): string => existsSync(join(KIT_SOURCE, 'delivery', file)) ? readFileSync(join(KIT_SOURCE, 'delivery', file), 'utf8') : ''
+  const portfolio = source('command.py') === '' ? [] : [...quoted(/^EDITS = \(([^)]*)\)/m.exec(source('ledger.py'))?.[1]), ...quoted(/for name in \(\*EDITS,([^)]*)\)/.exec(source('command.py'))?.[1])]
+  if (source('command.py') !== '') for (const name of ['init', 'close', 'event', 'replay']) assert.ok(portfolio.includes(name), `node portfolio ${name}`)
   const known = (table: Record<string, unknown>): string[] => Object.keys(table)
   const unknown = [
     ...node.filter(name => !known(KIT_TREE_COMMANDS.node).includes(name)).map(name => `node ${name}`),
+    ...portfolio.filter(name => !known(KIT_TREE_COMMANDS.node.portfolio as Record<string, unknown>).includes(name)).map(name => `node portfolio ${name}`),
     ...solution.filter(name => !known(KIT_TREE_COMMANDS.node.solution as Record<string, unknown>).includes(name)).map(name => `node solution ${name}`),
     ...requirement.filter(name => !known(KIT_TREE_COMMANDS.requirement).includes(name)).map(name => `requirement ${name}`),
   ]
   assert.deepEqual(unknown, [], 'the Kit has a subcommand that KIT_TREE_COMMANDS (src/design-binding.ts) does not classify: decide whether it is a read or a write and add it')
+})
+
+test('a requirement the Host registers has the name and statement it gives, and is otherwise an ordinary one', async () => {
+  const ws = tmp()
+  const h = host({ firstMessage: 'Something else' })
+  const lead = h.addAgent('S-lead', ws)
+  const helper = h.addAgent('S-helper', ws, 'S-lead')
+  const bound = await h.store.ensureDesign(lead, { name: 'neutral', statement: 'Design a lens.\nUse two glasses.' })
+  const record = readDesign(ws, bound!.design)!
+  assert.deepEqual([record.name, statementOf(record)], ['neutral', 'Design a lens.\nUse two glasses.'])
+  assert.ok(existsSync(bound!.dir!))
+  assert.equal(h.store.bindingFor('S-helper')?.design, bound!.design, 'helpers inherit it')
+  // A conversation that has a requirement keeps it as it is.
+  assert.equal((await h.store.ensureDesign(helper, { name: 'other', statement: 'x' }))?.design, bound!.design)
+  assert.deepEqual(listDesigns(ws).map(row => row.title), ['neutral'])
 })
 
 // ------------------------------------------------------------------------------------------------ the review round: solution names

@@ -717,6 +717,28 @@ test('take over: a later explicit continue of the same solution by another conve
   denied(await h.call(a, 'bash', { command: 'true', workdir: dir }), 'DESIGN_TAKEN_OVER')
 })
 
+test('a numerical job is bound like a write: registered first, in the solution folder, and refused after a takeover', async () => {
+  const ws = tmp()
+  const h = host({ data: tmp() })
+  const a = h.addAgent('S-a', ws)
+  const job = { kind: 'optics', command: ['solve', 'lens.json'] }
+  // The first job of a workspace without requirements registers one before it runs.
+  assert.equal(h.store.ownBinding('S-a'), undefined)
+  allowed(await h.call(a, 'numerical_job', job))
+  const { design, dir } = h.store.ownBinding('S-a')!
+  assert.equal(await h.ensure(a), dir, 'the job\'s folder')
+  assert.notEqual(dir, ws)
+  denied(await h.call(a, 'numerical_job', { ...job, command: ['env', 'DSH_OSO_DESIGN_ID=x', 'solve'] }), 'DESIGN_ENV_RESERVED')
+  // Another conversation in that workspace has to choose first: a program cannot run read-only as a shell command can.
+  const b = h.addAgent('S-b', ws)
+  denied(await h.call(b, 'numerical_job', job), 'REQUIREMENT_CHOICE')
+  assert.equal((await h.design(b, { action: 'continue', design })).binding.dir, dir)
+  // It took the solution over, so neither the first conversation nor its helper computes there any more.
+  const helper = h.addAgent('S-a-helper', ws, 'S-a')
+  for (const agent of [a, helper]) denied(await h.call(agent, 'numerical_job', job), 'DESIGN_TAKEN_OVER')
+  allowed(await h.call(b, 'numerical_job', job))
+})
+
 test('realExisting resolves the links of the existing part only', () => {
   const ws = tmp()
   mkdirSync(join(ws, 'real', 'sub'), { recursive: true })
