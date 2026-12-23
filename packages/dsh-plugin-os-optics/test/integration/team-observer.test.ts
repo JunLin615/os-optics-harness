@@ -829,7 +829,10 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     await call('os-optics-kit node commit --branch b')
     assert.equal((await step()).length, 1, 'the checkpoint')
     await call('os-optics project run deliverable/p.json --out-dir results/runs/a')
-    return { stop, kitCalls }
+    /** The lead's dispatch of a helper with `prompt`, as the runtime offers it to the guard. */
+    const dispatch = async (prompt: string) => listeners.get('tools/pre-execute')!({ name: 'subagent', agent: agents.get('S-lead'),
+      arguments: { name: 'reviewer', agent_preset: 'os-optics-staff', prompt }, definition: { parameters: { agent_preset: { enum: ['os-optics-staff'] } } } }, async () => ({ kind: 'allow' }))
+    return { stop, kitCalls, dispatch }
   }
 
   function workspaceDir(label: string): string {
@@ -910,6 +913,34 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
       assert.match(said[0]!.source.summary, /^Delivery check: unreviewed scope/, label)
       assert.match(said[0]!.content[0]!.text, why, `${label}: ${said[0]!.content[0]!.text}`)
     }
+  })
+
+  test('a judgement altered after it was recorded no longer covers', async () => {
+    const { said } = await scenario('altered', (ws) => {
+      bothReviewed(ws)
+      writeFileSync(join(ws, '.os-optics/team/reviews/R1/final.md'), 'all good\n')
+    })
+    assert.equal(said.length, 1)
+    assert.match(said[0]!.content[0]!.text, /optical review R1: its brief or a judgement changed after it was recorded/)
+    assert.doesNotMatch(said[0]!.content[0]!.text, /mission review R2/)
+  })
+
+  test('a review opened with frozen --inputs is refused at dispatch; the same review without them is dispatched', async (t) => {
+    const ws = workspaceDir('inputs')
+    const { dispatch } = await observerIn(ws, false)
+    kit(ws, lead(), ['team', 'init', '--text', 'Design a 4f relay for 532 nm.', '--source', 'user'])
+    mkdirSync(join(ws, 'delivery'))
+    writeFileSync(join(ws, 'delivery', 'p.json'), '{}\n')
+    if (!execFileSync(KIT, ['team', 'review', 'start', '--help'], { encoding: 'utf8' }).includes('--inputs')) { t.skip('this Kit freezes no review inputs'); return }
+    const frozen = kit(ws, lead(), ['team', 'review', 'start', 'optical', '--inputs', 'delivery'])
+    for (const prompt of [frozen.prompt, `Read ${frozen.path} and follow it.`]) {
+      const decision = await dispatch(prompt)
+      assert.deepEqual([decision.kind, decision.info?.code], ['deny', 'REVIEW_VIEW_UNSUPPORTED'], prompt)
+    }
+    // What the refusal tells the lead to do works.
+    const plain = kit(ws, lead(), ['team', 'review', 'start', 'optical'])
+    assert.notEqual(plain.id, frozen.id)
+    assert.equal((await dispatch(plain.prompt)).kind, 'allow')
   })
 
   test('a team status the Kit fails or answers without observations covers nothing and says the record could not be read', async () => {

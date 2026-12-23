@@ -9,7 +9,8 @@
  * 2. With the OS Optics launcher's project Viewers and the real Kit (OSO_AGENT_REPO and OS_OPTICS_KIT_VENV, see
  *    test/support/project-viewers.ts): that project gets its own Kit Viewer by itself; the workbench verifies and shows
  *    it (the Kit's Live page, scoped to this conversation), not the other workspace's: it waits honestly, then shows
- *    the conversation's own run once its agent runs one (`os-optics-kit live run ... --session`). Chat Only gives it
+ *    the conversation's own run once its agent runs one (`os-optics-kit live run ... --session`), whose figure studio
+ *    saves its image and layout as workbench downloads. Chat Only gives it
  *    back (the process stops, its descriptor goes); Command Center brings a new one; the first workspace still shows
  *    its own.
  * 3. A folder the launcher does not serve (one of OS Optics' own folders) is explained in that project, with what to
@@ -135,6 +136,29 @@ test.describe('a project the user adds', () => {
     await kitLiveRun(orbit.path, join('design', 'project.json'), join('runs', 'first'), session!, join(scratch, 'agent'))
     await expect(kit.locator('#live-app')).toHaveAttribute('data-scope', 'own', { timeout: 60_000 })
     await page.screenshot({ path: shot('project-viewer-activity', info.outputDir) })
+
+    // Its figure studio (a frame inside the Kit's page) saves through the workbench, the only way out of the sandbox.
+    if (await kit.locator('#open-figure').count() > 0) {
+      await expect(kit.locator('#open-figure')).toBeEnabled({ timeout: 30_000 })
+      await kit.locator('#open-figure').click()
+      const studio = kit.locator('iframe[src*="figure.html"]').contentFrame()
+      await expect(studio.locator('#save-png')).toBeEnabled({ timeout: 30_000 })
+      await page.screenshot({ path: shot('project-viewer-figure', info.outputDir) })
+      const figure = page.waitForEvent('download')
+      await studio.locator('#save-png').click()
+      expect((await figure).suggestedFilename()).toMatch(/\.png$/)
+      expect(readFileSync(await (await figure).path()).subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'))
+      await page.waitForTimeout(1100) // one save a second
+      const layout = page.waitForEvent('download')
+      await studio.locator('#save-layout').click()
+      expect((await layout).suggestedFilename()).toMatch(/\.layout\.json$/)
+      expect(typeof JSON.parse(readFileSync(await (await layout).path(), 'utf8'))).toBe('object')
+      expect((await page.evaluate(() => (globalThis as any).__OS_OPTICS_WORKBENCH__.viewer())).rejected).toEqual({})
+      expect(page.context().pages(), 'no new window').toHaveLength(1)
+      await studio.locator('body').press('Escape')
+    } else {
+      info.annotations.push({ type: 'note', description: 'this Kit has no figure studio' })
+    }
 
     // Chat Only: this window's lease is given back at once, and the launcher stops the Viewer.
     await page.locator('[data-os-optics-view-button="chat"]').click()
