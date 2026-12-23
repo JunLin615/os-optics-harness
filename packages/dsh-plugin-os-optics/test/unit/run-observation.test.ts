@@ -306,6 +306,8 @@ test('named reasoning and secrets are removed from printed objects, whole', () =
     assert.ok(!text.includes('SECRETTHOUGHT') && text.includes('kept-1'), `${output}\n=> ${text}`)
   }
   assert.ok(!recorded({ output: `gap 5" log {"stdout":"{\\n  reasoning: '${S}',\\n  answer: 1\\n}"}` }).local.includes('SECRETTHOUGHT'), 'a stray quote')
+  assert.ok(!recorded({ text: `<think>${S}</think>kept <think>a ${S}</think>` }).local.includes('SECRETTHOUGHT'))
+  assert.ok(recorded({ text: 'A <think> tag, never closed' }).local.includes('never closed'))
   assert.ok(recorded({ output: `{\n  'password': 'x'\n  "visible": "y" }` }).local.includes('visible'), 'the next name is no piece of the value')
   for (const kept of ['reasoning: the crown is cheaper', 'My reasoning: "crown" first', '{ reasoning: null, thinking: 3 }']) {
     assert.ok(recorded({ output: kept }).local.includes(JSON.stringify(kept).slice(1, -1)), kept)

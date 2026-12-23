@@ -28,7 +28,7 @@ const DECIDED_BY: ReadonlySet<string> = new Set(['observe', 'delegate', 'reassig
 const ORDERED: ReadonlySet<string> = new Set(['call-start', 'call-end', 'job', 'cancel', 'retry'])
 /** The member that identifies a team event. The ledger takes each value once, whoever wrote it and whatever it cites. */
 const IDENTITY: Readonly<Record<string, string>> = Object.freeze({
-  assign: 'instance', delegate: 'task_id', 'finish-task': 'task_id', 'call-start': 'call', 'call-end': 'call', decision: 'decision', job: 'job', cancel: 'job', retry: 'job',
+  assign: 'instance', delegate: 'task_id', 'finish-task': 'task_id', 'call-start': 'call', 'call-end': 'call', decision: 'decision', job: 'job', cancel: 'job', retry: 'job', invite: 'review',
 })
 /** Problems that leave a claim usable for the ledger. */
 const TOLERATED: ReadonlySet<string> = new Set(['CAUSE_MISSING', 'EARLIER_STOP', 'EARLIER_CHARGE', 'STOP_CONTRADICTED'])
@@ -216,6 +216,8 @@ export interface Reconciliation {
   /** Committed ledger event of each submission. */
   readonly committed: ReadonlyMap<string, string>
   readonly pending: readonly Submission[]
+  /** The planned causes of each submission. */
+  readonly causesOf: ReadonlyMap<string, readonly string[]>
   readonly waits_for: string | null
   readonly settled: Plan['settled']
   readonly ledger: LedgerWork
@@ -271,11 +273,24 @@ function workOf(events: readonly LedgerEvent[]): LedgerWork {
 export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   const { document, runId } = checkLedger(ledger)
   const committed = new Map<string, string>()
+  const causesOf = new Map(plan.submissions.map(item => [item.source_id, item.causes]))
+  /** A host commits with the causes that the ledger holds by then, so they need only be among the event's ancestors. */
+  const descends = (submission: Submission, event: LedgerEvent): boolean => {
+    const cited = new Set(event.causes)
+    const ahead = new Set(submission.causes)
+    for (const id of ahead) {
+      if (cited.size === 0) break
+      cited.delete(committed.get(id) ?? '')
+      for (const cause of causesOf.get(id) ?? []) ahead.add(cause)
+    }
+    return cited.size === 0
+  }
   const same = (submission: Submission, event: LedgerEvent): boolean => {
     if (event.action !== submission.action || event.instance !== submission.instance) return false
     try {
-      const { data, causes } = resolveSubmission(submission, committed, runId)
-      return canonical(data) === canonical(event.args) && canonical([...causes].sort()) === canonical([...event.causes].sort())
+      const { data, causes } = resolveSubmission(submission.authority === 'host' ? { ...submission, causes: [] } : submission, committed, runId)
+      return canonical(data) === canonical(event.args)
+        && (submission.authority === 'host' ? descends(submission, event) : canonical([...causes].sort()) === canonical([...event.causes].sort()))
         && (event.boundary === undefined || submission.boundary === event.boundary || !(stops(submission.boundary) || stops(event.boundary)))
     } catch { return false }
   }
@@ -316,11 +331,11 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   if (next < hostEvents.length) throw new ObservationError('LEDGER_DIVERGED', 'the ledger holds host events this run did not observe')
   const left = (submission: Submission, index: number): boolean => index < passed && optional(submission)
   return { ledgerRunId: runId, committed, pending: plan.submissions.filter((submission, index) => !committed.has(submission.source_id) && !left(submission, index)),
-    waits_for: plan.waits_for, settled: plan.settled, ledger: workOf(accepted) }
+    causesOf, waits_for: plan.waits_for, settled: plan.settled, ledger: workOf(accepted) }
 }
 
-/** The host's next ledger event, once the ledger holds every earlier job, call, charge and cause it depends on. */
-export function nextSubmission({ pending, committed, ledgerRunId, waits_for, settled, ledger }: Reconciliation): NextSubmission {
+/** The host's next ledger event, once the ledger holds every earlier job, call and charge it depends on. */
+export function nextSubmission({ pending, committed, causesOf, ledgerRunId, waits_for, settled, ledger }: Reconciliation): NextSubmission {
   const wait = (blocked_by: string, reason: NextSubmission['reason']): NextSubmission => ({ next: null, blocked_by, reason })
   for (const submission of pending) {
     const { source_id, action, data } = submission
@@ -329,8 +344,6 @@ export function nextSubmission({ pending, committed, ledgerRunId, waits_for, set
     if (submission.waits_for !== undefined) return wait(submission.waits_for, 'WORK_MISSING')
     if (submission.authority === 'actor') return wait(source_id, 'EVENT_MISSING')
     if (submission.uncertain) return wait(source_id, 'STOP_UNCERTAIN')
-    const missing = submission.causes.find(id => !committed.has(id))
-    if (missing !== undefined) return wait(missing, 'EVENT_MISSING')
     if (action === 'settle' && ledger.open[0] !== undefined) return wait(ledger.open[0], 'WORK_OPEN')
     if (action === 'boundary') {
       const judged = ledger.ended ? 'closed' : classifyBoundary(boundaryFlags(data)!, { pending: ledger.open.length > 0, waits: ledger.requests.has(String(data.request_id)) })
@@ -340,7 +353,11 @@ export function nextSubmission({ pending, committed, ledgerRunId, waits_for, set
         return ledger.open[0] !== undefined ? wait(ledger.open[0], 'WORK_OPEN') : wait(source_id, 'STOP_UNCERTAIN')
       }
     }
-    return { next: { instance: submission.instance, ...resolveSubmission(submission, committed, ledgerRunId) }, blocked_by: null, reason: null }
+    // A cause that the ledger lacks decides nothing there, and may never come. What led to it stands in.
+    const ancestors = new Set(submission.causes)
+    for (const id of ancestors) if (!committed.has(id)) for (const cause of causesOf.get(id) ?? []) ancestors.add(cause)
+    const causes = [...ancestors].filter(id => committed.has(id))
+    return { next: { instance: submission.instance, ...resolveSubmission({ ...submission, causes }, committed, ledgerRunId) }, blocked_by: null, reason: null }
   }
   if (waits_for !== null) return wait(waits_for, 'WORK_MISSING')
   // The run is settled. If the ledger is not, the boundary that said so was left out, or came before the ledger ended.

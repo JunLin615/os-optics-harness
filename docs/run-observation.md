@@ -104,7 +104,7 @@ the ledger submits them, one writer for each transition. The ledger is the only 
 | `reason` | `blocked_by` |
 | --- | --- |
 | `WORK_MISSING` | A job, call or charge that the ledger lacks and the plan had to withhold. A design post issues it with the Kit. |
-| `EVENT_MISSING` | An earlier team event of the plan that is not committed yet. |
+| `EVENT_MISSING` | An earlier call, job, cancel or retry of a design post, or its closure, that the ledger does not hold yet. |
 | `WORK_OPEN` | A job or call that is still open in the ledger, so the ledger would not stop here. |
 | `STOP_UNCERTAIN` | The stop or settlement itself. The run's own report does not support it, for example after a lost or refused receipt. |
 
@@ -114,6 +114,11 @@ ends. When the run is settled and the ledger has ended without knowing that, `ne
 event of the run. Nothing overtakes a blocked event, because the ledger could otherwise close at the wrong charge. Work
 that began after the stop is withheld and blocks nothing. A ledger that differs from the plan is refused. An event the Kit
 refused stays pending: report it, do not repeat it.
+
+A host event cites the nearest of its causes that the ledger holds. It does not wait for other team events, such as a
+delegation or an invitation, so a post should write those at once: after the stop the ledger refuses them. The plan never
+offers them, nor an `assign` made by the host. With a host meter the ledger refuses a closure until a boundary says that
+nothing is pending. If that boundary was left out, the host has to report another one.
 
 Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
 `differences` lists facts on which the run and the ledger disagree.

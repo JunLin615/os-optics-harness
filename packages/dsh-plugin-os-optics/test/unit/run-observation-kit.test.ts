@@ -224,6 +224,36 @@ test('a ledger that ended without the word that nothing is pending is offered it
   assert.equal(next([...base, limit, entry('i5', 'call-start', { call: 'c7', model: 'mock', started_us: 1 })]).reason, 'WORK_OPEN')
 })
 
+test('a cause that the ledger will never hold holds nothing back', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const entry = (id: string, action: string, args: Record<string, unknown>, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [] as string[], ...over })
+  const next = (seen: readonly unknown[], events: LedgerDocument['events']) => { const ledger = { events, head: 'x' }; return nextSubmission(reconcile(planSubmissions(runOf(seen), ledgerWork(ledger)), ledger)) }
+  const init = entry('i0', 'init', { config: { run_id: 'ledger-run' } })
+  // The first boundary is left out, the second one cites it.
+  const seen = [event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('c'), ...lead }), boundary({ returned: true }, at('early', ['c'])),
+    event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, { ...at('e', ['c']), ...lead }), boundary({ returned: true }, at('stop', ['early']))]
+  const held = [init, entry('i1', 'call-start', { call: 'c1', model: 'mock', started_us: 1 }), entry('i2', 'call-end', { call: 'c1', ended_us: 9, provider_us: null })]
+  const stop = next(seen, held).next!
+  assert.deepEqual([stop.action, stop.causes], ['boundary', ['i1']])
+  const host = { instance: 'host-1', causes: stop.causes, boundary: 'other_return', stop: 'other_return' }
+  assert.equal(next(seen, [...held, entry('i3', 'boundary', stop.data, host)]).reason, null)
+  assert.throws(() => next(seen, [...held, entry('i3', 'boundary', stop.data, { ...host, causes: ['i2'] })]), { code: 'LEDGER_DIVERGED' }, 'not an ancestor')
+
+  // Team events that the posts wrote with other causes, late, or not at all.
+  const team = [event('delegate', { task_id: 't1', post: 'lens-designer' }, { ...at('d'), ...lead }), event('reassign', { task_id: 't1', post: 'imaging-optimizer' }, { ...at('m', ['d']), ...lead }),
+    event('invite', { review: 'v1', kind: 'optical', instance: 'rev-1' }, { ...at('v', ['m']), ...lead }), signal('request', 'q1', {}, at('ask', ['v', 'm']))]
+  const started = entry('i1', 'delegate', { task_id: 't1', post: 'lens-designer' })
+  const invited = entry('i2', 'invite', { review: 'v1', kind: 'optical', instance: 'rev-1' }, { causes: ['i0'] })
+  assert.deepEqual(next(team, [init]).next?.causes, [])
+  assert.deepEqual(next(team, [init, started]).next?.causes, ['i1'])
+  const ask = next(team, [init, started, invited]).next!
+  assert.deepEqual(ask.causes, ['i2', 'i1'])
+  const web = Array.from({ length: 80 }, (_, index) => event('delegate', { task_id: `w${index}`, post: 'lens-designer' }, { ...at(`w${index}`, index > 1 ? [`w${index - 1}`, `w${index - 2}`] : []), ...lead }))
+  assert.deepEqual(next([...web, signal('request', 'q1', {}, at('ask', ['w79']))], [init]).next?.causes, [], 'each ancestor is visited once')
+  // What the ledger lacked when the host wrote may arrive afterwards.
+  assert.equal(next(team, [init, started, entry('i3', 'signal', ask.data, { instance: 'host-1', causes: ['i1'] }), invited]).next, null)
+})
+
 test('a mirror does not reopen an answered request', () => {
   const entry = (id: string, action: string, args: Record<string, unknown>) => ({ id, action, instance: 'host-1', accepted: true, args, causes: [] as string[] })
   const events = [entry('i0', 'init', { config: { run_id: 'ledger-run' } }), entry('i1', 'signal', { kind: 'request', logical_id: 'q1' }), entry('i2', 'signal', { kind: 'reply', sender: 'human', request_id: 'q1' }), entry('i3', 'signal', { kind: 'request', logical_id: 'q1' })]

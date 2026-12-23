@@ -158,6 +158,20 @@ function containerStart(text: string, from: number, floor: number, level: number
   return line ?? floor
 }
 
+/** Remove what a model wrote between `<think>` tags. */
+function scrubTags(text: string, notes: Notes): string {
+  let out = ''
+  let copied = 0
+  for (let open = text.indexOf('<think>'); open >= 0; open = text.indexOf('<think>', copied)) {
+    const close = text.indexOf('</think>', open)
+    if (close < 0) break
+    out += text.slice(copied, open) + '<reasoning>'
+    note(notes, 'reasoning')
+    copied = close + 8
+  }
+  return out + text.slice(copied)
+}
+
 /** Remove every serialized object whose `type` marks model reasoning. */
 function scrubBlocks(text: string, notes: Notes): string {
   let out = ''
@@ -258,7 +272,7 @@ export function scrubText(text: string, notes: Notes, options: ScrubOptions = {}
   }
   if (out.length > MAX_TEXT_CHARS) { note(notes, 'size'); return '<omitted>' }
   // Before the cut, because the mark of a block can come after its text.
-  out = scrubBlocks(scrubEncoded(out, notes), notes)
+  out = scrubBlocks(scrubEncoded(scrubTags(out, notes), notes), notes)
   if (out.length > LOCAL_TEXT_CHARS) {
     note(notes, 'truncated')
     // A secret cut in half has no known shape any more, so the last unbroken run goes too.
