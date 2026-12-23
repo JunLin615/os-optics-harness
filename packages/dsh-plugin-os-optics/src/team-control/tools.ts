@@ -140,7 +140,7 @@ export function teamTools(controller: RunController, folderOf: (agent: Agent, si
           kind: args.kind as typeof JOB_KINDS[number], argv: args.command, cwd, ...(args.task_id === undefined ? {} : { task_id: args.task_id }),
           input_sha256,
         }, exec.signal)
-        return say({ job, status: receipt.status, charged_us, ...(receipt.measurements === undefined ? {} : { readings: receipt.measurements }),
+        return say({ job, status: receipt.status, ...(receipt.verified ? {} : { verified: false }), charged_us, ...(receipt.measurements === undefined ? {} : { readings: receipt.measurements }),
                      ...(result === undefined ? {} : { output: result }) })
       },
     }),

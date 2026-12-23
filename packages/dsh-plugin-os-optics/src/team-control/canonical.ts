@@ -1,14 +1,19 @@
 import { createHash } from 'node:crypto'
 
-/** JSON with sorted keys, no whitespace and ASCII only. */
-export function canonicalJson(value: unknown): string {
+/** JSON on one line with sorted keys and no whitespace, readable in any language. */
+export function sortedJson(value: unknown): string {
   const sorted = (item: unknown): unknown => {
     if (Array.isArray(item)) return item.map(sorted)
     if (item === null || typeof item !== 'object') return item
     return Object.fromEntries(Object.entries(item).filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, v]) => [key, sorted(v)]))
   }
-  return JSON.stringify(sorted(value)).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+  return JSON.stringify(sorted(value))
+}
+
+/** The same in ASCII only, which is what digests are taken from. */
+export function canonicalJson(value: unknown): string {
+  return sortedJson(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
 }
 
 export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex')

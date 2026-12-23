@@ -37,19 +37,25 @@ export interface Packets { readonly initial: unknown; readonly disclosure?: unkn
 export const PRESCRIPTIONS = 'prescriptions'
 export const CONDITIONS = 'measurement conditions beyond field, axis and wavelength'
 export const UNSUCCESSFUL = 'jobs without a result'
+export const RESULTS = 'numerical results'
 /** This runtime sees receipts, not design files, so its own packets always lack these two. */
 export const RUNTIME_OMITS: readonly string[] = Object.freeze([PRESCRIPTIONS, CONDITIONS])
+/** With no settled job, as always when nobody meters the work, there is no result to judge either. */
+export const runtimeOmits = (cut: readonly Evidence[]): readonly string[] => cut.length === 0 ? [RESULTS, ...RUNTIME_OMITS] : RUNTIME_OMITS
+
+/** Why no reviewer may read a packet. */
+export class PacketError extends Error {}
 
 /** The packets this runtime builds from its receipts. */
 export function buildPackets(input: Material): Packets {
   const { capacity, budget_us, wall_limit_us, physical_cores } = input.manifest
-  // Aliases follow the content alone, so no order, name or job number reaches the first view.
+  // Aliases follow the readings and then the rest of the content, so no order, name or job number reaches the first view.
   const cases = input.cut.map(({ event, kind, status, verified, readings }) => ({ event, row: { kind, status, verified, readings } }))
-    .map(item => ({ ...item, key: canonicalDigest(item.row) })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+    .map(item => ({ ...item, key: canonicalDigest(item.row.readings) + canonicalDigest(item.row) })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
   const alias = new Map(cases.map((item, i) => [item.event, `case-${i}`]))
   const initial = {
     brief: input.brief, constraints: { capacity, budget_us, wall_limit_us, physical_cores },
-    raw: cases.map(item => ({ case: alias.get(item.event)!, ...item.row })), not_included: RUNTIME_OMITS,
+    raw: cases.map(item => ({ case: alias.get(item.event)!, ...item.row })), not_included: runtimeOmits(input.cut),
   }
   if (input.kind === 'optical') return { initial: { ...initial, technical_history: input.history } }
   return { initial, disclosure: {
@@ -60,7 +66,6 @@ export function buildPackets(input: Material): Packets {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const only = (value: Record<string, unknown>, keys: readonly string[]): boolean => Object.keys(value).every(key => keys.includes(key))
-const multiset = (rows: readonly unknown[]): string => canonicalDigest(rows.map(canonicalDigest).sort())
 
 /** Whether these are typed raw readings and nothing else, which is all that may cross into a blind packet. */
 export function validReadings(rows: unknown): rows is ReviewCase['readings'] {
@@ -77,7 +82,7 @@ export function validReadings(rows: unknown): rows is ReviewCase['readings'] {
 
 /** Keys that would tell a blind reviewer what the team thinks, spent or did, at any depth. */
 const TELLING = /^(?:rules?|rank(?:ing|ed)?|explanations?|(?:technical_)?history|spent(?:_us)?|instance|actor|author|session|job)$/i
-const ABSOLUTE_PATH = /(?:^|[\s"'(=])(?:\/[^\s/"']+){2,}|\b[A-Za-z]:[\\/]/
+const ABSOLUTE_PATH = /(?:^|[^\w])\/+[^\s/"']+\/[^\s"']|(?:^|[^A-Za-z])[A-Za-z]:[\\/]|\\\\\w/
 
 /** Every key and string inside a value. */
 function* texts(value: unknown): Generator<{ key?: string; text?: string }> {
@@ -89,10 +94,10 @@ function* texts(value: unknown): Generator<{ key?: string; text?: string }> {
 /**
  * Check a provider's packet against the run's own record, and say what it leaves out.
  * @param names - identifiers of the run, its members and its posts, which a blind first view must not name.
- * @returns the omissions. Throws an `Error` that says why no reviewer may read the packet.
+ * @returns the omissions. Throws a {@link PacketError} that says why no reviewer may read the packet.
  */
 export function checkPackets(packets: Packets, input: Material, names: readonly string[]): string[] {
-  const refuse = (why: string): never => { throw new Error(why) }
+  const refuse = (why: string): never => { throw new PacketError(why) }
   const mission = input.kind === 'mission'
   const { initial, disclosure } = packets
   if (mission !== (disclosure !== undefined)) refuse('it has the wrong stages')
@@ -107,30 +112,29 @@ export function checkPackets(packets: Packets, input: Material, names: readonly 
   }
   if (!Array.isArray(initial.raw)) return refuse('it has no raw evidence')
   const raw = initial.raw as unknown as ReviewCase[]
-  for (const row of raw) {
+  // Every stated field has to agree with one settled job, so a case cannot say anything the run did not record.
+  const stated = (['kind', 'status', 'verified'] as const).filter(key => raw.some(row => isRecord(row) && row[key] !== undefined))
+  const project = (row: Partial<ReviewCase>): string => canonicalDigest([row.readings, ...stated.map(key => row[key] ?? null)])
+  const left = [...input.cut]
+  let before = ''
+  for (const [i, row] of raw.entries()) {
     if (!isRecord(row) || !only(row, ['case', 'kind', 'status', 'verified', 'readings', 'prescription', 'conditions'])
-        || typeof row.case !== 'string' || !/^case-\d+$/.test(row.case) || !validReadings(row.readings)) refuse('a case is not neutral raw evidence')
+        || !validReadings(row.readings)) return refuse('a case is not neutral raw evidence')
+    const place = canonicalDigest(row.readings)
+    if (row.case !== `case-${i}` || place < before) refuse('its cases are not in the neutral order')
+    before = place
+    const match = left.findIndex(item => project(item) === project(row))
+    if (match < 0) refuse('a case is not one of the evidence cut')
+    left.splice(match, 1)
   }
-  if (new Set(raw.map(row => row.case)).size !== raw.length) refuse('two cases have one name')
-
-  if (raw.length > input.cut.length) refuse('it has more cases than the evidence cut')
+  if (ranked(left).length > 0) refuse('it leaves out readings of the evidence cut')
 
   const omits: string[] = []
-  const stated = raw.every(row => row.status !== undefined)
-  // Equal evidence, whatever its order: with each outcome where the packet states one, else the readings alone.
-  const outcome = (row: { status?: string; readings: unknown }): object => ({ succeeded: row.status === 'succeeded', readings: row.readings })
-  if (stated && raw.length === input.cut.length) {
-    if (multiset(raw.map(outcome)) !== multiset(input.cut.map(outcome))) refuse('its outcomes or readings are not those of the evidence cut')
-  } else {
-    const withReadings = raw.filter(row => row.readings.length > 0)
-    if (multiset(withReadings.map(row => row.readings)) !== multiset(ranked(input.cut).map(item => item.readings))) {
-      refuse('its readings are not those of the evidence cut')
-    }
-    if (input.cut.some(item => item.readings.length === 0)) omits.push(UNSUCCESSFUL)
-  }
   const given = (value: unknown): boolean => isRecord(value) && Object.keys(value).length > 0
-  if (input.cut.length > 0 && !raw.every(row => given(row.prescription))) omits.unshift(PRESCRIPTIONS)
-  if (input.cut.length > 0 && !raw.every(row => given(row.conditions))) omits.push(CONDITIONS)
+  if (raw.length === 0) omits.push(RESULTS)
+  if (raw.length === 0 || !raw.every(row => given(row.prescription))) omits.push(PRESCRIPTIONS)
+  if (left.length > 0 || (!stated.includes('status') && input.cut.some(item => item.readings.length === 0))) omits.push(UNSUCCESSFUL)
+  if (raw.length === 0 || !raw.every(row => given(row.conditions))) omits.push(CONDITIONS)
   if (!mission) return omits
 
   const { brief: _brief, ...rest } = initial
@@ -139,9 +143,9 @@ export function checkPackets(packets: Packets, input: Material, names: readonly 
   const identity = new RegExp(`(?<![\\w-])(?:job-\\d+${words.map(word => `|${word}`).join('')})(?![\\w-])`)
   for (const { key, text } of texts(rest)) {
     if (key !== undefined && TELLING.test(key)) refuse(`its first view has a field ${key}`)
-    if (text === undefined) continue
-    if (identity.test(text) || ABSOLUTE_PATH.test(text)) refuse('its first view names a member, a job or a path')
-    if (statements.some(statement => text.includes(statement))) refuse('its first view holds the team\'s rules or explanations')
+    const written = key ?? text!
+    if (identity.test(written) || ABSOLUTE_PATH.test(written)) refuse('its first view names a member, a job or a path')
+    if (statements.some(statement => written.includes(statement))) refuse('its first view holds the team\'s rules or explanations')
   }
 
   if (!isRecord(disclosure)) return refuse('its disclosure is not an object')
@@ -149,6 +153,10 @@ export function checkPackets(packets: Packets, input: Material, names: readonly 
   if (typeof disclosure.initial_sha256 !== 'string' || !DIGEST.test(disclosure.initial_sha256)
       || disclosure.initial_sha256 !== canonicalDigest(initial)) refuse('its disclosure belongs to another first view')
   if (disclosure.rules !== input.rules || disclosure.explanations !== input.explanations) refuse('its disclosure changes the rules or explanations')
+  // Without a meter this run knows no spend. A provider may then state its own.
+  if (input.spent === null ? disclosure.spent_us !== null && !Number.isSafeInteger(disclosure.spent_us) : disclosure.spent_us !== input.spent) {
+    refuse('its disclosure does not state the spend at the cut')
+  }
   const readingsOf = new Map(raw.map(row => [row.case, row.readings]))
   const order = Array.isArray(disclosure.rank) ? disclosure.rank.map((name: string) => readingsOf.get(name)) : []
   const wanted = input.rank!.map(event => input.cut.find(item => item.event === event)!.readings)

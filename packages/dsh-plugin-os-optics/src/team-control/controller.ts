@@ -6,14 +6,14 @@
  * and reported here before its side effect.
  */
 import { CallGate, type Admission } from './call-gate.ts'
-import { canonicalDigest, canonicalJson } from './canonical.ts'
+import { canonicalDigest, canonicalJson, sortedJson } from './canonical.ts'
 import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
 import {
   DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
   type Coverage, type DesignPost, type DiagnosticArgs, type JobKind, type LedgerArgs, type NumericalProvider, type Observe,
   type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
 } from './contract.ts'
-import { buildPackets, checkPackets, ranked, RUNTIME_OMITS, validReadings, type Evidence } from './review-packet.ts'
+import { buildPackets, checkPackets, PacketError, ranked, RUNTIME_OMITS, runtimeOmits, validReadings, type Evidence } from './review-packet.ts'
 
 /** What the controller needs from the runtime. */
 export interface TeamHost {
@@ -61,6 +61,17 @@ interface Instance { readonly id: string; readonly role: Role; readonly name: st
 interface Post { instance: string | null; dissolved: boolean }
 interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
 interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number }
+/** What is known of one attempt. */
+interface Track {
+  /** The highest counters seen, which are charged. */
+  readonly counted: Record<'started_us' | 'user_us' | 'system_us' | 'wall_us', number>
+  /** The last valid receipt, and the last one reported. */
+  latest?: Receipt
+  receipt?: Receipt
+  execution?: string
+  last: string
+  failed?: Error
+}
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
@@ -118,7 +129,7 @@ export class RunController {
   /** What the review packets of this run leave out, so far. */
   private readonly omits = new Set<string>()
   /** Tasks that left an instance's post, by instance and task: it learns of them at its next step. */
-  private readonly notices = new Map<string, Map<string, string>>()
+  private readonly notices = new Map<string, Set<string>>()
   private readonly events: RunEvent[] = []
   private readonly history: HistoryEntry[] = []
   private readonly calls = new Map<string, OpenCall>()
@@ -290,7 +301,7 @@ export class RunController {
     return {
       observer: this.observer, numerical: this.metered ? 'provider' : 'unmetered',
       review_packets: this.rights.reviews.length === 0 ? 'not-applicable' : this.packets === undefined ? 'runtime' : 'provider',
-      review_omits: this.rights.reviews.length > 0 && this.packets === undefined ? RUNTIME_OMITS : [...this.omits],
+      review_omits: this.rights.reviews.length > 0 && this.packets === undefined ? [...new Set([...RUNTIME_OMITS, ...this.omits])] : [...this.omits],
       external_information: 'tools-disabled', physical_cores: 'not-enforced-here', capacity: 'not-enforced-here',
     }
   }
@@ -545,11 +556,16 @@ export class RunController {
     for (const call of [...this.calls.values()]) if (call.instance === id) this.endCall(call, 'retired')
   }
 
-  /** What an instance has to know before its next model call, once. */
-  takeNotices(instance: string): string[] {
-    const pending = this.notices.get(instance)
-    this.notices.delete(instance)
-    return this.instances.get(instance)?.live === true ? [...pending?.values() ?? []] : []
+  /** What an instance has to know before its next model call, once, as things stand now. */
+  takeNotice(id: string): string | undefined {
+    const instance = this.instances.get(id)
+    const moved = [...this.notices.get(id) ?? []].map(task => this.tasks.get(task)!).filter(task => task.post !== instance?.role)
+    this.notices.delete(id)
+    if (instance?.live !== true || moved.length === 0) return undefined
+    const open = [...this.tasks.values()].filter(task => task.post === instance.role && !task.done)
+    return [...moved.map(task => `Task ${task.id} has moved from your post to ${task.post}. Do no more work on it.`),
+      open.length > 0 ? `Your unfinished tasks: ${open.map(task => task.id).join(', ')}.`
+        : 'You have no unfinished task, so you cannot start numerical jobs until the lead gives you one.'].join('\n')
   }
 
   /** Add or dissolve a post, or move a live task. */
@@ -597,13 +613,7 @@ export class RunController {
       task.event = this.emit('reassign', { task_id: task.id, post: input.post }, { actor, causes: [cause, task.event] })
       this.record(this.rights.owner, `task ${task.id} moved from ${from} to ${input.post}`, '')
       const former = this.instances.get(this.posts.get(from)?.instance ?? '')
-      const left = [...this.tasks.values()].some(item => item.post === from && !item.done)
-      if (former?.live === true) {
-        const notices = this.notices.get(former.id) ?? new Map<string, string>()
-        this.notices.set(former.id, notices.set(task.id, `Task ${task.id} has moved from your post to ${input.post}. Do no more work on it. `
-          + (left ? 'Your other tasks stay yours.' : 'You have no unfinished task, so you cannot start numerical jobs until the lead gives you one.')))
-      }
-      this.notices.get(post.instance ?? '')?.delete(task.id)
+      if (former?.live === true) this.notices.set(former.id, (this.notices.get(former.id) ?? new Set()).add(task.id))
       const running = [...this.jobs.values()].filter(job => job.task === task.id && !job.terminal).map(job => job.id)
       await this.dispatch(actor, input.post, post, task, `This task moves to you from ${from}.\n${taskText(task)}`, task.event, signal)
       return `${input.post} has task ${task.id}. ${from} no longer holds it and can start no more jobs for it.`
@@ -682,6 +692,11 @@ export class RunController {
     return instance.live && (task === undefined || (!task.done && task.post === instance.role))
   }
 
+  /** Refuse a job its caller has no mandate for, before anything is prepared for it. */
+  checkJob(actor: string, task_id: string | undefined): void {
+    this.mandate(this.member(actor, 'numerical-job'), task_id)
+  }
+
   /** Run one numerical job. `command` never enters an event. */
   async runJob(actor: string, input: { kind: JobKind; input_sha256: string; task_id?: string; argv: readonly string[]; cwd: string },
                signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
@@ -710,9 +725,11 @@ export class RunController {
     let settled = false
     try {
       for (let attempt = 1; ; attempt++) {
-        const track = { execution: undefined as string | undefined, receipt: undefined as Receipt | undefined, last, failed: undefined as Error | undefined }
+        const track: Track = { last, counted: { started_us: 0, user_us: 0, system_us: 0, wall_us: 0 } }
         // A copy, because a provider may update and send the same object again.
-        const accept = (receipt: Receipt): void => { this.receive(job, attempt, input.input_sha256, executions, track, structuredClone(receipt)) }
+        const accept = (receipt: Receipt, returned: boolean): void => {
+          this.receive(job, attempt, input.input_sha256, executions, track, structuredClone(receipt), returned)
+        }
         const running = provider.run({
           run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
           remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
@@ -720,21 +737,19 @@ export class RunController {
         }, {
           signal: stop,
           // A provider's own loop must not break on a bad receipt; the job fails when `run` returns.
-          onReceipt: (receipt) => { try { accept(receipt) } catch (error) { track.failed ??= error as Error } },
+          onReceipt: (receipt) => { try { accept(receipt, false) } catch (error) { track.failed ??= error as Error } },
         })
         const result = await within(running, stop, PROVIDER_GRACE_MS, () => {
           abandoned = true
           this.missing.add(`numerical receipt of ${id}`)
           return denied('PROVIDER_UNRESPONSIVE', 'The numerical provider did not stop in time, so the cost of this job is unknown.')
         })
+        accept(result.receipt, true)
         if (track.failed !== undefined) throw track.failed
-        accept(result.receipt)
         last = track.last
         if (track.receipt === undefined) throw this.closed ?? denied('RUN_ENDED', 'This run has ended.')
         const receipt: Receipt = track.receipt
-        if (receipt.status === 'running' || receipt.reconciled !== true) {
-          throw this.badReceipt(id, 'the provider returned without a reconciled terminal receipt')
-        }
+        if (receipt.status === 'running') throw this.badReceipt(id, 'the provider returned without a terminal receipt')
         if (track.execution !== undefined) executions.add(track.execution)
         // One repeat, and only of an attempt whose cost is settled and that left nothing behind, by who still has the task.
         if (receipt.status === 'transient' && attempt === 1 && receipt.result_sha256 === undefined
@@ -749,7 +764,10 @@ export class RunController {
       }
     } catch (error) {
       if (!(error instanceof RunControlError)) this.missing.add(`numerical receipt of ${id}`)
-      if (!settled) this.publish(job, instance.role, last)
+      if (!settled) {
+        if (!this.finished) this.emit('job-unsettled', { job: id, charged_us: job.charged }, { causes: [last] })
+        this.publish(job, instance.role, event)
+      }
       throw error
     } finally {
       stop.removeEventListener('abort', cancel)
@@ -781,29 +799,56 @@ export class RunController {
     }
   }
 
-  /** Check a cumulative counter, charge what it adds and report it. The cost counts even if the job's result is then refused. */
-  private receive(job: Job, attempt: number, input: string, used: ReadonlySet<string>,
-                  track: { execution: string | undefined; receipt: Receipt | undefined; last: string }, receipt: Receipt): void {
+  /**
+   * Take one receipt of a job. Its cost is charged first, whatever is wrong with the rest, unless it names another job or its
+   * counters are unusable. A terminal receipt is reported only once the provider has `returned` it: until then the job can still fail.
+   */
+  private receive(job: Job, attempt: number, input: string, used: ReadonlySet<string>, track: Track, receipt: Receipt, returned: boolean): void {
     if (this.finished) return
     const bad = (why: string): never => { throw this.badReceipt(job.id, why) }
-    const before = track.receipt
-    if (before !== undefined && canonicalJson(before) === canonicalJson(receipt)) return
-    const known = ['run_id', 'job', 'attempt', 'execution', 'input_sha256', 'status', 'verified', 'started_us', 'user_us', 'system_us',
-      'wall_us', 'reconciled', 'result_sha256', 'measurements', 'step']
-    if (Object.keys(receipt).some(key => !known.includes(key))) bad('a receipt has an unknown field')
+    if (receipt === null || typeof receipt !== 'object') bad('a receipt is not an object')
     if (receipt.run_id !== this.manifest.run_id || receipt.job !== job.id || receipt.attempt !== attempt || receipt.input_sha256 !== input) {
       bad('a receipt names another job')
     }
-    if (typeof receipt.execution !== 'string' || !TOKEN.test(receipt.execution) || used.has(receipt.execution)
-        || (track.execution !== undefined && receipt.execution !== track.execution)) bad('every attempt needs one execution ID of its own')
-    if (!['running', 'succeeded', 'failed', 'cancelled', 'transient'].includes(receipt.status) || typeof receipt.verified !== 'boolean') bad('a receipt has an invalid status')
+    if (used.has(receipt.execution)) bad('every attempt needs one execution ID of its own')
+    let forward = true
     for (const key of ['started_us', 'user_us', 'system_us', 'wall_us'] as const) {
-      if (!Number.isSafeInteger(receipt[key]) || receipt[key] < (before === undefined ? 0 : before[key])) bad('a cumulative counter went backwards')
+      const [value, before] = [receipt[key], track.counted[key]]
+      if (!Number.isSafeInteger(value) || value < before) { forward = false; continue }
+      track.counted[key] = value
+      if (key !== 'user_us' && key !== 'system_us') continue
+      job.charged += value - before
+      this.spent += value - before
     }
-    if (before !== undefined && before.status !== 'running') bad('a receipt followed the terminal one')
-    if (receipt.status === 'running' && (receipt.reconciled !== undefined || receipt.result_sha256 !== undefined || receipt.measurements !== undefined)) {
-      bad('a running receipt carries a result')
+    if (receipt.status !== 'running') job.terminal = true
+    try {
+      if (track.failed !== undefined) throw track.failed
+      const repeated = track.latest !== undefined && canonicalJson(track.latest) === canonicalJson(receipt)
+      if (!repeated) {
+        this.checkReceipt(track, receipt, forward, bad)
+        track.latest = receipt
+      }
+      if (track.receipt === track.latest || (receipt.status !== 'running' && !returned)) return
+      track.receipt = track.latest!
+      track.execution = receipt.execution
+      if (!receipt.verified) this.missing.add('verified numerical receipts')
+      track.last = this.emit('receipt', receipt, { causes: [track.last] })
+    } finally {
+      if (this.spent >= this.manifest.budget_us) this.close('CPU_BUDGET_REACHED', 'The optical CPU budget is used up.')
     }
+  }
+
+  private checkReceipt(track: Track, receipt: Receipt, forward: boolean, bad: (why: string) => never): void {
+    const known = ['run_id', 'job', 'attempt', 'execution', 'input_sha256', 'status', 'verified', 'started_us', 'user_us', 'system_us',
+      'wall_us', 'reconciled', 'result_sha256', 'measurements', 'step']
+    if (Object.keys(receipt).some(key => !known.includes(key))) bad('a receipt has an unknown field')
+    if (typeof receipt.execution !== 'string' || !TOKEN.test(receipt.execution)
+        || (track.latest !== undefined && receipt.execution !== track.latest.execution)) bad('every attempt needs one execution ID of its own')
+    if (!['running', 'succeeded', 'failed', 'cancelled', 'transient'].includes(receipt.status) || typeof receipt.verified !== 'boolean') bad('a receipt has an invalid status')
+    if (!forward) bad('a cumulative counter is invalid or went backwards')
+    if (track.latest !== undefined && track.latest.status !== 'running') bad('a receipt followed the terminal one')
+    if (receipt.status === 'running' ? receipt.reconciled !== undefined || receipt.result_sha256 !== undefined || receipt.measurements !== undefined
+      : receipt.reconciled !== true) bad('only a terminal receipt is reconciled and carries a result')
     if ((receipt.status === 'succeeded') !== (receipt.result_sha256 !== undefined)
         || (receipt.result_sha256 !== undefined && (typeof receipt.result_sha256 !== 'string' || !DIGEST.test(receipt.result_sha256)))) {
       bad('a succeeded receipt, and no other, names the digest of its result')
@@ -812,16 +857,6 @@ export class RunController {
       bad('readings must be typed numbers of a succeeded job')
     }
     if (receipt.step !== undefined && !Number.isSafeInteger(receipt.step)) bad('a receipt has an invalid step')
-    if (receipt.reconciled !== undefined && typeof receipt.reconciled !== 'boolean') bad('a receipt has an invalid reconciled flag')
-    track.execution = receipt.execution
-    track.receipt = receipt
-    job.terminal = receipt.status !== 'running'
-    const charge = receipt.user_us + receipt.system_us - (before === undefined ? 0 : before.user_us + before.system_us)
-    job.charged += charge
-    this.spent += charge
-    if (!receipt.verified) this.missing.add('verified numerical receipts')
-    track.last = this.emit('receipt', receipt, { causes: [track.last] })
-    if (this.spent >= this.manifest.budget_us) this.close('CPU_BUDGET_REACHED', 'The optical CPU budget is used up.')
   }
 
   // ---- reviews
@@ -864,22 +899,31 @@ export class RunController {
       history: [...this.history], ...(mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}) }
     const stop = AbortSignal.any([signal, this.stopped.signal])
     const provider = this.packets
-    const frozen = provider === undefined ? buildPackets(material) : structuredClone(await within(provider.freeze({ ...stated, cut: lastCut }, { signal: stop }), stop, 0,
-      () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.')))
-    let omits = cut.length === 0 ? [] : RUNTIME_OMITS
+    const unusable = (why: string): RunControlError => {
+      this.missing.add(`usable review packet from ${token(provider!.name)}`)
+      return this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${why}.`, input.kind)
+    }
+    let frozen = buildPackets(material)
+    let omits: readonly string[] = runtimeOmits(cut)
     if (provider !== undefined) {
       try {
+        frozen = structuredClone(await within(provider.freeze({ ...stated, cut: lastCut }, { signal: stop }), stop, 0,
+          () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.')))
         omits = checkPackets(frozen, material, this.names())
       } catch (error) {
-        this.missing.add(`usable review packet from ${token(provider.name)}`)
-        throw this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${error instanceof Error ? error.message : 'invalid'}.`, input.kind)
+        if (stop.aborted) throw error
+        throw unusable(error instanceof PacketError ? error.message : `${token(provider.name)} failed`)
       }
+    }
+    const packets = { initial: sortedJson(frozen.initial), ...(mission ? { disclosure: sortedJson(frozen.disclosure) } : {}) }
+    if ((packets.disclosure?.length ?? 0) > DISCLOSURE_MAX) {
+      throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${packets.disclosure!.length} of at most ${DISCLOSURE_MAX} characters.`, input.kind)
     }
     this.owner(actor, 'review', input.kind)
     const invite = this.emit('invite', stated, { actor, causes: [cause, ...(rank ?? [])] })
     const review: Review = {
       id, kind: input.kind, cut: lastCut, source: provider === undefined ? 'runtime' : 'provider', omits, delivered: {}, judgments: [], late: [], invite,
-      packets: { initial: canonicalJson(frozen.initial), ...(mission ? { disclosure: canonicalJson(frozen.disclosure) } : {}) },
+      packets,
     }
     for (const item of omits) {
       this.omits.add(item)
@@ -998,6 +1042,8 @@ const taskText = (task: Task): string => `Task ${task.id}:\n${task.brief}`
 export const REVIEWER_PERSONA = 'You are an independent reviewer. You judge the material you are given and you change nothing.'
 /** The line the runtime puts before a message from another agent. */
 const SENDER = /^Agent \S+ sent a message: /
+/** The runtime cuts a longer tool result (12 500 tokens of 4 characters), and a disclosure is one. */
+const DISCLOSURE_MAX = 48_000
 const DISCLOSURE_OPENING = 'Your first judgment is sealed.'
 /** First line of every reviewer's first message. */
 export const REVIEW_OPENING = 'Independent review. Judge only the material in this message.'

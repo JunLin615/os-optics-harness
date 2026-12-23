@@ -170,7 +170,8 @@ reviewer context and disabled handoffs are refused.
   judgment is sealed. Later results, failures included, are listed separately. Each reviewer request is compared with the frozen
   material before it goes out. A stage counts as delivered once the model has answered it. A failed attempt is reported as such.
 - **What a reviewer lacks.** The runtime sees receipts, not design files, so its own packets hold no prescriptions and no
-  measurement conditions beyond a reading's field, axis and wavelength. The reviewer and the lead are told, and a run with such a
+  measurement conditions beyond a reading's field, axis and wavelength. Without a settled job, as always with `manual`, they hold no
+  results either. The reviewer and the lead are told, and a run with such a
   review is not `qualified`. A connected packet provider can supply them. Its packets are compared with the run's own record first.
 - **Questions.** Nobody answers. Each question is reported as its own request, with its options and their descriptions, before it is
   filtered. The agent reads only `User unavailable.`

@@ -211,6 +211,20 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     text: ({ agent }) => agent === undefined || controller.roleOf(agent.id) === undefined ? ''
       : organizationText(rights, controller.metered, controller.isOwner(agent.id)),
   })
+  /** Take the tools out of an agent's sight that this run does not have. */
+  const masked = new Map<Agent, Set<string>>()
+  const hide = (agent: Agent, more: readonly string[] = []): void => {
+    const scoped = agent.ctx.get('tools')!
+    const past = masked.get(agent) ?? new Set()
+    masked.set(agent, past)
+    const hidden = [...more, ...scoped.getAll(agent as never).map(tool => tool.name)
+      .filter(name => UNMANAGED_TOOLS.test(name) || EXTERNAL_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name)))]
+      .filter(name => !past.has(name))
+    for (const name of hidden) past.add(name)
+    if (hidden.length > 0) scoped.restrict({ deny: hidden })
+  }
+  // A connected server may bring its tools later. Restricting an agent is a change too, and then finds nothing new.
+  ctx.on('tools/change', () => { for (const agent of ctx.agents.list()) if (masked.has(agent)) hide(agent) })
   ctx.on('agent/created', ({ agent, source }) => {
     const child = agent.session.header.origin === 'subagent'
     if (!child && source !== 'startup') throw new RunControlError('RESUME_UNSUPPORTED', 'a managed run starts a new session')
@@ -229,10 +243,8 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       scoped.restrict({ allow: visible.reviewer })
     } else {
       registry.set(agent, controller.isOwner(agent.id) ? visible.owner : visible.member)
-      const hidden = scoped.getAll(agent as never).map(tool => tool.name)
-        .filter(name => UNMANAGED_TOOLS.test(name) || EXTERNAL_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name)))
       // The web tools appear when a backend becomes ready, which may be later than now.
-      scoped.restrict({ deny: [...hidden, 'web_search', 'web_fetch'] })
+      hide(agent, ['web_search', 'web_fetch'])
     }
     return undefined
   })
@@ -268,10 +280,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       return { ...decision, messages: decision.messages.filter(message => isReviewPrompt(extractTextContent([...message.content]))) }
     }
     // A member learns of a task it no longer holds when it next thinks. That wakes nobody.
-    const notices = controller.takeNotices(agent.id).map(text => createUserMessage({
+    const text = controller.takeNotice(agent.id)
+    const notice = text === undefined ? [] : [createUserMessage({
       content: [{ type: 'text', text }], source: { kind: 'os-optics-run', form: 'notice', summary: 'Team change' } as never,
-    }))
-    return { ...decision, messages: [...decision.messages.filter(message => !NUDGES.has(message.source.kind)), ...notices] }
+    })]
+    return { ...decision, messages: [...decision.messages.filter(message => !NUDGES.has(message.source.kind)), ...notice] }
   }, { prepend: true })
 
   // ---- tool calls
@@ -319,6 +332,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       if (exec.name === 'send_message') {
         const { agent: target, message } = exec.arguments as { agent?: unknown; message?: unknown }
         controller.message(agent.id, String(target ?? ''), String(message ?? ''))
+      }
+      // Ahead of the design binding, which registers a requirement for the first job.
+      if (exec.name === 'numerical_job') {
+        const { task_id } = exec.arguments as { task_id?: unknown }
+        controller.checkJob(agent.id, typeof task_id === 'string' ? task_id : undefined)
       }
     } catch (error) {
       if (error instanceof RunControlError) return denial(error)

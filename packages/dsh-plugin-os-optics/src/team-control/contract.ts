@@ -161,6 +161,8 @@ export interface DiagnosticArgs {
                        cut: string | null; source: 'runtime' | 'provider'; omits: readonly string[] }
   /** `receipt` is the event that names the later result: its receipt, or the job when no usable receipt came. */
   'review-late': { review: string; receipt: string }
+  /** A job that ended without an accepted final receipt. `charged_us` is all that was charged for it, also what no `receipt` shows. */
+  'job-unsettled': { job: string; charged_us: number }
   /** The whole text of a question whose `signal` had to be cut to {@link PUBLIC_TEXT_MAX} characters. */
   'question-text': { logical_id: string; text: string }
   /** Runtime state at a quiet point. Null is unknown. Flag names match the Kit's `boundary`. */
@@ -171,7 +173,7 @@ export interface DiagnosticArgs {
 export type LedgerAction = keyof LedgerArgs
 export type DiagnosticAction = keyof DiagnosticArgs
 export const DIAGNOSTIC_ACTIONS: readonly DiagnosticAction[] = Object.freeze(['run-start', 'authorize', 'call-route', 'call-outcome', 'call-wait',
-  'review-material', 'review-late', 'question-text', 'run-state'])
+  'review-material', 'review-late', 'job-unsettled', 'question-text', 'run-state'])
 
 type ArgsOf = LedgerArgs & DiagnosticArgs
 export type RunEvent = { readonly [A in keyof ArgsOf]: {
@@ -268,7 +270,7 @@ export interface NumericalProvider {
 
 /** One settled job in a review packet, under a neutral name. */
 export interface ReviewCase {
-  /** `case-0`, `case-1`, ... in an order that says nothing about the team's work or opinion. */
+  /** `case-0`, `case-1`, ... in the order of the canonical digests of `readings`, which says nothing about the team's opinion. */
   readonly case: string
   readonly kind?: JobKind
   readonly status?: 'succeeded' | 'failed' | 'cancelled' | 'transient' | 'unknown'
@@ -285,9 +287,10 @@ export interface ReviewCase {
  *
  * `initial` is `{ brief, constraints, raw: ReviewCase[], not_included? }`, for an optical review with `technical_history`.
  * `disclosure`, for a mission review only, is `{ initial_sha256, rules, rank, explanations, spent_us }`, where `rank` lists case
- * names. The runtime compares both with its own record of the cut and refuses the review when they differ or when a mission's
- * first view names a member, a job, a path, a rule or a ranking. A packet that lacks failed jobs, prescriptions or
- * conditions is used, but the run is then not qualified.
+ * names and `spent_us` is the spend at the cut. The runtime compares every stated field with its own record of the cut and
+ * refuses the review when they differ or when a mission's first view names a member, a job, a path, a rule or a ranking. All
+ * cases state the same fields. A packet that lacks failed jobs, prescriptions or conditions is used, but the run is then
+ * not qualified. What `prescription` and `conditions` say beyond that is the provider's responsibility.
  */
 export interface ReviewPacketProvider {
   readonly name: string

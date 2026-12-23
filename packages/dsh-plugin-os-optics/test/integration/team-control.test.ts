@@ -35,6 +35,7 @@ const WEB_ROWS = `- id: web
       name: ./web-probe.mjs
       config:
         uses: !!js process.env.HOME + "/web.txt"
+        serverAfterMs: 1500
 `
 const packetIn = (text: string): any => JSON.parse(text.slice(text.lastIndexOf('\n') + 1))
 
@@ -258,7 +259,7 @@ test('a reviewer\'s real request holds the frozen material and nothing else, and
   const { start, mock, workspace } = await managed(t, { arm: 'Full' }, { patch: text => text.replace('maxRetries: 0', 'maxRetries: 3') })
   writeFileSync(join(workspace, 'AGENTS.md'), 'WORKSPACE-NOTE: we already prefer form two.\n')
   // The scripts stay with the mock server, so the requests are the ones a real model would get.
-  const [rules, explanations] = ['RULE-TEXT '.repeat(1600), 'WHY-TEXT '.repeat(1800)]
+  const [rules, explanations] = ['RULE-TEXT 规则 '.repeat(1200), 'WHY-TEXT 解释 '.repeat(1300)]
   mock.script({ reviewerFailures: 1, lead: { steps: [
     [job('ok'), job('fail'), job('loose')],
     [{ tool: 'team_review', args: { kind: 'mission', rules, explanations, ranking: ['job-1'] } }, { ...job('fail', 300) }],
@@ -307,6 +308,18 @@ test('a reviewer whose model keeps failing leaves an incomplete review, and the 
   assert.deepEqual([run.of('packet').length, run.report?.stop], [0, null])
 })
 
+test('a review of unmetered work says that the reviewer had no results, and the run is not qualified', async t => {
+  const { start, mock } = await managed(t, { arm: 'Full', meter: 'manual' })
+  const submit = (stage: string) => ({ tool: 'review_submit', args: { stage, verdict: 'unknown', finding: 'Nothing to judge.' } })
+  mock.script({ lead: { steps: [[{ tool: 'team_review', args: { kind: 'mission', rules: 'r', explanations: 'e', ranking: [] } }]], final: 'Delivered.' },
+    reviewer: { steps: [[submit('initial')], [submit('disclosure')]], final: 'Over.' } })
+  const run = await start('Improve the lens.')
+  run.ok()
+  const [review] = toolResults(run.trace).filter(text => text.includes('"review-1"')).map(text => JSON.parse(text))
+  assert.deepEqual([review.complete, review.evidence_the_reviewer_did_not_have], [true, ['numerical results', ...OMITTED]])
+  assert.deepEqual([run.report?.qualified, run.report?.missing.length], [false, 3])
+})
+
 test('a post whose task moved away stays, is told at its next step and can start no job', async t => {
   const { start } = await managed(t, { arm: 'Full' })
   const run = await start(script([
@@ -347,17 +360,17 @@ test('two questions of one call are two requests, and a running job goes on', as
 test('a managed run takes no answers from the web, though the profile has it ready', async t => {
   const web = [{ tool: 'web_search', args: { queries: ['50 mm lens patent'] } }, { tool: 'web_fetch', args: { url: 'http://127.0.0.1:9/' } }, { tool: 'mcp__catalog__find', args: {} }]
   const { start, root } = await managed(t, {}, { web: true })
-  const run = await start(script([web, [delegate('lens-designer', 'form', script([web], 'Report.'))], [wait]], 'Done.'))
+  const run = await start(script([[{ tool: 'todo_write', args: { todos: [] }, delayMs: 3000 }], web, [delegate('lens-designer', 'form', script([web], 'Report.'))], [wait]], 'Done.'))
   run.ok()
-  assert.ok(run.requests.length > 3 && run.requests.every(row => !row.toolNames.some((name: string) => name.startsWith('web_'))))
+  assert.ok(run.requests.length > 3 && run.requests.every(row => !row.toolNames.some((name: string) => /^(?:web_|mcp__)/.test(name))))
   assert.deepEqual(run.denied(), [...web, ...web].map(({ tool }) => `tool:${tool} EXTERNAL_INFORMATION`))
   assert.ok(!existsSync(join(root, 'web.txt')))
   // The same profile without a manifest keeps its tools.
   const { run: ordinary, profile } = await fixture(t, { rows: WEB_ROWS })
   copyFileSync(join(PKG_DIR, 'test/fixtures/run-probe/web.mjs'), join(profile, 'web-probe.mjs'))
-  const plain = await ordinary('[os-optics-mock:harmless-tool]')
+  const plain = await ordinary(script([[{ tool: 'todo_write', args: { todos: [] }, delayMs: 3000 }]], 'Done.'))
   plain.ok()
-  assert.ok(['web_search', 'web_fetch'].every(name => plain.requests[0]?.toolNames.includes(name)))
+  assert.ok(['web_search', 'web_fetch', 'mcp__catalog__find'].every(name => plain.requests.at(-1)?.toolNames.includes(name)))
 })
 
 test('the first job registers the design and runs in its folder, not in the workspace', async t => {
@@ -371,6 +384,15 @@ test('the first job registers the design and runs in its folder, not in the work
   assert.match(folders[0]!.split(sep).join('/'), /^designs\/[^/]+\/s1$/)
   assert.ok(existsSync(join(workspace, folders[0]!, 'lens.json')), 'the files of the design are in the same folder')
   assert.equal(readdirSync(join(workspace, '.os-optics/designs')).length, 1)
+})
+
+test('a job without a mandate is refused before a design is registered for it', async t => {
+  const { start, workspace, root } = await managed(t)
+  const stray = { tool: 'numerical_job', args: { ...job('ok').args, task_id: 'other' } }
+  const run = await start(script([[delegate('lens-designer', 'form', script([[stray]], 'Report.'))], [wait]], 'Done.'))
+  run.ok()
+  assert.deepEqual(run.denied(), ['numerical-job TASK_UNKNOWN'])
+  assert.ok(!existsSync(join(root, 'jobs.ndjson')) && !existsSync(join(workspace, '.os-optics/designs')))
 })
 
 test('Full can finish without any review, and the host starts none', async t => {
