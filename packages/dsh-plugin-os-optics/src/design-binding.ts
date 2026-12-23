@@ -824,9 +824,22 @@ export interface ScopeInput {
   readonly realpath?: (path: string) => string
 }
 
-/** Whether a call is a shell call (`SHELL_TOOLS`, or any other tool with a string `command` that is not a file tool). */
+/**
+ * Tools that run one program outside the shell's sandbox, with an array `command` (a managed run's `numerical_job`).
+ * What the program writes cannot be told or confined, so every call counts as a write.
+ */
+export const PROGRAM_TOOLS: ReadonlySet<string> = new Set(['numerical_job'])
+
+/** The command text of a shell or program call. */
+function commandText(tool: string, args: unknown): string | undefined {
+  const command = (args as { command?: unknown } | null)?.command
+  return typeof command === 'string' ? command : PROGRAM_TOOLS.has(tool) && Array.isArray(command) ? command.map(String).join(' ') : undefined
+}
+
+/** Whether a call runs in a folder like a shell call (`SHELL_TOOLS`, `PROGRAM_TOOLS`, or any other tool with a string
+ *  `command` that is not a file tool). */
 export function isShellCall(tool: string, args: unknown): boolean {
-  if (SHELL_TOOLS.has(tool)) return true
+  if (SHELL_TOOLS.has(tool) || PROGRAM_TOOLS.has(tool)) return true
   return !FILE_WRITE_TOOLS.has(tool) && typeof (args as { command?: unknown } | null)?.command === 'string'
 }
 
@@ -1881,11 +1894,12 @@ function inside(folder: string, path: string): boolean {
 
 /**
  * Whether a tool call of a conversation working in `workspace` needs a design first: a shell command that is not a
- * clearly read-only lookup (`readOnlyCommand`), or a file tool writing inside the workspace (relative paths from
- * `cwd`). Without a workspace nothing does.
+ * clearly read-only lookup (`readOnlyCommand`), a program call (`PROGRAM_TOOLS`), or a file tool writing inside the
+ * workspace (relative paths from `cwd`). Without a workspace nothing does.
  */
 export function isDesignWrite(tool: string, args: unknown, workspace: string | undefined, cwd: string | undefined): boolean {
   if (workspace === undefined) return false
+  if (PROGRAM_TOOLS.has(tool)) return true
   const command = (args as { command?: unknown } | null)?.command
   if (typeof command === 'string' && !FILE_WRITE_TOOLS.has(tool)) return !readOnlyCommand(command, { pwsh: tool === 'pwsh' })
   if (!FILE_WRITE_TOOLS.has(tool)) return false
@@ -4029,12 +4043,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   // refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
-    if (typeof command === 'string' && overridesBindingEnv(command)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
+    const text = commandText(exec.name, exec.arguments)
+    if (text !== undefined && overridesBindingEnv(text)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
     const agent = exec.agent
     if (agent === undefined) return next()
     try { await store.ensureBinding(agent) } catch (error) { ctx.logger?.warn(`os-optics design binding: lineage of ${agent.id}: ${errorText(error)}`) }
     const writes = FILE_WRITE_TOOLS.has(exec.name)
     const shell = isShellCall(exec.name, exec.arguments)
+    const program = PROGRAM_TOOLS.has(exec.name)
     const bound = store.bindingFor(agent.id)
     if (bound !== undefined) {
       // Held read-only before a restart, or bound while it could not be reached: its mode comes back first.
@@ -4071,7 +4087,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       // chooses first is never switched at all.
       const held = (shell || writes) && holdReadOnly(agent, caller.root)
       const escalates = held && (exec.arguments as { sandbox_permissions?: unknown } | null)?.sandbox_permissions !== undefined
-      const fileWrite = writes && isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))
+      // A program cannot run read-only as a shell command can, so it waits for the choice like a file write.
+      const fileWrite = (writes || program) && isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))
       if (!escalates && !fileWrite) {
         const decision = await next()
         // It runs read-only: its result is the hold's, also when the conversation chooses before the result comes back.
@@ -4093,7 +4110,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     }
     // A workspace without requirements: nothing to choose, so nothing runs read-only. The first write registers a
     // requirement before it runs (`readOnlyCommand` tells a shell command that only reads, which registers nothing).
-    const candidate = writes || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
+    const candidate = writes || program || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
     if (!candidate || caller === undefined) return next()
     const decision = await next()
     if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
