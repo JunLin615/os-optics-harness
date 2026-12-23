@@ -518,6 +518,24 @@ node scripts/check-upstream-mains.mjs --engine <os-optics> --kit <os-optics-kit>
 
 It builds a wheel of each, installs them into a new environment, verifies that environment with the Kit's `mains_provenance.py`, runs the checks above with every variable set, and fails if a Kit test skips. `sources.json` and `summary.json` in its output folder record the commits, wheel hashes and results. It changes no pin.
 
+`--sources <file>` takes the commits from a file instead, such as the `mains-report.json` of os-optics-agent:
+
+```json
+{"commits": {"os-optics": {"repo": "https://github.com/JunLin615/os-optics.git", "commit": "<40 hex>", "path": "<optional checkout that has it>"},
+             "os-optics-kit": {"commit": "<40 hex>"}, "os-optics-lens": {"commit": "<40 hex>"}},
+ "builds": {"os-optics": {"commit": "<40 hex>", "path": "<wheel>", "sha256": "<64 hex>"}}}
+```
+
+Each commit is checked out into the output folder, so a checkout named by `path` may be dirty or on another branch. A wheel in `builds` (optional) is verified and installed instead of a new build. `--engine`, `--kit` or `--lens` replaces one entry with a clean checkout.
+
+| Option | Use |
+| --- | --- |
+| `--plan` | Print the inputs and steps and write `plan.json`; nothing is fetched, built or installed |
+| `--checks install` | Stop once the environment is installed and verified |
+| `--checks typecheck,unit` | Build the plugin and run only these; also `build`, `smoke`, `integration`, `e2e` |
+
+An uncommitted edit, a missing component or a wheel with another hash is refused; nothing falls back to a published package. If the Kit's `os-optics` range excludes the selected Engine, `install` fails and says so: give the check wheels that agree through `builds`.
+
 ### End-to-end tests
 
 Each `test:e2e` file packs the plugin and starts its own isolated runtime, described in [`test/harness/README.md`](test/harness/README.md). Each runtime has:

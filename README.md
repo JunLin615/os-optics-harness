@@ -28,8 +28,12 @@ it, follow [Changing the pinned runtime](dsh/README.md#changing-the-pinned-runti
 What CI runs for a change, its budget and how to change it: [CI policy](docs/ci.md). Read it before you add or edit a
 workflow, a job or a browser spec.
 
-Before a coordinated release, `node scripts/check-upstream-mains.mjs` runs the plugin with the Engine, Kit and Lens library
-built from their `main` checkouts ([how](packages/dsh-plugin-os-optics/README.md#kit-integration-tests)).
+`node scripts/check-upstream-mains.mjs` runs the plugin with the Engine, Kit and Lens library built from their current
+sources, no published package and no pin edit needed
+([how](packages/dsh-plugin-os-optics/README.md#kit-integration-tests)). `node scripts/host-inputs.mjs [--pack <dir>]` prints
+what this checkout gives to a build that hosts the workbench: its commit and local edits, the plugin (with `--pack` built and
+packed, with its SHA-256), the composition folder and, separately, the external runtime. An ordinary change moves neither the
+runtime pin nor the plugin version.
 
 ## License
 
