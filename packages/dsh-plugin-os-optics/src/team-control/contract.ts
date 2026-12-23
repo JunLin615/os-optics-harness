@@ -131,12 +131,22 @@ export interface LedgerArgs {
   packet: { review: string; stage: 'initial' | 'disclosure'; fresh: true }
   judgment: { review: string; stage: 'initial' | 'disclosure'; delivery_sha256: string
               verdict: 'accept' | 'reject' | 'unknown'; finding: string }
+  /**
+   * An agent was given the results it cites, in the request of `call`. A decision to run a job cites the mandate it acts on
+   * and the results that agent had been given since its last decision. It says what the agent could know, not why it decided.
+   */
+  observe: { call: string }
+  decision: { decision: string; task_id?: string }
   job: { job: string; kind: JobKind; input_sha256: string; task_id?: string }
   cancel: { job: string }
   retry: { job: string }
   receipt: Receipt
   signal: { kind: 'request'; logical_id: string; transmission: string; recipient: 'user'; text: string }
     | { kind: 'reply'; logical_id: string; transmission: string; recipient: 'team'; text: string; sender: 'host'; request_id: string }
+    /** The closing answer of the top-level conversation. It is no evidence about how the run ended. */
+    | { kind: 'final'; logical_id: string; transmission: string; recipient: 'user'; text: string }
+  /** The owner closed the delivery with the Kit, and its ledger accepted that. */
+  close: Record<string, never>
 }
 
 /** The runtime's own facts, never ledger transitions. */
@@ -167,7 +177,11 @@ export interface DiagnosticArgs {
   'job-unsettled': { job: string; charged_us: number }
   /** The whole text of a question whose `signal` had to be cut to {@link PUBLIC_TEXT_MAX} characters. */
   'question-text': { logical_id: string; text: string }
-  /** Runtime state at a quiet point. Null is unknown. Flag names match the Kit's `boundary`. */
+  /**
+   * Runtime state when a limit other than the CPU budget stops the run, before the owner closes the delivery, and at the end.
+   * Null is unknown. Flag names match the Kit's `boundary`. `waiting` is false: no operation of this runtime ends the run with
+   * a request to the user, and a text that asks for something is not taken for one.
+   */
   'run-state': { fatal: boolean | null; hard: boolean | null; pending: boolean | null; authority_ended: boolean | null
                  waiting: boolean | null; returned: boolean | null; reason: string }
 }
@@ -210,6 +224,8 @@ export interface Coverage {
   readonly review_packets: 'runtime' | 'provider' | 'not-applicable'
   /** Evidence the review packets leave out. A provider's packets are judged as they come, so its list can grow. */
   readonly review_omits: readonly string[]
+  /** `ledger`: a connected provider keeps the run's delivery ledger. */
+  readonly delivery: 'ledger' | 'absent'
   /** No agent has a web, MCP or desktop tool. A shell or a numerical program can still reach the network. */
   readonly external_information: 'tools-disabled'
   /** Neither is enforced by this plugin; the host or the numerical provider must do it. */
@@ -249,14 +265,26 @@ export interface NumericalRequest {
   /** Run-relative deadline, on the clock of `now_us`. */
   readonly deadline_us: number
   readonly now_us: number
+  /** What the machine's monotonic clock (`process.hrtime`) read at time zero, in microseconds. */
+  readonly origin_us: number
   readonly physical_cores: number
   readonly argv: readonly string[]
   readonly cwd: string
+  /**
+   * What `input_sha256` covers, by the Kit's rule for input files: the digest of `input_document` if there are no `inputs`, else
+   * the canonical digest of the list of file digests, `input_document` first. The document is JSON that names the command and
+   * the inputs. A provider compares them again right before the command starts.
+   */
+  readonly input_document: string
+  /** Absolute paths. */
+  readonly inputs: readonly string[]
+  /** The managed `DSH_*` variables of the calling agent's shell. */
+  readonly environment: Readonly<Record<string, string>>
 }
 export interface NumericalResult {
   /** The terminal, reconciled receipt. */
   readonly receipt: Receipt
-  /** Text returned to the calling agent, for a finished job only. */
+  /** Text for the calling agent: the result of a job that succeeded, or the diagnostics of one that failed. */
   readonly output?: string
 }
 /**
@@ -267,6 +295,8 @@ export interface NumericalResult {
 export interface NumericalProvider {
   readonly name: string
   readonly meter: Exclude<Meter, 'manual'>
+  /** Awaited before time zero. A rejection refuses the run before any model call. */
+  prepare?(): Promise<void>
   run(request: NumericalRequest, host: { signal: AbortSignal; onReceipt(receipt: Receipt): void }): Promise<NumericalResult>
 }
 
@@ -285,20 +315,59 @@ export interface ReviewCase {
   readonly conditions?: object
 }
 /**
- * Freezes the material of one review. The Kit's own packets can be supplied here; by default the runtime builds them.
+ * Supplies the packets of one review, for example those the Kit's delivery ledger froze for the same `invite`. By default the
+ * runtime builds them. The `invite` is reported before `freeze` is called, so the cut lies before every later result.
  *
- * `initial` is `{ brief, constraints, raw: ReviewCase[], not_included? }`, for an optical review with `technical_history`.
- * `disclosure`, for a mission review only, is `{ initial_sha256, rules, rank, explanations, spent_us }`, where `rank` lists case
- * names and `spent_us` is the spend at the cut. The runtime compares these fields with its own record of the cut and refuses the
- * review when they differ or when a mission's first view names a member, a job, a path, a rule or a ranking. All cases state
- * the same fields, `technical_history` is the one of the request, and `not_included` lists exactly what is missing. A packet
- * without public limits, failed jobs, prescriptions or conditions is used, but the run is then not qualified. What
- * `constraints`, `prescription` and `conditions` say beyond that is the provider's responsibility.
+ * `initial` is `{ brief, constraints, raw: ReviewCase[] }`, for an optical review with `technical_history`. `disclosure`, for a
+ * mission review only, is `{ initial_sha256, rules, rank, explanations, spent_us }`, where `rank` lists case names and
+ * `spent_us` is the spend at the cut. The runtime compares these fields with its own record of the cut and refuses the review
+ * when they differ or when a mission's first view names a member, a job, a path, a rule or a ranking. All cases state the
+ * same fields. The reviewer reads the packet as supplied. Beside it the runtime states the public limits of the run, the kind
+ * and outcome of every case and of every job without readings and, for an optical review, the team's own history.
  */
 export interface ReviewPacketProvider {
   readonly name: string
-  /** `cut` is the last event whose results belong into the packet. `technical_history` comes with an optical review only. */
-  freeze(request: { review: string; kind: ReviewKind; instance: string; cut: string; rules?: string; explanations?: string; rank?: readonly string[];
-                    technical_history?: readonly unknown[] },
-         host: { signal: AbortSignal }): Promise<{ initial: unknown; disclosure?: unknown }>
+  /** `cut` is the last event whose results belong into the packet. */
+  freeze(request: { review: string; kind: ReviewKind; instance: string; cut: string; rules?: string; explanations?: string; rank?: readonly string[] },
+         host: { signal: AbortSignal }): Promise<FrozenPackets>
+}
+export interface FrozenPackets {
+  readonly initial: unknown
+  readonly disclosure?: unknown
+  /** The event that names the result of each case. Equal readings do not make two jobs the same, so this is never guessed. */
+  readonly receipts: Readonly<Record<string, string>>
+  /** What was computed in a case and how, as neutral data without names or paths. The reviewer reads it beside the packet. */
+  readonly evidence?: Readonly<Record<string, { readonly prescription?: object; readonly conditions?: object }>>
+}
+
+// ---- the delivery
+
+/** The run as it is just before time zero. */
+export interface DeliveryStart {
+  /** The top-level conversation, which owns the delivery. */
+  readonly instance: string
+  /** The assignment, word for word. */
+  readonly brief: string
+  /** The requirement's working folder. */
+  readonly folder: string
+  /** The managed `DSH_*` variables of the owner's shell. They name the requirement. */
+  readonly environment: Readonly<Record<string, string>>
+}
+/**
+ * Whoever keeps the run's delivery ledger. The team edits the set with the Kit's own commands. The provider issues it, records
+ * what the runtime reports and is the only host writer.
+ */
+export interface DeliveryProvider {
+  readonly name: string
+  /** Issue the set with its removable start. Awaited before time zero. A rejection refuses the run before any model call. */
+  issue(start: DeliveryStart): Promise<void>
+  /**
+   * Called before a tool call that uses the Kit. It resolves once the ledger holds everything reported so far that it can take.
+   * Until the matching `leave`, the provider writes nothing, so the reading an edit has to name stays valid.
+   */
+  enter(): Promise<void>
+  /** `closed`: the owner has closed the delivery. */
+  leave(): Promise<{ readonly closed: boolean }>
+  /** Called after the last event. It rejects when the ledger could not be reconciled with the run. */
+  finish(): Promise<void>
 }
