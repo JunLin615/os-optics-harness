@@ -1826,7 +1826,7 @@ test('a requirement the Host registers has the name and statement it gives, and 
   const helper = h.addAgent('S-helper', ws, 'S-lead')
   const bound = await h.store.ensureDesign(lead, { name: 'neutral', statement: 'Design a lens.\nUse two glasses.' })
   const record = readDesign(ws, bound!.design)!
-  assert.deepEqual([record.title, record.brief], ['neutral', 'Design a lens.\nUse two glasses.'])
+  assert.deepEqual([record.name, statementOf(record)], ['neutral', 'Design a lens.\nUse two glasses.'])
   assert.ok(existsSync(bound!.dir!))
   assert.equal(h.store.bindingFor('S-helper')?.design, bound!.design, 'helpers inherit it')
   // A conversation that has a requirement keeps it as it is.
