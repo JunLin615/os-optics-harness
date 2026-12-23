@@ -1,0 +1,179 @@
+/** The host plugin of a managed run on a stand-in for the Kit's process. The real Kit is in test/integration/run-host.test.ts. */
+import { test, type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { NumericalRequest, RunManifest } from '../../src/team-control/contract.ts'
+import { sha256 } from '../../src/team-control/canonical.ts'
+import type { StreamHeader, StreamRecord } from '../../src/run-observation/contract.ts'
+import { createObserver } from '../../src/run-observation/observer.ts'
+import { CONTROL_SOURCE } from '../../src/run-observation/plugin.ts'
+import { PLACE_FILE, checkConfig, resume } from '../../src/run-host/index.ts'
+import { KitLedger } from '../../src/run-host/ledger.ts'
+import { KitMeter } from '../../src/run-host/numerical.ts'
+
+const python = fileURLToPath(new URL('../fixtures/run-host/fake-kit.mjs', import.meta.url))
+const skip = process.platform === 'win32' ? 'the stand-in is a script with a shebang' : false
+const manifest: RunManifest = { schema: 'os-optics.run.v1', run_id: 'r1', task: 't1', arm: 'B0', capacity: 2, budget_us: 1000, wall_limit_us: 60_000_000,
+  physical_cores: 1, max_calls: 4, model_ref: 'm', meter: 'host' }
+const digest = 'a'.repeat(64)
+const FLAGS = { fatal: false, hard: false, pending: false, authority_ended: false, waiting: false, returned: false, reason: 'x' }
+
+function folder(t: TestContext): string {
+  const root = mkdtempSync(join(tmpdir(), 'oso-run-host-'))
+  t.after(() => { rmSync(root, { recursive: true, force: true }) })
+  return root
+}
+
+test('a setting that could only fail during the run is refused before it', (t) => {
+  const root = folder(t)
+  const observation = { stream: join(root, 's'), report: join(root, 'r') }
+  const numerical = { python, state: join(root, 'state') }
+  const delivery = { python, seed: join(root, 'seed.json') }
+  assert.ok(checkConfig({ observation, numerical, delivery }))
+  writeFileSync(join(root, 'old'), '')
+  for (const [config, why] of [
+    [{}, /stream/], [{ observation: { ...observation, stream: 'relative' } }, /absolute/], [{ observation: { ...observation, report: join(root, 'old') } }, /exists/],
+    [{ observation, delivery }, /needs numerical/], [{ observation, numerical: { ...numerical, boundary: 'weak' } }, /boundary/],
+    [{ observation, numerical: { ...numerical, budget: 1 } }, /unknown setting/], [{ observation, extra: {} }, /unknown part/],
+  ] as const) assert.throws(() => checkConfig(config), why)
+})
+
+const request = (job: string, behaviour: string, more: Partial<NumericalRequest> = {}): NumericalRequest => ({ run_id: 'r1', job, attempt: 1, kind: 'optics',
+  input_sha256: digest, remaining_us: 1000, deadline_us: 60_000_000, now_us: 7, origin_us: 0, physical_cores: 1, argv: [behaviour], cwd: tmpdir(),
+  input_document: '{}', inputs: [], environment: {}, ...more })
+
+test('a job is reported as the meter measured it, and what never started costs nothing', { skip }, async (t) => {
+  const root = folder(t)
+  const meter = new KitMeter({ python, state: join(root, 'state') }, manifest)
+  t.after(() => meter.close())
+  await meter.prepare()
+  const design = join(root, 'design.json')
+  writeFileSync(design, '{"glass":1}')
+  const run = (job: string, behaviour: string, more: Partial<NumericalRequest> = {}, signal = new AbortController().signal, onReceipt = (): void => {}) =>
+    meter.run(request(job, behaviour, more), { signal, onReceipt })
+
+  const measured = await run('j1', 'readings', { inputs: [design] })
+  assert.equal(measured.receipt.status, 'succeeded')
+  assert.deepEqual(measured.receipt.measurements, [{ quantity: 'mtf', unit: '1', value: 0.4 }])
+  writeFileSync(design, '{"glass":2}')
+  const record = meter.records.get('j1')!
+  assert.deepEqual(record.conditions, { cutoff: 50 })
+  assert.equal(readFileSync(record.files[0]!, 'utf8'), '{"glass":1}', 'a later review describes the design that was computed')
+
+  const claimed = await run('j2', 'sentence')
+  assert.equal(claimed.receipt.measurements, undefined)
+  assert.match(claimed.output!, /not typed readings/)
+  assert.equal(meter.records.get('j2')!.conditions, undefined, 'an opinion is no condition')
+
+  const refused = await run('j3', 'refused')
+  assert.deepEqual([refused.receipt.status, refused.receipt.user_us, refused.receipt.system_us, refused.receipt.verified], ['failed', 0, 0, true])
+  await assert.rejects(run('j4', 'lost'), { code: 'STATE_CORRUPT' }, 'an unknown charge is never reported as none')
+
+  const stop = new AbortController()
+  const cancelled = await run('j5', 'wait', {}, stop.signal, () => { stop.abort() })
+  assert.equal(cancelled.receipt.status, 'cancelled')
+  assert.deepEqual(meter.quality, { boundaries: ['local'], coverage: ['waited_descendants'] })
+})
+
+test('a boundary that this machine lacks refuses the run instead of a weaker one', { skip }, async (t) => {
+  const meter = new KitMeter({ python, state: join(folder(t), 'state'), boundary: 'strict' }, manifest)
+  t.after(() => meter.close())
+  await assert.rejects(meter.prepare(), { code: 'BOUNDARY_UNAVAILABLE' })
+})
+
+/** One run, reported by hand. */
+async function delivery(t: TestContext, environment: Record<string, string> = {}) {
+  const root = folder(t)
+  const work = join(root, 'work')
+  mkdirSync(work)
+  const seen: StreamRecord[] = []
+  let header: StreamHeader | undefined
+  let ledger: KitLedger | undefined
+  const observer = createObserver({ runId: 'r1', manifest: manifest as never, startedUtc: '2026-01-01T00:00:00.000Z', sources: [CONTROL_SOURCE], now: () => 0, record: (record) => {
+    if (record.type === 'run') header = record
+    else seen.push(record)
+    ledger?.notify()
+  } })
+  const file = join(root, 'design.json')
+  writeFileSync(file, '{"glass":1}')
+  ledger = new KitLedger({ python, seed: file }, manifest, () => ({ header: header!, records: seen }), new Map([['j1', { files: [file], conditions: { cutoff: 50 } }]]),
+    (place) => { writeFileSync(join(root, PLACE_FILE), JSON.stringify(place)) })
+  await ledger.issue({ instance: 'owner', brief: 'Design a lens.', folder: work, environment })
+  let next = 0
+  const say = (at_us: number, actor: string, role: string, action: string, args: object, causes: string[] = []): string => {
+    const source_id = `s${next++}`
+    assert.equal(observer.submit(CONTROL_SOURCE.name, { run_id: 'r1', source_id, at_us, actor, role, action, args, causes }).status, 'recorded')
+    return source_id
+  }
+  const written = (): { action: string; instance: string; causes: string[]; id: string }[] => JSON.parse(readFileSync(join(work, 'delivery.json'), 'utf8')).events
+  const assign = say(0, 'host-1', 'host', 'assign', { post: 'designer', previous: null, instance: 'owner' })
+  /** A decision, its job and the result. */
+  const work1 = (): string => {
+    const decision = say(1, 'owner', 'designer', 'decision', { decision: 'd1' }, [assign])
+    const job = say(2, 'owner', 'designer', 'job', { job: 'j1', kind: 'optics', input_sha256: digest }, [decision])
+    return say(50, 'host-1', 'host', 'receipt', { run_id: 'r1', job: 'j1', attempt: 1, execution: 'x1', input_sha256: digest, status: 'succeeded', verified: true, reconciled: true,
+      started_us: 3, user_us: 30, system_us: 5, wall_us: 40, result_sha256: digest, measurements: [{ quantity: 'mtf', unit: '1', value: 0.4 }] }, [job])
+  }
+  return { root, ledger, say, written, work1, observer, stream: () => ({ header: header!, records: seen }) }
+}
+
+test('one writer records the team and the host in order and settles the ledger', { skip }, async (t) => {
+  const { ledger, say, written, work1 } = await delivery(t)
+  const receipt = work1()
+  await ledger.enter()
+  assert.deepEqual(written().map(({ action, instance }) => `${action} ${instance}`), ['init owner', 'decision owner', 'job owner', 'receipt host-1'])
+  assert.deepEqual(written()[1]!.causes, ['e0'], 'the mandate is the issue of the delivery')
+  const call = say(60, 'owner', 'designer', 'call-start', { call: 'c1', model: 'm', started_us: 60 })
+  say(61, 'owner', 'designer', 'observe', { call: 'c1' }, [receipt])
+  say(70, 'owner', 'designer', 'call-end', { call: 'c1', ended_us: 70, provider_us: null }, [call])
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(written().length, 4, 'nothing is written while an agent edits')
+  assert.deepEqual(await ledger.leave(), { closed: false })
+  say(80, 'host-1', 'host', 'run-state', { ...FLAGS, returned: true })
+  await ledger.finish()
+  assert.deepEqual(written().slice(4).map(({ action }) => action), ['call-start', 'observe', 'call-end', 'boundary'])
+  assert.equal(ledger.result?.state, 'settled')
+  assert.equal(ledger.result?.stop, 'other_return')
+  assert.deepEqual(ledger.result?.membership.differences, [])
+})
+
+test('a review gets the ledger\'s packets with the run\'s own names for the results', { skip }, async (t) => {
+  const { ledger, work1 } = await delivery(t)
+  const receipt = work1()
+  const { receipts, evidence } = await ledger.freeze({ review: 'v1' })
+  assert.deepEqual(receipts, { 'case-0': receipt })
+  assert.deepEqual(evidence, { 'case-0': { prescription: { glass: 1 }, conditions: { cutoff: 50 } } })
+  await ledger.finish().catch(() => {})
+})
+
+test('after a refusal the writer stops, and the run does not count as recorded', { skip }, async (t) => {
+  const { ledger, say, written, work1 } = await delivery(t, { OS_OPTICS_TEST_REFUSE: 'job' })
+  work1()
+  await assert.rejects(ledger.enter(), { code: 'DELIVERY_DENIED' })
+  say(80, 'host-1', 'host', 'run-state', { ...FLAGS, returned: true })
+  await assert.rejects(ledger.finish(), { code: 'DELIVERY_DENIED' })
+  assert.deepEqual(written().map(({ action }) => action), ['init', 'decision'], 'no later event takes the place of the refused one')
+  assert.equal(ledger.result?.state, 'open')
+})
+
+test('an interrupted writer goes on from its private stream and repeats nothing', { skip }, async (t) => {
+  const { root, ledger, say, written, work1, stream } = await delivery(t)
+  work1()
+  await ledger.enter()
+  say(80, 'host-1', 'host', 'run-state', { ...FLAGS, returned: true })
+  const before = written().map(({ id }) => id)
+  const { header, records } = stream()
+  writeFileSync(join(root, 'local.ndjson'), [header, ...records].map(record => JSON.stringify(record) + '\n').join(''))
+  const first = await resume(join(root, 'local.ndjson'), root)
+  assert.deepEqual([first.state, first.stop], ['settled', 'other_return'])
+  assert.deepEqual(written().slice(0, before.length).map(({ id }) => id), before)
+  const after = written()
+  assert.equal(after.length, before.length + 1)
+  await resume(join(root, 'local.ndjson'), root)
+  assert.deepEqual(written(), after)
+  await ledger.finish()
+  assert.deepEqual(written(), after)
+})

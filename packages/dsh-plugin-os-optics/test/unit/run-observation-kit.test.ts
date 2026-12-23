@@ -206,7 +206,7 @@ test('a ledger that ended without the word that nothing is pending is offered it
   const next = (events: readonly LedgerDocument['events'][number][], more: readonly unknown[] = []) => nextSubmission(reconcile(plan(more), { events, head: 'x' }))
   // The early boundary was left out here, because the ledger already held the end of the call.
   const settle = next([...base, limit]).next!
-  assert.deepEqual(settle, { instance: 'host-1', action: 'settle', data: { pending: false }, causes: [] })
+  assert.deepEqual(settle, { source_id: null, instance: 'host-1', action: 'settle', data: { pending: false }, causes: [] })
   const settled = [...base, limit, entry('i5', 'settle', { ...settle.data }, host)]
   assert.deepEqual(next(settled), { next: null, blocked_by: null, reason: null })
   // Host events after it are matched past the settlement, in either order.
