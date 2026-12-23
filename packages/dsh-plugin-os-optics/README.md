@@ -210,6 +210,11 @@ Known limits:
 - The runtime does not report the provider's own time for a call, so `provider_us` is always null.
 - Whether the last answer asks the user for something is left unknown (`waiting: null`).
 
+## Passive run observation
+
+A trial host can record one headless run without influencing it, and read back its first stop, optical CPU, interventions
+and coverage. This is off by default and not part of the package build: see [Passive run observation](../../docs/run-observation.md).
+
 ## Team: who did the work, and independent reviews
 
 Two Host modules make the OS Optics design team real at runtime. They add no thresholds on steps, time or agent count. The lead decides how the work is organised; the host starts helpers itself only once per conversation: as the corrective review below, when the lead ignored its checkpoint, or as the delivery check's reviews, when the lead answers after design work nobody reviewed.
