@@ -363,7 +363,7 @@ const OPEN = words(`run_id job attempt execution input_sha256 result_sha256 deli
   call task_id post previous instance review stage verdict rank decision revises operation allowed code target utc clock arm owner posts model_ref reason purpose outcome
   reasoning_effort source sha256 request_sha256 omits cut receipt finish parent preset origin message direction attribution stop_reason cancelled_by phase compaction child mode run tool
   error retry_id task blocked_by inserted approval cause provider model requested_provider requested_model quantity unit axis key node_id project_hash branch
-  observer numerical review_packets physical_cores capacity inputs assignment schema roster execution reviews secretary launched designs`)
+  observer numerical review_packets physical_cores capacity inputs assignment schema roster execution reviews secretary launched designs design`)
 /** Objects of the contract whose own members follow the same list. */
 const NESTED = words('coverage max_calls candidate measurements assignment requested effective')
 /** Other member names of the known records, whose values are numbers, flags or content. */

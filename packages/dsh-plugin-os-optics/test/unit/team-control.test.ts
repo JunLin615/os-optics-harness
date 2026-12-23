@@ -397,6 +397,12 @@ describe('controller', () => {
     }
   })
 
+  test('a result names the design it belongs to, or says that nobody knows it', async () => {
+    const { controller, of } = setup({ arm: 'B0' }, { run: async request => ({ receipt: receiptOf(request, {}), ...(request.job === 'job-1' ? { design_sha256: 'd'.repeat(64) } : {}) }) })
+    for (let i = 0; i < 2; i++) await compute(controller, 'root', JOB, never)
+    assert.deepEqual(of('job-design'), [{ job: 'job-1', execution: 'x-job-1-1', design: 'd'.repeat(64) }, { job: 'job-2', execution: 'x-job-2-1', design: null }])
+  })
+
   test('the secretary keeps a record that everybody and every new instance reads, and runs nothing', async () => {
     const { controller, of, starts } = setup({ ...TEAM, assignment: { ...ASSIGNMENT, secretary: true } })
     await controller.delegate('root', { post: 'secretary', task_id: 'notes', brief: 'Keep the record.' }, never)

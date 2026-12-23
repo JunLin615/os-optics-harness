@@ -220,6 +220,8 @@ export interface DiagnosticArgs {
    * project files among its inputs, so a file that changed under the same name is another design.
    */
   'job-source': { job: string; call: string | null; origin: 'team'; launched: readonly string[]; designs: readonly string[] }
+  /** The project file the readings of a job belong to, by the digest of its content. Null when that is not known. */
+  'job-design': { job: string; execution: string; design: string | null }
   /** A shell call used the Kit without a job, for example to read a record. Its CPU time is not metered. */
   'kit-command': { call: string | null; launched: readonly string[] }
   /** The secretary replaced one part of the team's record. */
@@ -242,7 +244,7 @@ export type RecordPart = typeof RECORD_PARTS[number]
 export type LedgerAction = keyof LedgerArgs
 export type DiagnosticAction = keyof DiagnosticArgs
 export const DIAGNOSTIC_ACTIONS: readonly DiagnosticAction[] = Object.freeze(['run-start', 'authorize', 'call-route', 'call-outcome', 'call-wait',
-  'review-material', 'review-late', 'job-unsettled', 'job-source', 'kit-command', 'record', 'question-text', 'run-state'])
+  'review-material', 'review-late', 'job-unsettled', 'job-source', 'job-design', 'kit-command', 'record', 'question-text', 'run-state'])
 
 type ArgsOf = LedgerArgs & DiagnosticArgs
 export type RunEvent = { readonly [A in keyof ArgsOf]: {
@@ -344,6 +346,8 @@ export interface NumericalRequest {
 export interface NumericalResult {
   /** The terminal, reconciled receipt. */
   readonly receipt: Receipt
+  /** SHA-256 of the project file its readings belong to, if that is known. */
+  readonly design_sha256?: string
   /** Text for the calling agent: the result of a job that succeeded, or the diagnostics of one that failed. */
   readonly output?: string
 }

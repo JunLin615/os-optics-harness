@@ -973,6 +973,7 @@ export class RunController {
         }
         settled = true
         this.publish(job, instance.role, last, receipt)
+        if (receipt.measurements !== undefined && !this.finished) this.emit('job-design', { job: id, execution: receipt.execution, design: result.design_sha256 ?? null }, { causes: [last] })
         if (withdrawn.aborted && receipt.status === 'cancelled' && !signal.aborted && this.closed === undefined) {
           throw this.refuse(actor, 'numerical-job', 'TASK_MOVED', `Task ${task!.id} is finished or has left your post, so this job was withdrawn before it ran.`, task!.id)
         }
