@@ -13,6 +13,8 @@ import { TOKEN, canonical, isObject } from './contract.ts'
 export const PUBLIC_TEXT_CHARS = 16_384
 /** Longest single string in the local tier. */
 export const LOCAL_TEXT_CHARS = 65_536
+/** Longest string that is read at all. A longer one is left out whole. */
+const MAX_TEXT_CHARS = 1 << 23
 const MAX_DEPTH = 32
 /** Strings, objects and lists copied from one event, items of one list, and characters of all its strings. */
 const MAX_NODES = 20_000
@@ -44,7 +46,9 @@ const REASONING_TYPE = /^(?:reasoning|thinking|redacted[_-]thinking)(?:-|$)/i
 const BLOCK_TYPE = /(?<![\w-])type\\{0,15}["']?[ \t]{0,16}:\s{0,16}(\\{0,15})(["'])(?:reasoning|thinking|redacted[_-]thinking)(?:-[\w-]{0,64})?\\{0,15}["']\s{0,16}(?=[,}]|$)/gi
 const NAME = /(?<![\w-])[\w-]{3,64}(?![\w-])/g
 const ASSIGN = /\\{0,8}["']?\]?[ \t]{0,16}(?:=>|[=:])\s{0,16}/y
-const QUOTED = /\\{1,8}"[\s\S]*?(?:\\{1,8}"|$)|"(?:[^"\\]|\\[\s\S])*(?:"|$)|'[^'\n]*(?:'|$)/y
+const OPENING = /(\\{0,15})(["'])/y
+const CONTAINER = /[[{]/y
+const LITERAL = /(?:null|true|false|-?\d[\d.eE+-]{0,32})(?=[ \t]*(?:[,}\]]|\r?$))/my
 const BLOCK = /[|>][+-]?[ \t]*\r?\n(?:[ \t]+[^\n]*(?:\n|$))+/y
 const LINE = /(?:[^\r\n"']|"[^"\r\n]*"(?=;))+/y
 const WORD = /[^\s"',;&|}]+/y
@@ -77,10 +81,61 @@ export interface ScrubOptions {
 const snake = (key: string): string => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replaceAll('-', '_')
 
 /**
- * Remove every serialized object whose `type` marks model reasoning. A quote belongs to the object's own level when the
- * run of backslashes before it fits that level. A longer run is content, a shorter one ends the text that holds the
- * object. If the object's start is cut off, its line goes. No character is read twice in one direction.
+ * Serialized text can hold serialized text. A quote belongs to a nesting level when the run of backslashes before it fits
+ * that level: 0, 1, 3, 7 … A longer run is content, a shorter one ends the text that holds the level. JSON has only
+ * double quotes. A printed Python or JavaScript object (`single`) has both kinds.
  */
+function quoteAt(text: string, at: number, level: number, single: boolean): 'quote' | 'outer' | null {
+  if (text[at] !== '"' && !(single && text[at] === "'")) return null
+  let run = 0
+  while (at > run && text[at - run - 1] === '\\') run++
+  return run < level && !single ? 'outer' : run % (2 * level + 2) === level ? 'quote' : null
+}
+
+/** Where the string ends whose opening quote is before `from`. Cut-off text ends there too. */
+function stringEnd(text: string, from: number, level: number, quote: string): number {
+  for (let at = from; at < text.length; at++) {
+    if (text[at] !== quote) { if (quote === "'" && text[at] === '\n') return at; continue }
+    const kind = quoteAt(text, at, level, quote === "'")
+    if (kind === 'quote') return at + 1
+    if (kind === 'outer') return at
+  }
+  return text.length
+}
+
+/** Where the object or list ends in which `from` lies. */
+function containerEnd(text: string, from: number, level: number, single: boolean): number {
+  let quote = ''
+  for (let at = from, depth = 0; at < text.length; at++) {
+    const char = text[at]!
+    const kind = quoteAt(text, at, level, single)
+    if (kind === 'outer') return at
+    if (kind === 'quote' && (quote === '' || quote === char)) quote = quote ? '' : char
+    if (quote) continue
+    if (char === '{' || char === '[') depth++
+    else if ((char === '}' || char === ']') && depth-- === 0) return at + 1
+  }
+  return text.length
+}
+
+/** Where that object begins, searched back to `floor`. If its beginning is cut off, its line goes. */
+function containerStart(text: string, from: number, floor: number, level: number, single: boolean): number {
+  let quote = ''
+  let line: number | null = null
+  for (let at = from, depth = 0; at >= floor; at--) {
+    const char = text[at]!
+    const kind = quoteAt(text, at, level, single)
+    if (kind === 'outer') return line ?? at + 1
+    if (kind === 'quote' && (quote === '' || quote === char)) quote = quote ? '' : char
+    if (char === '\n') line ??= at + 1
+    if (quote) continue
+    if (char === '}' || char === ']') depth++
+    else if ((char === '{' || char === '[') && depth-- === 0) return at
+  }
+  return line ?? floor
+}
+
+/** Remove every serialized object whose `type` marks model reasoning. */
 function scrubBlocks(text: string, notes: Notes): string {
   let out = ''
   let copied = 0
@@ -88,40 +143,11 @@ function scrubBlocks(text: string, notes: Notes): string {
   for (let match = BLOCK_TYPE.exec(text); match; match = BLOCK_TYPE.exec(text)) {
     const level = match[1]!.length
     const single = match[2] === "'"
-    const mark = (at: number): 'quote' | 'outer' | null => {
-      if (text[at] !== '"' && !(single && text[at] === "'")) return null
-      let run = 0
-      while (at - run > copied && text[at - run - 1] === '\\') run++
-      return run < level && !single ? 'outer' : run % (2 * level + 2) === level ? 'quote' : null
-    }
-    let end = BLOCK_TYPE.lastIndex
-    for (let depth = 0, quote = ''; end < text.length; end++) {
-      const char = text[end]!
-      const kind = mark(end)
-      if (kind === 'outer') break
-      if (kind === 'quote' && (quote === '' || quote === char)) quote = quote ? '' : char
-      if (quote) continue
-      if (char === '{' || char === '[') depth++
-      else if ((char === '}' || char === ']') && depth-- === 0) { end++; break }
-    }
     // The key's own opening quote is not the end of an earlier string.
-    let at = match.index - 1
-    if (at >= copied && /["']/.test(text[at]!)) at--
-    let line = copied
-    let start: number | null = null
-    for (let depth = 0, quote = ''; at >= copied; at--) {
-      const char = text[at]!
-      const kind = mark(at)
-      if (kind === 'outer') { if (line === copied) line = at + 1; break }
-      if (kind === 'quote' && (quote === '' || quote === char)) quote = quote ? '' : char
-      if (char === '\n' && line === copied) line = at + 1
-      if (quote) continue
-      if (char === '}' || char === ']') depth++
-      else if ((char === '{' || char === '[') && depth-- === 0) { start = at; break }
-    }
-    out += text.slice(copied, start ?? line) + '<reasoning>'
+    const before = /["']/.test(text[match.index - 1] ?? '') ? match.index - 2 : match.index - 1
+    out += text.slice(copied, containerStart(text, before, copied, level, single)) + '<reasoning>'
     note(notes, 'reasoning')
-    copied = BLOCK_TYPE.lastIndex = end
+    copied = BLOCK_TYPE.lastIndex = containerEnd(text, BLOCK_TYPE.lastIndex, level, single)
   }
   return out + text.slice(copied)
 }
@@ -145,10 +171,13 @@ function scrubAssigned(text: string, notes: Notes): string {
     let from = start
     if (assigned !== null) {
       from = assigned
-      const quoted = eat(QUOTED, assigned)
       // In prose `reasoning:` introduces a visible answer. Only a serialized member is the model's own.
-      if (thought) end = /["']/.test(text.slice(start, assigned)) ? quoted ?? eat(REST, assigned) : null
-      else end = quoted ?? eat(BLOCK, assigned) ?? (HEADER.test(name) ? eat(LINE, assigned) : eat(WORD, assigned))
+      const key = /^(\\*)(["'])/.exec(text.slice(start, assigned))
+      const opened = eat(OPENING, assigned)
+      const value = opened !== null ? stringEnd(text, opened, opened - assigned - 1, text[opened - 1]!)
+        : key && eat(CONTAINER, assigned) !== null ? containerEnd(text, assigned + 1, key[1]!.length, key[2] === "'") : null
+      if (thought) end = !key || eat(LITERAL, assigned) !== null ? null : value ?? eat(REST, assigned)
+      else end = value ?? eat(BLOCK, assigned) ?? (HEADER.test(name) ? eat(LINE, assigned) : eat(WORD, assigned))
     } else if (!thought) end = match[0].startsWith('-') ? eat(FLAG_VALUE, start) : eat(LONE, start)
     if (end === null || end <= from) continue
     out += text.slice(copied, from) + (assigned === null ? ' ' : '') + (thought ? '<reasoning>' : '<credential>')
@@ -166,6 +195,9 @@ export function scrubText(text: string, notes: Notes, options: ScrubOptions = {}
     if (redacted !== out) note(notes, 'host')
     out = redacted
   }
+  if (out.length > MAX_TEXT_CHARS) { note(notes, 'size'); return '<omitted>' }
+  // Before the cut, because the mark of a block can come after its text.
+  out = scrubBlocks(out, notes)
   if (out.length > LOCAL_TEXT_CHARS) {
     note(notes, 'truncated')
     // A secret cut in half has no known shape any more, so the last unbroken run goes too.
@@ -174,7 +206,6 @@ export function scrubText(text: string, notes: Notes, options: ScrubOptions = {}
     while (open > LOCAL_TEXT_CHARS - 4096 && /\S/.test(out[open - 1]!)) open--
     out = out.slice(0, open)
   }
-  out = scrubBlocks(out, notes)
   for (const pattern of CREDENTIALS) out = out.replace(pattern, () => { note(notes, 'credential'); return '<credential>' })
   out = scrubAssigned(out, notes)
   if (options.workspace && options.workspace.length > 1) out = out.replaceAll(options.workspace, '<workspace>')
@@ -265,10 +296,10 @@ const KNOWN = words(`text input output label name subject description file findi
   step turn requested effective waited_us late fatal hard pending authority_ended waiting returned value field wavelength_nm before_start opens_turn replaces_history
   first_token_us interrupted input_tokens output_tokens cache_read_tokens tool_calls withheld_blocks nested is_error denied retry max_retries delay_us http_status removed
   cancelled replaced_events replaced_tokens failed producer_reported revision`)
-/** A model or provider route (`org/model:tag`), and a gated operation (`node portfolio close`). */
+/** A model or provider route (`org/model:tag`), and a gated operation (`tool:bash`, `node portfolio close`). */
 const readable = (key: string, value: string): boolean => TOKEN.test(value) || UTC.test(value)
   || (/^(?:requested_)?(?:model|provider)$/.test(key) && /^\w[\w.:/@+-]{0,127}$/.test(value))
-  || (key === 'operation' && value.length <= 64 && /^[a-z][\w:-]*(?: [a-z][\w-]*){0,3}$/.test(value))
+  || (key === 'operation' && value.length <= 64 && /^(?:node portfolio )?[a-z][\w:-]*$/.test(value))
 
 /** The shared projection of scrubbed arguments. */
 export function shared(action: string, args: Readonly<Record<string, unknown>>, notes: Notes = {}): Record<string, unknown> {

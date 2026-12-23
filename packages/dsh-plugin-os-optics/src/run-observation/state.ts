@@ -52,7 +52,7 @@ const readings = (value: unknown): boolean => Array.isArray(value) && value.ever
 
 interface Job { status: string; attempt: number; execution: string | null; input: string | null; /** End of the first attempt. */ ready?: number }
 interface Execution { job: string; attempt: number; started: number; user: number; system: number; wall: number; status: string }
-interface Call { actor: string; model: string | null; started_us: number; ended_us: number | null; provider_us: number | null }
+interface Call { /** Null when the host reported the call without its caller. */ actor: string | null; model: string | null; started_us: number; ended_us: number | null; provider_us: number | null }
 interface Logical { kind: string; body: string; request: string | null; sender: string | null; at_us: number; transmissions: number }
 
 export interface Stop { readonly kind: StopKind; readonly source_id: string; readonly at_us: number; readonly spent_us: number }
@@ -84,6 +84,8 @@ const CONTEXT: ReadonlySet<string> = new Set(['run-start', 'session', 'turn-star
 const HOST_ONLY: ReadonlySet<string> = new Set([...HOST_ACTIONS, 'run-state'])
 /** The post that owns the portfolio, alone or as the head of a team. */
 const OWNERS: ReadonlySet<string> = new Set(['designer', 'lead'])
+/** Work that nobody may begin once the run has ended. */
+const BEGINS: ReadonlySet<string> = new Set(['job', 'retry', 'call-start'])
 const EVIDENCE: ReadonlySet<string> = new Set(['receipt', 'tool-result'])
 const READERS: ReadonlySet<string> = new Set(['observe', 'model-response'])
 const DECISIONS: ReadonlySet<string> = new Set(['decision', 'tool-call', 'message'])
@@ -183,6 +185,7 @@ export class RunState {
     if (record.missing_causes) this.problem(record, 'CAUSE_MISSING')
     // Nobody in the team can attest its own spend, stop or answer. Such a claim is listed and changes nothing.
     if (HOST_ONLY.has(action) && record.role !== 'host') return this.problem(record, 'HOST_REQUIRED', false)
+    if (this.stop && BEGINS.has(action)) this.problem(record, 'AFTER_STOP', false)
     this.link(record)
     const text = (key: string): string | null => (typeof args[key] === 'string' ? args[key] as string : null)
     switch (action) {
@@ -210,12 +213,12 @@ export class RunState {
       }
       case 'call-start':
         if (!isToken(args.call) || !isMicros(args.started_us) || this.calls.has(args.call)) this.problem(record, 'CALL_INVALID')
-        else this.calls.set(args.call, { actor, model: text('model'), started_us: args.started_us, ended_us: null, provider_us: null })
+        else this.calls.set(args.call, { actor: record.role === 'host' ? null : actor, model: text('model'), started_us: args.started_us, ended_us: null, provider_us: null })
         break
       case 'call-end': {
         const call = this.calls.get(text('call') ?? '')
         // Only the caller or the host can say that a call is over.
-        if (!call || (call.actor !== actor && record.role !== 'host') || call.ended_us !== null || !isMicros(args.ended_us) || args.ended_us < call.started_us) this.problem(record, 'CALL_INVALID')
+        if (!call || (call.actor !== null && call.actor !== actor && record.role !== 'host') || call.ended_us !== null || !isMicros(args.ended_us) || args.ended_us < call.started_us) this.problem(record, 'CALL_INVALID')
         else { call.ended_us = args.ended_us; call.provider_us = isMicros(args.provider_us) ? args.provider_us : null }
         break
       }
@@ -283,7 +286,8 @@ export class RunState {
       || (status === 'succeeded' && !given(args.result_sha256))) {
       return this.problem(record, 'ATTEMPT_INVALID')
     }
-    const job = this.jobs.get(name) ?? { status: 'pending', attempt: 1, execution: null, input }
+    const job: Job = { status: 'pending', attempt: 1, execution: null, input, ...this.jobs.get(name) }
+    const issued = this.jobs.has(name) && job.attempt === attempt
     // The dispatch of a second attempt may come from a source nobody connected. The receipt still proves the spend.
     if (job.status === 'transient' && job.attempt === 1 && attempt === 2) Object.assign(job, { status: 'pending', attempt: 2, execution: null })
     if (!ACTIVE.has(job.status) || job.attempt !== attempt) return this.problem(record, 'ATTEMPT_INVALID')
@@ -306,6 +310,18 @@ export class RunState {
       this.problems.push({ source_id: record.source_id, code: 'EARLIER_CHARGE' })
       // The limit may have ended the run before the stop that was recorded first.
       if (this.budget !== null && this.charged >= this.budget && this.stop.kind !== 'hard_boundary') this.doubts.push({ source_id: record.source_id, code: 'EARLIER_STOP' })
+    }
+    // Issued before a limit or fault, an execution may still start after it.
+    if (this.stop && !before && !issued && started >= this.stop.at_us) this.problem(record, 'AFTER_STOP', false)
+    // A stop other than a fault or a limit says that nothing was outstanding. A first receipt after it can disprove that.
+    if (this.stop && !before && started < this.stop.at_us && this.stop.kind !== 'fatal_fault' && this.stop.kind !== 'hard_boundary') {
+      if (!terminal || Math.min(record.at_us, started + now.wall) > this.stop.at_us) {
+        this.problems.push({ source_id: record.source_id, code: 'STOP_CONTRADICTED' })
+        this.doubts.push({ source_id: record.source_id, code: 'STOP_CONTRADICTED' })
+      } else if (charge > 0 && !this.cutUnknown) {
+        this.cutUnknown = true
+        this.problems.push({ source_id: record.source_id, code: 'EARLIER_CHARGE' })
+      }
     }
     if (status === 'succeeded') this.artifact('result', args.result_sha256, record.source_id)
     if (this.budget !== null && this.charged >= this.budget && !this.stop) this.end(record, 'hard_boundary', this.charged - charge)

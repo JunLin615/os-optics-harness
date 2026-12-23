@@ -56,7 +56,9 @@ export interface Interventions {
 
 const INVALIDATING: ReadonlySet<string> = new Set(['SOURCE_CONFLICT', 'RUN_MISMATCH'])
 const ACCOUNTING: ReadonlySet<string> = new Set(['UNMETERED', 'RECEIPT_INVALID', 'ATTEMPT_INVALID', 'EXECUTION_REUSED', 'SPEND_INVALID',
-  'INPUT_CHANGED', 'JOB_INVALID'])
+  'INPUT_CHANGED', 'JOB_INVALID', 'INTERVAL_INVALID'])
+/** Work begun after the stop. The ledger takes none of it, so its charge has no place in the settled total. */
+const LATE_WORK: ReadonlySet<string> = new Set(['job', 'retry', 'receipt'])
 
 export function interventions(state: RunState): Interventions {
   const signals = [...state.signals.values()]
@@ -87,7 +89,7 @@ export function report(state: RunState): RunReport {
   const invalid = problems.some(item => INVALIDATING.has(item.code))
   const unmetered = channels.receipts === 'unavailable'
   // A lost event of an unknown kind can have been a receipt.
-  const partial = state.problems.some(item => ACCOUNTING.has(item.code)) || state.refused.length > 0
+  const partial = state.problems.some(item => ACCOUNTING.has(item.code) || (item.code === 'AFTER_STOP' && LATE_WORK.has(state.records.get(item.source_id!)!.action))) || state.refused.length > 0
     || state.gaps.some(gap => gap.channel === null || gap.channel === 'receipts')
   const accounting = unmetered ? 'unavailable' : partial ? 'partial' : state.pending || (state.stop !== null && (!state.reconciled || state.reopened)) ? 'outstanding' : 'reconciled'
   const stop = state.stop

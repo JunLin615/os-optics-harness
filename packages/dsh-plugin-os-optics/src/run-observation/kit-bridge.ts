@@ -5,8 +5,8 @@
  */
 import { BOUNDARY_FLAGS, HOST_ACTIONS, ObservationError, canonical, isObject, type ObservationRecord } from './contract.ts'
 import type { ReadStream } from './replay.ts'
-import type { RunReport } from './report.ts'
-import { RunState, type BoundaryResult } from './state.ts'
+import { report, type RunReport } from './report.ts'
+import { RunState, boundaryFlags, classifyBoundary, type BoundaryResult } from './state.ts'
 
 /** Fields of each ledger event the bridge may propose. Everything else an observation carries stays in the stream. */
 const FIELDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -26,8 +26,12 @@ const NULLABLE: ReadonlySet<string> = new Set([...BOUNDARY_FLAGS, 'previous', 'p
 const DECIDED_BY: ReadonlySet<string> = new Set(['observe', 'delegate', 'reassign', 'judgment', 'decision'])
 /** Team actions that change what the ledger makes of a later host event. */
 const ORDERED: ReadonlySet<string> = new Set(['call-start', 'call-end', 'job', 'cancel', 'retry'])
+/** The member that identifies a team event. The ledger takes each value once, whoever wrote it and whatever it cites. */
+const IDENTITY: Readonly<Record<string, string>> = Object.freeze({
+  assign: 'instance', delegate: 'task_id', 'finish-task': 'task_id', 'call-start': 'call', 'call-end': 'call', decision: 'decision', job: 'job', cancel: 'job', retry: 'job',
+})
 /** Problems that leave a claim usable for the ledger. */
-const TOLERATED: ReadonlySet<string> = new Set(['CAUSE_MISSING', 'EARLIER_STOP', 'EARLIER_CHARGE'])
+const TOLERATED: ReadonlySet<string> = new Set(['CAUSE_MISSING', 'EARLIER_STOP', 'EARLIER_CHARGE', 'STOP_CONTRADICTED'])
 
 export interface Submission {
   readonly source_id: string
@@ -41,16 +45,24 @@ export interface Submission {
   readonly causes: readonly string[]
   /** What the ledger must make of a boundary. Another answer means that it lacks an earlier event. */
   readonly boundary?: BoundaryResult
-  /** Earlier work that the ledger lacks and this plan cannot supply. Until it is there, this host event comes too soon. */
+  /** Earlier work that the ledger lacks and this plan cannot supply. Until it is there, this event comes too soon. */
   readonly waits_for?: string
+  /** The run's own report does not support the stop or the settlement that this event would commit. */
+  readonly uncertain?: true
 }
 export interface Withheld { readonly source_id: string; readonly action: string; readonly reason: string }
-export interface Plan { readonly submissions: readonly Submission[]; readonly withheld: readonly Withheld[] }
+export interface Plan {
+  readonly submissions: readonly Submission[]
+  readonly withheld: readonly Withheld[]
+  /** The first withheld job, call or charge that the ledger could still take. */
+  readonly waits_for: string | null
+}
 
 export interface PlanOptions {
-  /** Jobs the ledger already holds, for example those a designer issued with the Kit, and those already dispatched again. */
+  /** Jobs the ledger already holds, for example those a designer issued with the Kit, those dispatched again, and calls. */
   readonly ledgerJobs?: Iterable<string>
   readonly ledgerRetries?: Iterable<string>
+  readonly ledgerCalls?: Iterable<string>
 }
 
 /** At one instant a fault outranks the limit. The ledger applies events in order, so the fault has to arrive first. */
@@ -78,12 +90,18 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
   const state = new RunState(run.header)
   const jobs = new Set(options.ledgerJobs ?? [])
   const retried = new Set(options.ledgerRetries ?? [])
+  const calls = new Set(options.ledgerCalls ?? [])
+  const whole = new RunState(run.header)
+  for (const record of run.records) whole.apply(record)
+  const { first_stop, coverage } = report(whole)
+  const supported = { stop: first_stop !== null && !whole.cutUnknown, settle: first_stop !== null && coverage.accounting === 'reconciled' }
   const lastReceipt = new Map<string, string>()
   const submissions = new Map<string, Submission>()
   const withheld: Withheld[] = []
   const records = new Map<string, ObservationRecord>()
   /** First job, call or charge that counts in the run and is missing in the ledger. */
   let lacking: string | undefined
+  let chargesLost = false
   // A cause can be a diagnostic, which the ledger does not hold. What caused the diagnostic stands in for it.
   const ledgerCauses = (ids: readonly string[], seen = new Set<string>()): string[] => ids.flatMap(id => {
     if (seen.has(id)) return []
@@ -105,7 +123,12 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     if (action === 'boundary' && stopped && open.pending === false && !reconciled && state.reconciled) action = 'settle'
     if (!FIELDS[action] && !MEMBERSHIP.has(action)) continue
     const hold = (reason: string): void => { withheld.push({ source_id, action, reason }) }
-    const lack = (reason: string): void => { hold(reason); lacking ??= source_id }
+    // After the stop the ledger takes no more work, so nothing can wait for it.
+    const lack = (reason: string): void => {
+      hold(reason)
+      if (!stopped) lacking ??= source_id
+      else if (action === 'receipt') chargesLost = true
+    }
     if (MEMBERSHIP.has(action)) { hold('MEMBERSHIP_OWNER'); continue }
     if (problem) { hold(problem.code); continue }
     if (stopped && !AFTER_STOP.has(action)) { hold('AFTER_STOP'); continue }
@@ -119,9 +142,9 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     let causes = [...new Set(ledgerCauses(record.causes))]
     const kindOf = (id: string): string => submissions.get(id)!.action
     if (!host && record.role === 'host' && action !== 'assign' && action !== 'call-end') {
-      const work = action === 'call-start' || (action === 'job' && !jobs.has(String(data.job))) || (action === 'retry' && !retried.has(String(data.job)))
-      if (work) lack('POST_REQUIRED')
-      else hold('POST_REQUIRED')
+      const there = action === 'call-start' ? calls.has(String(data.call)) : action === 'job' ? jobs.has(String(data.job)) : action === 'retry' ? retried.has(String(data.job)) : true
+      if (there) hold('POST_REQUIRED')
+      else lack('POST_REQUIRED')
       continue
     }
     if (action === 'decision' || action === 'observe') {
@@ -139,6 +162,8 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     }
     if ((action === 'cancel' || action === 'retry' || action === 'receipt') && !jobs.has(String(data.job))) { lack('JOB_UNCOMMITTED'); continue }
     if (action === 'receipt' && Number(data.attempt) > 1 && !retried.has(String(data.job))) { lack('RETRY_UNCOMMITTED'); continue }
+    if (action === 'call-start') calls.add(String(data.call))
+    if (action === 'call-end' && !calls.has(String(data.call))) { hold('CALL_UNCOMMITTED'); continue }
     if (action === 'retry') {
       causes = [lastReceipt.get(String(data.job))].filter(id => id !== undefined)
       retried.add(String(data.job))
@@ -146,10 +171,12 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     // A reviewer cites nothing but its own packets.
     if (record.role === 'mission' || record.role === 'optical') causes = []
     if (action === 'receipt') lastReceipt.set(String(data.job), source_id)
-    submissions.set(source_id, { source_id, instance: record.actor, authority: host ? 'host' : 'actor', action, data, causes,
-      ...action === 'boundary' ? { boundary: state.boundaries.at(-1)!.result } : {}, ...host && lacking !== undefined ? { waits_for: lacking } : {} })
+    const authority = host || (action === 'call-end' && record.role === 'host') ? 'host' : 'actor'
+    submissions.set(source_id, { source_id, instance: record.actor, authority, action, data, causes,
+      ...action === 'boundary' ? { boundary: state.boundaries.at(-1)!.result } : {}, ...lacking !== undefined ? { waits_for: lacking } : {},
+      ...(action === 'settle' ? !supported.settle || chargesLost : !stopped && state.stop !== null && !supported.stop) ? { uncertain: true } : {} })
   }
-  return { submissions: [...submissions.values()], withheld }
+  return { submissions: [...submissions.values()], withheld, waits_for: lacking ?? null }
 }
 
 export interface LedgerEvent {
@@ -171,6 +198,8 @@ function checkLedger(document: unknown): { document: LedgerDocument; runId: stri
   return { document: document as LedgerDocument, runId }
 }
 
+const stops = (result: string | undefined): boolean => result !== undefined && result !== 'running' && result !== 'unknown'
+
 /** Put the ledger's run id and event ids in place of this run's. `ids` maps a `source_id` to its committed event. */
 export function resolveSubmission(submission: Submission, ids: ReadonlyMap<string, string>, ledgerRunId: string):
 { action: string; data: Record<string, unknown>; causes: string[] } {
@@ -186,6 +215,26 @@ export interface Reconciliation {
   /** Committed ledger event of each submission. */
   readonly committed: ReadonlyMap<string, string>
   readonly pending: readonly Submission[]
+  readonly waits_for: string | null
+  /** Jobs and calls that are open in the ledger. */
+  readonly open: readonly string[]
+}
+/** `next` is null when nothing is left, or when it is too early: `blocked_by` then names the event, job or call, and `reason` the cause. */
+export interface NextSubmission {
+  readonly next: ReturnType<typeof resolveSubmission> & { instance: string } | null
+  readonly blocked_by: string | null
+  readonly reason: 'WORK_MISSING' | 'WORK_OPEN' | 'EVENT_MISSING' | 'STOP_UNCERTAIN' | null
+}
+
+function openWork(events: readonly LedgerEvent[]): string[] {
+  const open = new Set<string>()
+  for (const { action, args } of events) {
+    if (action === 'job' || action === 'retry') open.add(`job ${String(args.job)}`)
+    if (action === 'receipt' && args.status !== 'running') open.delete(`job ${String(args.job)}`)
+    if (action === 'call-start') open.add(`call ${String(args.call)}`)
+    if (action === 'call-end') open.delete(`call ${String(args.call)}`)
+  }
+  return [...open]
 }
 
 /**
@@ -200,7 +249,7 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
     try {
       const { data, causes } = resolveSubmission(submission, committed, runId)
       return canonical(data) === canonical(event.args) && canonical([...causes].sort()) === canonical([...event.causes].sort())
-        && (submission.boundary === undefined || event.boundary === undefined || submission.boundary === event.boundary)
+        && (event.boundary === undefined || submission.boundary === event.boundary || !(stops(submission.boundary) || stops(event.boundary)))
     } catch { return false }
   }
   const accepted = document.events.filter(event => event.accepted)
@@ -208,7 +257,13 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   const hostEvents = accepted.filter(event => (HOST_ACTIONS as readonly string[]).includes(event.action))
   let next = 0
   for (const submission of plan.submissions) {
-    if (submission.authority === 'host') {
+    const key = IDENTITY[submission.action]
+    if (key !== undefined) {
+      const event = accepted.find(item => item.action === submission.action && item.args[key] === submission.data[key])
+      if (!event) continue
+      if (event.args.input_sha256 !== submission.data.input_sha256) throw new ObservationError('LEDGER_DIVERGED', `the ledger's job is not ${submission.source_id}`)
+      committed.set(submission.source_id, event.id)
+    } else if (submission.authority === 'host') {
       const event = hostEvents[next]
       if (!event) continue
       if (!same(submission, event)) throw new ObservationError('LEDGER_DIVERGED', `the ledger's host event ${next} is not ${submission.source_id}`)
@@ -220,28 +275,35 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
     }
   }
   if (next < hostEvents.length) throw new ObservationError('LEDGER_DIVERGED', 'the ledger holds host events this run did not observe')
-  return { ledgerRunId: runId, committed, pending: plan.submissions.filter(submission => !committed.has(submission.source_id)) }
+  return { ledgerRunId: runId, committed, pending: plan.submissions.filter(submission => !committed.has(submission.source_id)),
+    waits_for: plan.waits_for, open: openWork(accepted) }
 }
 
 /** The host's next ledger event, once the ledger holds every earlier job, call, charge and cause it depends on. */
-export function nextSubmission({ pending, committed, ledgerRunId }: Reconciliation): { next: ReturnType<typeof resolveSubmission> & { instance: string } | null; blocked_by: string | null } {
+export function nextSubmission({ pending, committed, ledgerRunId, waits_for, open }: Reconciliation): NextSubmission {
+  const wait = (blocked_by: string, reason: NextSubmission['reason']): NextSubmission => ({ next: null, blocked_by, reason })
   for (const submission of pending) {
-    if (submission.authority === 'actor') {
-      if (ORDERED.has(submission.action)) return { next: null, blocked_by: submission.source_id }
-      continue
-    }
-    const missing = submission.waits_for ?? submission.causes.find(id => !committed.has(id))
-    return missing === undefined ? { next: { instance: submission.instance, ...resolveSubmission(submission, committed, ledgerRunId) }, blocked_by: null }
-      : { next: null, blocked_by: missing }
+    const { source_id, action, data } = submission
+    if (submission.authority === 'actor' && !ORDERED.has(action)) continue
+    if (submission.waits_for !== undefined) return wait(submission.waits_for, 'WORK_MISSING')
+    if (submission.authority === 'actor') return wait(source_id, 'EVENT_MISSING')
+    if (submission.uncertain) return wait(source_id, 'STOP_UNCERTAIN')
+    const missing = submission.causes.find(id => !committed.has(id))
+    if (missing !== undefined) return wait(missing, 'EVENT_MISSING')
+    // The ledger judges a boundary by its own open work, which can be more than this run showed.
+    const flags = action === 'boundary' ? boundaryFlags(data) : undefined
+    const early = action === 'settle' || (flags && stops(submission.boundary) && classifyBoundary(flags, { pending: true, waits: true }) !== submission.boundary)
+    if (early && open[0] !== undefined) return wait(open[0], 'WORK_OPEN')
+    return { next: { instance: submission.instance, ...resolveSubmission(submission, committed, ledgerRunId) }, blocked_by: null, reason: null }
   }
-  return { next: null, blocked_by: null }
+  return waits_for === null ? { next: null, blocked_by: null, reason: null } : wait(waits_for, 'WORK_MISSING')
 }
 
-/** Jobs and retries that the ledger holds, for {@link planSubmissions}. */
+/** Jobs, retries and calls that the ledger holds, for {@link planSubmissions}. */
 export function ledgerWork(ledger: unknown): PlanOptions {
-  const named = (action: string): string[] => checkLedger(ledger).document.events.filter(event => event.accepted && event.action === action)
-    .map(event => String(event.args.job))
-  return { ledgerJobs: named('job'), ledgerRetries: named('retry') }
+  const { events } = checkLedger(ledger).document
+  const named = (action: string, key: string): string[] => events.filter(event => event.accepted && event.action === action).map(event => String(event.args[key]))
+  return { ledgerJobs: named('job', 'job'), ledgerRetries: named('retry', 'job'), ledgerCalls: named('call-start', 'call') }
 }
 
 export interface CutReference {

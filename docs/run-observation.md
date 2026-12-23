@@ -33,9 +33,9 @@ list of callback events.
 | `status` | Meaning |
 | --- | --- |
 | `settled` | The first stop is known, and no work or charge is outstanding. |
-| `stopped` | The first stop is known. Its final accounting is not, for example because nobody metered the run. |
+| `stopped` | The first stop is known. Its final accounting is not, for example because nobody metered the run or work began after the stop. |
 | `running` | The last boundary says that work continues, and the stream is still open. |
-| `unknown` | There is no stop evidence, or evidence before the stop was lost or contradicts it. |
+| `unknown` | There is no stop evidence, or evidence before the stop was lost, or something contradicts the stop. |
 | `invalid` | One event id named two different events, or events of another run arrived. |
 
 `first_stop` is `fatal_fault`, `hard_boundary`, `authority_ended`, `terminal_request`, `other_return` or `closed`. The
@@ -87,7 +87,7 @@ reply.
 ## What a record contains
 
 The local stream keeps visible messages, tool inputs and tool outputs. Known credential formats, model reasoning
-(also as serialized blocks in a tool's output), machine paths and mail addresses are removed before anything is
+(also as JSON or a printed object in a tool's output), machine paths and mail addresses are removed before anything is
 written. System prompts and tool schemas are not copied. The file is new, readable by its owner only, and belongs
 outside the team's workspace. Its patterns catch known formats, so treat it as private.
 
@@ -99,10 +99,20 @@ short or predictable text can be guessed from its digest. The output of `plan` c
 
 The bridge proposes `signal`, `boundary`, `receipt` and `settle` in the ledger's own terms. The host instance named in
 the ledger submits them, one writer for each transition. The ledger is the only journal: after an interruption `plan
---ledger` compares the committed events with the plan and gives the `next` host event, or the event it waits for as
-`blocked_by`. A job, call or charge that the ledger lacks holds back every later host event (`waits_for`), also when the
-plan had to withhold it. Otherwise the ledger could close at the wrong charge. It refuses a ledger that differs.
-An event the Kit refused stays pending: report it, do not repeat it. Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
+--ledger` compares the committed events with the plan. It gives the `next` host event, or says what it waits for:
+
+| `reason` | `blocked_by` |
+| --- | --- |
+| `WORK_MISSING` | A job, call or charge that the ledger lacks and the plan had to withhold. A design post issues it with the Kit. |
+| `EVENT_MISSING` | An earlier team event of the plan that is not committed yet. |
+| `WORK_OPEN` | A job or call that is still open in the ledger, so the ledger would not stop here. |
+| `STOP_UNCERTAIN` | The stop or settlement itself. The run's own report does not support it, for example after a lost or refused receipt. |
+
+Nothing overtakes a blocked event, because the ledger could otherwise close at the wrong charge. Work that began after the
+stop is withheld and blocks nothing, because the ledger takes none. A ledger that differs from the plan is refused.
+An event the Kit refused stays pending: report it, do not repeat it.
+
+Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
 `differences` lists facts on which the run and the ledger disagree.
 
 This needs a Kit with `node portfolio replay`. Without it the command answers `KIT_UNSUPPORTED`.
@@ -114,6 +124,8 @@ This needs a Kit with `node portfolio replay`. Without it the command answers `K
   later host events wait, unless the ledger already holds the job.
 - A `retry` or `cancel` comes from a design post. Reported by the host, it is withheld with the receipts of the second attempt.
 - The observer keeps the records of its run in memory. After a record that could not be stored it stores no more.
+- In text, reasoning is recognised as JSON, up to four levels of quoting, and as a printed Python dictionary or JavaScript
+  object. YAML, printed class instances and event names of other providers are not.
 - Presented files are named without a digest, because the runtime does not report one.
 - The runtime reports no provider-side time. It stays `null`.
 - An incremental host submits an instant once it is complete, because a fault at the instant of a limit goes first.

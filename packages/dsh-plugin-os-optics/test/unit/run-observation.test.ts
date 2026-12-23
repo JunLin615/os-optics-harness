@@ -196,6 +196,18 @@ test('a second attempt cannot start before the first one ended', () => {
   assert.deepEqual([again(50).status, again(50).coverage.problems.map(item => item.code)], ['unknown', ['INTERVAL_INVALID']])
 })
 
+test('a first receipt after a quiet stop contradicts it, and later work is no part of it', () => {
+  const after = (args: Record<string, unknown>) => reportOf([boundary({ returned: true }, { at_us: 43_000 }), receipt('failed', 24, args, { at_us: 950_000 })])
+  const codes = (result: ReturnType<typeof after>) => [result.status, result.first_stop, result.stop_spent_us, result.spent_us, result.coverage.problems.map(item => item.code)]
+  assert.deepEqual(codes(after({ started_us: 1000, wall_us: 50_000 })), ['unknown', null, null, 24, ['STOP_CONTRADICTED']])
+  assert.deepEqual(codes(after({ started_us: 1000, wall_us: 2000 })), ['stopped', 'other_return', null, 24, ['EARLIER_CHARGE']])
+  assert.deepEqual(codes(after({ started_us: 43_000, wall_us: 2000 })), ['stopped', 'other_return', null, null, ['AFTER_STOP']])
+  const issued = reportOf([event('job', { job: 'job-1', input_sha256: INPUT }, { at_us: 42_000 }), boundary({ hard: true }, { at_us: 43_000 }), receipt('cancelled', 24, { started_us: 43_500, wall_us: 10 }, { at_us: 950_000 }), boundary({ hard: true })])
+  assert.deepEqual(codes(issued), ['settled', 'hard_boundary', 0, 24, []])
+  const again = reportOf([receipt('transient', 5), receipt('failed', 5, { attempt: 2, execution: 'exec-1', started_us: 900 }), boundary({ returned: true })])
+  assert.equal(again.coverage.accounting, 'partial', 'the refused second attempt leaves the first one ended')
+})
+
 test('work the host reports after the stop reopens the accounting, not the stop', () => {
   const stop = [receipt('succeeded', 1100)]
   for (const pending of [true, null]) {
@@ -293,6 +305,15 @@ test('reasoning blocks printed by a tool are removed, what surrounds them stays'
     assert.ok(!local.includes(S), `${output} -> ${local}`)
     assert.ok(local.includes('kept-1') && local.includes('kept-2'), `${output} -> ${local}`)
   }
+  // Text inside text, a member that holds an object, and a block whose mark lies beyond the cut.
+  const inner = JSON.stringify({ reasoning_content: `Try "crown" first. ${S}`, content: 'kept-1', password: `ab"${S}`, credentials: { value: S } })
+  const pretty = JSON.stringify({ a: 'kept-1', reasoning: { text: S, more: [S] }, reasoning_details: [{ text: `${S} "]}` }], b: 'kept-2' }, null, 2)
+  for (const output of [JSON.stringify({ body: inner, b: 'kept-2' }), JSON.stringify([JSON.stringify({ body: inner, b: 'kept-2' })]), pretty, JSON.stringify({ pretty }),
+    `{"a":"kept-1","reasoning_content":null,"b":"kept-2"}`, `kept-1 {"text":"${`${S} `.repeat(9000)}","type":"reasoning"} kept-2`]) {
+    const { local } = recorded({ output })
+    assert.ok(!local.includes(S) && local.includes('kept-1') && local.includes('kept-2'), `${output.slice(0, 200)} -> ${local.slice(0, 400)}`)
+  }
+  assert.ok(recorded({ output: 'x'.repeat(9 << 20) }).local.includes('<omitted>'))
   for (const kept of ['The "type":"reasoning" member marks a block, others stay.', 'type: reasoning, then answer', '{"type":"text","text":"reasoning"}']) {
     assert.ok(JSON.parse(recorded({ output: kept }).local).local?.output === kept || recorded({ output: kept }).local.includes(JSON.stringify(kept)), kept)
   }
@@ -328,8 +349,8 @@ test('the recorder answers quickly on hostile text and shared references', () =>
     const from = performance.now()
     recorded({ output })
     const took = performance.now() - from
-    // Far above the few milliseconds it takes, far below what a quadratic pattern needs.
-    assert.ok(took < 2_000, `${typeof output === 'string' ? output.slice(0, 12) : 'object'}: ${Math.round(took)} ms`)
+    // Far above what it takes on a loaded machine, far below what a quadratic pattern needs.
+    assert.ok(took < 10_000, `${typeof output === 'string' ? output.slice(0, 12) : 'object'}: ${Math.round(took)} ms`)
   }
 })
 

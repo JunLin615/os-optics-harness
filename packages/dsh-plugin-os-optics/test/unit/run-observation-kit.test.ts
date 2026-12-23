@@ -124,7 +124,7 @@ test('a host event waits for the team events it builds on', () => {
   const started = entry('i1', 'call-start', { call: 'c1', model: 'mock', started_us: 1 })
   const open = reconcile(plan, { events: [init, started], head: 'i1' })
   // Sent now, the ledger would take the return for a running call and never stop.
-  assert.deepEqual(nextSubmission(open), { next: null, blocked_by: 'end' })
+  assert.deepEqual(nextSubmission(open), { next: null, blocked_by: 'end', reason: 'EVENT_MISSING' })
   const ended = entry('i2', 'call-end', { call: 'c1', ended_us: 9, provider_us: null }, { causes: ['i1'] })
   assert.equal(nextSubmission(reconcile(plan, { events: [init, started, ended], head: 'i2' })).next?.action, 'boundary')
   const early = entry('i2', 'boundary', plan.submissions.at(-1)!.data, { instance: 'host-1', boundary: 'running' })
@@ -148,6 +148,55 @@ test('no host event overtakes work or a charge that the ledger lacks', () => {
   const { plan } = plans([receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, at('again')), boundary({ returned: true }, at('b'))])
   assert.deepEqual(plan.submissions.map(item => [item.source_id, item.waits_for]), [['r1', undefined], ['b', 'again']])
   assert.equal(plans([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, at('call')), boundary({ returned: true }, at('b'))]).plan.submissions[0]?.waits_for, 'call')
+})
+
+test('the ledger is offered no stop that the report does not support', () => {
+  const init = { id: 'i0', action: 'init', instance: 'lead-1', accepted: true, args: { config: { run_id: 'ledger-run' } }, causes: [] }
+  const held = { events: [init, { ...init, id: 'i1', action: 'job', args: { job: 'job-1', input_sha256: INPUT } }], head: 'i1' }
+  const stop = boundary({ returned: true }, at('stop'))
+  const next = (events: readonly unknown[], ledger: LedgerDocument = held) => {
+    const stream = runOf(events)
+    const { blocked_by, reason } = nextSubmission(reconcile(planSubmissions(stream, ledgerWork(ledger)), ledger))
+    return [blocked_by, reason, report(foldStream(stream)).status]
+  }
+  for (const bad of [{ verified: false }, { user_us: -1 }, { started_us: 1.5 }]) {
+    assert.deepEqual(next([receipt('failed', 24, bad), stop]), ['stop', 'STOP_UNCERTAIN', 'unknown'])
+    assert.deepEqual(next([receipt('failed', 24, bad), stop], { events: [init], head: 'i0' }), ['stop', 'STOP_UNCERTAIN', 'unknown'])
+  }
+  const twice = event('authorize', { operation: 'a', allowed: true })
+  assert.deepEqual(next([twice, { ...twice, args: { operation: 'b', allowed: true } }, stop]), ['stop', 'STOP_UNCERTAIN', 'invalid'])
+  const lost = runOf([stop])
+  const gap = { type: 'gap', source: 'events', channel: 'receipts', code: 'LOST', count: 1 } as const
+  assert.equal(nextSubmission(reconcile(planSubmissions({ ...lost, records: [gap, ...lost.records] }), { events: [init], head: 'i0' })).reason, 'STOP_UNCERTAIN')
+  // The ledger knows of open work that this run never showed, and the first receipt after the stop proves it.
+  assert.deepEqual(next([stop]), ['job job-1', 'WORK_OPEN', 'stopped'])
+  assert.deepEqual(next([{ ...stop, at_us: 43_000 }, receipt('failed', 24, { started_us: 1000, wall_us: 49_000 }, { at_us: 50_000 })]), ['stop', 'STOP_UNCERTAIN', 'unknown'])
+})
+
+test('work that the ledger holds, or can never take, blocks nothing', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const entry = (id: string, action: string, args: Record<string, unknown>, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [] as string[], ...over })
+  const init = entry('i0', 'init', { config: { run_id: 'ledger-run' } })
+  const next = (events: readonly unknown[], ledger: LedgerDocument) => nextSubmission(reconcile(planSubmissions(runOf(events), ledgerWork(ledger)), ledger))
+  const started = event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, at('call'))
+  const ended = event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, at('end', ['call']))
+  const stop = boundary({ returned: true }, at('stop'))
+  const calling = [init, entry('i1', 'call-start', { call: 'c1', model: 'other', started_us: 1 })]
+  assert.equal(next([started, ended, stop], { events: [...calling, entry('i2', 'call-end', { call: 'c1', ended_us: 9, provider_us: null })], head: 'i2' }).next?.action, 'boundary')
+  assert.equal(next([started, ended, stop], { events: calling, head: 'i1' }).next?.action, 'call-end', 'the host reported the end, so it submits it')
+
+  // The ledger's decision also cites the issue event, which no run contains.
+  const events = [receipt('succeeded', 5, {}, at('r1')), event('observe', {}, { ...at('seen', ['r1']), ...lead }), event('decision', { decision: 'd2' }, { ...at('d', ['seen']), ...lead }),
+    event('job', { job: 'job-2', kind: 'optics', input_sha256: INPUT }, { ...at('j2', ['d']), ...lead }), receipt('failed', 5, { job: 'job-2', execution: 'exec-2' }, at('r2')), stop]
+  const first = planSubmissions(runOf(events), { ledgerJobs: ['job-1'] }).submissions[0]!
+  const document = [init, entry('i1', 'job', { job: 'job-1', input_sha256: INPUT }), entry('i2', 'receipt', { ...first.data, run_id: 'ledger-run' }, { instance: 'host-1' }), entry('i3', 'observe', {}, { causes: ['i2'] }),
+    entry('i4', 'decision', { decision: 'd2' }, { causes: ['i0', 'i3'] }), entry('i5', 'job', { job: 'job-2', input_sha256: INPUT }, { causes: ['i4'] })]
+  assert.deepEqual(next(events, { events: document, head: 'i5' }).next?.data.job, 'job-2')
+  assert.throws(() => next(events, { events: [...document.slice(0, 5), entry('i5', 'job', { job: 'job-2', input_sha256: 'c'.repeat(64) })], head: 'i5' }), { code: 'LEDGER_DIVERGED' })
+
+  const { plan, held } = plans([receipt('running', 1100, {}, at('limit')), event('call-start', { call: 'c9', model: 'mock', started_us: 1 }, { ...at('late'), ...lead }),
+    event('call-end', { call: 'c9', ended_us: 9, provider_us: null }, { ...at('late-end'), ...lead }), receipt('cancelled', 1150, {}, at('final'))])
+  assert.deepEqual([plan.submissions.map(item => item.source_id), held, plan.waits_for], [['limit', 'final'], ['AFTER_STOP:late', 'CALL_UNCOMMITTED:late-end'], null])
 })
 
 test('equal team events are matched by what caused them', () => {
