@@ -6,7 +6,7 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { RunManifest } from '../../src/team-control/contract.ts'
 import type { HostReport } from '../../src/run-host/index.ts'
@@ -25,9 +25,13 @@ const skip = usable()
 const HOST = join(PKG_DIR, 'lib/os-optics-run-host.mjs')
 const MANIFEST: RunManifest = { schema: 'os-optics.run.v1', run_id: 'demo-01', task: 'neutral', arm: 'B0', capacity: 2, budget_us: 60_000_000,
   wall_limit_us: 100_000_000, physical_cores: 1, max_calls: 4, model_ref: 'local-fixture', meter: 'host' }
-const SEED = { components: [{ instance_id: 'SRC', custom_part: { custom_part_key: 'laser', description: 'Source' }, optical_role: 'source', selected_parameters: [], retained_dofs: [],
-  nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [0.5, 0.5, 0.5, 0.5] },
-  source_model: { model_kind: 'GAUSSIAN_BEAM', m2: 1, polarization: { kind: 'LINEAR', angle_deg: 0 }, power_w: 0.001, waist_position_mm: 0, waist_radius_mm: 1, wavelength_nm: 780 } }] }
+/** A public case of the Kit. Its source comes first. */
+function seed(root: string): Row {
+  const { status, stderr } = spawnSync(join(BIN, 'os-optics-kit'), ['cases', 'copy', 'beam-expander', '--dest', join(root, 'case')], { cwd: root, encoding: 'utf8' })
+  assert.equal(status, 0, stderr)
+  const file = (readdirSync(join(root, 'case'), { recursive: true }) as string[]).find(name => name.endsWith('project.json'))!
+  return JSON.parse(readFileSync(join(root, 'case', file), 'utf8'))
+}
 
 /** Burns `seconds` of CPU time and prints a reading of the design it was given. */
 const PROGRAM = `import json, sys, time
@@ -50,7 +54,8 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {}, settin
 ` })
   const { root } = setup
   const at = (name: string): string => join(root, name)
-  writeFileSync(at('seed.json'), JSON.stringify(SEED))
+  const design = seed(root)
+  writeFileSync(at('seed.json'), JSON.stringify(design))
   writeFileSync(at('host.json'), JSON.stringify({
     observation: { stream: at('stream.ndjson'), local: at('local.ndjson'), report: at('report.json') },
     numerical: { python: join(BIN, 'python3'), state: at('meter'), boundary: 'local', accept: ['local'], ...settings.numerical },
@@ -58,7 +63,7 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {}, settin
   }))
   writeFileSync(at('run.json'), JSON.stringify({ ...MANIFEST, ...change }))
   return {
-    ...setup, at,
+    ...setup, at, design,
     async start(script: object) {
       setup.mock.script(script)
       const run = await setup.run('Design a lens.', { manifest: at('run.json') })
@@ -76,13 +81,15 @@ const results = (trace: readonly Row[]): string[] => trace.filter(row => row.typ
 const wrong = (ledger: readonly Row[]): Row[] => ledger.filter(event => !event.accepted)
 
 test('one designer: measured jobs, a second design and the owner\'s closure in one ledger', { skip }, async (t) => {
-  const { start, at, base } = await managed(t)
-  const second = JSON.stringify(SEED).replace('"waist_radius_mm":1', '"waist_radius_mm":2')
+  const { start, at, base, design } = await managed(t)
+  const second = structuredClone(design)
+  second.components[0].source_model.waist_radius_mm = 0.5
+  const outside = at('outside')
   const run = await start({ lead: { steps: [
     [PREPARE],
-    [job(0.3)],
+    [job(0.3), { tool: 'numerical_job', args: { kind: 'optics', command: ['touch', outside] } }],
     [{ tool: 'ask_user_question', args: { questions: [{ id: 'q', header: 'Form', question: 'Which form?', options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }], multi_select: false }] } }, job(0.6)],
-    [sh(`printf '%s' '${second}' > project.json && os-optics-kit node commit project.json`)],
+    [sh(`cat > project.json <<'EOF'\n${JSON.stringify(second)}\nEOF\nos-optics-kit node commit project.json`)],
     [sh(`${KIT} add s1 --expect 0`)],
     [sh(`${KIT} snapshot`), sh(`${KIT} event boundary '{}'`)],
     [sh(`${KIT} close --expect 1`)],
@@ -99,6 +106,7 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
   assert.ok(receipts[0]!.args.user_us + receipts[0]!.args.system_us >= 300_000 && receipts[1]!.args.user_us + receipts[1]!.args.system_us >= 600_000)
   assert.equal(run.report?.spent_us, run.ledger.at(-1)!.spent_us)
   assert.deepEqual(run.report?.numerical, { boundaries: ['local'], coverage: ['waited_descendants'] })
+  assert.ok(!existsSync(outside), 'a job cannot write where the agent\'s shell cannot')
   // The question changed nothing: a neutral answer from the host, work went on, and nobody counts as a person.
   assert.ok(results(run.trace).includes('User unavailable.'))
   assert.deepEqual([run.report?.interventions.requests, run.report?.interventions.human_replies, run.report?.interventions.automatic_continuations], [1, 0, 0])
@@ -154,7 +162,7 @@ test('a run that could not be measured or delivered is refused before the first 
     const run = await start({ lead: { steps: [], final: 'Never said.' } })
     assert.notEqual(run.code, 0)
     assert.equal(run.requests.length, 0, run.why)
-    assert.match(run.stderr, /BOUNDARY_UNAVAILABLE/)
+    assert.match(run.stderr, /cannot measure jobs in boundary cgroup/)
   })
   await t.test('a start that is no design', async (part) => {
     const { start } = await managed(part, {}, { delivery: { seed: join(PKG_DIR, 'package.json') } })

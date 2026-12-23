@@ -825,8 +825,8 @@ export interface ScopeInput {
 }
 
 /**
- * Tools that run one program outside the shell's sandbox, with an array `command` (a managed run's `numerical_job`).
- * What the program writes cannot be told or confined, so every call counts as a write.
+ * Tools that run one program without a shell, with an array `command` (a managed run's `numerical_job`). It gets the file
+ * sandbox of the agent's shell, but what it writes cannot be told beforehand, so every call counts as a write.
  */
 export const PROGRAM_TOOLS: ReadonlySet<string> = new Set(['numerical_job'])
 

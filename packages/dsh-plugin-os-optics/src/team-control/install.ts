@@ -21,6 +21,8 @@ import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import type {} from '@deepseek-ai/dsh-sandbox'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-shell-env'
 import { designBindings } from '../design-binding.ts'
 import type { Trial } from '../farema.ts'
@@ -208,6 +210,13 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     folderOf: (agent, signal) => folders.ensure(agent, signal),
     environmentOf: exec => shellEnv.collect(exec as ToolExecution),
     ticketOf: exec => tickets.get(exec),
+    async confine(agent, argv, signal) {
+      const policy = ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
+      const sandbox = ctx.get('sandbox')
+      // Without a sandbox service the agent's shell has none either. One that cannot confine throws, and nothing starts.
+      if (sandbox === undefined || policy === undefined || policy.mode === 'danger-full-access') return argv
+      return (await sandbox.confine(argv, { ...policy, mode: policy.mode }, signal)).argv
+    },
   })
   const teamToolNames: ReadonlySet<string> = new Set(team.map(tool => tool.name))
   for (const tool of team) registry.register(tool)

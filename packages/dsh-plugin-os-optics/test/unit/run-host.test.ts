@@ -42,7 +42,7 @@ test('a setting that could only fail during the run is refused before it', (t) =
 })
 
 const request = (job: string, behaviour: string, more: Partial<NumericalRequest> = {}): NumericalRequest => ({ run_id: 'r1', job, attempt: 1, kind: 'optics',
-  input_sha256: digest, remaining_us: 1000, deadline_us: 60_000_000, now_us: 7, origin_us: 0, physical_cores: 1, argv: [behaviour], cwd: tmpdir(),
+  input_sha256: digest, remaining_us: 1000, deadline_us: 60_000_000, now_us: 7, origin_us: 0, physical_cores: 1, argv: ['the agent\'s words'], launch: [behaviour], cwd: tmpdir(),
   input_document: '{}', inputs: [], environment: {}, ...more })
 
 test('a job is reported as the meter measured it, and what never started costs nothing', { skip }, async (t) => {
@@ -131,7 +131,9 @@ test('one writer records the team and the host in order and settles the ledger',
   say(70, 'owner', 'designer', 'call-end', { call: 'c1', ended_us: 70, provider_us: null }, [call])
   await new Promise(resolve => setTimeout(resolve, 60))
   assert.equal(written().length, 4, 'nothing is written while an agent edits')
-  assert.deepEqual(await ledger.leave(), { closed: false })
+  await ledger.enter()
+  assert.equal(written().length, 7, 'another agent does not wait for the first one')
+  assert.deepEqual([await ledger.leave(), await ledger.leave()], [{ closed: false }, { closed: false }])
   say(80, 'host-1', 'host', 'run-state', { ...FLAGS, returned: true })
   await ledger.finish()
   assert.deepEqual(written().slice(4).map(({ action }) => action), ['call-start', 'observe', 'call-end', 'boundary'])

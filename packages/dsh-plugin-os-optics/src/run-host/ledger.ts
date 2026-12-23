@@ -125,8 +125,9 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
   result: LedgerSummary | undefined
   private writer: LedgerWriter | undefined
   private bridge: Bridge | undefined
-  private lock: Promise<void> = Promise.resolve()
-  private held: (() => void) | undefined
+  private work: Promise<unknown> = Promise.resolve()
+  /** Tool calls that use the Kit now. */
+  private holders = 0
   private scheduled = false
   private readonly config: DeliveryConfig
   private readonly manifest: RunManifest
@@ -158,43 +159,31 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
 
   /** Something was recorded. */
   notify(): void {
-    if (this.scheduled || this.writer === undefined || this.result !== undefined) return
+    if (this.scheduled || this.holders > 0 || this.writer === undefined || this.result !== undefined) return
     this.scheduled = true
     void sleep(DEBOUNCE_MS, undefined, { ref: false }).then(async () => {
       this.scheduled = false
       // The refusal comes back at the next `enter`, `freeze` or `finish`.
-      await this.alone(() => this.writer!.drain()).catch(() => {})
+      if (this.holders === 0) await this.alone(() => this.writer!.drain()).catch(() => {})
     })
   }
 
-  private async acquire(): Promise<() => void> {
-    const before = this.lock
-    let release!: () => void
-    this.lock = new Promise((resolve) => { release = resolve })
-    await before
-    return release
-  }
-
-  private async alone<T>(work: () => Promise<T>): Promise<T> {
-    const release = await this.acquire()
-    try { return await work() } finally { release() }
+  /** One after another. */
+  private alone<T>(work: () => Promise<T>): Promise<T> {
+    const done = this.work.then(work)
+    this.work = done.catch(() => {})
+    return done
   }
 
   async enter(): Promise<void> {
-    const release = await this.acquire()
-    try { await this.writer!.drain() } catch (error) { release(); throw error }
-    this.held = release
+    this.holders++
+    try { await this.alone(() => this.writer!.drain()) } catch (error) { this.holders--; throw error }
   }
 
-  leave(): Promise<{ closed: boolean }> {
-    const release = this.held
-    this.held = undefined
-    try {
-      return Promise.resolve({ closed: this.writer!.read().events.some(event => event.accepted && event.action === 'close') })
-    } finally {
-      release?.()
-      this.notify()
-    }
+  async leave(): Promise<{ closed: boolean }> {
+    this.holders--
+    this.notify()
+    return { closed: this.writer!.read().events.some(event => event.accepted && event.action === 'close') }
   }
 
   freeze({ review }: { review: string }): Promise<FrozenPackets> {
@@ -220,7 +209,6 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
 
   async finish(): Promise<void> {
     if (this.writer === undefined) return
-    this.held?.()
     try {
       await this.alone(async () => {
         const writer = this.writer!

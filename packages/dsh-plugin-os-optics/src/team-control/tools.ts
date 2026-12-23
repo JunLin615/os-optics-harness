@@ -57,6 +57,8 @@ export interface ToolHost {
   folderOf(agent: Agent, signal: AbortSignal): Promise<string>
   /** The managed variables of a shell call. */
   environmentOf(exec: object): Readonly<Record<string, string>>
+  /** The command inside the file sandbox of the agent's shell, if it has one. */
+  confine(agent: Agent, argv: readonly string[], signal: AbortSignal): Promise<readonly string[]>
   /** The ticket a `numerical_job` got when it was allowed. */
   ticketOf(exec: object): JobTicket | undefined
 }
@@ -158,8 +160,9 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
         if (ticket === undefined) throw controller.invalidJob(actor, new RunControlError('JOB_INVALID', 'This job was never allowed.'))
         const cwd = await host.folderOf(exec.agent!, exec.signal)
         const input = await jobInputs(args.command, args.inputs ?? [], cwd).catch((error: unknown) => { throw controller.invalidJob(actor, error) })
+        const launch = await host.confine(exec.agent!, args.command, exec.signal)
         const { job, receipt, output: result, charged_us } = await controller.runJob(ticket, {
-          kind: args.kind as typeof JOB_KINDS[number], argv: args.command, cwd, environment: host.environmentOf(exec), ...input,
+          kind: args.kind as typeof JOB_KINDS[number], argv: args.command, launch, cwd, environment: host.environmentOf(exec), ...input,
         }, exec.signal)
         return say({ job, status: receipt.status, ...(receipt.verified ? {} : { verified: false }), charged_us, ...(receipt.measurements === undefined ? {} : { readings: receipt.measurements }),
                      ...(result === undefined ? {} : { output: result }) })

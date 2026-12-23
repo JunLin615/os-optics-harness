@@ -70,13 +70,13 @@ export class KitMeter implements NumericalProvider {
   }
 
   async run(request: NumericalRequest, { signal, onReceipt }: { signal: AbortSignal; onReceipt(receipt: Receipt): void }): Promise<NumericalResult> {
-    const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv, cwd, environment, input_document } = request
+    const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, launch, cwd, environment, input_document } = request
     const document = join(this.config.state, 'inputs', sha256(input_document) + '.json')
     writeFileSync(document, input_document, { mode: 0o600 })
     const files = this.keep(request.inputs)
     await this.open(request.origin_us)
     this.running.set(job, onReceipt)
-    const { id, answer } = this.bridge!.request<Outcome>('run', { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv, cwd,
+    const { id, answer } = this.bridge!.request<Outcome>('run', { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv: launch, cwd,
       env: environment, inputs: [document, ...request.inputs] })
     const cancel = (): void => { void this.bridge!.call('cancel', { job: id }).catch(() => {}) }
     if (signal.aborted) cancel()

@@ -108,6 +108,7 @@ export interface Receipt {
   readonly user_us: number
   readonly system_us: number
   readonly wall_us: number
+  /** True on a terminal receipt. Absent or false while the job runs. */
   readonly reconciled?: boolean
   /** Required on, and only allowed with, `succeeded`. */
   readonly result_sha256?: string
@@ -268,7 +269,13 @@ export interface NumericalRequest {
   /** What the machine's monotonic clock (`process.hrtime`) read at time zero, in microseconds. */
   readonly origin_us: number
   readonly physical_cores: number
+  /** The command as the agent gave it. */
   readonly argv: readonly string[]
+  /**
+   * What to start: `argv` inside the file sandbox that the agent's shell commands get, or `argv` itself without one. A provider
+   * that starts `argv` lets the agent write where its shell cannot.
+   */
+  readonly launch: readonly string[]
   readonly cwd: string
   /**
    * What `input_sha256` covers, by the Kit's rule for input files: the digest of `input_document` if there are no `inputs`, else
@@ -363,7 +370,8 @@ export interface DeliveryProvider {
   issue(start: DeliveryStart): Promise<void>
   /**
    * Called before a tool call that uses the Kit. It resolves once the ledger holds everything reported so far that it can take.
-   * Until the matching `leave`, the provider writes nothing, so the reading an edit has to name stays valid.
+   * Until the matching `leave`, the provider writes nothing more on its own, so what the call reads stays valid. Several calls
+   * can be in at once. Each of them, a review and the end of the run still bring the ledger up to date.
    */
   enter(): Promise<void>
   /** `closed`: the owner has closed the delivery. */

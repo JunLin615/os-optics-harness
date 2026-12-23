@@ -91,7 +91,7 @@ interface Track {
 }
 /** What a numerical job acts on, fixed before anything is prepared for it. No other task ever takes its place. */
 export interface JobTicket { readonly instance: string; /** Absent for the owner's own work. */ readonly task?: { readonly id: string } }
-export type JobInput = Pick<NumericalRequest, 'kind' | 'input_sha256' | 'input_document' | 'inputs' | 'environment' | 'argv' | 'cwd'>
+export type JobInput = Pick<NumericalRequest, 'kind' | 'input_sha256' | 'input_document' | 'inputs' | 'environment' | 'argv' | 'launch' | 'cwd'>
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
@@ -881,7 +881,7 @@ export class RunController {
         const running = provider.run({
           run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
           remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
-          origin_us: this.zero ?? 0, physical_cores: this.manifest.physical_cores, argv: [...input.argv], cwd: input.cwd,
+          origin_us: this.zero ?? 0, physical_cores: this.manifest.physical_cores, argv: [...input.argv], launch: [...input.launch], cwd: input.cwd,
           input_document: input.input_document, inputs: [...input.inputs], environment: { ...input.environment },
         }, {
           signal: stop,
@@ -1000,7 +1000,7 @@ export class RunController {
     if (!['running', 'succeeded', 'failed', 'cancelled', 'transient'].includes(receipt.status) || typeof receipt.verified !== 'boolean') bad('a receipt has an invalid status')
     if (!forward) bad('a cumulative counter is invalid or went backwards')
     if (track.latest !== undefined && track.latest.status !== 'running') bad('a receipt followed the terminal one')
-    if (receipt.status === 'running' ? receipt.reconciled !== undefined || receipt.result_sha256 !== undefined || receipt.measurements !== undefined
+    if (receipt.status === 'running' ? (receipt.reconciled ?? false) !== false || receipt.result_sha256 !== undefined || receipt.measurements !== undefined
       : receipt.reconciled !== true) bad('only a terminal receipt is reconciled and carries a result')
     if ((receipt.status === 'succeeded') !== (receipt.result_sha256 !== undefined)
         || (receipt.result_sha256 !== undefined && (typeof receipt.result_sha256 !== 'string' || !DIGEST.test(receipt.result_sha256)))) {

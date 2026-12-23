@@ -264,7 +264,7 @@ async function read(controller: RunController, instance: string, request: Outbou
   call.end(outcome)
   return call
 }
-const JOB = { kind: 'optics' as const, input_sha256: 'a'.repeat(64), input_document: '{}', inputs: [], environment: {}, argv: ['x'], cwd: '/w' }
+const JOB = { kind: 'optics' as const, input_sha256: 'a'.repeat(64), input_document: '{}', inputs: [], environment: {}, argv: ['x'], launch: ['x'], cwd: '/w' }
 /** Ask for a job and run it at once. */
 const compute = async (controller: RunController, actor: string, { task_id, ...input }: JobInput & { task_id?: string }, signal: AbortSignal) =>
   controller.runJob(controller.checkJob(actor, task_id), input, signal)
@@ -411,7 +411,9 @@ describe('controller', () => {
     const { controller, events, of } = setup({}, { async run(request, { onReceipt }) {
       attempts.push(request.attempt)
       const running = receiptOf(request, { status: 'running', user_us: 20, system_us: 4 })
-      delete (running as any).reconciled
+      // Both forms say that the job goes on.
+      if (request.attempt === 1) delete (running as any).reconciled
+      else (running as any).reconciled = false
       onReceipt(running)
       onReceipt(running)
       const end = receiptOf(request, request.attempt === 1 ? { status: 'transient' } : {})
@@ -992,7 +994,7 @@ describe('the mandate of a job', () => {
     const exec = { agent: { id: 's1' }, signal: never, arguments: {} }
     const ticket = controller.checkJob('s1', undefined)
     const tool = teamTools(controller, {
-      folderOf: () => new Promise((resolve) => { prepared = resolve }), environmentOf: () => ({}), ticketOf: item => item === exec ? ticket : undefined,
+      folderOf: () => new Promise((resolve) => { prepared = resolve }), environmentOf: () => ({}), confine: async (_agent, argv) => argv, ticketOf: item => item === exec ? ticket : undefined,
     }).find(item => item.name === 'numerical_job')!
     const job = (tool.execute as any)({ kind: 'optics', command: ['true'] }, exec) as Promise<string>
     const refused = assert.rejects(job, code('TASK_MOVED'))
@@ -1332,11 +1334,12 @@ describe('the inputs of a job', () => {
     const seen: NumericalRequest[] = []
     const { controller } = setup({}, { run: async (request) => { seen.push(request); return { receipt: receiptOf(request, {}) } } })
     const exec = { agent: { id: 'root' }, signal: never, arguments: {} }
-    const tool = teamTools(controller, { folderOf: async () => cwd, environmentOf: (item): Record<string, string> => item === exec ? { DSH_X: '1' } : {}, ticketOf: () => controller.checkJob('root', undefined) })
+    const tool = teamTools(controller, { folderOf: async () => cwd, environmentOf: (item): Record<string, string> => item === exec ? { DSH_X: '1' } : {}, confine: async (_agent, argv) => ['sandbox', ...argv], ticketOf: () => controller.checkJob('root', undefined) })
       .find(item => item.name === 'numerical_job')!
     await (tool.execute as any)({ kind: 'optics', command: ['python3', 'run.py'] }, exec)
     const [request] = seen
     assert.deepEqual([request!.environment, request!.inputs, request!.cwd, request!.argv], [{ DSH_X: '1' }, [join(cwd, 'run.py')], cwd, ['python3', 'run.py']])
+    assert.deepEqual(request!.launch, ['sandbox', 'python3', 'run.py'], 'the provider starts it in the sandbox of the agent\'s shell')
     assert.deepEqual(JSON.parse(request!.input_document), { command: ['python3', 'run.py'], inputs: ['run.py'] })
     assert.equal(request!.origin_us, 10, 'the first reading of the stand-in clock, taken at time zero')
   })
