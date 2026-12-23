@@ -91,11 +91,11 @@ test('test support counts for the browser only when a browser spec loads it, dir
   write('fixtures/served/server.mjs', '')
   const loaded = browserSupport(root)
   assert.deepEqual([...loaded].sort(), ['fixtures/served', 'support/direct', 'support/indirect'])
-  const run = (file, known = loaded) => plan({ files: [`${P}test/${file}`], specs, support: known })
+  const run = (file, more = { support: loaded }) => plan({ files: [`${P}test/${file}`], specs, ...more })
   assert.deepEqual(run('support/indirect.ts').specs, specs)
   assert.deepEqual([run('support/other.ts').browser, run('support/other.ts').integration], [false, true])
   assert.equal(run('fixtures/unused/data.json').browser, false)
-  assert.deepEqual(run('fixtures/unused/data.json', undefined).specs, specs, 'unknown use counts as use')
+  assert.deepEqual(run('fixtures/unused/data.json', {}).specs, specs, 'unknown use counts as use')
   assert.ok(support.has('fixtures/mock-model') && support.has('fixtures/viewer-stub') && !support.has('fixtures/kit-shim'))
 })
 
