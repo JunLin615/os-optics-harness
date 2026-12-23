@@ -189,7 +189,7 @@ reviewer context and disabled handoffs are refused.
   `node reproduce`, needs a job too. A job runs in the solution folder of the conversation's requirement, under the same rules as
   a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its input digest
   covers the command, the declared inputs and every file of the folder that the command names. The provider gets the variables a
-  shell of that agent would have. The agent reads the program's output, also when it failed, but not after a cancellation or once
+  shell of that agent would have, and starts the program in the file sandbox of that shell. The agent reads the program's output, also when it failed, but not after a cancellation or once
   the run has stopped. The cost of a job counts even when its result is refused. Its readings reach the team's history and a
   reviewer only with an accepted, verified final receipt. The agent that asked for an unverified job is told that it is unverified. With `manual`,
   nothing is metered and the shell is unrestricted, so a post without a task is told, not stopped.

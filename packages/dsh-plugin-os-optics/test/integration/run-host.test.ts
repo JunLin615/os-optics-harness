@@ -5,7 +5,7 @@
  */
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawnSync, type ChildProcess } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { RunManifest } from '../../src/team-control/contract.ts'
@@ -14,6 +14,8 @@ import type { LedgerSummary } from '../../src/run-host/ledger.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
+// @ts-expect-error -- plain ESM mock
+import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
 const usable = (): string | false => {
@@ -64,9 +66,10 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {}, settin
   writeFileSync(at('run.json'), JSON.stringify({ ...MANIFEST, ...change }))
   return {
     ...setup, at, design,
-    async start(script: object) {
-      setup.mock.script(script)
-      const run = await setup.run('Design a lens.', { manifest: at('run.json') })
+    /** A script for the lead and the reviewers, or a task that carries the script of each agent. */
+    async start(script: object | string, started?: (proc: ChildProcess) => void) {
+      if (typeof script !== 'string') setup.mock.script(script)
+      const run = await setup.run(typeof script === 'string' ? `Design a lens. ${script}` : 'Design a lens.', { manifest: at('run.json'), started })
       const report = existsSync(at('report.json')) ? JSON.parse(readFileSync(at('report.json'), 'utf8')) as HostReport : undefined
       const delivery = report?.delivery as LedgerSummary | undefined
       const stream: Row[] = existsSync(at('stream.ndjson')) ? readJsonl(at('stream.ndjson')) : []
@@ -142,6 +145,71 @@ test('a team with a mission review reads the ledger\'s own packets, the disclosu
   for (const hidden of ['RULE-TEXT', 'WHY-TEXT', 'job-1', 'project.json']) assert.ok(!first.includes(hidden), hidden)
   assert.ok(later.includes('RULE-TEXT') && later.includes('WHY-TEXT'))
   assert.deepEqual(asked[0].tools.map((tool: any) => tool.function.name), ['review_submit'])
+})
+
+test('a team: overlapping work, a failed job, a successor whose predecessor\'s job is cancelled, and nothing left out of the ledger', { skip }, async (t) => {
+  const { start, base, workspace } = await managed(t, { arm: 'B1', physical_cores: 2 })
+  const delegate = (post: string, task_id: string, steps: object[]) => ({ tool: 'team_delegate', args: { post, task_id, brief: scriptMarker({ steps, final: 'Reported.' }) } })
+  const finish = (task_id: string) => ({ tool: 'team_finish_task', args: { task_id, result: 'Done.' } })
+  const wait = { tool: 'wait_agent', args: { timeout_ms: 10_000 } }
+  const run = await start(scriptMarker({ steps: [
+    [PREPARE],
+    // Both instances of the first post get this task. The lead replaces the first one while its job runs.
+    [delegate('lens-designer', 'form', [[job(5)], [finish('form')]]),
+      delegate('imaging-optimizer', 'focus', [[job('none')], [sh(`${KIT} add s1 --expect 0`)], [finish('focus')]])],
+    [{ tool: 'ask_user_question', delayMs: 2500, args: { questions: [{ id: 'q', header: 'Form', question: 'Which form?', options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }], multi_select: false }] } }],
+    [{ tool: 'team_replace', args: { post: 'lens-designer', handoff: 'Mind the edge field.' } }],
+    [wait], [wait],
+  ], final: 'Handed over.' }))
+  run.ok()
+  assert.deepEqual([run.report?.status, run.report?.first_stop, run.delivery?.state, run.delivery?.membership.differences], ['settled', 'other_return', 'settled', []], run.why)
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
+  assert.deepEqual(wrong(run.ledger), [])
+  const of = (action: string): Row[] => run.ledger.filter(event => event.action === action)
+  const ends = of('receipt').filter(event => event.args.status !== 'running')
+  assert.deepEqual(ends.map(event => event.args.status).sort(), ['cancelled', 'failed', 'succeeded'], run.why)
+  assert.ok(ends.every(event => event.args.verified && event.args.reconciled))
+  assert.equal(run.report?.spent_us, ends.reduce((sum, event) => sum + event.args.user_us + event.args.system_us, 0), 'a cancelled and a failed job cost what they used')
+  const [first, second] = of('assign').filter(event => event.args.post === 'lens-designer')
+  assert.equal(second!.args.previous, first!.args.instance)
+  // The question was asked while a job ran. It stopped nothing, and the host's answer is no person's.
+  const at = (test: (event: Row) => boolean): number => run.ledger.findIndex(test)
+  const asked = at(event => event.action === 'signal' && event.args.kind === 'request')
+  assert.ok(at(event => event.action === 'receipt' && event.args.status === 'running') < asked && asked < at(event => event.action === 'receipt' && event.args.status === 'cancelled'))
+  assert.deepEqual([run.report?.interventions.requests, run.report?.interventions.human_replies, run.report?.interventions.automatic_continuations], [1, 0, 0])
+  // Only the owner changes the delivery.
+  assert.ok(run.stream.some(row => row.action === 'authorize' && row.args.allowed === false && row.args.code === 'OWNER_ONLY'))
+  assert.equal(of('add').length, 0)
+  // Another process of the Kit reads the same from the ledger alone.
+  const replay = spawnSync(join(BIN, 'os-optics-kit'), ['node', 'portfolio', 'replay', run.delivery!.ledger!], { cwd: workspace, encoding: 'utf8', env: base as NodeJS.ProcessEnv })
+  assert.equal(replay.status, 0, replay.stderr)
+})
+
+test('a host that is killed leaves an interrupted run, which is never reported as settled', { skip }, async (t) => {
+  const { start, at, base } = await managed(t)
+  const run = await start({ lead: { steps: [[PREPARE], [job(0.2)], [job(60)]], final: 'Never said.' } }, (proc) => {
+    const watch = setInterval(() => {
+      const rows: Row[] = existsSync(at('stream.ndjson')) ? readFileSync(at('stream.ndjson'), 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)) : []
+      const receipts = rows.filter(row => row.action === 'receipt').map(row => row.args.status)
+      if (receipts.includes('succeeded') && receipts.at(-1) === 'running') proc.kill('SIGKILL')
+    }, 100)
+    proc.on('close', () => { clearInterval(watch) })
+  })
+  assert.deepEqual([run.code, run.report, run.control], [null, undefined, null])
+  const reconcile = (): Row => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [HOST, 'reconcile', at('local.ndjson'), at('meter')], { encoding: 'utf8', env: base as NodeJS.ProcessEnv })
+    assert.equal(status, 1, stderr)
+    return JSON.parse(stdout)
+  }
+  const summary = reconcile()
+  assert.deepEqual([summary.state, summary.stop], ['open', null], JSON.stringify(summary, null, 1))
+  const events: Row[] = JSON.parse(readFileSync(summary.ledger, 'utf8')).events
+  assert.deepEqual(wrong(events), [])
+  assert.ok(events.some(event => event.action === 'receipt' && event.args.status === 'succeeded'), 'what was measured is kept')
+  assert.equal(reconcile().head, summary.head, 'a second pass adds nothing')
+  const again = JSON.parse(spawnSync(process.execPath, [HOST, 'report', at('stream.ndjson')], { encoding: 'utf8', env: base as NodeJS.ProcessEnv }).stdout)
+  assert.notEqual(again.status, 'settled')
+  assert.equal(again.first_stop, null)
 })
 
 test('the CPU limit is the first stop, and what still ran is cancelled and charged after it', { skip }, async (t) => {

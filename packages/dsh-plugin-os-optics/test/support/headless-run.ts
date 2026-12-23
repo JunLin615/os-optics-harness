@@ -1,7 +1,7 @@
 /** Runs the real one-shot driver on a private profile with the scripted loopback model. */
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -16,7 +16,9 @@ const shim = join(PKG_DIR, 'test/fixtures/kit-shim')
 export type Row = { [key: string]: any }
 type Options = { trial?: string; resume?: string; lan?: boolean; stdin?: boolean; plain?: boolean; legacy?: boolean
   /** A run manifest file for `OS_OPTICS_RUN_MANIFEST`. */
-  manifest?: string }
+  manifest?: string
+  /** Gets the started process, so a test can end it. */
+  started?: (proc: ChildProcess) => void }
 
 export async function fixture(t: TestContext, { rows = '', patch = text => text, kit }: {
   /** A folder with a real `os-optics-kit` and its `python3`, in place of the shim. */ kit?: string
@@ -43,13 +45,14 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text,
       LOCALAPPDATA: join(root, 'local'), APPDATA: join(root, 'appdata') }
       : { OS_OPTICS_ROOT: kit === undefined ? packagedRoot(join(root, 'packaged'), 'posix') : dirname(kit) }),
   }
-  async function run(task: string, { trial, resume, lan, stdin, plain, legacy, manifest }: Options = {}) {
+  async function run(task: string, { trial, resume, lan, stdin, plain, legacy, manifest, started }: Options = {}) {
     const before = mock.requests().length
     const patches = compositionOverlays(['common', ...legacy ? [] : ['headless'], ...lan ? ['lanOnly'] : []])
     const args = [DSH_BIN, '--profile', 'headless', ...patches.flatMap((p: string) => ['--patch', p]),
       ...plain ? [] : ['--json'], ...resume ? ['--session-id', resume] : [], stdin ? '-' : task]
     const env = { ...base, OS_OPTICS_FAREMA: trial, OS_OPTICS_RUN_MANIFEST: manifest }
     const proc = spawn(process.execPath, args, { cwd: workspace, env, timeout: 120_000 })
+    started?.(proc)
     let stdout = ''
     let stderr = ''
     proc.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
