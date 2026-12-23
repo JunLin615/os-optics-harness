@@ -192,11 +192,15 @@ test('a spec runs when a file it imports changes, directly or through another fi
   write('src/client/words.ts', "export { z } from '../shared'")
   write('src/shared.ts', '')
   write('src/other.ts', '')
-  write('test/fixtures/model/server.mjs', '')
+  write('test/fixtures/model/server.mjs', "readFileSync(join(HERE, 'page.js'))")
+  write('test/fixtures/model/page.js', '')
   const reach = specReach(root, ['a', 'b'])
-  assert.deepEqual([...reach.get('a')].sort(), [`${P}src/client/words.ts`, `${P}src/shared.ts`, `${P}test/e2e/a.spec.ts`, `${P}test/fixtures/model/server.mjs`])
+  assert.deepEqual([...reach.get('a')].sort(), [`${P}src/client/words.ts`, `${P}src/shared.ts`, `${P}test/e2e/a.spec.ts`,
+    `${P}test/fixtures/model/page.js`, `${P}test/fixtures/model/server.mjs`], 'a served file of a loaded fixture counts')
   assert.deepEqual([...reach.get('b')].sort(), [`${P}src/other.ts`, `${P}test/e2e/b.spec.ts`])
-  // In this repository: every file a spec imports, planned alone, selects that spec.
+  // In this repository: every file a spec imports, planned alone, selects that spec; so does the Viewer stub page.
+  const page = `${P}test/fixtures/viewer-stub/page.js`
+  assert.ok(['header-brand', 'design-binding', 'start-view'].every((spec) => specReach().get(spec).has(page)))
   const real = specReach()
   for (const [spec, files] of real) {
     for (const file of files) assert.ok(plan({ files: [file], specs, support, reach: real }).specs.includes(spec), `${file} selects ${spec}`)

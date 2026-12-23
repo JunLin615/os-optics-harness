@@ -286,6 +286,14 @@ export function specReach(root = ROOT, specs = existingSpecs(root)) {
       }
     }
     visit(join(root, SPEC_DIR, `${spec}.spec.ts`))
+    // A fixture folder is one unit: its server reads and serves its other files (viewer-stub/page.js) unimported.
+    const folders = new Set([...seen].map((path) => /^(.*\/test\/fixtures\/[^/]+)\//.exec(path)?.[1]).filter(Boolean))
+    for (const folder of folders) {
+      for (const name of readdirSync(join(root, folder), { recursive: true })) {
+        const file = join(root, folder, String(name))
+        if (statSync(file).isFile()) visit(file)
+      }
+    }
     reach.set(spec, seen)
   }
   return reach
