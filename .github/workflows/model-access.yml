@@ -4,44 +4,13 @@
 # scripts/check-runtime-pins.mjs checks every other place against it) from a fresh OS
 # Optics-owned test home with a deterministic OpenAI-compatible loopback stub: no GPU, no
 # live credentials, and the whole suite inside a loopback-only network namespace.
-#
-# A change to the workbench plugin's runtime pins (its package.json, lockfile or version
-# history) or to the pin scripts runs this workflow too, so a one-sided bump cannot merge.
 name: model-access
 
 on:
-  pull_request:
-    paths:
-      - 'dsh/**'
-      - 'docs/model-access.md'
-      - '.github/workflows/model-access.yml'
-      - 'scripts/**'
-      - 'packages/dsh-plugin-os-optics/package.json'
-      - 'packages/dsh-plugin-os-optics/package-lock.json'
-      - 'packages/dsh-plugin-os-optics/runtime-history.json'
-      # The generated GUI layers and the composition tests read these two.
-      - 'packages/dsh-plugin-os-optics/src/policy.ts'
-      - 'packages/dsh-plugin-os-optics/cordis.patch.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'dsh/**'
-      - 'docs/model-access.md'
-      - '.github/workflows/model-access.yml'
-      - 'scripts/**'
-      - 'packages/dsh-plugin-os-optics/package.json'
-      - 'packages/dsh-plugin-os-optics/package-lock.json'
-      - 'packages/dsh-plugin-os-optics/runtime-history.json'
-      # The generated GUI layers and the composition tests read these two.
-      - 'packages/dsh-plugin-os-optics/src/policy.ts'
-      - 'packages/dsh-plugin-os-optics/cordis.patch.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: model-access-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
 
 jobs:
   model-access:

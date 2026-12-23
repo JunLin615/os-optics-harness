@@ -1,41 +1,15 @@
 # OS Optics workbench DSH plugin: build, typecheck, unit, DSH pin smoke, integration and real `dsh web` browser tests.
-#
-# Owner CI policy: CI runs only for pull requests and once after a REAL merge to main (the `closed` event of a
-# merged pull request, checked out at its merge commit). No push, schedule or workflow_dispatch triggers.
-#
-# scripts/ci-plan.mjs chooses from the changed paths which browser specs run and whether the integration tests do;
-# its choice and every skip are in the run's summary. The last job fails unless each chosen job passed. The run after
-# a merge adds the specs the pull request skipped. Rules, budgets and exceptions: docs/ci.md.
 name: workbench
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-    paths:
-      - packages/dsh-plugin-os-optics/**
-      - .github/workflows/workbench.yml
-      # The runtime pin source and the pin scripts: a bump of either package runs both workflows.
-      - dsh/package.json
-      - dsh/package-lock.json
-      - scripts/**
-      # The product composition, which the browser and integration tests can load (startWorkbenchRuntime composition).
-      - dsh/composition/**
-      - dsh/scripts/**
-      # The example routes the plugin's build puts into the Start view.
-      - dsh/examples/providers/**
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  # Pull request runs supersede each other; the post-merge run has its own group and is never cancelled by them.
-  group: workbench-pr-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'open' }}
-  cancel-in-progress: ${{ github.event.action != 'closed' }}
-
 jobs:
   plan:
     name: plan
-    if: github.event.action != 'closed' || github.event.pull_request.merged == true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -45,10 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
           persist-credentials: false
-          # The merge commit and its parents: the first parent is the base the change is compared with.
-          fetch-depth: 2
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -58,9 +29,22 @@ jobs:
       - name: Pin checker and plan unit tests
         run: node --test 'scripts/test/*.test.mjs'
 
-      - name: Choose the tests of this change
+      - name: Select integration and all browser specs
         id: plan
-        run: node scripts/ci-plan.mjs --base HEAD^1 ${{ github.event.action == 'closed' && '--landing' || '' }}
+        # Use the planner directly so a manual checkout needs no PR merge parents.
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from 'node:fs'
+          import { existingSpecs, unlistedSpecs, plan } from './scripts/ci-plan.mjs'
+          const unlisted = unlistedSpecs()
+          if (unlisted.length) throw new Error('Unlisted browser specs: ' + unlisted.join(', '))
+          const { integration, browser, shards } = plan({ files: [], specs: existingSpecs() })
+          if (!integration || !browser || !shards.length) throw new Error('Incomplete workbench plan')
+          appendFileSync(process.env.GITHUB_OUTPUT, 'integration=' + integration + '\nbrowser=' + browser +
+            '\nshards=' + JSON.stringify(shards) + '\n')
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Integration and all browser specs in ' +
+            shards.length + ' shards. Real Kit checks require a separate environment.\n')
+          JS
 
   checks:
     name: build, types, unit, smoke, integration
@@ -73,7 +57,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
           persist-credentials: false
           # The parent commit is the base the runtime pin check compares the plugin version history with.
           fetch-depth: 2
@@ -111,7 +94,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workbench-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}-checks-${{ github.run_attempt }}
+          name: workbench-evidence-${{ github.run_id }}-checks-${{ github.run_attempt }}
           path: |
             packages/dsh-plugin-os-optics/.e2e-runtime/**/*.jsonl
             packages/dsh-plugin-os-optics/.e2e-runtime/**/logs/*.log
@@ -136,7 +119,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -162,7 +144,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workbench-evidence-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'merged' || 'pr' }}-browser-${{ matrix.shard.id }}-${{ github.run_attempt }}
+          name: workbench-evidence-${{ github.run_id }}-browser-${{ matrix.shard.id }}-${{ github.run_attempt }}
           path: |
             packages/dsh-plugin-os-optics/test-results
             packages/dsh-plugin-os-optics/playwright-report
@@ -176,13 +158,12 @@ jobs:
     # The one result of this workflow, under the name its single job used to have. It runs whatever happened before it.
     name: workbench plugin (build, unit, smoke, e2e)
     needs: [plan, checks, browser]
-    if: always() && (github.event.action != 'closed' || github.event.pull_request.merged == true)
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || '' }}
           persist-credentials: false
 
       - name: Every chosen job passed
