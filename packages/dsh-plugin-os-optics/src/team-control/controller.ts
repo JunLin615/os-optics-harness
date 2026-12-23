@@ -10,10 +10,10 @@ import { canonicalDigest, canonicalJson, frozenCopy, sortedJson } from './canoni
 import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
 import {
   DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
-  type Coverage, type DesignPost, type DiagnosticArgs, type JobKind, type LedgerArgs, type NumericalProvider, type Observe,
-  type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
+  type Coverage, type DeliveryProvider, type DeliveryStart, type DesignPost, type DiagnosticArgs, type FrozenPackets, type JobKind, type LedgerArgs,
+  type NumericalProvider, type NumericalRequest, type Observe, type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
 } from './contract.ts'
-import { buildPackets, checkPackets, PacketError, ranked, RUNTIME_OMITS, runtimeOmits, validReadings, type Evidence, type Packets } from './review-packet.ts'
+import { buildPackets, checkPackets, PacketError, ranked, RUNTIME_OMITS, runtimeOmits, validReadings, type Evidence, type Material, type Packets } from './review-packet.ts'
 
 /** What the controller needs from the runtime. */
 export interface TeamHost {
@@ -57,7 +57,25 @@ export interface HistoryEntry { readonly seq: number; readonly from: string; rea
 type Verdict = LedgerArgs['judgment']['verdict']
 type Stage = LedgerArgs['judgment']['stage']
 
-interface Instance { readonly id: string; readonly role: Role; readonly name: string; readonly review?: Review; live: boolean; lastEvent?: string }
+interface Instance {
+  readonly id: string
+  readonly role: Role
+  readonly name: string
+  readonly review?: Review
+  live: boolean
+  lastEvent?: string
+  /** The event that gave it its post. */
+  assigned?: string
+  /** Its latest call in the conversation, which is its current step. */
+  step?: string
+  /** Receipts whose results it has read, and those of them that no `observe` names yet. */
+  readonly read: Set<string>
+  readonly unreported: Set<string>
+  /** `observe` events since the last step in which it started a job. */
+  observed: string[]
+  /** That step, and what it had observed before. */
+  decided?: { readonly step: string | undefined; readonly basis: readonly string[] }
+}
 interface Post { instance: string | null; dissolved: boolean }
 interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
 interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number }
@@ -71,14 +89,20 @@ interface Track {
   last: string
   failed?: Error
 }
+/** What a numerical job acts on, fixed before anything is prepared for it. No other task ever takes its place. */
+export interface JobTicket { readonly instance: string; /** Absent for the owner's own work. */ readonly task?: { readonly id: string } }
+export type JobInput = Pick<NumericalRequest, 'kind' | 'input_sha256' | 'input_document' | 'inputs' | 'environment' | 'argv' | 'cwd'>
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
   readonly kind: ReviewKind
-  readonly packets: Partial<Record<Stage, string>>
+  /** Empty until they are ready. */
+  packets: Partial<Record<Stage, string>>
+  /** The runtime's own line beside a provider's packet. */
+  supplement?: string
   readonly cut: string | null
   readonly source: 'runtime' | 'provider'
-  readonly omits: readonly string[]
+  omits: readonly string[]
   readonly delivered: Partial<Record<Stage, string>>
   readonly judgments: Judgment[]
   readonly late: string[]
@@ -111,6 +135,9 @@ function within<T>(work: Promise<T>, signal: AbortSignal, graceMs: number, late:
   })
 }
 
+const enroll = (id: string, role: Role, name: string, more: Partial<Instance> = {}): Instance =>
+  ({ id, role, name, live: true, read: new Set(), unreported: new Set(), observed: [], ...more })
+
 const token = (text: string): string => text.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 128) || 'unknown'
 
 export class RunController {
@@ -133,6 +160,8 @@ export class RunController {
   private readonly notices = new Map<string, Set<string>>()
   private readonly events: RunEvent[] = []
   private readonly history: HistoryEntry[] = []
+  /** The receipt behind a history entry, by its seq. No agent sees it. */
+  private readonly receipts = new Map<number, string>()
   private readonly calls = new Map<string, OpenCall>()
   private readonly missing = new Set<string>()
   private readonly sinks = new Set<Observe>()
@@ -140,6 +169,9 @@ export class RunController {
   private observer: Coverage['observer'] = 'absent'
   private numerical: NumericalProvider | undefined
   private packets: ReviewPacketProvider | undefined
+  private delivery: DeliveryProvider | undefined
+  /** The owner has closed the delivery. */
+  private delivered = false
   private route: Pick<Route, 'provider' | 'model' | 'effort'> | undefined
   private brief = ''
   private zero: number | undefined
@@ -190,6 +222,19 @@ export class RunController {
   providePackets(provider: ReviewPacketProvider): void {
     if (this.packets !== undefined) throw denied('PROVIDER_EXISTS', 'a review packet provider is already connected')
     this.packets = provider
+  }
+
+  provideDelivery(provider: DeliveryProvider): void {
+    if (!this.metered) throw denied('PROVIDER_UNEXPECTED', 'this run has meter "manual"')
+    if (this.delivery !== undefined) throw denied('PROVIDER_EXISTS', 'a delivery provider is already connected')
+    this.delivery = provider
+  }
+
+  /** Get the providers ready before time zero. `start` is asked for only when a delivery has to be issued. */
+  async prepare(start: () => Promise<DeliveryStart>): Promise<void> {
+    this.assertReady()
+    await this.numerical?.prepare?.()
+    if (this.delivery !== undefined) await this.delivery.issue(await start())
   }
 
   /** Fail before any model call when a control the manifest requires is not there. */
@@ -248,8 +293,10 @@ export class RunController {
     return denied(code, message)
   }
 
-  private record(from: string, kind: string, text: string): void {
-    this.history.push({ seq: this.history.length + 1, from, kind, text })
+  /** @param receipt - the event of the verified result the entry holds. */
+  private record(from: string, kind: string, text: string, receipt?: string): void {
+    const seq = this.history.push({ seq: this.history.length + 1, from, kind, text })
+    if (receipt !== undefined) this.receipts.set(seq, receipt)
   }
 
   // ---- the run
@@ -257,7 +304,7 @@ export class RunController {
   /** Register the top-level conversation. It holds the owner's post for the whole run. */
   adoptRoot(instance: string): void {
     if (this.posts.get(this.rights.owner)!.instance !== null) throw denied('ROOT_EXISTS', 'a managed run has one top-level conversation')
-    this.instances.set(instance, { id: instance, role: this.rights.owner, name: 'lead', live: true })
+    this.instances.set(instance, enroll(instance, this.rights.owner, 'lead'))
     this.posts.get(this.rights.owner)!.instance = instance
   }
 
@@ -273,29 +320,87 @@ export class RunController {
       posts: [...this.posts.keys()], max_calls: { requested: this.manifest.max_calls, effective: this.gate.limit },
       model_ref: this.manifest.model_ref, coverage: this.coverage(),
     })
-    this.instances.get(root)!.lastEvent = this.emit('assign', { post: this.rights.owner, previous: null, instance: root }, { causes: [start] })
+    const owner = this.instances.get(root)!
+    owner.lastEvent = owner.assigned = this.emit('assign', { post: this.rights.owner, previous: null, instance: root }, { causes: [start] })
   }
 
   /** Stop all work for good. The first reason stands. */
   close(code: string, message: string): void {
     if (this.closed !== undefined) return
     this.closed = denied(code, message)
-    this.emit('authorize', { operation: 'continue', allowed: false, code })
+    const denial = this.emit('authorize', { operation: 'continue', allowed: false, code })
+    // For the CPU budget the receipt that reached it is the evidence.
+    if (code !== 'CPU_BUDGET_REACHED') {
+      this.emit('run-state', { fatal: false, hard: true, pending: this.busy, authority_ended: null, waiting: false, returned: false, reason: code }, { causes: [denial] })
+    }
     this.gate.close(this.closed)
     this.stopped.abort(this.closed)
     this.host.stopAll(message)
   }
 
-  /** The top-level conversation handed back control. */
-  finish(failed: boolean): RunReport {
+  /** Whether a job or a model call is open. */
+  private get busy(): boolean { return this.jobs.size > 0 || this.calls.size > 0 }
+
+  /** The top-level conversation handed back control, with its closing answer if it has one. */
+  finish(failed: boolean, answer = ''): RunReport {
     this.failed = failed || this.closed !== undefined
     for (const call of [...this.calls.values()]) this.endCall(call, 'unfinished')
+    if (!this.failed && answer.trim() !== '') {
+      this.emit('signal', { kind: 'final', logical_id: this.next('answer'), transmission: this.next('tx'), recipient: 'user', text: fit(answer) })
+    }
     this.emit('run-state', {
       fatal: failed && this.closed === undefined ? null : false, hard: this.closed !== undefined, pending: this.jobs.size > 0,
-      authority_ended: failed && this.closed === undefined ? null : false, waiting: null, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
+      authority_ended: failed && this.closed === undefined ? null : false, waiting: false, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
     })
     this.finished = true
     return this.report()
+  }
+
+  /** Let the provider settle its ledger after the last event. */
+  async settleDelivery(limitMs = DELIVERY_FINISH_MS): Promise<void> {
+    if (this.delivery === undefined) return
+    const limit = new AbortController()
+    const timer = setTimeout(() => { limit.abort() }, limitMs)
+    await within(Promise.resolve().then(() => this.delivery!.finish()), limit.signal, 0, () => denied('PROVIDER_UNRESPONSIVE', 'the delivery ledger was not settled in time'))
+      .catch(() => { this.missing.add(LEDGER) })
+    clearTimeout(timer)
+  }
+
+  // ---- the delivery ledger
+
+  /**
+   * Bring the ledger up to date before a call that uses the Kit and keep it still until the returned function is called. A
+   * provider that fails or stays silent does not stop the call. The run is then not qualified.
+   * @param closes - the owner is about to close the delivery, so the ledger has to know what is still open.
+   */
+  async enterDelivery(actor: string, closes: boolean, signal: AbortSignal): Promise<() => Promise<void>> {
+    const provider = this.delivery
+    if (provider === undefined) return async () => {}
+    if (closes) {
+      this.emit('run-state', { fatal: false, hard: false, pending: this.busy, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' },
+        { causes: [this.instances.get(actor)?.lastEvent] })
+    }
+    const stop = AbortSignal.any([signal, this.stopped.signal])
+    const wait = <T>(work: () => Promise<T>): Promise<T | undefined> => within(Promise.resolve().then(work), stop, PROVIDER_GRACE_MS,
+      () => denied('PROVIDER_UNRESPONSIVE', 'the delivery provider did not answer in time')).catch(() => { this.missing.add(LEDGER); return undefined })
+    let gone = false
+    const entered = await wait(async () => {
+      await provider.enter()
+      // Nobody waits for it any more, so it must not hold the ledger.
+      if (gone) await provider.leave()
+      return true
+    })
+    if (entered === undefined) {
+      gone = true
+      return async () => {}
+    }
+    return async () => {
+      const left = await wait(() => provider.leave())
+      if (left?.closed !== true || this.delivered || this.closed !== undefined || this.finished) return
+      this.delivered = true
+      const owner = this.posts.get(this.rights.owner)!.instance!
+      this.emit('close', {}, { actor: owner, causes: [this.instances.get(owner)?.lastEvent] })
+    }
   }
 
   private coverage(): Coverage {
@@ -303,7 +408,7 @@ export class RunController {
       observer: this.observer, numerical: this.metered ? 'provider' : 'unmetered',
       review_packets: this.rights.reviews.length === 0 ? 'not-applicable' : this.packets === undefined ? 'runtime' : 'provider',
       review_omits: this.rights.reviews.length > 0 && this.packets === undefined ? [...new Set([...RUNTIME_OMITS, ...this.omits])] : [...this.omits],
-      external_information: 'tools-disabled', physical_cores: 'not-enforced-here', capacity: 'not-enforced-here',
+      delivery: this.delivery === undefined ? 'absent' : 'ledger', external_information: 'tools-disabled', physical_cores: 'not-enforced-here', capacity: 'not-enforced-here',
     }
   }
 
@@ -337,7 +442,13 @@ export class RunController {
   private owner(actor: string, operation: string, target?: string): Instance {
     const instance = this.member(actor, operation)
     if (!this.isOwner(actor)) throw this.refuse(actor, operation, 'OWNER_ONLY', `Only the ${this.rights.owner} may do this.`, target)
+    this.undelivered(actor, operation, target)
     return instance
+  }
+
+  /** Refuse further work once the owner has closed the delivery. Only its closing answer is left. */
+  private undelivered(actor: string, operation: string, target?: string): void {
+    if (this.delivered) throw this.refuse(actor, operation, 'DELIVERY_CLOSED', 'The delivery is closed. No further work can change it.', target)
   }
 
   /** Run membership changes one at a time. */
@@ -361,6 +472,7 @@ export class RunController {
   /** Admit one model call: wait for a slot, then report its start. Rejects when the call must not happen. */
   async startCall(actor: string, route: Route, signal?: AbortSignal): Promise<Call> {
     const instance = this.member(actor, 'model-call')
+    if (!this.isOwner(actor)) this.undelivered(actor, 'model-call')
     if (this.route === undefined && route.purpose === 'conversation') {
       this.route = { provider: route.provider, model: route.model, effort: route.effort }
     }
@@ -375,6 +487,7 @@ export class RunController {
     const admission = await this.gate.acquire(instance.review === undefined ? instance.role : actor, signal)
     try {
       this.member(actor, 'model-call')
+      if (!this.isOwner(actor)) this.undelivered(actor, 'model-call')
     } catch (error) {
       admission.release()
       throw error
@@ -386,6 +499,13 @@ export class RunController {
       call: id, model: token(route.model), started_us: this.time(), ...(open.length === 1 ? { task_id: open[0]!.id } : {}),
     }, { actor, causes: review === undefined ? [instance.lastEvent, open.length === 1 ? open[0]!.event : undefined] : [review.invite] })
     instance.lastEvent = start
+    if (route.purpose === 'conversation') {
+      instance.step = id
+      if (instance.unreported.size > 0) {
+        instance.observed.push(this.emit('observe', { call: id }, { actor, causes: [...instance.unreported] }))
+        instance.unreported.clear()
+      }
+    }
     this.emit('call-route', { call: id, provider: route.provider, model: route.model, reasoning_effort: route.effort, purpose: route.purpose },
       { causes: [start] })
     if (admission.waitedFor !== undefined) {
@@ -471,10 +591,10 @@ export class RunController {
   private async seat(actor: string, name: string, post: Post, prompt: string, label: string, cause: string, signal: AbortSignal): Promise<string> {
     const id = this.host.newInstance()
     const previous = post.instance
-    const instance: Instance = { id, role: name, name: this.runtimeName(name), live: true }
+    const instance = enroll(id, name, this.runtimeName(name))
     this.instances.set(id, instance)
     post.instance = id
-    instance.lastEvent = this.emit('assign', { post: name, previous, instance: id }, { actor, causes: [cause] })
+    instance.lastEvent = instance.assigned = this.emit('assign', { post: name, previous, instance: id }, { actor, causes: [cause] })
     try {
       await this.host.start({ instance: id, name: instance.name, label, kind: 'post', prompt, signal })
     } catch (error) {
@@ -624,6 +744,7 @@ export class RunController {
 
   finishTask(actor: string, input: { task_id: string; result: string }): string {
     const instance = this.member(actor, 'finish-task')
+    this.undelivered(actor, 'finish-task', input.task_id)
     const task = this.tasks.get(input.task_id)
     if (task === undefined || task.done) throw this.refuse(actor, 'finish-task', 'TASK_UNKNOWN', 'There is no unfinished task with that task_id.', input.task_id)
     if (task.post !== instance.role) throw this.refuse(actor, 'finish-task', 'TASK_OWNED', `That task belongs to ${task.post}.`, input.task_id)
@@ -666,13 +787,32 @@ export class RunController {
   }
 
   readHistory(actor: string, after = 0): readonly HistoryEntry[] {
-    this.member(actor, 'history')
+    const instance = this.member(actor, 'history')
     if (!this.rights.sharedHistory) throw this.refuse(actor, 'history', 'CAPABILITY_ABSENT', 'This run has a single designer.')
+    const entries = this.history.filter(entry => entry.seq > after)
+    for (const { seq } of entries) this.gave(instance, this.receipts.get(seq))
     // A tool result has a size limit, so an agent gets long texts shortened. A reviewer reads the whole record.
-    return this.history.filter(entry => entry.seq > after).map(entry => ({ ...entry, text: fit(entry.text) }))
+    return entries.map(entry => ({ ...entry, text: fit(entry.text) }))
   }
 
   // ---- numerical work
+
+  /** An instance reads the result of a receipt now. Its next call can use it. */
+  private gave(instance: Instance, receipt: string | undefined): void {
+    if (receipt === undefined || instance.review !== undefined || instance.read.has(receipt)) return
+    instance.read.add(receipt)
+    instance.unreported.add(receipt)
+  }
+
+  /** Report the decision to run a job: the mandate it acts on, and what the instance observed since its last deciding step. */
+  private decide(instance: Instance, task: Task | undefined, authorized: string): string {
+    if (instance.decided === undefined || instance.decided.step !== instance.step) {
+      instance.decided = { step: instance.step, basis: instance.observed }
+      instance.observed = []
+    }
+    return this.emit('decision', { decision: this.next('d'), ...(task === undefined ? {} : { task_id: task.id }) },
+      { actor: instance.id, causes: [authorized, task === undefined ? instance.assigned : task.event, ...instance.decided.basis] })
+  }
 
   /** The unfinished task a job serves. Only the owner computes without one: a post acts on a mandate the lead gave it. */
   private mandate(instance: Instance, named: string | undefined): Task | undefined {
@@ -694,21 +834,28 @@ export class RunController {
     return instance.live && (task === undefined || (!task.done && task.post === instance.role))
   }
 
-  /** Refuse a job its caller has no mandate for, before anything is prepared for it. */
-  checkJob(actor: string, task_id: string | undefined): void {
-    this.mandate(this.member(actor, 'numerical-job'), task_id)
-  }
-
-  /** Run one numerical job. `command` never enters an event. */
-  async runJob(actor: string, input: { kind: JobKind; input_sha256: string; task_id?: string; argv: readonly string[]; cwd: string },
-               signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
+  /** Refuse a job its caller has no mandate for, before anything is prepared for it. The ticket holds the mandate it has. */
+  checkJob(actor: string, task_id: string | undefined): JobTicket {
     const instance = this.member(actor, 'numerical-job')
     if (instance.review !== undefined) throw this.refuse(actor, 'numerical-job', 'REVIEWER_READ_ONLY', 'A reviewer cannot run numerical work.')
+    this.undelivered(actor, 'numerical-job')
+    const task = this.mandate(instance, task_id)
+    return { instance: actor, ...(task === undefined ? {} : { task }) }
+  }
+
+  /** Run one numerical job under the mandate of its ticket. The command never enters an event. */
+  async runJob(ticket: JobTicket, input: JobInput, signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
+    const actor = ticket.instance
+    const instance = this.member(actor, 'numerical-job')
+    this.undelivered(actor, 'numerical-job')
     const provider = this.numerical
     if (provider === undefined) throw this.refuse(actor, 'numerical-job', 'NUMERICAL_PROVIDER_REQUIRED', 'No numerical provider is connected.')
     if (!JOB_KINDS.includes(input.kind) || !DIGEST.test(input.input_sha256)) throw this.refuse(actor, 'numerical-job', 'JOB_INVALID', 'Invalid job kind or input digest.')
-    const task = this.mandate(instance, input.task_id)
-    const cause = this.authorize(actor, 'numerical-job')
+    const task = ticket.task === undefined ? undefined : this.tasks.get(ticket.task.id)!
+    if (!this.holds(instance, task)) {
+      throw this.refuse(actor, 'numerical-job', 'TASK_MOVED', `Task ${task!.id} is finished or has left your post since you asked for this job, so it did not start.`, task!.id)
+    }
+    const cause = this.decide(instance, task, this.authorize(actor, 'numerical-job'))
     const id = this.next('job-')
     const event = this.emit('job', {
       job: id, kind: input.kind, input_sha256: input.input_sha256, ...(task === undefined ? {} : { task_id: task.id }),
@@ -734,7 +881,8 @@ export class RunController {
         const running = provider.run({
           run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
           remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
-          physical_cores: this.manifest.physical_cores, argv: [...input.argv], cwd: input.cwd,
+          origin_us: this.zero ?? 0, physical_cores: this.manifest.physical_cores, argv: [...input.argv], cwd: input.cwd,
+          input_document: input.input_document, inputs: [...input.inputs], environment: { ...input.environment },
         }, {
           signal: stop,
           // A provider's own loop must not break on a bad receipt; the job fails when `run` returns.
@@ -760,7 +908,9 @@ export class RunController {
         }
         settled = true
         this.publish(job, instance.role, last, receipt)
-        return { job: id, receipt, charged_us: job.charged, ...(receipt.status === 'succeeded' && result.output !== undefined ? { output: result.output } : {}) }
+        if (receipt.status === 'succeeded' && receipt.verified) this.gave(instance, last)
+        const told = receipt.status !== 'cancelled' && this.closed === undefined && result.output !== undefined
+        return { job: id, receipt, charged_us: job.charged, ...(told ? { output: result.output } : {}) }
       }
     } catch (error) {
       if (!settled) {
@@ -793,7 +943,8 @@ export class RunController {
     const readings = receipt?.verified === true ? receipt.measurements ?? [] : []
     this.evidence.push({ event, job: job.id, kind: job.kind, status: receipt === undefined ? 'unknown' : receipt.status as Exclude<Receipt['status'], 'running'>,
                          verified: receipt?.verified === true, readings })
-    this.record(role, `job ${job.id} (${job.kind}) ${receipt?.status ?? 'without a usable receipt'}`, readings.length === 0 ? '' : canonicalJson(readings))
+    this.record(role, `job ${job.id} (${job.kind}) ${receipt?.status ?? 'without a usable receipt'}`, readings.length === 0 ? '' : canonicalJson(readings),
+      receipt?.status === 'succeeded' && receipt.verified ? event : undefined)
     for (const review of this.reviews.values()) {
       review.late.push(job.id)
       this.emit('review-late', { review: review.id, receipt: event }, { causes: [event] })
@@ -891,58 +1042,38 @@ export class RunController {
     } else if (input.rules !== undefined || input.explanations !== undefined || input.ranking !== undefined) {
       throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'An optical review takes no rules, ranking or explanations. It reads the technical history.', input.kind)
     }
+    const provider = this.packets
+    const texts = mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}
+    const material: Material = { brief: this.brief, manifest: this.manifest, cut, kind: input.kind, spent: this.metered ? this.spent : null,
+      history: [...this.history], ...texts }
+    const own = written(buildPackets(material))
+    this.checkDisclosure(actor, input.kind, own)
     const cause = this.authorize(actor, 'review', input.kind)
     const id = this.next('review-')
     const reviewer = this.host.newInstance()
     const lastCut = this.events.at(-1)!.source_id
-    const stated = { review: id, kind: input.kind, instance: reviewer,
-      ...(mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}) }
-    const material = { brief: this.brief, manifest: this.manifest, cut, kind: input.kind, spent: this.metered ? this.spent : null,
-      history: [...this.history], ...(mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}) }
-    const stop = AbortSignal.any([signal, this.stopped.signal])
-    const provider = this.packets
-    const unusable = (why: string): RunControlError => {
-      this.missing.add(`usable review packet from ${token(provider!.name)}`)
-      return this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${why}.`, input.kind)
-    }
-    const written = (frozen: Packets): Review['packets'] =>
-      ({ initial: sortedJson(frozen.initial), ...(frozen.disclosure === undefined ? {} : { disclosure: sortedJson(frozen.disclosure) }) })
-    let packets = written(buildPackets(material))
-    let omits: readonly string[] = runtimeOmits(cut)
-    if (provider !== undefined) {
-      try {
-        const request = structuredClone({ ...stated, cut: lastCut, ...(mission ? {} : { technical_history: material.history }) })
-        // What is checked is what the reviewer will read: the packets as JSON.
-        packets = written(await within(provider.freeze(request, { signal: stop }), stop, 0,
-          () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.')))
-        omits = checkPackets({ initial: JSON.parse(packets.initial!),
-          ...(packets.disclosure === undefined ? {} : { disclosure: JSON.parse(packets.disclosure) }) }, material, this.names())
-      } catch (error) {
-        if (stop.aborted) throw error
-        throw unusable(error instanceof PacketError ? error.message : `${token(provider.name)} failed`)
-      }
-    }
-    if ((packets.disclosure?.length ?? 0) > DISCLOSURE_MAX) {
-      throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${packets.disclosure!.length} of at most ${DISCLOSURE_MAX} characters.`, input.kind)
-    }
-    this.owner(actor, 'review', input.kind)
+    const stated = { review: id, kind: input.kind, instance: reviewer, ...texts }
+    // Nothing is awaited since the cut, so every later result counts as late.
     const invite = this.emit('invite', stated, { actor, causes: [cause, ...(rank ?? [])] })
-    const review: Review = {
-      id, kind: input.kind, cut: lastCut, source: provider === undefined ? 'runtime' : 'provider', omits, delivered: {}, judgments: [], late: [], invite,
-      packets,
-    }
-    for (const item of omits) {
-      this.omits.add(item)
-      this.missing.add(`review evidence: ${item}`)
-    }
-    // Results that arrived while a provider froze its packet are not in it either.
-    for (const item of this.evidence.slice(cut.length)) {
-      review.late.push(item.job)
-      this.emit('review-late', { review: id, receipt: item.event }, { causes: [item.event, invite] })
-    }
+    const review: Review = { id, kind: input.kind, cut: lastCut, source: provider === undefined ? 'runtime' : 'provider', packets: {}, omits: [],
+      delivered: {}, judgments: [], late: [], invite }
+    const instance = enroll(reviewer, input.kind, id, { review, live: false, lastEvent: invite })
     this.reviews.set(id, review)
-    this.instances.set(reviewer, { id: reviewer, role: input.kind, name: id, review, live: true, lastEvent: invite })
+    this.instances.set(reviewer, instance)
+    const stop = AbortSignal.any([signal, this.stopped.signal])
+    const complete = (): boolean => review.judgments.length > 0 && review.judgments.length === Object.keys(review.packets).length
     try {
+      if (provider === undefined) Object.assign(review, { packets: own, omits: runtimeOmits(cut) })
+      else {
+        Object.assign(review, await this.frozenPackets(actor, provider, { ...stated, cut: lastCut }, material, stop))
+        this.checkDisclosure(actor, input.kind, review.packets)
+        this.owner(actor, 'review', input.kind)
+      }
+      for (const item of review.omits) {
+        this.omits.add(item)
+        this.missing.add(`review evidence: ${item}`)
+      }
+      instance.live = true
       const run = await this.host.start({ instance: reviewer, name: id, label: `${input.kind} review`, kind: 'review', prompt: reviewPrompt(review), signal })
       await Promise.race([run.done.catch(() => undefined), new Promise<void>((resolve) => {
         if (stop.aborted) resolve()
@@ -950,19 +1081,41 @@ export class RunController {
       })])
     } finally {
       // Material the reviewer's model never answered was no review. What the reviewer does with it is its own affair.
-      const open = this.openStage(review)
+      const open = review.packets.initial === undefined ? 'initial' : this.openStage(review)
       if (open !== undefined && review.delivered[open] === undefined && !this.stopped.signal.aborted) this.missing.add(`${open} view of ${id}`)
       this.reviews.delete(id)
+      this.record(input.kind, `review ${id}${complete() ? '' : ' (incomplete)'}`, review.judgments.map(j => `${j.stage}: ${j.verdict}. ${j.finding}`).join('\n'))
       await this.retire(reviewer)
     }
-    const complete = review.judgments.length === Object.keys(review.packets).length
-    this.record(input.kind, `review ${id}${complete ? '' : ' (incomplete)'}`, review.judgments.map(j => `${j.stage}: ${j.verdict}. ${j.finding}`).join('\n'))
     return {
-      review: id, kind: input.kind, complete, judgments: review.judgments,
+      review: id, kind: input.kind, complete: complete(), judgments: review.judgments,
       ...(review.late.length === 0 ? {} : { results_after_the_cut: [...new Set(review.late)] }),
-      ...(omits.length === 0 ? {} : { evidence_the_reviewer_did_not_have: omits }),
-      ...(complete ? {} : { note: 'The reviewer ended without sealing every stage. Do not report this review as done.' }),
+      ...(review.omits.length === 0 ? {} : { evidence_the_reviewer_did_not_have: review.omits }),
+      ...(complete() ? {} : { note: 'The reviewer ended without sealing every stage. Do not report this review as done.' }),
     }
+  }
+
+  /** A provider's packets, checked, with the runtime's own line beside them. A refusal ends the review without a reviewer. */
+  private async frozenPackets(actor: string, provider: ReviewPacketProvider, request: Parameters<ReviewPacketProvider['freeze']>[0],
+                              material: Material, stop: AbortSignal): Promise<Pick<Review, 'packets' | 'supplement' | 'omits'>> {
+    try {
+      const frozen = await within(Promise.resolve().then(() => provider.freeze(structuredClone(request), { signal: stop })), stop, 0,
+        () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.'))
+      // What is checked is what the reviewer will read: the packets as JSON.
+      const plain = JSON.parse(sortedJson(frozen)) as FrozenPackets
+      const { supplement, omits } = checkPackets(plain, material, this.names())
+      return { packets: written(plain), supplement: sortedJson(supplement), omits }
+    } catch (error) {
+      if (stop.aborted) throw error
+      this.missing.add(`usable review packet from ${token(provider.name)}`)
+      const why = error instanceof PacketError ? error.message : `${token(provider.name)} failed`
+      throw this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${why}.`, request.kind)
+    }
+  }
+
+  private checkDisclosure(actor: string, kind: ReviewKind, { disclosure = '' }: Review['packets']): void {
+    if (disclosure.length <= DISCLOSURE_MAX) return
+    throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${disclosure.length} of at most ${DISCLOSURE_MAX} characters.`, kind)
   }
 
   /** Identifiers that would tell a blind reviewer who worked on the evidence. */
@@ -1045,6 +1198,13 @@ export class RunController {
   }
 }
 
+/** The packets as the reviewer reads them, each on one line. */
+const written = ({ initial, disclosure }: Packets): Review['packets'] =>
+  ({ initial: sortedJson(initial), ...(disclosure === undefined ? {} : { disclosure: sortedJson(disclosure) }) })
+
+const LEDGER = 'reconciled delivery ledger'
+const DELIVERY_FINISH_MS = 30_000
+
 const taskText = (task: Task): string => `Task ${task.id}:\n${task.brief}`
 
 /** The whole system instruction of a reviewer. */
@@ -1060,6 +1220,7 @@ export const REVIEW_OPENING = 'Independent review. Judge only the material in th
 /** Whether a message is the one that starts a reviewer. */
 export const isReviewPrompt = (text: string): boolean => text.replace(SENDER, '').startsWith(REVIEW_OPENING)
 
+/** A provider's packet stays the last line. The line before it is the runtime's own. */
 function reviewPrompt(review: Review): string {
   const mission = review.kind === 'mission'
   return [REVIEW_OPENING, mission
@@ -1068,7 +1229,9 @@ function reviewPrompt(review: Review): string {
   ...(review.omits.length === 0 ? [] : [`This material does not include: ${review.omits.join('; ')}. Say so where it limits your judgment.`]),
   'Seal your judgment with review_submit, stage "initial". It cannot change afterwards.'
     + (mission ? ' More material follows after that.' : ''),
-  '', review.packets.initial].join('\n')
+  ...(review.supplement === undefined ? [] : ['The material is two lines of JSON. The first is the runtime\'s record: the public limits, the kind and outcome of every case and of '
+    + `every job without readings${mission ? '' : ', and the team\'s technical history'}, and what is known about how each case was computed. The second is the packet with the brief and the raw readings.`]),
+  '', ...(review.supplement === undefined ? [] : [review.supplement]), review.packets.initial].join('\n')
 }
 
 /** The digest of the packet on the last line of a reviewer's message. */

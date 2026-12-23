@@ -21,13 +21,15 @@ import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import type {} from '@deepseek-ai/dsh-shell-env'
+import { designBindings } from '../design-binding.ts'
 import type { Trial } from '../farema.ts'
 import { canonicalDigest } from './canonical.ts'
 import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
-import { parseManifest, RUN_ENV, RunControlError, type NumericalProvider, type Observe, type ReviewPacketProvider, type RunManifest,
+import { parseManifest, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type Observe, type ReviewPacketProvider, type RunManifest,
   type RunReport } from './contract.ts'
-import { isReviewPrompt, NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type Outbound } from './controller.ts'
-import { portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
+import { isReviewPrompt, NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobTicket, type Outbound } from './controller.ts'
+import { kitUse, portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
 import { teamTools, toolNames } from './tools.ts'
 
 /** What a plugin of the same profile can connect to while a managed run is on. */
@@ -37,6 +39,8 @@ export interface RunControlService {
   observe(listener: Observe): () => void
   provideNumerical(provider: NumericalProvider): void
   provideReviewPackets(provider: ReviewPacketProvider): void
+  /** Needs a metered run. The top-level conversation then has a requirement of its own from the start. */
+  provideDelivery(provider: DeliveryProvider): void
   report(): RunReport
 }
 export const RUN_SERVICE = 'osOpticsRunControl'
@@ -136,10 +140,12 @@ function outbound(options: GenerateOptions): Outbound {
 }
 
 export interface RunControl {
+  /** Get the connected providers ready and issue the delivery. A rejection refuses the run before any model call. */
+  prepare(agent: Agent, task: string): Promise<void>
   /** Report time zero and start the wall clock. Call it right before the assignment enters the conversation. */
   begin(task: string): void
-  /** The conversation is quiet: report the end state. */
-  finish(failed: boolean): Promise<RunReport>
+  /** The conversation is quiet: report its closing answer and the end state. */
+  finish(failed: boolean, answer?: string): Promise<RunReport>
 }
 
 export async function installRunControl(ctx: Context, run: ManagedRun): Promise<RunControl> {
@@ -152,6 +158,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   const tools = need<Context['tools']>('tools')
   const prompts = need<Context['systemPrompt']>('systemPrompt')
   const folders = need<Context['workingDirectory']>('workingDirectory')
+  const shellEnv = need<Context['shellEnv']>('shellEnv')
   let root: Agent | undefined
   let timer: NodeJS.Timeout | undefined
   /** Ends the wait for a reviewer, by its session. */
@@ -195,7 +202,13 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   // ---- agents
 
   const registry = new AgentToolRegistry()
-  const team = teamTools(controller, (agent, signal) => folders.ensure(agent, signal))
+  /** By tool call, which is the same object from the first check to its end. */
+  const tickets = new WeakMap<object, JobTicket>()
+  const team = teamTools(controller, {
+    folderOf: (agent, signal) => folders.ensure(agent, signal),
+    environmentOf: exec => shellEnv.collect(exec as ToolExecution),
+    ticketOf: exec => tickets.get(exec),
+  })
   const teamToolNames: ReadonlySet<string> = new Set(team.map(tool => tool.name))
   for (const tool of team) registry.register(tool)
   tools.include(registry)
@@ -309,6 +322,24 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     if (name === 'numerical_job' && Array.isArray(args?.command)) return portfolioRefusal(args.command.map(String), owner)
     return undefined
   }
+  /** Calls that use the Kit while the delivery ledger is kept still for them. */
+  const holds = new WeakMap<object, () => Promise<void>>()
+  const release = async (exec: object): Promise<void> => {
+    const leave = holds.get(exec)
+    holds.delete(exec)
+    await leave?.()
+  }
+  const hold = async (exec: ToolExecution, agent: Agent): Promise<void> => {
+    const command = (exec.arguments as { command?: unknown } | null)?.command
+    const job = exec.name === 'numerical_job'
+    if (!job && !SHELL_TOOLS.has(exec.name)) return
+    const use = typeof command === 'string' ? kitUse(command) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
+    if (use === undefined) return
+    const leave = await controller.enterDelivery(agent.id, use.closes && !job, exec.signal)
+    // Its receipts have to reach the ledger while a job runs.
+    if (job) await leave()
+    else holds.set(exec, leave)
+  }
   const unanswered = new WeakSet<object>()
   // A tool that asks for approval while it runs, such as for a wider sandbox. The runtime logs every such request before it
   // decides, under any approval policy. The answer is always no.
@@ -336,17 +367,20 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       // Ahead of the design binding, which registers a requirement for the first job.
       if (exec.name === 'numerical_job') {
         const { task_id } = exec.arguments as { task_id?: unknown }
-        controller.checkJob(agent.id, typeof task_id === 'string' ? task_id : undefined)
+        tickets.set(exec, controller.checkJob(agent.id, typeof task_id === 'string' ? task_id : undefined))
       }
     } catch (error) {
       if (error instanceof RunControlError) return denial(error)
       throw error
     }
     const decision = await next()
+    if (decision.kind === 'allow') await hold(exec, agent)
     return decision.kind === 'ask' ? ask(exec, agent, [decision.reason ?? `Approve ${exec.name}?`]) : decision
   }, { prepend: true })
+  // The runtime skips `post-execute` when a listener throws. Every call ends here.
+  ctx.on('tools/result', (exec) => { void release(exec); return undefined })
   ctx.on('tools/post-execute', async (exec, _result, next) => {
-    const decision = await next()
+    const decision = await next().finally(() => release(exec))
     // The agent reads the neutral reply and nothing else.
     if (unanswered.has(exec) || asked.delete(`${exec.agent?.id}:${exec.callId}`)) return { kind: 'accept', content: [{ type: 'text', text: NEUTRAL_REPLY }] }
     const contexts = decision.additionalContexts
@@ -361,6 +395,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     observe: listener => controller.observe(listener),
     provideNumerical: (provider) => { controller.provideNumerical(provider) },
     provideReviewPackets: (provider) => { controller.providePackets(provider) },
+    provideDelivery: (provider) => { controller.provideDelivery(provider) },
     report: () => controller.report(),
   }
   ctx.provide(RUN_SERVICE as never, service as never)
@@ -372,13 +407,19 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   }
   ctx.effect(() => () => { clearTimeout(timer) })
   return {
+    prepare: (agent, task) => controller.prepare(async () => {
+      const bound = await designBindings.ensureDesign(agent, { name: manifest.task, statement: task })
+      if (bound?.dir === undefined) throw new RunControlError('DELIVERY_UNAVAILABLE', 'no requirement could be registered for the delivery')
+      return { instance: agent.id, brief: task, folder: bound.dir, environment: shellEnv.collect({ agent } as unknown as ToolExecution) }
+    }),
     begin(task) {
       controller.commission(task)
       armWallClock(performance.now() + manifest.wall_limit_us / 1000)
     },
-    async finish(failed) {
+    async finish(failed, answer) {
       clearTimeout(timer)
-      controller.finish(failed)
+      controller.finish(failed, answer)
+      await controller.settleDelivery()
       // An observer's promise may reject on the last event.
       await new Promise(resolve => setImmediate(resolve))
       return controller.report()

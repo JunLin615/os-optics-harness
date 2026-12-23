@@ -1,18 +1,19 @@
 /** The policy of a managed run without a runtime: manifest, capabilities, call gate, shell rules and controller. */
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply as applyWorkbench } from '../../src/index.ts'
 import { CallGate } from '../../src/team-control/call-gate.ts'
 import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts'
-import { canonicalDigest, canonicalJson } from '../../src/team-control/canonical.ts'
-import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type NumericalProvider, type Receipt, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
-import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
-import { CONDITIONS, LIMITS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS, UNSUCCESSFUL } from '../../src/team-control/review-packet.ts'
+import { canonicalDigest, canonicalJson, sha256 } from '../../src/team-control/canonical.ts'
+import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
+import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
+import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
-import { portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
+import { kitUse, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
+import { jobInputs, teamTools } from '../../src/team-control/tools.ts'
 
 const MANIFEST: RunManifest = {
   schema: 'os-optics.run.v1', run_id: 'demo-01', task: 'neutral', arm: 'B1', capacity: 10, budget_us: 1_000_000, wall_limit_us: 5_000_000,
@@ -165,8 +166,11 @@ describe('shell rules', () => {
     assert.equal(rule('os-optics-kit node portfolio replace a b', false), 'OWNER_ONLY')
     assert.equal(rule('cd x && python3 -m os_optics_kit node portfolio close', false), 'OWNER_ONLY')
     assert.equal(rule('os-optics-kit node portfolio close', true), undefined)
-    assert.equal(rule('os-optics-kit node portfolio status', false), undefined)
-    assert.equal(rule('os-optics-kit node portfolio event receipt', true), 'HOST_ONLY')
+    for (const read of ['status', 'list', 'snapshot', 'replay']) assert.equal(rule(`os-optics-kit node portfolio ${read}`, false), undefined, read)
+    for (const change of ['init', 'add', 'remove', 'replace', 'restore', 'export']) {
+      assert.deepEqual([rule(`os-optics-kit node portfolio ${change}`, false), rule(`os-optics-kit node portfolio ${change}`, true)], ['OWNER_ONLY', undefined], change)
+    }
+    for (const owner of [true, false]) assert.equal(rule('os-optics-kit node portfolio event receipt', owner), 'HOST_ONLY')
     for (const command of ['bash -c "os-optics-kit node portfolio close"', "sh -lc 'cd x; os-optics-kit node portfolio close'",
       'cat <<EOF\n$(os-optics-kit node portfolio close)\nEOF', 'bash <<EOF\nos-optics-kit node portfolio close\nEOF', 'eval "os-optics-kit node portfolio close"',
       'echo "os-optics-kit node portfolio close" | bash', 'bash <<< "os-optics-kit node portfolio close"', "timeout 5 bash -c \"bash -c 'os-optics-kit node portfolio close'\"",
@@ -180,6 +184,18 @@ describe('shell rules', () => {
     assert.equal(rule(`${'sh '.repeat(400)}x`, false), undefined)
     assert.equal(portfolioRefusal(['bash', '-c', 'os-optics-kit node portfolio close'], false)?.code, 'OWNER_ONLY')
     assert.equal(portfolioRefusal(['/opt/bin/os-optics-kit', 'node', 'portfolio', 'add', 'x'], false)?.code, 'OWNER_ONLY')
+  })
+
+  test('tells a command that uses the Kit, and one that closes the delivery', () => {
+    for (const command of ['ls -la', 'cat notes/os-optics-kit.md', 'grep x portfolio']) assert.equal(kitUse(command), undefined, command)
+    for (const command of ['cd x && os-optics-kit node log', 'python3 -m os_optics_kit node show HEAD', "bash -c 'os-optics-kit node portfolio list'"]) {
+      assert.deepEqual(kitUse(command), { closes: false }, command)
+    }
+    for (const command of ['os-optics-kit node portfolio close', 'ls; os-optics-kit node log; os-optics-kit node portfolio close']) {
+      assert.deepEqual(kitUse(command), { closes: true }, command)
+    }
+    assert.deepEqual(kitUse(['os-optics-kit', 'optimize', 'x.json']), { closes: false })
+    assert.equal(kitUse(['python3', 'run.py']), undefined)
   })
 })
 
@@ -237,6 +253,10 @@ const requestOf = (prompt: string, tools: string[] = [], change: Partial<Outboun
   ...change,
 })
 const packetIn = (text: string): any => JSON.parse(text.slice(text.lastIndexOf('\n') + 1))
+/** The runtime's own line before a provider's packet. */
+const supplementIn = (text: string): any => JSON.parse(text.split('\n').at(-2)!)
+/** The event that names the result of a job. */
+const receiptOfJob = (events: readonly RunEvent[], job: string): string => events.findLast(event => event.action === 'receipt' && event.args.job === job)!.source_id
 const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 async function read(controller: RunController, instance: string, request: Outbound, outcome = 'completed'): Promise<Call> {
   const call = await controller.startCall(instance, ROUTE)
@@ -244,7 +264,10 @@ async function read(controller: RunController, instance: string, request: Outbou
   call.end(outcome)
   return call
 }
-const JOB = { kind: 'optics' as const, input_sha256: 'a'.repeat(64), argv: ['x'], cwd: '/w' }
+const JOB = { kind: 'optics' as const, input_sha256: 'a'.repeat(64), input_document: '{}', inputs: [], environment: {}, argv: ['x'], cwd: '/w' }
+/** Ask for a job and run it at once. */
+const compute = async (controller: RunController, actor: string, { task_id, ...input }: JobInput & { task_id?: string }, signal: AbortSignal) =>
+  controller.runJob(controller.checkJob(actor, task_id), input, signal)
 
 describe('controller', () => {
   test('a post keeps its task through replacement, and only its holder finishes it', async () => {
@@ -330,27 +353,27 @@ describe('controller', () => {
     const runs: string[] = []
     const { controller, of, log } = setup({ arm: 'Full' }, { run: async (request) => { runs.push(request.job); return { receipt: receiptOf(request, {}) } } })
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
-    await controller.runJob('s1', JOB, never)
+    await compute(controller, 's1', JOB, never)
     assert.equal(of('job')[0].task_id, 't1', 'the job names the one task it can serve')
     await controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never)
     // The former holder keeps its post and stays live. It has no mandate any more.
     assert.ok(controller.admits('s1') && !log.some(line => line.startsWith('retire')))
-    await assert.rejects(controller.runJob('s1', JOB, never), code('TASK_REQUIRED'))
-    await assert.rejects(controller.runJob('s1', { ...JOB, task_id: 't1' }, never), code('TASK_UNKNOWN'))
+    await assert.rejects(compute(controller, 's1', JOB, never), code('TASK_REQUIRED'))
+    await assert.rejects(compute(controller, 's1', { ...JOB, task_id: 't1' }, never), code('TASK_UNKNOWN'))
     assert.deepEqual(runs, ['job-1'])
     // It is told at its next step, once, and not woken for it.
     assert.ok(!log.some(line => line.startsWith('send s1')))
     assert.match(controller.takeNotice('s1')!, /Task t1 has moved from your post to imaging-optimizer\.[^]*cannot start numerical jobs/)
     assert.deepEqual([controller.takeNotice('s1'), controller.takeNotice('s2')], [undefined, undefined])
-    await controller.runJob('s2', JOB, never)
+    await compute(controller, 's2', JOB, never)
     // With two tasks the job has to name one.
     await controller.delegate('root', { post: 'imaging-optimizer', task_id: 't2', brief: 'y' }, never)
-    await assert.rejects(controller.runJob('s2', JOB, never), code('TASK_REQUIRED'))
-    await controller.runJob('s2', { ...JOB, task_id: 't2' }, never)
+    await assert.rejects(compute(controller, 's2', JOB, never), code('TASK_REQUIRED'))
+    await compute(controller, 's2', { ...JOB, task_id: 't2' }, never)
     assert.deepEqual(of('job').map(job => job.task_id), ['t1', 't1', 't2'])
     controller.finishTask('s2', { task_id: 't1', result: 'r' })
     controller.finishTask('s2', { task_id: 't2', result: 'r' })
-    await assert.rejects(controller.runJob('s2', JOB, never), code('TASK_REQUIRED'))
+    await assert.rejects(compute(controller, 's2', JOB, never), code('TASK_REQUIRED'))
     // A task that comes back leaves no stale notice.
     await controller.delegate('root', { post: 'lens-designer', task_id: 't3', brief: 'z' }, never)
     await controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't3' }, never)
@@ -366,7 +389,7 @@ describe('controller', () => {
     let end = (_change: Partial<Receipt>): void => {}
     const { controller, of } = setup({ arm: 'Full' }, { run: request => new Promise((resolve) => { end = change => { resolve({ receipt: receiptOf(request, change) }) } }) })
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
-    const job = controller.runJob('s1', JOB, never)
+    const job = compute(controller, 's1', JOB, never)
     assert.match(await controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never), /go on: job-1\./)
     end({ status: 'transient' })
     assert.equal((await job).receipt.status, 'transient')
@@ -380,7 +403,7 @@ describe('controller', () => {
     await assert.rejects(controller.replace('root', { post: 'lens-designer' }, never), code('CAPABILITY_ABSENT'))
     await assert.rejects(controller.reorganize('root', { action: 'dissolve-post', post: 'lens-designer' }, never), /must be finished first: t1/)
     assert.equal(of('reassign').length, 0)
-    await controller.runJob('s1', JOB, never)
+    await compute(controller, 's1', JOB, never)
   })
 
   test('cumulative receipts are charged once, and a transient failure is repeated once', async () => {
@@ -395,7 +418,7 @@ describe('controller', () => {
       onReceipt(end)
       return { receipt: end, output: 'text' }
     } })
-    const result = await controller.runJob('root', JOB, never)
+    const result = await compute(controller, 'root', JOB, never)
     assert.deepEqual([attempts, result.charged_us, result.output], [[1, 2], 70, 'text'])
     assert.equal(of('retry').length, 1)
     assert.equal(events.find(event => event.action === 'retry')?.role, 'lead')
@@ -413,22 +436,22 @@ describe('controller', () => {
       Object.assign(receipt, receiptOf(request, { user_us: 100, system_us: 0 }))
       return { receipt }
     } })
-    const jobs = await Promise.all([1, 2, 3].map(() => controller.runJob('root', JOB, never)))
+    const jobs = await Promise.all([1, 2, 3].map(() => compute(controller, 'root', JOB, never)))
     assert.deepEqual([jobs.map(job => job.charged_us), controller.report().spent_us], [[100, 100, 100], 300])
   })
 
   test('a failed attempt is not repeated, and a broken receipt fails the job and the qualification', async () => {
     let runs = 0
-    const failing = setup({}, { async run(request) { runs++; return { receipt: receiptOf(request, { status: 'failed' }), output: 'secret' } } })
-    const failed = await failing.controller.runJob('root', JOB, never)
-    assert.deepEqual([runs, failed.receipt.status, failed.output], [1, 'failed', undefined])
+    const failing = setup({}, { async run(request) { runs++; return { receipt: receiptOf(request, { status: 'failed' }), output: 'a traceback' } } })
+    const failed = await compute(failing.controller, 'root', JOB, never)
+    assert.deepEqual([runs, failed.receipt.status, failed.output], [1, 'failed', 'a traceback'])
     for (const change of [{ user_us: -1 }, { job: 'job-9' }, { reconciled: false }, { status: 'running' as const }, { extra: 1 },
       { result_sha256: undefined }, { status: 'failed' as const, ...READINGS('job-1') },
       { measurements: [{ quantity: 'mtf', unit: '1', value: 0.4, label: 'made by lens-designer' }] },
       { measurements: [{ quantity: 'best-one', unit: '1', value: 0.4 }] }, { measurements: [{ quantity: 'mtf', unit: 'job-1', value: 0.4 }] },
       { measurements: [{ quantity: 'mtf', unit: '1', value: '0.4' }] }, { measurements: [{ quantity: 'mtf', unit: '1', value: 0.4, axis: 'mine' }] }]) {
       const broken = setup({}, { run: async request => ({ receipt: receiptOf(request, change as unknown as Partial<Receipt>) }) })
-      await assert.rejects(broken.controller.runJob('root', JOB, never), code('RECEIPT_INVALID'), JSON.stringify(change))
+      await assert.rejects(compute(broken.controller, 'root', JOB, never), code('RECEIPT_INVALID'), JSON.stringify(change))
       assert.ok(!broken.controller.report().qualified)
       // What it cost counts, unless the receipt is for another job. A negative counter adds nothing.
       const cost = 'job' in change ? 0 : 'user_us' in change ? 5 : 35
@@ -448,10 +471,10 @@ describe('controller', () => {
     // The changed receipt of the last one reports 10 us more, which were spent as well.
     for (const [run, failure, spent] of [[unreconciled, code('RECEIPT_INVALID'), 70], [early, /lost/, 70], [reversed, code('RECEIPT_INVALID'), 80]] as const) {
       const { controller, starts, of } = setup({ arm: 'Full' }, { run: (request, host) => request.job === 'job-1' ? Promise.resolve({ receipt: receiptOf(request, {}) }) : run(request, host) })
-      await controller.runJob('root', JOB, never)
+      await compute(controller, 'root', JOB, never)
       const review = controller.review('root', { kind: 'optical' }, never)
       await settle()
-      await assert.rejects(controller.runJob('root', JOB, never), failure)
+      await assert.rejects(compute(controller, 'root', JOB, never), failure)
       assert.equal(controller.report().spent_us, spent, 'the cost counts')
       starts[0]!.end()
       assert.deepEqual((await review as any).results_after_the_cut, ['job-2'])
@@ -474,14 +497,14 @@ describe('controller', () => {
   test('refused receipts still use up the budget, also after an earlier bad one', async () => {
     const odd = { measurements: [{ quantity: 'rms_spot', unit: 'um', value: 1 }] } as unknown as Partial<Receipt>
     const costly = setup({ budget_us: 1000 }, { run: async request => ({ receipt: receiptOf(request, { ...odd, user_us: 900_000 }) }) })
-    await assert.rejects(costly.controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
+    await assert.rejects(compute(costly.controller, 'root', JOB, never), code('RECEIPT_INVALID'))
     assert.deepEqual([costly.controller.report().spent_us, costly.controller.report().stop], [900_005, 'CPU_BUDGET_REACHED'])
-    await assert.rejects(costly.controller.runJob('root', JOB, never), code('CPU_BUDGET_REACHED'))
+    await assert.rejects(compute(costly.controller, 'root', JOB, never), code('CPU_BUDGET_REACHED'))
     const after = setup({ budget_us: 1000 }, { run: async (request, { onReceipt }) => {
       onReceipt({ ...receiptOf(request, {}), status: 'running', user_us: 5 })
       return { receipt: receiptOf(request, { user_us: 900_000 }) }
     } })
-    await assert.rejects(after.controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
+    await assert.rejects(compute(after.controller, 'root', JOB, never), code('RECEIPT_INVALID'))
     assert.deepEqual([after.controller.report().spent_us, after.controller.report().stop, after.of('receipt').length], [900_005, 'CPU_BUDGET_REACHED', 0])
   })
 
@@ -493,7 +516,7 @@ describe('controller', () => {
         await new Promise(resolve => { signal.addEventListener('abort', resolve) })
         return giveUp(signal)
       } })
-      const job = assert.rejects(controller.runJob('root', JOB, never))
+      const job = assert.rejects(compute(controller, 'root', JOB, never))
       await settle()
       controller.close('WALL_LIMIT_REACHED', 'Over.')
       await job
@@ -505,12 +528,12 @@ describe('controller', () => {
   test('an execution ID used twice is refused, and its cost counts', async () => {
     const { controller, of } = setup({ budget_us: 1000 }, { run: async request => ({ receipt: receiptOf(request, { execution: 'same',
       ...(request.attempt === 1 ? { status: 'transient' as const, user_us: 10 } : { user_us: 900_000 }) }) }) })
-    await assert.rejects(controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
+    await assert.rejects(compute(controller, 'root', JOB, never), code('RECEIPT_INVALID'))
     assert.deepEqual([controller.report().spent_us, controller.report().stop, of('receipt').length], [900_020, 'CPU_BUDGET_REACHED', 1])
     // One measured program cannot stand for two jobs either.
     const two = setup({}, { run: async request => ({ receipt: receiptOf(request, { execution: 'same' }) }) })
-    await two.controller.runJob('root', JOB, never)
-    await assert.rejects(two.controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
+    await compute(two.controller, 'root', JOB, never)
+    await assert.rejects(compute(two.controller, 'root', JOB, never), code('RECEIPT_INVALID'))
     assert.deepEqual([two.controller.report().spent_us, two.controller.report().qualified], [70, false])
   })
 
@@ -529,7 +552,7 @@ describe('controller', () => {
 
   test('readings that nobody verified stay out of the history and the packets', async () => {
     const { controller, starts } = setup({ arm: 'Full' }, { run: async request => ({ receipt: receiptOf(request, { verified: false }) }) })
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     assert.ok(!JSON.stringify(controller.readHistory('root')).includes('mtf'))
     const review = controller.review('root', { kind: 'optical' }, never)
     await settle()
@@ -540,21 +563,21 @@ describe('controller', () => {
 
   test('the budget closes the run at the receipt that reaches it', async () => {
     const { controller, log, of } = setup({ budget_us: 60 })
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     assert.equal(controller.report().stop, null)
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     assert.equal(controller.report().stop, 'CPU_BUDGET_REACHED')
     assert.equal(controller.report().spent_us, 70)
     assert.equal(of('cancel').length, 0)
     assert.equal(log.length, 1)
     await assert.rejects(controller.startCall('root', ROUTE), code('CPU_BUDGET_REACHED'))
-    await assert.rejects(controller.runJob('root', JOB, never), code('CPU_BUDGET_REACHED'))
+    await assert.rejects(compute(controller, 'root', JOB, never), code('CPU_BUDGET_REACHED'))
   })
 
   test('a mission reviewer sees raw readings alone until its first judgment is sealed', async () => {
     const { controller, events, starts, of } = setup({ arm: 'Full' })
-    await controller.runJob('root', JOB, never)
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     const input = { kind: 'mission' as const, rules: 'RULE-TEXT', explanations: 'WHY-TEXT', ranking: ['job-2', 'job-1'] }
     await assert.rejects(controller.review('root', { ...input, ranking: ['job-1'] }, never), code('REVIEW_INVALID'))
     const pending = controller.review('root', input, never)
@@ -566,8 +589,8 @@ describe('controller', () => {
     await read(controller, instance, requestOf(prompt))
     assert.equal(of('call-end').length, 0, 'the call stays open for the judgment')
     assert.throws(() => controller.submit(instance, { stage: 'disclosure', verdict: 'accept', finding: 'x' }), code('DISCLOSURE_DENIED'))
-    await assert.rejects(controller.runJob(instance, JOB, never), code('REVIEWER_READ_ONLY'))
-    await controller.runJob('root', JOB, never)
+    await assert.rejects(compute(controller, instance, JOB, never), code('REVIEWER_READ_ONLY'))
+    await compute(controller, 'root', JOB, never)
     const disclosure = controller.submit(instance, { stage: 'initial', verdict: 'unknown', finding: 'Evidence is thin.' })
     const shown = packetIn(disclosure)
     assert.equal(shown.initial_sha256, canonicalDigest(packet))
@@ -591,7 +614,7 @@ describe('controller', () => {
   test('the first view holds every outcome, names what it lacks, and the run says so', async () => {
     const outcomes: Partial<Receipt>[] = [{}, { status: 'failed' }, { status: 'cancelled' }, { status: 'failed' }]
     const { controller, starts, of } = setup({ arm: 'Full' }, { run: async request => ({ receipt: receiptOf(request, outcomes[Number(request.job.slice(4)) - 1]!) }) })
-    for (let i = 0; i < 3; i++) await controller.runJob('root', JOB, never)
+    for (let i = 0; i < 3; i++) await compute(controller, 'root', JOB, never)
     const review = controller.review('root', { kind: 'mission', rules: 'r', explanations: 'e', ranking: ['job-1'] }, never)
     await settle()
     const packet = packetIn(starts[0]!.prompt)
@@ -599,7 +622,7 @@ describe('controller', () => {
     assert.ok(packet.raw.every((row: any) => row.readings.length === (row.status === 'succeeded' ? 1 : 0)))
     assert.deepEqual(packet.not_included, [PRESCRIPTIONS, CONDITIONS])
     assert.match(starts[0]!.prompt, /does not include: prescriptions; measurement conditions/)
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     assert.equal(of('review-late').length, 1, 'a failure after the cut is a later arrival too')
     await read(controller, starts[0]!.instance, requestOf(starts[0]!.prompt))
     starts[0]!.end()
@@ -617,18 +640,19 @@ describe('controller', () => {
       return { receipt: receiptOf(request, request.attempt === 1 && request.job === 'job-1' ? { status: 'transient' } : {}) }
     } })
     controller.observe((event) => { if (event.action === 'receipt' && event.args.measurements !== undefined) (event.args.measurements[0] as any).value = 0.9 })
-    await controller.runJob('root', JOB, never)
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     assert.deepEqual(seen, [['x'], ['x'], ['x']])
     assert.ok(!JSON.stringify([events, controller.readHistory('root')]).includes('0.9'))
     assert.equal(controller.report().coverage.observer, 'failed', 'events are frozen, so that observer broke')
     controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, rank }) => {
-      const [low, high] = [0.1, 0.2].map(value => ({ readings: [{ quantity: 'mtf', unit: '1', value }] }))
+      const [low, high] = [0.1, 0.2].map(value => ({ readings: [{ quantity: 'mtf' as const, unit: '1', value }] }))
       const raw = [low!, high!].sort((a, b) => canonicalDigest(a.readings) < canonicalDigest(b.readings) ? -1 : 1).map((row, i) => ({ case: `case-${i}`, ...row }))
       const initial = { brief: 'The brief.', constraints: 'None.', raw }
       ;(rank as string[]).reverse()
       const order = rank!.map(id => (events.find(event => event.source_id === id) as any).args.measurements[0].value)
-      return { initial, disclosure: { initial_sha256: canonicalDigest(initial), rules, explanations, spent_us: 105,
+      return { initial, receipts: Object.fromEntries(raw.map(row => [row.case, receiptOfJob(events, `job-${row.readings[0]!.value * 10}`)])),
+        disclosure: { initial_sha256: canonicalDigest(initial), rules, explanations, spent_us: 105,
         rank: order.map(value => raw.find(row => row.readings[0]!.value === value)!.case) } }
     } })
     await assert.rejects(controller.review('root', { kind: 'mission', rules: 'r', explanations: 'e', ranking: ['job-2', 'job-1'] }, never), /changes the ranking/)
@@ -639,7 +663,7 @@ describe('controller', () => {
     for (const meter of ['manual', 'synthetic'] as const) {
       for (const provider of [false, true]) {
         const { controller, starts } = setup({ arm: 'Full', meter })
-        if (provider) controller.providePackets({ name: 'kit', freeze: async ({ technical_history }) => ({ initial: { brief: 'The brief.', constraints: 'None.', raw: [], technical_history } }) })
+        if (provider) controller.providePackets({ name: 'kit', freeze: async () => ({ initial: { brief: 'The brief.', constraints: 'None.', raw: [] }, receipts: {} }) })
         const review = controller.review('root', { kind: 'optical' }, never)
         await settle()
         assert.match(starts[0]!.prompt, /does not include: numerical results; prescriptions;/)
@@ -653,7 +677,7 @@ describe('controller', () => {
 
   test('only a request the model answered is a delivery', async () => {
     const { controller, starts, of } = setup({ arm: 'Full' })
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     const review = controller.review('root', { kind: 'optical' }, never)
     await settle()
     const { instance, prompt, end } = starts[0]!
@@ -715,25 +739,35 @@ describe('controller', () => {
   test('a provider\'s packet is compared with the run before anybody reads it', async () => {
     const outcomes: Partial<Receipt>[] = [{}, {}, { status: 'failed' }, { status: 'cancelled' }]
     const long = 'We prefer the second form because it is short.'
-    const row = (value: number | null, status = 'succeeded'): any => ({ kind: 'optics', status, verified: true, prescription: { surfaces: [1] }, conditions: { focus: 'best' },
-      readings: value === null ? [] : [{ quantity: 'mtf', unit: '1', value }] })
-    /** Neutral names in the neutral order, and the ranking 0.2, 0.1 with them. */
-    const arrange = (packets: any): void => {
-      packets.initial.raw = packets.initial.raw.map((item: any) => [canonicalDigest(item.readings), item]).sort(([a]: any, [b]: any) => a < b ? -1 : a > b ? 1 : 0)
-        .map(([, item]: any, i: number) => ({ case: `case-${i}`, ...item }))
+    const jobOf = new WeakMap<object, string>()
+    const row = (job: string, value: number | null, status = 'succeeded'): any => {
+      const item = { kind: 'optics', status, verified: true, prescription: { surfaces: [1] }, conditions: { focus: 'best' },
+        readings: value === null ? [] : [{ quantity: 'mtf', unit: '1', value }] }
+      jobOf.set(item, job)
+      return item
+    }
+    /** The Kit's present rows: typed readings only. */
+    const bare = (item: any): void => { for (const key of ['kind', 'status', 'verified', 'prescription', 'conditions']) delete item[key] }
+    /** Neutral names in the neutral order, the receipts, and the ranking 0.2, 0.1 with them. */
+    const arrange = (packets: any, events: readonly RunEvent[]): void => {
+      const sorted = packets.initial.raw.map((item: any) => [canonicalDigest(item.readings), item]).sort(([a]: any, [b]: any) => a < b ? -1 : a > b ? 1 : 0)
+      packets.receipts = Object.fromEntries(sorted.map(([, item]: any, i: number) => [`case-${i}`, receiptOfJob(events, jobOf.get(item)!)]))
+      packets.initial.raw = sorted.map(([, item]: any, i: number) => ({ case: `case-${i}`, ...item }))
       if (packets.disclosure !== undefined) packets.disclosure.rank = [0.2, 0.1].flatMap(value => packets.initial.raw.filter((item: any) => item.readings[0]?.value === value).map((item: any) => item.case))
     }
     const attempt = async (kind: 'mission' | 'optical', change: (packets: any) => void, late: (packets: any) => void = () => {}, outcome = 'completed', unborn = false) => {
       const all = setup({ arm: 'Full', run_id: 'demo-run' }, { run: async request => ({ receipt: receiptOf(request, outcomes[Number(request.job.slice(4)) - 1]!) }) })
       const { controller, starts } = all
-      for (let i = 0; i < 4; i++) await controller.runJob('root', JOB, never)
-      controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, cut, technical_history }) => {
-        assert.match(cut, /^e\d+$/)
-        const packets: any = { initial: { brief: 'The brief.', constraints: 'Use 587.56 nm.', raw: [row(0.2), row(null, 'failed'), row(0.1), row(null, 'cancelled')] } }
+      for (let i = 0; i < 4; i++) await compute(controller, 'root', JOB, never)
+      controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, cut, instance }) => {
+        const { events } = all
+        assert.deepEqual([events.at(-1)!.action, events.at(-2)!.source_id, (events.at(-1)!.args as any).instance], ['invite', cut, instance], 'the invite is out, right after the cut')
+        const packets: any = { initial: { brief: 'The brief.', constraints: 'Use 587.56 nm.',
+          raw: [row('job-2', 0.2), row('job-3', null, 'failed'), row('job-1', 0.1), row('job-4', null, 'cancelled')] } }
         if (kind === 'mission') packets.disclosure = { rules, explanations, spent_us: 140 }
-        else packets.initial.technical_history = technical_history
+        else packets.initial.technical_history = [{ seq: 1, action: 'job' }]
         change(packets)
-        arrange(packets)
+        arrange(packets, events)
         late(packets)
         if (packets.disclosure !== undefined) packets.disclosure.initial_sha256 ??= canonicalDigest(packets.initial)
         return packets
@@ -753,31 +787,50 @@ describe('controller', () => {
       const unread = await attempt(kind, () => {}, () => {}, 'SERVER')
       assert.deepEqual(unread.controller.report().missing, ['initial view of review-1'], 'no model answered it')
     }
-    // The Kit's present packets have typed readings only. They are used, and the gaps are named.
-    const kit = await attempt('mission', (packets) => { packets.initial.raw = [row(0.2), row(0.1)].map(({ readings }) => ({ readings })) })
+    // The Kit's present packets have typed readings only and a text for the limits. The request states what the run knows beside it.
+    const partial = (packets: any): void => {
+      packets.initial.raw = packets.initial.raw.filter((item: any) => item.readings.length > 0)
+      packets.initial.raw.forEach(bare)
+    }
+    const others = [{ kind: 'optics', status: 'failed', verified: true }, { kind: 'optics', status: 'cancelled', verified: true }]
+      .sort((a, b) => canonicalDigest(a) < canonicalDigest(b) ? -1 : 1)
+    const limits = { capacity: 10, budget_us: 1_000_000, wall_limit_us: 5_000_000, physical_cores: 1 }
+    const kit = await attempt('mission', partial)
     assert.equal(kit.error, undefined)
-    assert.deepEqual(kit.controller.report().coverage.review_omits, [PRESCRIPTIONS, UNSUCCESSFUL, CONDITIONS])
+    assert.deepEqual(kit.controller.report().coverage.review_omits, [PRESCRIPTIONS, CONDITIONS])
+    const outcome = { kind: 'optics', status: 'succeeded', verified: true }
+    assert.deepEqual(supplementIn(kit.starts[0]!.prompt), { limits, cases: [{ case: 'case-0', ...outcome }, { case: 'case-1', ...outcome }], other_jobs: others })
+    assert.ok(!packetIn(kit.starts[0]!.prompt).raw.some((item: any) => 'kind' in item), 'the packet itself is as supplied')
+    assert.ok(!kit.starts[0]!.prompt.includes('spent'))
+    // Prescriptions and conditions may come beside the packet.
+    const evidence = { 'case-0': { prescription: { glass: 'N-BK7' }, conditions: { focus: 'best' } }, 'case-1': { prescription: { glass: 'N-SF6' }, conditions: { focus: 'best' } } }
+    const full = await attempt('mission', partial, (packets) => { packets.evidence = evidence })
+    assert.deepEqual([full.error, full.controller.report().qualified], [undefined, true])
+    assert.deepEqual(supplementIn(full.starts[0]!.prompt).cases[1], { case: 'case-1', ...outcome, ...evidence['case-1'] })
     // A reviewer that cannot start has read nothing.
     const unborn = await attempt('optical', () => {}, () => {}, 'completed', true)
     assert.match(String(unborn.error), /no start/)
     assert.deepEqual([unborn.controller.report().qualified, unborn.controller.report().missing], [false, ['initial view of review-1']])
+    assert.equal(unborn.controller.admits('s1'), false, 'and its identity is spent')
     // The check reads what the reviewer would read. Values that JSON drops are not there.
     for (const empty of [{ surfaces: undefined }, { surfaces: new Map([[1, 2]]) }, { a: [{}, null, ''] }]) {
       const hollow = await attempt('optical', (packets) => { packets.initial.raw.forEach((item: any) => { item.prescription = empty; item.conditions = empty }) })
       assert.deepEqual([hollow.error, hollow.controller.report().coverage.review_omits], [undefined, [PRESCRIPTIONS, CONDITIONS]])
     }
-    // Limits that say nothing are no limits. What is missing may be listed, but only that.
-    for (const constraints of [undefined, null, '', ' ', {}, []]) {
-      const bare = await attempt('mission', (packets) => { packets.initial.constraints = constraints; packets.initial.not_included = [LIMITS] })
-      assert.equal(bare.error, undefined)
-      assert.deepEqual([bare.controller.report().coverage.review_omits, bare.controller.report().qualified], [[LIMITS], false])
+    // The limits are always in the request, whatever the packet says about them.
+    for (const constraints of [undefined, null, '', {}, [], 'At most ten designs.', { capacity: 10 }]) {
+      const { error, starts, controller } = await attempt('mission', (packets) => { packets.initial.constraints = constraints })
+      assert.deepEqual([error, controller.report().qualified], [undefined, true])
+      assert.deepEqual(supplementIn(starts[0]!.prompt).limits, limits)
     }
-    // An optical reviewer is told that it sees the technical history, so it is the whole and the real one.
-    for (const history of [undefined, [], ['The lead proved case-0 is best.']]) {
+    // An optical reviewer reads the team's own history from the runtime. The packet may hold one of the ledger beside it.
+    for (const history of [undefined, [], [{ seq: 1, action: 'job' }]]) {
       const { error, starts, controller } = await attempt('optical', (packets) => { packets.initial.technical_history = history })
-      assert.ok(error instanceof RunControlError && error.code === 'REVIEW_INVALID')
-      assert.deepEqual([starts.length, controller.report().qualified], [0, false])
+      assert.equal(error, undefined)
+      assert.deepEqual(supplementIn(starts[0]!.prompt).technical_history.map((entry: any) => entry.kind.split(' ')[0]), ['job', 'job', 'job', 'job'])
+      assert.deepEqual([packetIn(starts[0]!.prompt).technical_history, controller.report().qualified], [history, true])
     }
+    assert.match(String((await attempt('optical', (packets) => { packets.initial.technical_history = 'none' })).error), /not a list/)
     const first = (packets: any): any => packets.initial.raw[0]
     const failure = (packets: any): any => packets.initial.raw[1]
     const wrong: [string, (packets: any) => void, ((packets: any) => void)?][] = [
@@ -788,7 +841,13 @@ describe('controller', () => {
       ['another kind', p => { first(p).kind = 'the best one so far' }], ['a verification that was not', p => { first(p).verified = false }],
       ['swapped outcomes with one case less', p => { p.initial.raw.pop(); first(p).status = 'failed'; failure(p).status = 'succeeded' }],
       ['a status on some cases only', p => { delete first(p).status }],
-      ['a case too many', p => { p.initial.raw.push(row(null, 'failed')) }],
+      ['a case too many', p => { p.initial.raw.push(row('job-3', null, 'failed')) }],
+      ['no receipts', () => {}, p => { delete p.receipts }], ['a receipt missing', () => {}, p => { delete p.receipts['case-0'] }],
+      ['a receipt for no case', () => {}, p => { p.receipts['case-9'] = p.receipts['case-0'] }], ['a receipt nobody reported', () => {}, p => { p.receipts['case-0'] = 'e1' }],
+      ['one receipt for two cases', () => {}, p => { p.receipts['case-0'] = p.receipts['case-1'] }],
+      ['evidence about no case', () => {}, p => { p.evidence = { 'case-9': { prescription: {} } } }], ['evidence with an opinion', () => {}, p => { p.evidence = { 'case-0': { verdict: {} } } }],
+      ...[{ by: 'the lens-designer' }, { rank: 1 }, { file: '/home/x/a.json' }, { note: long }].map((prescription): [string, () => void, (packets: any) => void] =>
+        [`beside the packet ${JSON.stringify(prescription)}`, () => {}, p => { p.evidence = { 'case-0': { prescription } } }]),
       ['a name that is not neutral', () => {}, p => { first(p).case = 'lens-designer' }], ['cases in an order of their own', () => {}, p => { p.initial.raw.reverse(); p.initial.raw.forEach((item: any, i: number) => { item.case = `case-${i}` }) }],
       ...[{ by: 'the lens-designer' }, { 'lens-designer': 1 }, { from: 'job-2' }, { 'job-1': 1 }, { file: '/home/x/a.json' }, { '/home/x/a.json': 1 }, { file: 'file:///home/x/a.json' },
         { file: 'C:\\\\x' }, { note: long }, { [long]: 1 }, { nested: [{ rank: 1 }] }].map((prescription): [string, (packets: any) => void] =>
@@ -798,13 +857,15 @@ describe('controller', () => {
       ['another ranking', () => {}, p => { p.disclosure.rank.reverse() }], ['other rules', p => { p.disclosure.rules = 'x' }], ['an extra field', p => { p.disclosure.note = 'x' }],
       ['another spend', p => { p.disclosure.spent_us = 1 }], ['no spend', p => { delete p.disclosure.spent_us }],
       ['limits that point at a case', p => { p.initial.constraints = { preferred: 'case-0' } }], ['conditions that point at a case', p => { first(p).conditions = { better: 'case-1' } }],
-      ['an omission that is none', p => { p.initial.not_included = ['nothing; the short one is what the team wants'] }], ['an omission untold', p => { delete first(p).prescription; p.initial.not_included = [] }],
+      ['a list of omissions of its own', p => { p.initial.not_included = [] }],
       ['another limit', p => { p.initial.constraints = { capacity: 3 } }], ['a provider that fails', () => { throw new Error('no ledger') }],
     ]
     for (const [name, change, late] of wrong) {
       const { error, starts, of, controller } = await attempt('mission', change, late)
       assert.ok(error instanceof RunControlError && error.code === 'REVIEW_INVALID', name)
-      assert.deepEqual([starts.length, of('invite').length, controller.report().missing], [0, 0, ['usable review packet from kit']], name)
+      assert.deepEqual([starts.length, of('invite').length, controller.report().missing], [0, 1, ['usable review packet from kit', 'initial view of review-1']], name)
+      assert.deepEqual(of('authorize').at(-1), { operation: 'review', allowed: false, code: 'REVIEW_INVALID', target: 'mission' }, name)
+      assert.equal(controller.readHistory('root').at(-1)!.kind, 'review review-1 (incomplete)', name)
     }
     // Ordinary optical data is no path and names nobody.
     const plain = await attempt('mission', (p) => { first(p).prescription = { glass: 'N-BK7/N-SF6', scale: '30 lp/mm', note: 'F/2.8 at 1/3 field' } })
@@ -823,7 +884,7 @@ describe('controller', () => {
   test('a stop does not wait for a provider that ignores it', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] })
     const silent = setup({}, { run: () => new Promise(() => {}) })
-    const job = silent.controller.runJob('root', JOB, never)
+    const job = compute(silent.controller, 'root', JOB, never)
     const lost = assert.rejects(job, code('PROVIDER_UNRESPONSIVE'))
     silent.controller.close('WALL_LIMIT_REACHED', 'over')
     t.mock.timers.tick(PROVIDER_GRACE_MS)
@@ -835,7 +896,7 @@ describe('controller', () => {
     const prompt = setup({}, { run: (request, { signal }) => new Promise((resolve) => {
       signal.addEventListener('abort', () => { resolve({ receipt: receiptOf(request, { status: 'cancelled' }) }) })
     }) })
-    const cancelled = prompt.controller.runJob('root', JOB, never)
+    const cancelled = compute(prompt.controller, 'root', JOB, never)
     prompt.controller.close('WALL_LIMIT_REACHED', 'over')
     assert.equal((await cancelled).receipt.status, 'cancelled')
     assert.ok(prompt.controller.finish(true).qualified)
@@ -854,10 +915,11 @@ describe('controller', () => {
     const { controller, events, starts, of } = setup({ arm: 'Full' })
     let ready = (): void => {}
     const initial = { brief: 'The brief.', constraints: 'None.', raw: [{ case: 'case-0', status: 'succeeded', readings: READINGS('job-1').measurements }] }
-    controller.providePackets({ name: 'slow', freeze: ({ technical_history }) => new Promise((resolve) => { ready = () => resolve({ initial: { ...initial, technical_history } }) }) })
-    await controller.runJob('root', JOB, never)
+    controller.providePackets({ name: 'slow', freeze: () => new Promise((resolve) => { ready = () => resolve({ initial, receipts: { 'case-0': receiptOfJob(events, 'job-1') } }) }) })
+    await compute(controller, 'root', JOB, never)
     const review = controller.review('root', { kind: 'optical' }, never)
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
+    assert.deepEqual([of('invite').length, of('review-late').length], [1, 1], 'late from the moment of the invite on')
     ready()
     for (let i = 0; i < 20 && starts.length === 0; i++) await settle()
     starts[0]!.end()
@@ -887,7 +949,7 @@ describe('controller', () => {
 
   test('review texts that are too long are refused, not cut', async () => {
     const { controller } = setup({ arm: 'Full' })
-    await controller.runJob('root', JOB, never)
+    await compute(controller, 'root', JOB, never)
     const long = 'x'.repeat(16_385)
     await assert.rejects(controller.review('root', { kind: 'mission', rules: long, explanations: 'e', ranking: ['job-1'] }, never), code('REVIEW_INVALID'))
     // Text that grows too much as JSON would be cut by the runtime on its way to the reviewer.
@@ -919,6 +981,373 @@ describe('controller', () => {
     assert.throws(() => new RunController(MANIFEST, capabilitiesOf(MANIFEST, trialFor(MANIFEST, {}).effective), {} as TeamHost).assertReady(),
       code('NUMERICAL_PROVIDER_REQUIRED'))
   })
+})
+
+describe('the mandate of a job', () => {
+  test('a job does not start under another task when its own moves while its input is prepared', async () => {
+    const ran: string[] = []
+    const { controller, of } = setup({ arm: 'Full' }, { run: async (request) => { ran.push(request.job); return { receipt: receiptOf(request, {}) } } })
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    let prepared = (_folder: string): void => {}
+    const exec = { agent: { id: 's1' }, signal: never, arguments: {} }
+    const ticket = controller.checkJob('s1', undefined)
+    const tool = teamTools(controller, {
+      folderOf: () => new Promise((resolve) => { prepared = resolve }), environmentOf: () => ({}), ticketOf: item => item === exec ? ticket : undefined,
+    }).find(item => item.name === 'numerical_job')!
+    const job = (tool.execute as any)({ kind: 'optics', command: ['true'] }, exec) as Promise<string>
+    const refused = assert.rejects(job, code('TASK_MOVED'))
+    await controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never)
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't2', brief: 'y' }, never)
+    prepared(tmpdir())
+    await refused
+    assert.deepEqual([ran, of('job'), of('decision')], [[], [], []])
+    assert.deepEqual(of('authorize').at(-1), { operation: 'numerical-job', allowed: false, code: 'TASK_MOVED', target: 't1' })
+    // The task the post holds now needs a call of its own.
+    await compute(controller, 's1', JOB, never)
+    assert.deepEqual(of('job').map(args => args.task_id), ['t2'])
+  })
+
+  test('a finished task or a replaced instance ends the mandate too', async () => {
+    const { controller, of } = setup()
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    const ticket = controller.checkJob('s1', 't1')
+    controller.finishTask('s1', { task_id: 't1', result: 'r' })
+    await assert.rejects(controller.runJob(ticket, JOB, never), code('TASK_MOVED'))
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't2', brief: 'x' }, never)
+    const other = controller.checkJob('s1', 't2')
+    await controller.replace('root', { post: 'lens-designer' }, never)
+    await assert.rejects(controller.runJob(other, JOB, never), code('INSTANCE_RETIRED'))
+    assert.deepEqual(of('job'), [])
+  })
+})
+
+describe('the cases of a provider\'s review packet', () => {
+  /** Two jobs with one reading in common, told apart only by their receipts. */
+  async function twins(change: (packets: any, receipts: string[]) => void = () => {}) {
+    const all = setup({ arm: 'Full' }, { run: async request => ({ receipt: receiptOf(request, READINGS('job-1')) }) })
+    const { controller, events } = all
+    await compute(controller, 'root', JOB, never)
+    await compute(controller, 'root', { ...JOB, kind: 'tolerance' }, never)
+    const receipts = ['job-1', 'job-2'].map(job => receiptOfJob(events, job))
+    controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations }) => {
+      const packets: any = {
+        initial: { brief: 'The brief.', constraints: 'At most ten designs.', raw: ['case-0', 'case-1'].map(name => ({ case: name, readings: READINGS('job-1').measurements })) },
+        disclosure: { rules, explanations, spent_us: 70, rank: ['case-0', 'case-1'] },
+        receipts: { 'case-0': receipts[0], 'case-1': receipts[1] },
+        evidence: { 'case-0': { prescription: { glass: 'N-BK7' }, conditions: { field: 1 } }, 'case-1': { prescription: { glass: 'N-SF6' }, conditions: { field: 1 } } },
+      }
+      change(packets, receipts)
+      packets.disclosure.initial_sha256 = canonicalDigest(packets.initial)
+      return packets
+    } })
+    const review = controller.review('root', { kind: 'mission', rules: 'r', explanations: 'e', ranking: ['job-1', 'job-2'] }, never)
+    review.catch(() => undefined)
+    for (let i = 0; i < 20; i++) await settle()
+    return { ...all, review }
+  }
+
+  test('are matched with their receipts, not by equal readings', async () => {
+    const { controller, starts, review } = await twins()
+    const prompt = starts[0]!.prompt
+    assert.deepEqual(supplementIn(prompt), {
+      limits: { capacity: 10, budget_us: 1_000_000, wall_limit_us: 5_000_000, physical_cores: 1 }, other_jobs: [],
+      cases: [{ case: 'case-0', kind: 'optics', status: 'succeeded', verified: true, prescription: { glass: 'N-BK7' }, conditions: { field: 1 } },
+        { case: 'case-1', kind: 'tolerance', status: 'succeeded', verified: true, prescription: { glass: 'N-SF6' }, conditions: { field: 1 } }],
+    })
+    assert.equal(packetIn(prompt).constraints, 'At most ten designs.')
+    // The request is compared as a whole, so a changed supplement does not go out.
+    const forged = await controller.startCall(starts[0]!.instance, ROUTE)
+    assert.throws(() => { forged.sends(requestOf(prompt.replace('"tolerance"', '"optics"'))) }, RunControlError)
+    forged.end('error')
+    await read(controller, starts[0]!.instance, requestOf(prompt))
+    starts[0]!.end()
+    await review
+  })
+
+  test('may not swap their ranks or their receipts', async () => {
+    const wrong: [string, (packets: any, receipts: string[]) => void][] = [
+      ['the ranks swapped', p => { p.disclosure.rank.reverse() }],
+      ['the receipts swapped', (p, [a, b]) => { p.receipts = { 'case-0': b, 'case-1': a } }],
+      ['one receipt twice', (p, [a]) => { p.receipts = { 'case-0': a, 'case-1': a } }],
+      ['a receipt left out', p => { delete p.receipts['case-1'] }],
+      ['a kind that is not the job\'s', p => { p.initial.raw[0].kind = 'tolerance' }],
+    ]
+    for (const [name, change] of wrong) {
+      const { starts, review } = await twins(change)
+      await assert.rejects(review, code('REVIEW_INVALID'), name)
+      assert.equal(starts.length, 0, name)
+    }
+  })
+})
+
+describe('what a decision rests on', () => {
+  const causes = (events: readonly RunEvent[], action: string) => events.filter(event => event.action === action).map(event => event.causes)
+  const step = async (controller: RunController, actor: string): Promise<string> => {
+    const call = await controller.startCall(actor, ROUTE)
+    call.end('completed')
+    return call.id
+  }
+
+  test('a job names its decision, and a decision its mandate and the results seen before', async () => {
+    const { controller, events, of } = setup()
+    const event = (action: string, n = 0): string => events.filter(item => item.action === action)[n]!.source_id
+    await step(controller, 'root')
+    assert.deepEqual(of('observe'), [])
+    await Promise.all([compute(controller, 'root', JOB, never), compute(controller, 'root', JOB, never)])
+    const [first, second] = ['job-1', 'job-2'].map(job => receiptOfJob(events, job))
+    const seen = await step(controller, 'root')
+    assert.deepEqual([of('observe'), causes(events, 'observe').map(list => [...list].sort())], [[{ call: seen }], [[first!, second!].sort()]])
+    // A step that decides nothing keeps what it saw for the next one that does.
+    await step(controller, 'root')
+    await compute(controller, 'root', JOB, never)
+    await compute(controller, 'root', JOB, never)
+    const [, , third, fourth] = causes(events, 'decision')
+    assert.deepEqual([third!.slice(1), fourth!.slice(1)], [[event('assign'), event('observe')], [event('assign'), event('observe')]], 'jobs of one step rest on the same results')
+    assert.deepEqual(causes(events, 'job'), events.filter(item => item.action === 'decision').map(item => [item.source_id]))
+    assert.deepEqual(of('decision').map(args => args.decision), ['d1', 'd2', 'd3', 'd4'])
+    await step(controller, 'root')
+    await compute(controller, 'root', JOB, never)
+    assert.deepEqual(causes(events, 'decision')[4]!.slice(1), [event('assign'), event('observe', 1)], 'not again what an earlier decision rests on')
+  })
+
+  test('a result read in the shared history counts, once, and only when it is a verified success', async () => {
+    let status: Receipt['status'] = 'succeeded'
+    const { controller, events, of } = setup({}, { run: async request => ({ receipt: receiptOf(request, status === 'succeeded' ? {} : { status }) }) })
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    await compute(controller, 's1', JOB, never)
+    status = 'failed'
+    await compute(controller, 's1', JOB, never)
+    const history = controller.readHistory('root')
+    assert.ok(!JSON.stringify(history).includes(receiptOfJob(events, 'job-1')) && history.every(entry => Object.keys(entry).join() === 'seq,from,kind,text'))
+    controller.readHistory('root')
+    await step(controller, 'root')
+    controller.readHistory('root')
+    await step(controller, 'root')
+    assert.equal(of('observe').length, 1)
+    const observe = events.find(event => event.action === 'observe')!
+    assert.deepEqual([observe.actor, observe.causes], ['root', [receiptOfJob(events, 'job-1')]])
+    await step(controller, 's1')
+    await compute(controller, 's1', JOB, never)
+    const decision = events.findLast(event => event.action === 'decision')!
+    assert.deepEqual([(decision.args as any).task_id, decision.actor], ['t1', 's1'])
+    assert.deepEqual(decision.causes.slice(1), [events.find(event => event.action === 'delegate')!.source_id, events.findLast(event => event.action === 'observe')!.source_id])
+  })
+
+  test('a reviewer observes nothing', async () => {
+    const { controller, starts, of } = setup({ arm: 'Full' })
+    await compute(controller, 'root', JOB, never)
+    const review = controller.review('root', { kind: 'optical' }, never)
+    await settle()
+    await read(controller, starts[0]!.instance, requestOf(starts[0]!.prompt))
+    starts[0]!.end()
+    await review
+    assert.deepEqual(of('observe'), [])
+  })
+})
+
+describe('the end of a run', () => {
+  test('a stop is reported with its reason, except where a receipt already shows it', async () => {
+    const wall = setup()
+    const call = await wall.controller.startCall('root', ROUTE)
+    wall.controller.close('WALL_LIMIT_REACHED', 'over')
+    const state = { fatal: false, hard: true, pending: true, authority_ended: null, waiting: false, returned: false, reason: 'WALL_LIMIT_REACHED' }
+    assert.deepEqual(wall.of('run-state'), [state])
+    const [denial, stop] = wall.events.slice(-2)
+    assert.deepEqual([denial!.action, stop!.causes], ['authorize', [denial!.source_id]])
+    call.end('aborted')
+    wall.controller.finish(true, 'Too late.')
+    assert.deepEqual(wall.of('run-state')[1], { ...state, pending: false, authority_ended: false, returned: true })
+    assert.deepEqual(wall.of('signal'), [], 'a stopped run has no closing answer')
+
+    const budget = setup({ budget_us: 30 })
+    await compute(budget.controller, 'root', JOB, never)
+    assert.equal(budget.controller.stop?.code, 'CPU_BUDGET_REACHED')
+    assert.deepEqual(budget.of('run-state'), [])
+  })
+
+  test('the closing answer is a signal to the user', () => {
+    const { controller, events, of } = setup()
+    controller.finish(false, 'The design is ready.')
+    assert.deepEqual(of('signal'), [{ kind: 'final', logical_id: 'answer1', transmission: 'tx1', recipient: 'user', text: 'The design is ready.' }])
+    assert.deepEqual(events.slice(-2).map(event => event.action), ['signal', 'run-state'])
+    assert.deepEqual(of('run-state'), [{ fatal: false, hard: false, pending: false, authority_ended: false, waiting: false, returned: true, reason: 'returned' }])
+    const failed = setup()
+    failed.controller.finish(true, 'Half an answer')
+    assert.deepEqual([failed.of('signal'), failed.of('run-state')[0].fatal], [[], null])
+    const silent = setup()
+    silent.controller.finish(false, ' ')
+    assert.deepEqual(silent.of('signal'), [])
+  })
+
+  test('a program\'s output is returned unless it was cancelled or the run has stopped', async () => {
+    const told = async (change: Partial<Receipt>, manifest: Partial<RunManifest> = {}) => {
+      const { controller } = setup(manifest, { run: async request => ({ receipt: receiptOf(request, change), output: 'text' }) })
+      return (await compute(controller, 'root', JOB, never)).output
+    }
+    assert.deepEqual([await told({}), await told({ status: 'failed' }), await told({ status: 'transient' }), await told({ status: 'cancelled' }), await told({}, { budget_us: 30 })],
+      ['text', 'text', 'text', undefined, undefined])
+  })
+})
+
+describe('the delivery ledger', () => {
+  function ledger(change: Partial<DeliveryProvider> = {}) {
+    const log: string[] = []
+    let closed = false
+    const provider: DeliveryProvider = {
+      name: 'ledger',
+      issue: async (start) => { log.push(`issue ${start.instance}`) },
+      enter: async () => { log.push('enter') },
+      leave: async () => { log.push('leave'); return { closed } },
+      finish: async () => { log.push('finish') },
+      ...change,
+    }
+    return { provider, log, close: () => { closed = true } }
+  }
+  const LOST = 'reconciled delivery ledger'
+
+  test('takes one provider, and only for a metered run', () => {
+    const { controller } = setup()
+    assert.equal(controller.report().coverage.delivery, 'absent')
+    controller.provideDelivery(ledger().provider)
+    assert.throws(() => { controller.provideDelivery(ledger().provider) }, code('PROVIDER_EXISTS'))
+    assert.equal(controller.report().coverage.delivery, 'ledger')
+    assert.throws(() => { setup({ meter: 'manual' }).controller.provideDelivery(ledger().provider) }, code('PROVIDER_UNEXPECTED'))
+  })
+
+  test('is issued after the numerical provider is ready, and a refusal is passed on', async () => {
+    const { provider, log } = ledger()
+    const { controller } = setup({}, { prepare: async () => { log.push('prepare') } })
+    controller.provideDelivery(provider)
+    const start = async () => { log.push('bind'); return { instance: 'root', brief: 'b', folder: '/w', environment: {} } }
+    await controller.prepare(start)
+    assert.deepEqual(log, ['prepare', 'bind', 'issue root'])
+    const refusing = setup()
+    refusing.controller.provideDelivery(ledger({ issue: async () => { throw new Error('no ledger here') } }).provider)
+    await assert.rejects(refusing.controller.prepare(start), /no ledger here/)
+    const plain = setup()
+    await plain.controller.prepare(async () => { throw new Error('nothing to issue') })
+  })
+
+  test('is held for one call at a time and learns what is open before the delivery closes', async () => {
+    const { provider, log, close } = ledger()
+    const { controller, of, events, starts } = setup({ arm: 'Full' })
+    controller.provideDelivery(provider)
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    await (await controller.enterDelivery('s1', false, never))()
+    assert.deepEqual([log, of('run-state'), of('close')], [['enter', 'leave'], [], []])
+    const leave = await controller.enterDelivery('root', true, never)
+    assert.deepEqual(of('run-state'), [{ fatal: false, hard: false, pending: false, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' }])
+    close()
+    await leave()
+    const closing = events.findLast(event => event.action === 'close')!
+    assert.deepEqual([closing.actor, closing.causes, of('close')], ['root', [events.find(event => event.action === 'assign')!.source_id], [{}]])
+    // What could still change the delivery is refused, for everybody.
+    const refused = code('DELIVERY_CLOSED')
+    assert.throws(() => controller.checkJob('root', undefined), refused)
+    assert.throws(() => controller.checkJob('s1', undefined), refused)
+    await assert.rejects(controller.runJob({ instance: 'root' }, JOB, never), refused)
+    await assert.rejects(controller.delegate('root', { post: 'lens-designer', task_id: 't2', brief: 'x' }, never), refused)
+    await assert.rejects(controller.replace('root', { post: 'lens-designer' }, never), refused)
+    await assert.rejects(controller.reorganize('root', { action: 'add-post', post: 'thermal' }, never), refused)
+    await assert.rejects(controller.review('root', { kind: 'optical' }, never), refused)
+    await assert.rejects(controller.startCall('s1', ROUTE), refused)
+    assert.equal(starts.length, 1)
+    // The owner still gives its closing answer. It may read the closed ledger, which closes nothing twice.
+    ;(await controller.startCall('root', ROUTE)).end('completed')
+    await (await controller.enterDelivery('root', false, never))()
+    assert.equal(of('close').length, 1)
+    controller.finish(false, 'Done.')
+    await controller.settleDelivery()
+    assert.equal(log.at(-1), 'finish')
+    assert.ok(controller.report().qualified)
+  })
+
+  test('that fails does not stop the call, but the run is not qualified', async (t) => {
+    const broken = async (): Promise<never> => { throw new Error('locked') }
+    for (const change of [{ enter: broken }, { leave: broken }, { finish: broken }]) {
+      const { controller } = setup()
+      controller.provideDelivery(ledger(change).provider)
+      await (await controller.enterDelivery('root', false, never))()
+      controller.finish(false)
+      await controller.settleDelivery()
+      assert.deepEqual(controller.report().missing, [LOST], Object.keys(change)[0])
+    }
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { controller } = setup()
+    controller.provideDelivery(ledger({ finish: () => new Promise(() => {}) }).provider)
+    const settled = controller.settleDelivery()
+    t.mock.timers.tick(30_000)
+    // The second timer is the grace after the limit, which is zero.
+    await settle()
+    t.mock.timers.tick(1)
+    await settled
+    assert.deepEqual(controller.report().missing, [LOST])
+  })
+
+  test('is given back when it answers after the call was cancelled', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let answer = (): void => {}
+    const { provider, log } = ledger({ enter: () => new Promise<void>((resolve) => { answer = resolve }) })
+    const { controller } = setup()
+    controller.provideDelivery(provider)
+    const abort = new AbortController()
+    const entering = controller.enterDelivery('root', false, abort.signal)
+    await settle()
+    abort.abort()
+    t.mock.timers.tick(PROVIDER_GRACE_MS)
+    await (await entering)()
+    assert.deepEqual([log, controller.report().missing], [[], [LOST]])
+    answer()
+    await settle()
+    assert.deepEqual(log, ['leave'])
+  })
+})
+
+describe('the inputs of a job', () => {
+  test('cover the declared files and those the command names, under one digest', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'oso-inputs-'))
+    t.after(() => { rmSync(root, { recursive: true }) })
+    const cwd = join(root, 'work')
+    mkdirSync(join(cwd, 'data'), { recursive: true })
+    writeFileSync(join(root, 'outside.py'), 'x')
+    writeFileSync(join(cwd, 'run.py'), 'print(1)')
+    writeFileSync(join(cwd, 'data', 'a.json'), '{}')
+    symlinkSync(join(root, 'outside.py'), join(cwd, 'link.py'))
+    const none = await jobInputs(['solve', '--fast'], [], cwd)
+    assert.deepEqual(none, { input_document: '{"command":["solve","--fast"],"inputs":[]}', inputs: [], input_sha256: sha256(none.input_document) })
+    const command = ['python3', 'run.py', 'data/a.json', 'data', 'link.py', '../outside.py']
+    const some = await jobInputs(command, ['data/a.json', './data/a.json'], cwd)
+    assert.deepEqual(some.inputs, [join(cwd, 'data', 'a.json'), join(cwd, 'run.py')])
+    assert.equal(some.input_document, canonicalJson({ command, inputs: ['data/a.json', 'run.py'] }))
+    assert.equal(some.input_sha256, canonicalDigest([sha256(some.input_document), sha256('{}'), sha256('print(1)')]))
+    writeFileSync(join(cwd, 'run.py'), 'print(2)')
+    assert.notEqual((await jobInputs(command, ['data/a.json'], cwd)).input_sha256, some.input_sha256, 'a changed program is another input')
+    for (const bad of ['link.py', '../outside.py', join(root, 'outside.py'), 'missing.json', 'data']) await assert.rejects(jobInputs(['x'], [bad], cwd), code('JOB_INVALID'), bad)
+  })
+
+  test('reach the provider with the variables of a shell and the origin of the run\'s clock', async (t) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'oso-inputs-'))
+    t.after(() => { rmSync(cwd, { recursive: true }) })
+    writeFileSync(join(cwd, 'run.py'), '')
+    const seen: NumericalRequest[] = []
+    const { controller } = setup({}, { run: async (request) => { seen.push(request); return { receipt: receiptOf(request, {}) } } })
+    const exec = { agent: { id: 'root' }, signal: never, arguments: {} }
+    const tool = teamTools(controller, { folderOf: async () => cwd, environmentOf: (item): Record<string, string> => item === exec ? { DSH_X: '1' } : {}, ticketOf: () => controller.checkJob('root', undefined) })
+      .find(item => item.name === 'numerical_job')!
+    await (tool.execute as any)({ kind: 'optics', command: ['python3', 'run.py'] }, exec)
+    const [request] = seen
+    assert.deepEqual([request!.environment, request!.inputs, request!.cwd, request!.argv], [{ DSH_X: '1' }, [join(cwd, 'run.py')], cwd, ['python3', 'run.py']])
+    assert.deepEqual(JSON.parse(request!.input_document), { command: ['python3', 'run.py'], inputs: ['run.py'] })
+    assert.equal(request!.origin_us, 10, 'the first reading of the stand-in clock, taken at time zero')
+  })
+})
+
+test('canonical JSON writes numbers as Python does', () => {
+  const python: [number, string][] = [[-5e-05, '-5e-05'], [1.2345e-10, '1.2345e-10'], [0.0001, '0.0001'], [123456.789, '123456.789'], [5e-324, '5e-324'], [1e21, '1e+21'],
+    [1.5e-7, '1.5e-07'], [0.00012, '0.00012'], [0.000099, '9.9e-05'], [1e-100, '1e-100'], [0.5, '0.5'], [-3, '-3'], [0, '0']]
+  for (const [value, text] of python) assert.equal(canonicalJson({ x: [value] }), `{"x":[${text}]}`)
+  // Digits in a text or a key are no numbers.
+  assert.equal(canonicalJson({ '0.00005': 'at 0.00005, "0.00005"' }), '{"0.00005":"at 0.00005, \\"0.00005\\""}')
 })
 
 test('canonical JSON sorts keys and stays ASCII', () => {

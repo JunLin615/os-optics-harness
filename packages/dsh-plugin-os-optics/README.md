@@ -163,18 +163,22 @@ reviewer context and disabled handoffs are refused.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
   post when a fresh instance takes over. The replaced instance can no longer call a model or a tool. A post other than the lead
   starts numerical jobs only for an unfinished task it holds now. When a task moves, its former holder stays on its post, is told
-  at its next step and is not woken for it. Jobs it had already started finish.
+  at its next step and is not woken for it. Jobs it had already started finish. A job that was asked for but has not started is
+  refused (`TASK_MOVED`), also when the post has another task by then.
 - **Reviews.** The lead decides whether to have any. A reviewer is a fresh session with one tool, `review_submit`. Its composition has no
   workspace instructions, runtime context or history. A mission reviewer first gets the brief, the public limits and every settled
   job under a neutral name, with its outcome and accepted readings. Rules, ranking, explanations and spend follow after its first
-  judgment is sealed. Later results, failures included, are listed separately. Each reviewer request is compared with the frozen
+  judgment is sealed. The review counts from the lead's request: results after it, failures included, are listed separately, also
+  while the packet is still being prepared. Each reviewer request is compared with the frozen
   material before it goes out. A stage counts as delivered once the model has answered it. A failed attempt is reported as such,
   and a run in which no attempt succeeded is not `qualified`.
 - **What a reviewer lacks.** The runtime sees receipts, not design files, so its own packets hold no prescriptions and no
   measurement conditions beyond a reading's field, axis and wavelength. Without a settled job, as always with `manual`, they hold no
   results either. The reviewer and the lead are told, and a run with such a review is not `qualified`. A connected packet provider
-  can supply them. Its packets are compared with the run's own record first. What they say about designs, conditions and limits
-  beyond that record is the provider's responsibility.
+  can supply them. It names the receipt behind each case, and its packets are compared with the run's own record first. A packet
+  that does not match ends the review before a reviewer starts. Beside the packet the reviewer reads one line from the runtime: the
+  limits of the run, the kind and outcome of each case, the jobs without readings and, for an optical review, the team's history.
+  What a packet says about designs, conditions and limits beyond the record is the provider's responsibility.
 - **Questions.** Nobody answers. Each question is reported as its own request, with its options and their descriptions, before it is
   filtered. The agent reads only `User unavailable.`
   A tool that asks for approval gets the same answer. Running jobs continue. The host sends no reminders, starts no reviewers
@@ -183,32 +187,43 @@ reviewer context and disabled handoffs are refused.
 - **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
   cumulative CPU receipts. The shell then only handles files and Kit records. A Kit command that runs the Engine, such as
   `node reproduce`, needs a job too. A job runs in the solution folder of the conversation's requirement, under the same rules as
-  a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its cost counts even
-  when its result is refused. Its readings reach the team's history and a
+  a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its input digest
+  covers the command, the declared inputs and every file of the folder that the command names. The provider gets the variables a
+  shell of that agent would have. The agent reads the program's output, also when it failed, but not after a cancellation or once
+  the run has stopped. The cost of a job counts even when its result is refused. Its readings reach the team's history and a
   reviewer only with an accepted, verified final receipt. The agent that asked for an unverified job is told that it is unverified. With `manual`,
   nothing is metered and the shell is unrestricted, so a post without a task is told, not stopped.
 - **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
   provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing. The
   process then leaves, even if the provider still holds a program of its own. That program is the provider's to stop.
+- **Events.** A `job` names its `decision`. A `decision` names the assignment or task it acts on and what its agent had observed: an
+  `observe` event at a model call lists the verified results that agent has read since. A closing answer is a `signal` of kind
+  `final`.
+- **Delivery.** With a connected delivery provider the run starts with a requirement, named after `task` in the manifest, whose
+  statement is the assignment. The provider issues the delivery before time zero, and a refusal stops the run. It keeps its ledger
+  still while a shell command uses the Kit. Once the lead has closed the portfolio, further jobs, tasks, team changes and reviews are
+  refused (`DELIVERY_CLOSED`) and only the lead's closing answer follows. A provider that fails or cannot settle its ledger at the end
+  does not stop the work, but the run is not `qualified`.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
-`provideNumerical(provider)` and `provideReviewPackets(provider)`. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
+`provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
 The runner ends with one line on standard error, `OS Optics managed run: {...}`, that says whether every required control
 was present (`qualified`), what was missing, which limit stopped the run (`stop`) and whether it ended without a completed
 answer (`failed`).
 
 The run stops before any model call when the manifest is invalid, the FAREMA settings conflict, the session is resumed or a
-required numerical provider is missing. The workbench refuses to start with a manifest.
+required numerical provider is missing or a provider cannot get ready. The workbench refuses to start with a manifest.
 
 Known limits:
 
-- This package ships no numerical provider and does not record events in a Kit ledger.
+- Without connected providers nothing is metered and no Kit ledger is kept.
+- A shell command that goes on in the background after its tool call has returned no longer keeps the delivery ledger still.
 - `physical_cores` and `capacity` are passed on, not enforced.
 - A shell or a numerical program can still reach the network. Close it off outside this plugin when that matters.
 - Shell rules read the command text, including text handed to another shell. They are no sandbox: a script file, a program's
   own options or configuration, or text put together at run time can hide what runs.
 - The runtime does not report the provider's own time for a call, so `provider_us` is always null.
-- Whether the last answer asks the user for something is left unknown (`waiting: null`).
+- `waiting` is always false: nobody answers, so a closing answer that asks for something still ends the run.
 
 ## Passive run observation
 

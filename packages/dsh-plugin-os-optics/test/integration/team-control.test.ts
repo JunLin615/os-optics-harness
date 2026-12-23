@@ -40,7 +40,7 @@ const WEB_ROWS = `- id: web
 const packetIn = (text: string): any => JSON.parse(text.slice(text.lastIndexOf('\n') + 1))
 
 async function managed(t: TestContext, change: Partial<RunManifest> = {},
-                       { probe = true, observe = true, rejects = 'null', web = false, patch = (text: string) => text } = {}) {
+                       { probe = true, observe = true, rejects = 'null', delivery = false, refuses = 'null', web = false, patch = (text: string) => text } = {}) {
   const manifest = { ...MANIFEST, ...change }
   let events = ''
   const setup = await fixture(t, { patch, rows: (web ? WEB_ROWS : '') + (probe ? `- insert:
@@ -50,6 +50,8 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {},
         events: ${observe ? '!!js process.env.HOME + "/events.ndjson"' : 'null'}
         jobs: !!js process.env.HOME + "/jobs.ndjson"
         rejects: ${rejects}
+        delivery: ${delivery ? '!!js process.env.HOME + "/delivery.ndjson"' : 'null'}
+        refuses: ${refuses}
         meter: ${manifest.meter === 'manual' ? 'null' : manifest.meter}
 ` : '') })
   if (web) copyFileSync(join(PKG_DIR, 'test/fixtures/run-probe/web.mjs'), join(setup.profile, 'web-probe.mjs'))
@@ -133,7 +135,15 @@ test('B0 works alone: denied delegation, parallel jobs under serial calls, a neu
   assert.ok(toolResults(run.trace).includes('User unavailable.'))
   assert.equal(run.requests.length, 4, 'nothing continues the run after its answer')
   assert.deepEqual([run.report?.qualified, run.report?.missing, run.report?.calls], [true, [], 4])
-  assert.deepEqual(run.log.at(-1)?.args, { fatal: false, hard: false, pending: false, authority_ended: false, waiting: null, returned: true, reason: 'returned' })
+  assert.deepEqual(run.log.at(-1)?.args, { fatal: false, hard: false, pending: false, authority_ended: false, waiting: false, returned: true, reason: 'returned' })
+  // Jobs of one step are two decisions on the same grounds, and the next call names the results it could see.
+  const decisions = run.of('decision')
+  assert.deepEqual(decisions.map(event => event.causes.slice(1)), Array(2).fill([run.of('assign')[0].source_id]))
+  assert.deepEqual(run.of('job').map(event => event.causes), decisions.map(event => [event.source_id]))
+  const [observe] = run.of('observe')
+  assert.deepEqual([observe.args.call, run.of('observe').length], [run.of('call-start')[2].args.call, 1])
+  assert.deepEqual([...observe.causes].sort(), run.of('receipt').filter(event => event.args.status === 'succeeded').map(event => event.source_id).sort())
+  assert.deepEqual(run.of('signal').at(-1).args, { kind: 'final', logical_id: 'answer1', transmission: run.of('signal').at(-1).args.transmission, recipient: 'user', text: 'The design is delivered.' })
 })
 
 const B1 = script([
@@ -347,14 +357,14 @@ test('two questions of one call are two requests, and a running job goes on', as
     [{ tool: 'ask_user_question', args: { questions }, delayMs: 1500 }], [wait]], 'Done.'))
   run.ok()
   const signals = run.of('signal').map(event => event.args)
-  assert.deepEqual(signals.map(args => args.kind), ['request', 'reply', 'request', 'reply'])
+  assert.deepEqual(signals.map(args => args.kind), ['request', 'reply', 'request', 'reply', 'final'])
   assert.equal(signals[0].text, '[Form]\nWhich form?\n- Short: fits the housing\n- Long: sharper\n(more than one may be chosen)')
   assert.equal(signals[2].text, '[Glass]\nWhich glass?\n- N-BK7: cheap\n- N-SF6: dense')
   assert.equal(new Set([signals[0].logical_id, signals[2].logical_id]).size, 2)
   assert.equal(toolResults(run.trace).filter(result => result === 'User unavailable.').length, 1, 'one neutral answer')
   const at = (test: (event: RunEvent) => boolean): number => run.log.findIndex(test)
   assert.ok(at(event => event.action === 'receipt' && event.args.status === 'running') < at(event => event.action === 'signal'))
-  assert.ok(run.log.findLastIndex(event => event.action === 'signal') < at(event => event.action === 'receipt' && event.args.status === 'succeeded'))
+  assert.ok(run.log.findLastIndex(event => event.action === 'signal' && event.args.kind !== 'final') < at(event => event.action === 'receipt' && event.args.status === 'succeeded'))
   assert.equal(run.of('cancel').length, 0)
 })
 
@@ -486,6 +496,48 @@ test('a run whose required controls are missing or conflict is refused before an
   await refused(/RESUME_UNSUPPORTED/, { resume: 'session-1' })
   writeFileSync(file, JSON.stringify({ ...MANIFEST, schema: 'os-optics.run.v2' }))
   await refused(/RUN_MANIFEST_INVALID/)
+})
+
+test('the delivery has a requirement before the first call, is held for Kit calls only, and its closing ends the work', async t => {
+  const { start, workspace, root } = await managed(t, { arm: 'B0' }, { delivery: true })
+  const kit = (command: string) => ({ tool: 'bash', args: { command: `os-optics-kit ${command}`, description: 'Use the Kit' } })
+  const task = 'Improve the lens. ' + script([
+    [job('ok'), { tool: 'bash', args: { command: 'ls', description: 'look' } }],
+    [kit('node log')],
+    [{ tool: 'numerical_job', args: { kind: 'optics', command: ['os-optics-kit', 'optimize'] } }],
+    [kit('node portfolio close')],
+    [job('ok')],
+  ], 'The set is closed.')
+  const run = await start(task)
+  run.ok()
+  consistent(run.log)
+  const steps: any[] = readJsonl(join(root, 'delivery.ndjson'))
+  const [{ start: issued, after }] = steps
+  assert.deepEqual([steps[0].step, after, issued.instance, issued.brief], ['issue', null, run.id, task], 'issued before time zero')
+  const [design] = readdirSync(join(workspace, '.os-optics/designs'))
+  assert.equal(JSON.parse(readFileSync(join(workspace, '.os-optics/designs', design!, 'design.json'), 'utf8')).title, 'neutral')
+  assert.deepEqual([issued.environment.DSH_OSO_DESIGN_ID, issued.environment.DSH_SESSION_ID], [design, run.id])
+  assert.match(relative(workspace, issued.folder).split(sep).join('/'), /^designs\/[^/]+\/s1$/)
+  const jobs: any[] = readJsonl(join(root, 'jobs.ndjson'))
+  assert.ok(jobs.length === 2 && jobs.every(row => row.cwd === issued.folder && row.environment.DSH_OSO_DESIGN_ID === design))
+  // The Kit's shell call, the job that uses the Kit, and the closing. A job gives the ledger back before it starts.
+  assert.deepEqual(steps.slice(1).map(item => [item.step, item.closed]), [['enter', undefined], ['leave', false], ['enter', undefined], ['leave', false],
+    ['enter', undefined], ['leave', true], ['finish', undefined]])
+  assert.ok(steps[4].after !== 'job' && steps[5].after === 'run-state' && steps[7].after === 'run-state')
+  const close = run.of('close')
+  assert.deepEqual([close.length, close[0].actor], [1, run.id])
+  const before = run.log.slice(0, run.log.indexOf(close[0])).findLast(event => event.action === 'run-state')!
+  assert.deepEqual(before.args, { fatal: false, hard: false, pending: true, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' })
+  assert.deepEqual(run.denied(), ['numerical-job DELIVERY_CLOSED'])
+  assert.deepEqual([run.report?.qualified, run.report?.coverage.delivery, run.events.at(-1)?.text], [true, 'ledger', 'The set is closed.'])
+})
+
+test('a delivery that cannot be issued refuses the run before any model call', async t => {
+  const { start } = await managed(t, { arm: 'B0' }, { delivery: true, refuses: '"the start cannot be delivered"' })
+  const run = await start('Design.')
+  assert.equal(run.code, 1)
+  assert.match(run.stderr, /the start cannot be delivered/)
+  assert.deepEqual([run.requests.length, run.log.length], [0, 0])
 })
 
 test('without an observer the run works and says that it is not qualified', async t => {

@@ -13,11 +13,12 @@ const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cm
 /** Kit commands that keep or read records and compute no optics. `node` and `cases` have rules of their own. */
 const KIT_RECORDS: ReadonlySet<string> = new Set(['mode', 'team', 'requirement', 'skills', 'summary', 'compare', 'help', '--help', '-h', '--version', '-V'])
 /** `verify` re-reads and validates stored designs. `reproduce` runs the Engine, so it needs a numerical job. */
-const KIT_NODE: ReadonlySet<string> = new Set([...Object.keys(KIT_TREE_COMMANDS.node).filter(name => name !== 'reproduce'), 'portfolio'])
+const KIT_NODE: ReadonlySet<string> = new Set(Object.keys(KIT_TREE_COMMANDS.node).filter(name => name !== 'reproduce'))
 const KIT_CASES: ReadonlySet<string> = new Set(['list', 'show', 'copy', 'vocabulary'])
 const KEYWORDS: ReadonlySet<string> = new Set(['command', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'time', '!', '{', '}'])
-/** Changes to the delivery portfolio, which only the owner may make. */
-const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(['init', 'add', 'remove', 'replace', 'restore', 'close', 'export'])
+/** Changes to the delivery portfolio, which only the owner may make. `event` is the host's alone. */
+const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(Object.entries(KIT_TREE_COMMANDS.node.portfolio!)
+  .filter(([, kind]) => kind === 'write').map(([name]) => name))
 
 /** Programs that run the text they are given as shell commands. */
 const SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'fish', 'eval', 'env', 'pwsh', 'powershell', 'cmd', 'su',
@@ -339,39 +340,52 @@ export interface Refusal { readonly code: string; readonly reason: string }
 
 const runsText = (words: readonly string[]): boolean => words.some(word => SHELLS.has(programOf(word)))
 
-/**
- * Rules about delivery authority, for shell commands and job command lines alike. A command line that a shell receives as
- * text (`bash -c "..."`) is read too.
- */
-export function portfolioRefusal(words: readonly string[], owner: boolean): Refusal | undefined {
-  const direct = portfolioRule(words, owner)
-  if (direct !== undefined) return direct
+/** A job command line, and every one that a shell in it receives as text (`bash -c "..."`). */
+function* commandLines(words: readonly string[]): Generator<readonly string[]> {
+  yield words
   const shell = words.findIndex(word => SHELLS.has(programOf(word)))
-  return shell < 0 ? undefined : textRefusal(words.slice(shell + 1).join(' '), owner)
+  if (shell >= 0) yield* textLines(words.slice(shell + 1).join(' '))
 }
 
-function textRefusal(text: string, owner: boolean): Refusal | undefined {
+/** The same for a shell text. */
+function* textLines(text: string): Generator<readonly string[]> {
   const { commands, bodies } = parse(text.replaceAll('<<<', ' '))
-  for (const words of commands) {
-    const refusal = portfolioRefusal(words, owner)
-    if (refusal !== undefined) return refusal
-  }
+  for (const words of commands) yield* commandLines(words)
   // Text that is piped or fed to a shell runs as well.
-  if (!commands.some(runsText)) return undefined
+  if (!commands.some(runsText)) return
   for (const fed of [...bodies, ...commands.filter(words => words.length > 1 && !runsText(words)).map(words => words.slice(1).join(' ').replace(/\\[nt]/g, '\n'))]) {
-    const refusal = textRefusal(fed, owner)
+    yield* textLines(fed)
+  }
+}
+
+/** The change of the delivery portfolio a command line asks for. */
+function portfolioChange(words: readonly string[]): string | undefined {
+  const kit = kitArguments(words)
+  const at = kit?.indexOf('portfolio') ?? -1
+  if (kit === undefined || at < 0 || !kit.slice(0, at).includes('node')) return undefined
+  // Options may come first, with values, so the first word that names a change counts.
+  return kit.slice(at + 1).find(word => PORTFOLIO_CHANGES.has(word))
+}
+
+/** What a shell text or a job command line does with the Kit: nothing, or whether it closes the delivery. */
+export function kitUse(command: string | readonly string[]): { readonly closes: boolean } | undefined {
+  const lines = [...typeof command === 'string' ? textLines(command) : commandLines(command)]
+  return lines.some(words => kitArguments(words) !== undefined) ? { closes: lines.some(words => portfolioChange(words) === 'close') } : undefined
+}
+
+/** Rules about delivery authority, for shell commands and job command lines alike. */
+export function portfolioRefusal(words: readonly string[], owner: boolean): Refusal | undefined { return firstRefusal(commandLines(words), owner) }
+
+function firstRefusal(lines: Iterable<readonly string[]>, owner: boolean): Refusal | undefined {
+  for (const words of lines) {
+    const refusal = portfolioRule(words, owner)
     if (refusal !== undefined) return refusal
   }
   return undefined
 }
 
 function portfolioRule(words: readonly string[], owner: boolean): Refusal | undefined {
-  const kit = kitArguments(words)
-  if (kit === undefined) return undefined
-  const at = kit.indexOf('portfolio')
-  if (at < 0 || !kit.slice(0, at).includes('node')) return undefined
-  // Options may come first, with values, so the first word that names a change counts.
-  const verb = kit.slice(at + 1).find(word => word === 'event' || PORTFOLIO_CHANGES.has(word))
+  const verb = portfolioChange(words)
   if (verb === 'event') {
     return { code: 'HOST_ONLY', reason: 'Only the host records delivery events. Use the portfolio commands for your own changes.' }
   }
@@ -407,7 +421,7 @@ function meteredRefusal(words: readonly string[]): Refusal | undefined {
 
 /** The first rule a shell command breaks. */
 export function shellRefusal(command: string, options: { owner: boolean; metered: boolean }): Refusal | undefined {
-  const refusal = textRefusal(command, options.owner)
+  const refusal = firstRefusal(textLines(command), options.owner)
   if (refusal !== undefined || !options.metered) return refusal
   for (const words of shellCommands(command)) {
     const unmetered = meteredRefusal(words)
