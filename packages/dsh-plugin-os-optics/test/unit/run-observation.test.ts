@@ -308,7 +308,8 @@ test('reasoning blocks printed by a tool are removed, what surrounds them stays'
   // Text inside text, a member that holds an object, and a block whose mark lies beyond the cut.
   const inner = JSON.stringify({ reasoning_content: `Try "crown" first. ${S}`, content: 'kept-1', password: `ab"${S}`, credentials: { value: S } })
   const pretty = JSON.stringify({ a: 'kept-1', reasoning: { text: S, more: [S] }, reasoning_details: [{ text: `${S} "]}` }], b: 'kept-2' }, null, 2)
-  for (const output of [JSON.stringify({ body: inner, b: 'kept-2' }), JSON.stringify([JSON.stringify({ body: inner, b: 'kept-2' })]), pretty, JSON.stringify({ pretty }),
+  const deep = { a: 'kept-1', in: { in: { in: { content: [{ text: `${S} "\n`, type: 'reasoning' }] } } }, z: 'kept-2' }
+  for (const output of [JSON.stringify(deep, null, 4), JSON.stringify(deep, null, 8), JSON.stringify({ deep: JSON.stringify(deep, null, 1) }), JSON.stringify({ body: inner, b: 'kept-2' }), JSON.stringify([JSON.stringify({ body: inner, b: 'kept-2' })]), pretty, JSON.stringify({ pretty }),
     `{"a":"kept-1","reasoning_content":null,"b":"kept-2"}`, `kept-1 {"text":"${`${S} `.repeat(9000)}","type":"reasoning"} kept-2`]) {
     const { local } = recorded({ output })
     assert.ok(!local.includes(S) && local.includes('kept-1') && local.includes('kept-2'), `${output.slice(0, 200)} -> ${local.slice(0, 400)}`)

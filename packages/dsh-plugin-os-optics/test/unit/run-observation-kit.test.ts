@@ -173,6 +173,31 @@ test('the ledger is offered no stop that the report does not support', () => {
   assert.deepEqual(next([{ ...stop, at_us: 43_000 }, receipt('failed', 24, { started_us: 1000, wall_us: 49_000 }, { at_us: 50_000 })]), ['stop', 'STOP_UNCERTAIN', 'unknown'])
 })
 
+test('a boundary is left out when the ledger, ahead of the run, would end on it', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const entry = (id: string, action: string, args: Record<string, unknown>, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [] as string[], ...over })
+  const call = [event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('c'), ...lead }), boundary({ returned: true }, at('early'))]
+  const rest = [event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, { ...at('e', ['c']), ...lead }), signal('request', 'q1', {}, at('ask')), boundary({ returned: true }, at('stop'))]
+  const events = [entry('i0', 'init', { config: { run_id: 'ledger-run' } }), entry('i1', 'call-start', { call: 'c1', model: 'mock', started_us: 1 }), entry('i2', 'call-end', { call: 'c1', ended_us: 9, provider_us: null })]
+  const state = (seen: readonly unknown[], ledger: readonly LedgerDocument['events'][number][]) => reconcile(planSubmissions(runOf(seen)), { events: ledger, head: ledger.at(-1)!.id })
+  assert.equal(nextSubmission(state(call, events)).next, null)
+  assert.equal(nextSubmission(state(call, events.slice(0, 2))).next?.action, 'boundary', 'with the call still open the ledger goes on, too')
+  const all = [...call, ...rest]
+  const asked = nextSubmission(state(all, events)).next!
+  assert.equal(asked.action, 'signal')
+  const after = state(all, [...events, entry('i3', 'signal', asked.data, { instance: 'host-1' })])
+  assert.deepEqual(after.pending.map(item => item.source_id), ['stop'])
+  assert.equal(nextSubmission(after).next?.action, 'boundary')
+  // A ledger that ended on its own takes no other stop, and one that is settled needs no settlement.
+  assert.equal(nextSubmission(state(all, [...events, entry('i3', 'signal', asked.data, { instance: 'host-1' }), entry('i4', 'close', {}, { stop: 'closed' })])).reason, 'STOP_UNCERTAIN')
+})
+
+test('a long chain of diagnostics still leads to its cause', () => {
+  const chain = Array.from({ length: 6000 }, (_, index) => event('authorize', { operation: 'a', allowed: true }, at(`d${index}`, [index ? `d${index - 1}` : 'c'])))
+  const { plan } = plans([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('c'), actor: 'lead-1', role: 'lead' }), ...chain, signal('request', 'q1', {}, at('ask', ['d5999']))])
+  assert.deepEqual(plan.submissions.at(-1)?.causes, ['c'])
+})
+
 test('work that the ledger holds, or can never take, blocks nothing', () => {
   const lead = { actor: 'lead-1', role: 'lead' }
   const entry = (id: string, action: string, args: Record<string, unknown>, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [] as string[], ...over })
@@ -194,6 +219,8 @@ test('work that the ledger holds, or can never take, blocks nothing', () => {
   assert.deepEqual(next(events, { events: document, head: 'i5' }).next?.data.job, 'job-2')
   assert.throws(() => next(events, { events: [...document.slice(0, 5), entry('i5', 'job', { job: 'job-2', input_sha256: 'c'.repeat(64) })], head: 'i5' }), { code: 'LEDGER_DIVERGED' })
 
+  // Its `job` event was never observed, but the ledger holds the job.
+  assert.deepEqual(plans([boundary({ hard: true }, { ...at('limit'), at_us: 960_000 }), receipt('cancelled', 5, { started_us: 960_005 }, at('last'))]).sent, ['boundary:limit', 'receipt:last'])
   const { plan, held } = plans([receipt('running', 1100, {}, at('limit')), event('call-start', { call: 'c9', model: 'mock', started_us: 1 }, { ...at('late'), ...lead }),
     event('call-end', { call: 'c9', ended_us: 9, provider_us: null }, { ...at('late-end'), ...lead }), receipt('cancelled', 1150, {}, at('final'))])
   assert.deepEqual([plan.submissions.map(item => item.source_id), held, plan.waits_for], [['limit', 'final'], ['AFTER_STOP:late', 'CALL_UNCOMMITTED:late-end'], null])

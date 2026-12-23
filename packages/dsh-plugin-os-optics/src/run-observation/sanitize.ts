@@ -43,12 +43,12 @@ const REASONING = /^(?:reasoning|reasoning_?(?:content|text|details|summary)|thi
 /** Content blocks and stream chunks of the model's reasoning. */
 const REASONING_TYPE = /^(?:reasoning|thinking|redacted[_-]thinking)(?:-|$)/i
 /** The member that marks a serialized block: JSON at any depth of quoting, or a printed Python or JavaScript object. */
-const BLOCK_TYPE = /(?<![\w-])type\\{0,15}["']?[ \t]{0,16}:\s{0,16}(\\{0,15})(["'])(?:reasoning|thinking|redacted[_-]thinking)(?:-[\w-]{0,64})?\\{0,15}["']\s{0,16}(?=[,}]|$)/gi
+const BLOCK_TYPE = /(?<![\w-])type\\{0,15}["']?[ \t]{0,16}:(?:\s|\\{1,15}[nrt]){0,256}(\\{0,15})(["'])(?:reasoning|thinking|redacted[_-]thinking)(?:-[\w-]{0,64})?\\{0,15}["'](?:\s|\\{1,15}[nrt])*(?=[,}]|$)/gi
 const NAME = /(?<![\w-])[\w-]{3,64}(?![\w-])/g
-const ASSIGN = /\\{0,8}["']?\]?[ \t]{0,16}(?:=>|[=:])\s{0,16}/y
+const ASSIGN = /\\{0,8}["']?\]?[ \t]{0,16}(?:=>|[=:])\s{0,256}/y
 const OPENING = /(\\{0,15})(["'])/y
 const CONTAINER = /[[{]/y
-const LITERAL = /(?:null|true|false|-?\d[\d.eE+-]{0,32})(?=[ \t]*(?:[,}\]]|\r?$))/my
+const LITERAL = /(?:null|true|false|-?\d[\d.eE+-]{0,32})(?=(?:[ \t]|\\{1,15}[nrt])*(?:[,}\]]|\r?$))/my
 const BLOCK = /[|>][+-]?[ \t]*\r?\n(?:[ \t]+[^\n]*(?:\n|$))+/y
 const LINE = /(?:[^\r\n"']|"[^"\r\n]*"(?=;))+/y
 const WORD = /[^\s"',;&|}]+/y

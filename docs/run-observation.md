@@ -108,9 +108,10 @@ the ledger submits them, one writer for each transition. The ledger is the only 
 | `WORK_OPEN` | A job or call that is still open in the ledger, so the ledger would not stop here. |
 | `STOP_UNCERTAIN` | The stop or settlement itself. The run's own report does not support it, for example after a lost or refused receipt. |
 
-Nothing overtakes a blocked event, because the ledger could otherwise close at the wrong charge. Work that began after the
-stop is withheld and blocks nothing, because the ledger takes none. A ledger that differs from the plan is refused.
-An event the Kit refused stays pending: report it, do not repeat it.
+Design posts write to the ledger themselves and can be ahead of the host. A boundary at which the run went on, but at
+which the ledger would now end, is left out. Nothing overtakes a blocked event, because the ledger could otherwise close
+at the wrong charge. Work that began after the stop is withheld and blocks nothing. A ledger that differs from the plan is
+refused. An event the Kit refused stays pending: report it, do not repeat it.
 
 Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
 `differences` lists facts on which the run and the ledger disagree.
@@ -122,6 +123,7 @@ This needs a Kit with `node portfolio replay`. Without it the command answers `K
 - The package build does not contain these files yet. Use them from a source checkout.
 - A ledger `job` needs exactly one `decision` as its cause. A job reported without one is withheld with its receipts, and
   later host events wait, unless the ledger already holds the job.
+- Without receipts nobody has measured the run, so its settlement stays `STOP_UNCERTAIN`.
 - A `retry` or `cancel` comes from a design post. Reported by the host, it is withheld with the receipts of the second attempt.
 - The observer keeps the records of its run in memory. After a record that could not be stored it stores no more.
 - In text, reasoning is recognised as JSON, up to four levels of quoting, and as a printed Python dictionary or JavaScript

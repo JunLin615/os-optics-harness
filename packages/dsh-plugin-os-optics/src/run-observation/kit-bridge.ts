@@ -98,26 +98,23 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
   const lastReceipt = new Map<string, string>()
   const submissions = new Map<string, Submission>()
   const withheld: Withheld[] = []
-  const records = new Map<string, ObservationRecord>()
+  /** A cause can be a diagnostic, which the ledger does not hold. What caused the diagnostic stands in for it. */
+  const causesOf = new Map<string, string[]>()
   /** First job, call or charge that counts in the run and is missing in the ledger. */
   let lacking: string | undefined
   let chargesLost = false
-  // A cause can be a diagnostic, which the ledger does not hold. What caused the diagnostic stands in for it.
-  const ledgerCauses = (ids: readonly string[], seen = new Set<string>()): string[] => ids.flatMap(id => {
-    if (seen.has(id)) return []
-    seen.add(id)
-    return submissions.has(id) ? [id] : ledgerCauses(records.get(id)?.causes ?? [], seen)
-  })
   for (const record of ordered(run)) {
     const { source_id, args: open } = record
-    records.set(source_id, record)
+    causesOf.set(source_id, [...new Set(record.causes.flatMap(id => (submissions.has(id) ? [id] : causesOf.get(id) ?? [])))])
     const args = record.local ?? open
     const stopped = state.stop !== null
     const reconciled = state.reconciled
     const problems = state.problems.length
     const repeated = record.action === 'signal' && state.transmissions.has(String(open.transmission))
     state.apply(record)
-    const problem = state.problems.slice(problems).find(item => !TOLERATED.has(item.code))
+    // The ledger takes a late receipt of a job it holds, even if this run never showed who issued the job.
+    const held = record.action === 'receipt' && jobs.has(String(args.job))
+    const problem = state.problems.slice(problems).find(item => !TOLERATED.has(item.code) && !(held && item.code === 'AFTER_STOP'))
     let action = record.action === 'run-state' ? 'boundary' : record.action
     // After the stop the ledger takes no boundary. Evidence that the scheduler drained is its `settle`.
     if (action === 'boundary' && stopped && open.pending === false && !reconciled && state.reconciled) action = 'settle'
@@ -139,7 +136,7 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     const data: Record<string, unknown> = action === 'settle' ? { pending: false }
       : Object.fromEntries(FIELDS[action]!.map((key): [string, unknown] => [key, key === 'text' ? open[key] : args[key]])
         .filter(([key, value]) => value !== undefined && (value !== null || NULLABLE.has(key))))
-    let causes = [...new Set(ledgerCauses(record.causes))]
+    let causes = causesOf.get(source_id)!
     const kindOf = (id: string): string => submissions.get(id)!.action
     if (!host && record.role === 'host' && action !== 'assign' && action !== 'call-end') {
       const there = action === 'call-start' ? calls.has(String(data.call)) : action === 'job' ? jobs.has(String(data.job)) : action === 'retry' ? retried.has(String(data.job)) : true
@@ -187,6 +184,7 @@ export interface LedgerEvent {
   readonly args: Readonly<Record<string, unknown>>
   readonly causes: readonly string[]
   readonly boundary?: string
+  readonly stop?: string | null
 }
 export interface LedgerDocument { readonly events: readonly LedgerEvent[]; readonly head: string }
 
@@ -216,8 +214,16 @@ export interface Reconciliation {
   readonly committed: ReadonlyMap<string, string>
   readonly pending: readonly Submission[]
   readonly waits_for: string | null
-  /** Jobs and calls that are open in the ledger. */
+  readonly ledger: LedgerWork
+}
+/** What the ledger will judge the next boundary by. The design posts write to it too, so it can be behind the run or ahead of it. */
+interface LedgerWork {
+  /** Open jobs and calls. */
   readonly open: readonly string[]
+  /** Requests that no person answered. */
+  readonly requests: ReadonlySet<string>
+  readonly ended: boolean
+  readonly settled: boolean
 }
 /** `next` is null when nothing is left, or when it is too early: `blocked_by` then names the event, job or call, and `reason` the cause. */
 export interface NextSubmission {
@@ -226,15 +232,24 @@ export interface NextSubmission {
   readonly reason: 'WORK_MISSING' | 'WORK_OPEN' | 'EVENT_MISSING' | 'STOP_UNCERTAIN' | null
 }
 
-function openWork(events: readonly LedgerEvent[]): string[] {
+function workOf(events: readonly LedgerEvent[]): LedgerWork {
   const open = new Set<string>()
-  for (const { action, args } of events) {
+  const requests = new Set<string>()
+  let ended = false
+  // As in the Kit: outside work is unknown to a host meter until its first boundary.
+  let quiet = (events[0]!.args.config as { meter?: unknown }).meter !== 'host'
+  for (const { action, args, boundary, stop } of events) {
     if (action === 'job' || action === 'retry') open.add(`job ${String(args.job)}`)
     if (action === 'receipt' && args.status !== 'running') open.delete(`job ${String(args.job)}`)
     if (action === 'call-start') open.add(`call ${String(args.call)}`)
     if (action === 'call-end') open.delete(`call ${String(args.call)}`)
+    if (action === 'signal' && args.kind === 'request') requests.add(String(args.logical_id))
+    if (action === 'signal' && args.sender === 'human') requests.delete(String(args.request_id))
+    if (action === 'boundary') quiet = args.pending === false && boundary !== 'unknown'
+    if (action === 'settle') quiet = true
+    ended ||= stops(boundary) || (stop !== undefined && stop !== null)
   }
-  return [...open]
+  return { open: [...open], requests, ended, settled: ended && quiet && open.size === 0 }
 }
 
 /**
@@ -256,7 +271,9 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   const claimed = new Set<string>()
   const hostEvents = accepted.filter(event => (HOST_ACTIONS as readonly string[]).includes(event.action))
   let next = 0
-  for (const submission of plan.submissions) {
+  /** Submissions up to the last committed host event. A quiet boundary among them that is missing was left out. */
+  let passed = 0
+  for (const [index, submission] of plan.submissions.entries()) {
     const key = IDENTITY[submission.action]
     if (key !== undefined) {
       const event = accepted.find(item => item.action === submission.action && item.args[key] === submission.data[key])
@@ -266,34 +283,45 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
     } else if (submission.authority === 'host') {
       const event = hostEvents[next]
       if (!event) continue
-      if (!same(submission, event)) throw new ObservationError('LEDGER_DIVERGED', `the ledger's host event ${next} is not ${submission.source_id}`)
+      if (!same(submission, event)) {
+        if (submission.action === 'boundary' && !stops(submission.boundary)) continue
+        throw new ObservationError('LEDGER_DIVERGED', `the ledger's host event ${next} is not ${submission.source_id}`)
+      }
       committed.set(submission.source_id, event.id)
       next++
+      passed = index
     } else {
       const event = accepted.find(item => !claimed.has(item.id) && same(submission, item))
       if (event) { claimed.add(event.id); committed.set(submission.source_id, event.id) }
     }
   }
   if (next < hostEvents.length) throw new ObservationError('LEDGER_DIVERGED', 'the ledger holds host events this run did not observe')
-  return { ledgerRunId: runId, committed, pending: plan.submissions.filter(submission => !committed.has(submission.source_id)),
-    waits_for: plan.waits_for, open: openWork(accepted) }
+  const left = (submission: Submission, index: number): boolean => index < passed && submission.action === 'boundary'
+  return { ledgerRunId: runId, committed, pending: plan.submissions.filter((submission, index) => !committed.has(submission.source_id) && !left(submission, index)),
+    waits_for: plan.waits_for, ledger: workOf(accepted) }
 }
 
 /** The host's next ledger event, once the ledger holds every earlier job, call, charge and cause it depends on. */
-export function nextSubmission({ pending, committed, ledgerRunId, waits_for, open }: Reconciliation): NextSubmission {
+export function nextSubmission({ pending, committed, ledgerRunId, waits_for, ledger }: Reconciliation): NextSubmission {
   const wait = (blocked_by: string, reason: NextSubmission['reason']): NextSubmission => ({ next: null, blocked_by, reason })
   for (const submission of pending) {
     const { source_id, action, data } = submission
     if (submission.authority === 'actor' && !ORDERED.has(action)) continue
+    if (action === 'settle' && ledger.settled) continue
     if (submission.waits_for !== undefined) return wait(submission.waits_for, 'WORK_MISSING')
     if (submission.authority === 'actor') return wait(source_id, 'EVENT_MISSING')
     if (submission.uncertain) return wait(source_id, 'STOP_UNCERTAIN')
     const missing = submission.causes.find(id => !committed.has(id))
     if (missing !== undefined) return wait(missing, 'EVENT_MISSING')
-    // The ledger judges a boundary by its own open work, which can be more than this run showed.
-    const flags = action === 'boundary' ? boundaryFlags(data) : undefined
-    const early = action === 'settle' || (flags && stops(submission.boundary) && classifyBoundary(flags, { pending: true, waits: true }) !== submission.boundary)
-    if (early && open[0] !== undefined) return wait(open[0], 'WORK_OPEN')
+    if (action === 'settle' && ledger.open[0] !== undefined) return wait(ledger.open[0], 'WORK_OPEN')
+    if (action === 'boundary') {
+      const judged = ledger.ended ? 'closed' : classifyBoundary(boundaryFlags(data)!, { pending: ledger.open.length > 0, waits: ledger.requests.has(String(data.request_id)) })
+      if (judged !== submission.boundary && (stops(judged) || stops(submission.boundary))) {
+        // The run went on here, but the ledger would end: a post already wrote what closed the open work. Leave this one out.
+        if (!stops(submission.boundary)) continue
+        return ledger.open[0] !== undefined ? wait(ledger.open[0], 'WORK_OPEN') : wait(source_id, 'STOP_UNCERTAIN')
+      }
+    }
     return { next: { instance: submission.instance, ...resolveSubmission(submission, committed, ledgerRunId) }, blocked_by: null, reason: null }
   }
   return waits_for === null ? { next: null, blocked_by: null, reason: null } : wait(waits_for, 'WORK_MISSING')
