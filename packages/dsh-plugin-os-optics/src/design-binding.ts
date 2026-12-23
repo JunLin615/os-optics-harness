@@ -831,9 +831,9 @@ export interface ScopeInput {
 export const PROGRAM_TOOLS: ReadonlySet<string> = new Set(['numerical_job'])
 
 /** The command text of a shell or program call. */
-function commandText(args: unknown): string | undefined {
+function commandText(tool: string, args: unknown): string | undefined {
   const command = (args as { command?: unknown } | null)?.command
-  return typeof command === 'string' ? command : Array.isArray(command) ? command.map(String).join(' ') : undefined
+  return typeof command === 'string' ? command : PROGRAM_TOOLS.has(tool) && Array.isArray(command) ? command.map(String).join(' ') : undefined
 }
 
 /** Whether a call runs in a folder like a shell call (`SHELL_TOOLS`, `PROGRAM_TOOLS`, or any other tool with a string
@@ -4043,7 +4043,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   // refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
-    const text = commandText(exec.arguments)
+    const text = commandText(exec.name, exec.arguments)
     if (text !== undefined && overridesBindingEnv(text)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
     const agent = exec.agent
     if (agent === undefined) return next()

@@ -131,8 +131,11 @@ export function checkPackets(packets: Packets, input: Material, names: readonly 
   if (!mission && canonicalDigest(initial.technical_history) !== canonicalDigest(input.history)) refuse('it does not hold the technical history of the cut')
 
   const omits: string[] = []
-  const given = (value: unknown): boolean => isRecord(value) && Object.keys(value).length > 0
-  if (typeof initial.constraints === 'string' ? initial.constraints.trim() === '' : !given(initial.constraints)) omits.push(LIMITS)
+  /** Whether a value says anything at all, at any depth. */
+  const says = (value: unknown): boolean => typeof value === 'string' ? value.trim() !== ''
+    : value !== null && typeof value === 'object' ? Object.values(value).some(says) : value !== null && value !== undefined
+  const given = (value: unknown): boolean => isRecord(value) && says(value)
+  if (!says(initial.constraints)) omits.push(LIMITS)
   if (raw.length === 0) omits.push(RESULTS)
   if (raw.length === 0 || !raw.every(row => given(row.prescription))) omits.push(PRESCRIPTIONS)
   if (left.length > 0 || (!stated.includes('status') && input.cut.some(item => item.readings.length === 0))) omits.push(UNSUCCESSFUL)

@@ -507,6 +507,11 @@ describe('controller', () => {
       ...(request.attempt === 1 ? { status: 'transient' as const, user_us: 10 } : { user_us: 900_000 }) }) }) })
     await assert.rejects(controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
     assert.deepEqual([controller.report().spent_us, controller.report().stop, of('receipt').length], [900_020, 'CPU_BUDGET_REACHED', 1])
+    // One measured program cannot stand for two jobs either.
+    const two = setup({}, { run: async request => ({ receipt: receiptOf(request, { execution: 'same' }) }) })
+    await two.controller.runJob('root', JOB, never)
+    await assert.rejects(two.controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
+    assert.deepEqual([two.controller.report().spent_us, two.controller.report().qualified], [70, false])
   })
 
   test('an optical reviewer reads the whole history, a teammate a shortened one', async () => {
@@ -604,6 +609,32 @@ describe('controller', () => {
       [false, RUNTIME_OMITS.map(item => `review evidence: ${item}`), RUNTIME_OMITS])
   })
 
+  test('a provider or an observer that changes what it was given changes nothing in the run', async () => {
+    const seen: string[][] = []
+    const { controller, starts, events } = setup({ arm: 'Full' }, { run: async (request) => {
+      seen.push([...request.argv])
+      ;(request.argv as string[]).shift()
+      return { receipt: receiptOf(request, request.attempt === 1 && request.job === 'job-1' ? { status: 'transient' } : {}) }
+    } })
+    controller.observe((event) => { if (event.action === 'receipt' && event.args.measurements !== undefined) (event.args.measurements[0] as any).value = 0.9 })
+    await controller.runJob('root', JOB, never)
+    await controller.runJob('root', JOB, never)
+    assert.deepEqual(seen, [['x'], ['x'], ['x']])
+    assert.ok(!JSON.stringify([events, controller.readHistory('root')]).includes('0.9'))
+    assert.equal(controller.report().coverage.observer, 'failed', 'events are frozen, so that observer broke')
+    controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, rank }) => {
+      const [low, high] = [0.1, 0.2].map(value => ({ readings: [{ quantity: 'mtf', unit: '1', value }] }))
+      const raw = [low!, high!].sort((a, b) => canonicalDigest(a.readings) < canonicalDigest(b.readings) ? -1 : 1).map((row, i) => ({ case: `case-${i}`, ...row }))
+      const initial = { brief: 'The brief.', constraints: 'None.', raw }
+      ;(rank as string[]).reverse()
+      const order = rank!.map(id => (events.find(event => event.source_id === id) as any).args.measurements[0].value)
+      return { initial, disclosure: { initial_sha256: canonicalDigest(initial), rules, explanations, spent_us: 105,
+        rank: order.map(value => raw.find(row => row.readings[0]!.value === value)!.case) } }
+    } })
+    await assert.rejects(controller.review('root', { kind: 'mission', rules: 'r', explanations: 'e', ranking: ['job-2', 'job-1'] }, never), /changes the ranking/)
+    assert.equal(starts.length, 0)
+  })
+
   test('a review without any settled job is not a qualified one, whoever builds the packet', async () => {
     for (const meter of ['manual', 'synthetic'] as const) {
       for (const provider of [false, true]) {
@@ -692,7 +723,7 @@ describe('controller', () => {
         .map(([, item]: any, i: number) => ({ case: `case-${i}`, ...item }))
       if (packets.disclosure !== undefined) packets.disclosure.rank = [0.2, 0.1].flatMap(value => packets.initial.raw.filter((item: any) => item.readings[0]?.value === value).map((item: any) => item.case))
     }
-    const attempt = async (kind: 'mission' | 'optical', change: (packets: any) => void, late: (packets: any) => void = () => {}, outcome = 'completed') => {
+    const attempt = async (kind: 'mission' | 'optical', change: (packets: any) => void, late: (packets: any) => void = () => {}, outcome = 'completed', unborn = false) => {
       const all = setup({ arm: 'Full', run_id: 'demo-run' }, { run: async request => ({ receipt: receiptOf(request, outcomes[Number(request.job.slice(4)) - 1]!) }) })
       const { controller, starts } = all
       for (let i = 0; i < 4; i++) await controller.runJob('root', JOB, never)
@@ -707,6 +738,7 @@ describe('controller', () => {
         if (packets.disclosure !== undefined) packets.disclosure.initial_sha256 ??= canonicalDigest(packets.initial)
         return packets
       } })
+      if (unborn) all.failNextStart()
       const review = controller.review('root', kind === 'optical' ? { kind } : { kind, rules: long, explanations: 'Why.', ranking: ['job-2', 'job-1'] }, never)
       const failed = review.then(() => undefined, (error: Error) => error)
       await settle()
@@ -725,6 +757,15 @@ describe('controller', () => {
     const kit = await attempt('mission', (packets) => { packets.initial.raw = [row(0.2), row(0.1)].map(({ readings }) => ({ readings })) })
     assert.equal(kit.error, undefined)
     assert.deepEqual(kit.controller.report().coverage.review_omits, [PRESCRIPTIONS, UNSUCCESSFUL, CONDITIONS])
+    // A reviewer that cannot start has read nothing.
+    const unborn = await attempt('optical', () => {}, () => {}, 'completed', true)
+    assert.match(String(unborn.error), /no start/)
+    assert.deepEqual([unborn.controller.report().qualified, unborn.controller.report().missing], [false, ['initial view of review-1']])
+    // The check reads what the reviewer would read. Values that JSON drops are not there.
+    for (const empty of [{ surfaces: undefined }, { surfaces: new Map([[1, 2]]) }, { a: [{}, null, ''] }]) {
+      const hollow = await attempt('optical', (packets) => { packets.initial.raw.forEach((item: any) => { item.prescription = empty; item.conditions = empty }) })
+      assert.deepEqual([hollow.error, hollow.controller.report().coverage.review_omits], [undefined, [PRESCRIPTIONS, CONDITIONS]])
+    }
     // Limits that say nothing are no limits. What is missing may be listed, but only that.
     for (const constraints of [undefined, null, '', ' ', {}, []]) {
       const bare = await attempt('mission', (packets) => { packets.initial.constraints = constraints; packets.initial.not_included = [LIMITS] })

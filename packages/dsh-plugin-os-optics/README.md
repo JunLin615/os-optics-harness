@@ -184,7 +184,8 @@ reviewer context and disabled handoffs are refused.
   cumulative CPU receipts. The shell then only handles files and Kit records. A Kit command that runs the Engine, such as
   `node reproduce`, needs a job too. A job runs in the solution folder of the conversation's requirement, under the same rules as
   a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its cost counts even
-  when its result is refused. A result reaches the team and its reviewers only with an accepted, verified final receipt. With `manual`,
+  when its result is refused. Its readings reach the team's history and a
+  reviewer only with an accepted, verified final receipt. The agent that asked for an unverified job is told that it is unverified. With `manual`,
   nothing is metered and the shell is unrestricted, so a post without a task is told, not stopped.
 - **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
   provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing. The

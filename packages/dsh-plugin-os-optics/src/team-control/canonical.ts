@@ -16,5 +16,17 @@ export function canonicalJson(value: unknown): string {
   return sortedJson(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
 }
 
+/** A copy of plain data that nobody can change. */
+export function frozenCopy<T>(value: T): T {
+  const freeze = (item: unknown): void => {
+    if (item === null || typeof item !== 'object') return
+    Object.values(item).forEach(freeze)
+    Object.freeze(item)
+  }
+  const copy = structuredClone(value)
+  freeze(copy)
+  return copy
+}
+
 export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex')
 export const canonicalDigest = (value: unknown): string => sha256(canonicalJson(value))

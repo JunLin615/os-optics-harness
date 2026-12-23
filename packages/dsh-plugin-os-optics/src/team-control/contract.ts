@@ -99,6 +99,7 @@ export interface Receipt {
   readonly run_id: string
   readonly job: string
   readonly attempt: number
+  /** Unique in the run: one attempt of one job. */
   readonly execution: string
   readonly input_sha256: string
   readonly status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'transient'
@@ -161,7 +162,8 @@ export interface DiagnosticArgs {
                        cut: string | null; source: 'runtime' | 'provider'; omits: readonly string[] }
   /** `receipt` is the event that names the later result: its receipt, or the job when no usable receipt came. */
   'review-late': { review: string; receipt: string }
-  /** A job that ended without an accepted final receipt. `charged_us` is all that was charged for it, also what no `receipt` shows. */
+  /** A job that ended without an accepted final receipt. `charged_us` is all that was charged for it so far, also what
+   *  no `receipt` shows. */
   'job-unsettled': { job: string; charged_us: number }
   /** The whole text of a question whose `signal` had to be cut to {@link PUBLIC_TEXT_MAX} characters. */
   'question-text': { logical_id: string; text: string }

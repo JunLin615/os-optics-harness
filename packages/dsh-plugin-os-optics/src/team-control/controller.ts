@@ -6,7 +6,7 @@
  * and reported here before its side effect.
  */
 import { CallGate, type Admission } from './call-gate.ts'
-import { canonicalDigest, canonicalJson, sortedJson } from './canonical.ts'
+import { canonicalDigest, canonicalJson, frozenCopy, sortedJson } from './canonical.ts'
 import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
 import {
   DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
@@ -68,7 +68,6 @@ interface Track {
   /** The last valid receipt, and the last one reported. */
   latest?: Receipt
   receipt?: Receipt
-  execution?: string
   last: string
   failed?: Error
 }
@@ -124,6 +123,8 @@ export class RunController {
   /** Reviews in progress. */
   private readonly reviews = new Map<string, Review>()
   private readonly jobs = new Map<string, Job>()
+  /** The attempt each execution ID belongs to. A program measured once cannot stand for two jobs. */
+  private readonly executions = new Map<string, string>()
   /** Every settled job, in order. */
   private readonly evidence: Evidence[] = []
   /** What the review packets of this run leave out, so far. */
@@ -226,10 +227,10 @@ export class RunController {
   private emit<A extends RunEvent['action']>(action: A, args: (LedgerArgs & DiagnosticArgs)[A],
                                              options: { actor?: string; causes?: (string | undefined)[] } = {}): string {
     const actor = options.actor ?? HOST_ACTOR
-    const event = Object.freeze({
+    const event = frozenCopy({
       run_id: this.manifest.run_id, source_id: this.next('e'), at_us: this.time(), actor,
-      role: this.instances.get(actor)?.role ?? 'host', action, args: Object.freeze({ ...args }),
-      causes: Object.freeze([...new Set((options.causes ?? []).filter(cause => cause !== undefined))]),
+      role: this.instances.get(actor)?.role ?? 'host', action, args,
+      causes: [...new Set((options.causes ?? []).filter(cause => cause !== undefined))],
     }) as unknown as RunEvent
     this.events.push(event)
     for (const sink of [...this.sinks]) this.deliver(sink, event)
@@ -720,7 +721,6 @@ export class RunController {
     }
     stop.addEventListener('abort', cancel, { once: true })
     if (stop.aborted) cancel()
-    const executions = new Set<string>()
     let abandoned = false
     let last = event
     let settled = false
@@ -729,12 +729,12 @@ export class RunController {
         const track: Track = { last, counted: { started_us: 0, user_us: 0, system_us: 0, wall_us: 0 } }
         // A copy, because a provider may update and send the same object again.
         const accept = (receipt: Receipt, returned: boolean): void => {
-          this.receive(job, attempt, input.input_sha256, executions, track, structuredClone(receipt), returned)
+          this.receive(job, attempt, input.input_sha256, track, structuredClone(receipt), returned)
         }
         const running = provider.run({
           run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
           remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
-          physical_cores: this.manifest.physical_cores, argv: input.argv, cwd: input.cwd,
+          physical_cores: this.manifest.physical_cores, argv: [...input.argv], cwd: input.cwd,
         }, {
           signal: stop,
           // A provider's own loop must not break on a bad receipt; the job fails when `run` returns.
@@ -751,7 +751,6 @@ export class RunController {
         if (track.receipt === undefined) throw this.closed ?? denied('RUN_ENDED', 'This run has ended.')
         const receipt: Receipt = track.receipt
         if (receipt.status === 'running') throw this.badReceipt(id, 'the provider returned without a terminal receipt')
-        if (track.execution !== undefined) executions.add(track.execution)
         // One repeat, and only of an attempt whose cost is settled and that left nothing behind, by who still has the task.
         if (receipt.status === 'transient' && attempt === 1 && receipt.result_sha256 === undefined
             && receipt.measurements === undefined && !stop.aborted && this.holds(instance, task)) {
@@ -805,7 +804,7 @@ export class RunController {
    * Take one receipt of a job. Its cost is charged first, whatever is wrong with the rest, unless it names another job or its
    * counters are unusable. A terminal receipt is reported only once the provider has `returned` it: until then the job can still fail.
    */
-  private receive(job: Job, attempt: number, input: string, used: ReadonlySet<string>, track: Track, receipt: Receipt, returned: boolean): void {
+  private receive(job: Job, attempt: number, input: string, track: Track, receipt: Receipt, returned: boolean): void {
     if (this.finished) return
     const bad = (why: string): never => { throw this.badReceipt(job.id, why) }
     if (receipt === null || typeof receipt !== 'object') bad('a receipt is not an object')
@@ -826,13 +825,14 @@ export class RunController {
       if (track.failed !== undefined) throw track.failed
       const repeated = track.latest !== undefined && canonicalJson(track.latest) === canonicalJson(receipt)
       if (!repeated) {
-        if (used.has(receipt.execution)) bad('every attempt needs one execution ID of its own')
         this.checkReceipt(track, receipt, forward, bad)
+        const owner = `${job.id}#${attempt}`
+        if ((this.executions.get(receipt.execution) ?? owner) !== owner) bad('every attempt needs one execution ID of its own')
+        this.executions.set(receipt.execution, owner)
         track.latest = receipt
       }
       if (track.receipt === track.latest || (receipt.status !== 'running' && !returned)) return
       track.receipt = track.latest!
-      track.execution = receipt.execution
       if (!receipt.verified) this.missing.add('verified numerical receipts')
       track.last = this.emit('receipt', receipt, { causes: [track.last] })
     } finally {
@@ -906,16 +906,17 @@ export class RunController {
       return this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${why}.`, input.kind)
     }
     const written = (frozen: Packets): Review['packets'] =>
-      ({ initial: sortedJson(frozen.initial), ...(mission ? { disclosure: sortedJson(frozen.disclosure) } : {}) })
+      ({ initial: sortedJson(frozen.initial), ...(frozen.disclosure === undefined ? {} : { disclosure: sortedJson(frozen.disclosure) }) })
     let packets = written(buildPackets(material))
     let omits: readonly string[] = runtimeOmits(cut)
     if (provider !== undefined) {
       try {
-        const request = { ...stated, cut: lastCut, ...(mission ? {} : { technical_history: structuredClone(material.history) }) }
-        const frozen = structuredClone(await within(provider.freeze(request, { signal: stop }), stop, 0,
+        const request = structuredClone({ ...stated, cut: lastCut, ...(mission ? {} : { technical_history: material.history }) })
+        // What is checked is what the reviewer will read: the packets as JSON.
+        packets = written(await within(provider.freeze(request, { signal: stop }), stop, 0,
           () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.')))
-        omits = checkPackets(frozen, material, this.names())
-        packets = written(frozen)
+        omits = checkPackets({ initial: JSON.parse(packets.initial!),
+          ...(packets.disclosure === undefined ? {} : { disclosure: JSON.parse(packets.disclosure) }) }, material, this.names())
       } catch (error) {
         if (stop.aborted) throw error
         throw unusable(error instanceof PacketError ? error.message : `${token(provider.name)} failed`)
@@ -948,13 +949,13 @@ export class RunController {
         else stop.addEventListener('abort', () => resolve(), { once: true })
       })])
     } finally {
+      // Material the reviewer's model never answered was no review. What the reviewer does with it is its own affair.
+      const open = this.openStage(review)
+      if (open !== undefined && review.delivered[open] === undefined && !this.stopped.signal.aborted) this.missing.add(`${open} view of ${id}`)
       this.reviews.delete(id)
       await this.retire(reviewer)
     }
     const complete = review.judgments.length === Object.keys(review.packets).length
-    // Material the reviewer's model never answered was no review. What the reviewer does with it is its own affair.
-    const open = this.openStage(review)
-    if (open !== undefined && review.delivered[open] === undefined && !stop.aborted) this.missing.add(`${open} view of ${id}`)
     this.record(input.kind, `review ${id}${complete ? '' : ' (incomplete)'}`, review.judgments.map(j => `${j.stage}: ${j.verdict}. ${j.finding}`).join('\n'))
     return {
       review: id, kind: input.kind, complete, judgments: review.judgments,
