@@ -6,7 +6,8 @@
  * - a FAREMA assignment: the Host and the Kit accept the same settings and compute the same digest (the Kit refuses a
  *   Host-started review whose digest differs).
  *
- * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`).
+ * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`), and with a
+ * Kit that has no `node lineage`.
  */
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -21,7 +22,8 @@ import { installRunPublish, type PublishOutcome } from '../../src/run-publish.ts
 import { kitProcessEnv, resolveKitCommand, runKitProcess } from '../../src/team-observer.ts'
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
-const skip = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding os-optics and os-optics-kit' : false
+const skip = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding os-optics and os-optics-kit'
+  : !execFileSync(join(BIN, 'os-optics-kit'), ['node', '--help'], { encoding: 'utf8' }).includes('lineage') ? 'this Kit is older than node lineage' : false
 
 /** The environment of a machine that has this Kit on PATH and no other OS Optics or DSH state. */
 function kitMachine(root: string): NodeJS.ProcessEnv {

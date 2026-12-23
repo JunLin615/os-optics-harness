@@ -19,7 +19,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createServer, type AddressInfo } from 'node:net'
-import { openWorkbench, startRuntime, submitBrief, workbenchProbe, type Runtime, type TraceRecord, type ViewerReport } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, submitBrief, workbenchProbe, type Runtime, type TraceRecord, type ViewerReport } from './support.ts'
 
 interface WorkspaceHandle {
   readonly name: string
@@ -86,14 +86,6 @@ async function expandWorkspace(page: Page, ws: WorkspaceHandle): Promise<void> {
   await expect(row).toBeVisible()
   if (await row.getAttribute('aria-expanded') === 'false') await row.click()
   await expect(row).toHaveAttribute('aria-expanded', 'true')
-}
-
-/**
- * Move the pointer off the sidebar. The host opens a hover card over the composer when the pointer rests on a row, so a
- * click that comes late (a busy machine) would find the composer covered, and a still pointer never closes the card.
- */
-async function leaveSidebar(page: Page): Promise<void> {
-  await page.mouse.move(0, 0)
 }
 
 /** Switch focus with the host's session row; the workbench must follow without being reopened by hand. */

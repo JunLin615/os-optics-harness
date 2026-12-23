@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { cleanCommit, kitEnvironment, parse, Refused, unexpectedSkips } from '../check-upstream-mains.mjs'
+import { cleanCommit, kitEnvironment, parse, Refused, unexpectedBrowserSkips, unexpectedSkips } from '../check-upstream-mains.mjs'
 
 test('the three source checkouts are required, and an unknown or valueless argument is refused', () => {
   assert.throws(() => parse(['--engine', 'e', '--kit', 'k']), /missing --lens/)
@@ -38,10 +38,20 @@ test('a skipped Kit test fails the check, a nested one too; another platform\'s 
   assert.deepEqual(unexpectedSkips(tap, { agent: '/a' }).map(skip => skip.name), ['run publication', 'scoped review', 'project Viewers', 'classified'])
 })
 
+test('a browser test that did not run fails the check and is named; without an agent the project Viewers may skip', () => {
+  const spec = (title, status) => ({ title, tests: [{ status }] })
+  const report = { suites: [
+    { file: 'views.spec.ts', specs: [spec('shown', 'expected')], suites: [{ file: 'views.spec.ts', specs: [spec('nested', 'skipped')] }] },
+    { file: 'viewer-project.spec.ts', specs: [spec('project', 'skipped')] },
+  ] }
+  assert.deepEqual(unexpectedBrowserSkips(report, {}).map(skip => skip.name), ['nested'])
+  assert.deepEqual(unexpectedBrowserSkips(report, { agent: '/a' }).map(skip => skip.name), ['nested', 'project'])
+})
+
 test('the checks get the new environment\'s Kit, never one from an inherited Python path or tarball', () => {
-  const env = kitEnvironment({ PATH: '/usr/bin', PYTHONPATH: '/old/tools', OS_OPTICS_KIT_PYTHONPATH: '/old/tools', OS_OPTICS_WB_TARBALL: '/old.tgz', OSO_AGENT_REPO: '/old', KEEP: '1' },
+  const env = kitEnvironment({ PATH: '/usr/bin', NODE_TEST_CONTEXT: 'child-v8', PYTHONPATH: '/old/tools', OS_OPTICS_KIT_PYTHONPATH: '/old/tools', OS_OPTICS_WB_TARBALL: '/old.tgz', OSO_AGENT_REPO: '/old', KEEP: '1' },
     { kit: '/src/kit' }, '/out/env')
-  for (const name of ['PYTHONPATH', 'OS_OPTICS_KIT_PYTHONPATH', 'OS_OPTICS_WB_TARBALL', 'OSO_AGENT_REPO']) assert.ok(!(name in env), name)
+  for (const name of ['NODE_TEST_CONTEXT', 'PYTHONPATH', 'OS_OPTICS_KIT_PYTHONPATH', 'OS_OPTICS_WB_TARBALL', 'OSO_AGENT_REPO']) assert.ok(!(name in env), name)
   assert.equal(env.OS_OPTICS_KIT_BIN_DIR, join('/out/env', 'bin'))
   assert.equal(env.OS_OPTICS_KIT_SOURCE, join('/src/kit', 'tools', 'os_optics_kit'))
   assert.ok(env.PATH.startsWith(join('/out/env', 'bin')))

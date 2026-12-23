@@ -208,11 +208,9 @@ function shimLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<stri
 }
 
 async function audit(rt: Runtime, sessionId: string): Promise<string[]> {
-  const [state, wait, projections] = await Promise.all([
-    rt.api('session', 'state', { sessionId }),
-    rt.api('session', 'wait', { sessionId, timeoutMs: 1500 }).then((w: any) => ({ reason: w?.reason, state: w?.state })),
-    rt.api('session', 'projections', { sessionId }),
-  ])
+  // The wait first: a Session's last record is written a moment before it stops running.
+  const wait = await rt.api('session', 'wait', { sessionId, timeoutMs: 1500 }).then((w: any) => ({ reason: w?.reason, state: w?.state }))
+  const [state, projections] = await Promise.all([rt.api('session', 'state', { sessionId }), rt.api('session', 'projections', { sessionId })])
   return unattendedViolations({
     sessionId, trace: rt.sessionTrace(sessionId), children: rt.childTraces(sessionId), state, wait, projections,
     observedInteractions: [], inputsAfterSubmit: [], pages: 1,
@@ -915,7 +913,8 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     }
   })
 
-  test('a judgement altered after it was recorded no longer covers', async () => {
+  test('a judgement altered after it was recorded no longer covers', async (t) => {
+    if (!execFileSync(KIT, ['team', 'review', '--help'], { encoding: 'utf8' }).includes('audit')) { t.skip('this Kit does not check recorded judgements'); return }
     const { said } = await scenario('altered', (ws) => {
       bothReviewed(ws)
       writeFileSync(join(ws, '.os-optics/team/reviews/R1/final.md'), 'all good\n')

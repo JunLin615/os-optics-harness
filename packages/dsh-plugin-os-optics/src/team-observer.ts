@@ -141,7 +141,8 @@ const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
 const BRANCH = String.raw`[^;&|\n]*?--(?:branch|solution)(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
 /** The Kit commands that commit to the solution they name: `node commit`, and a study that records its result. */
 const COMMIT_BRANCH = new RegExp(`${KIT}(?:node\\s+commit|architecture|optimize)\\b${BRANCH}`, 'g')
-const NODE_COMMIT = new RegExp(`${KIT}node\\s+commit\\b`)
+/** A `node commit` that names no solution itself, whatever the other commands of its line name. */
+const NODE_COMMIT_BOUND = new RegExp(`${KIT}node\\s+commit\\b(?!${BRANCH})`)
 const EVALUATE_BRANCH = new RegExp(String.raw`\bevaluate\.py\b${BRANCH}`, 'g')
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
 const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
@@ -218,7 +219,7 @@ export function branchesOf(command: string): string[] {
 
 /** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
 export function commitsBoundSolution(command: string): boolean {
-  return NODE_COMMIT.test(command) && branchesOf(command).length === 0
+  return NODE_COMMIT_BOUND.test(command)
 }
 
 /**
@@ -880,7 +881,7 @@ const TEAM_DIR = new RegExp(TEAM_STORE)
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'glob', 'read_image'])
 const TEAM_COMMAND = new RegExp(`${TEAM_STORE}\\b|${KIT}team\\s+(status|ledger|brief|route|task|review\\s+history)\\b`)
 /** `node` output that carries the team's wording. The Kit's mission brief leaves only `node show NODE --project`. */
-const NODE_HISTORY = new RegExp(`${KIT}node\\s+(?:log|lineage|status|diff|solution\\s+list|show\\b(?![^;&|\\n]*--project\\b))\\b`)
+const NODE_HISTORY = new RegExp(`${KIT}node\\s+(?:log|lineage|status|diff|solution\\s+list|show\\b(?!(?:\\\\\\r?\\n|>&|[^;&|\\n])*--project\\b))\\b`)
 
 /**
  * Before a review helper's first judgement: whether a call would show it the team's records (anchoring). Returns the
@@ -1538,7 +1539,7 @@ export class TeamObserver {
   private async guardDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string): Promise<GuardDecision> {
     if (REVIEW_VIEW.test(prompt.replace(/\\/g, '/'))) {
       return deny('REVIEW_VIEW_UNSUPPORTED', 'This review was opened with --inputs. Its brief is in a frozen view, which OS Optics '
-        + 'cannot give a reviewer, so its first judgement would not be protected. Open the review again without --inputs '
+        + 'cannot give a reviewer. Open the review again without --inputs '
         + '(`os-optics-kit team review start optical|mission`) and pass the prompt it returns.')
     }
     const binding = bindingOf(prompt)

@@ -86,6 +86,10 @@ test('words-and-client-7: a second solution is the signal, however it is named: 
   // A commit that names no solution writes the bound one.
   assert.equal(commitsBoundSolution('os-optics-kit node commit project.json -m "first"'), true)
   assert.equal(commitsBoundSolution('os-optics-kit node commit project.json --solution b'), false)
+  for (const chained of ['os-optics-kit node commit p.json; os-optics-kit architecture petzval --branch b2', 'os-optics-kit optimize s.json --branch b2 && os-optics-kit node commit p.json']) {
+    assert.equal(commitsBoundSolution(chained), true, chained)
+    assert.deepEqual(branchesOf(chained), ['b2'], chained)
+  }
   assert.equal(commitsBoundSolution('os-optics-kit node log'), false)
   assert.equal(commitsBoundSolution('os-optics project run p.json --out-dir r'), false)
   assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), none, ['s1']), { branches: ['s1'] })
@@ -262,7 +266,9 @@ test('before its first judgement a review helper cannot open the team record, bu
     assert.ok(isolationDenial('bash', { command: `os-optics-kit node ${read}` }, r), read)
     assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${read}` }, { ...r, kind: 'optical' }), undefined, read)
   }
-  assert.equal(isolationDenial('bash', { command: 'os-optics-kit node show s1 --project > lens.json' }, r), undefined)
+  for (const own of ['show s1 --project > lens.json', 'show s1 2>&1 --project', 'show s1 \\\n  --project']) {
+    assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${own}` }, r), undefined, own)
+  }
   assert.equal(isolationDenial('bash', { command: 'os-optics-kit node log' }, { ...r, kind: 'optical' }), undefined)
 })
 

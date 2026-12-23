@@ -19,10 +19,11 @@
  *
  * Screenshots go to OS_OPTICS_PROJECT_EVIDENCE when set, else to the test's output folder.
  */
+import { spawnSync } from 'node:child_process'
 import { test, expect, type Page } from '@playwright/test'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { openWorkbench, startRuntime, type Runtime } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, type Runtime } from './support.ts'
 import { en as wbEn } from '../../src/client/locales.ts'
 import { alive, kitLiveRun, projectViewersUnavailable, startProjectViewers, type ProjectViewersService } from '../support/project-viewers.ts'
 
@@ -46,6 +47,7 @@ async function newSessionIn(page: Page, ws: { name: string; workspaceId: string 
   if (await row.getAttribute('aria-expanded') === 'false') await row.click()
   await row.hover()
   await page.locator(`button[aria-label="New session in ${ws.name}"]`).click()
+  await leaveSidebar(page)
 }
 
 function shot(name: string, fallback: string): string {
@@ -138,7 +140,8 @@ test.describe('a project the user adds', () => {
     await page.screenshot({ path: shot('project-viewer-activity', info.outputDir) })
 
     // Its figure studio (a frame inside the Kit's page) saves through the workbench, the only way out of the sandbox.
-    if (await kit.locator('#open-figure').count() > 0) {
+    const kitHasStudio = spawnSync(join(process.env.OS_OPTICS_KIT_VENV!, 'bin', 'os-optics-kit'), ['figure', '--help']).status === 0
+    if (kitHasStudio) {
       await expect(kit.locator('#open-figure')).toBeEnabled({ timeout: 30_000 })
       await kit.locator('#open-figure').click()
       const studio = kit.locator('iframe[src*="figure.html"]').contentFrame()

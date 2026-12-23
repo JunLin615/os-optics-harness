@@ -13,10 +13,10 @@
 //            (default: a new folder in the temporary directory)
 //   --e2e    also run the Playwright suite (needs `npx playwright install chromium`)
 //
-// First run `npm ci` in packages/dsh-plugin-os-optics. Every checkout must be clean: its commit is the record of what
-// was tested. OPENSCI_CATALOG_DIR, when set, names the Engine's catalog store; otherwise the run downloads the public
-// catalog into its own folder. POSIX only, like the real-Kit tests. Exit 0: every check passed and no Kit test
-// skipped; 1: a check failed; 2: refused (usage, a dirty checkout, a used --out).
+// First run `npm ci` in packages/dsh-plugin-os-optics. Every checkout, this one too, must be clean: its commit is the
+// record of what was tested. OPENSCI_CATALOG_DIR, when set, names the Engine's catalog store; otherwise the run
+// downloads the public catalog into its own folder. POSIX only, like the real-Kit tests. Exit 0: every check passed and
+// no Kit test skipped; 1: a check failed; 2: refused (usage, a dirty checkout, a used --out).
 import { spawn, spawnSync } from 'node:child_process'
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -48,8 +48,8 @@ export function parse(argv) {
 export function cleanCommit(role, checkout) {
   const git = (...args) => spawnSync('git', ['-C', checkout, ...args], { encoding: 'utf8' })
   const status = git('status', '--porcelain')
-  if (status.status !== 0) throw new Refused(`--${role} ${checkout} is no git checkout`)
-  if (status.stdout.trim() !== '') throw new Refused(`--${role} ${checkout} has uncommitted changes`)
+  if (status.status !== 0) throw new Refused(`${role} ${checkout} is no git checkout`)
+  if (status.stdout.trim() !== '') throw new Refused(`${role} ${checkout} has uncommitted changes`)
   return git('rev-parse', 'HEAD').stdout.trim()
 }
 
@@ -63,10 +63,23 @@ export function unexpectedSkips(tap, { agent }) {
     .filter(({ reason }) => reason !== 'Windows only' && !(agent === undefined && reason.startsWith('OSO_AGENT_REPO ')))
 }
 
-/** The environment of the plugin's checks: the Kit switches of its README, and no Python path that could shadow them. */
+/** The browser tests a Playwright report did not run and this run had to: without an agent, the project Viewers may skip. */
+export function unexpectedBrowserSkips(report, { agent }) {
+  const skips = []
+  const walk = (suite, file) => {
+    for (const spec of suite.specs ?? []) {
+      if (spec.tests.some(test => test.status === 'skipped')) skips.push({ name: spec.title, reason: spec.file ?? file })
+    }
+    for (const child of suite.suites ?? []) walk(child, child.file ?? file)
+  }
+  for (const suite of report.suites ?? []) walk(suite, suite.file)
+  return skips.filter(({ reason }) => !(agent === undefined && reason.endsWith('viewer-project.spec.ts')))
+}
+
+/** The environment of the plugin's checks: the Kit switches of its README, and none of the caller's that could shadow them. */
 export function kitEnvironment(base, options, venv) {
   const env = { ...base }
-  for (const name of ['PYTHONPATH', 'PYTHONHOME', 'OS_OPTICS_KIT_PYTHONPATH', 'OS_OPTICS_WB_TARBALL', 'OSO_AGENT_REPO']) delete env[name]
+  for (const name of ['NODE_TEST_CONTEXT', 'PYTHONPATH', 'PYTHONHOME', 'OS_OPTICS_KIT_PYTHONPATH', 'OS_OPTICS_WB_TARBALL', 'OSO_AGENT_REPO']) delete env[name]
   const bin = join(venv, 'bin')
   return Object.assign(env, {
     PATH: [bin, base.PATH ?? ''].join(delimiter),
@@ -84,6 +97,7 @@ async function main(argv) {
   const plugin = join(root, PLUGIN_DIR)
   if (!existsSync(join(plugin, 'node_modules'))) throw new Refused(`run npm ci in ${PLUGIN_DIR} first`)
   if (options.agent !== undefined && !existsSync(join(options.agent, LAUNCHER))) throw new Refused(`--agent ${options.agent} has no ${LAUNCHER}`)
+  const harness = cleanCommit('harness', root)
   const sources = Object.fromEntries([...ROLES, ...options.agent === undefined ? [] : ['agent']].map(role => [role, cleanCommit(role, options[role])]))
   if (options.out !== undefined && existsSync(options.out) && readdirSync(options.out).length > 0) throw new Refused(`--out ${options.out} is not empty`)
   const out = options.out ?? mkdtempSync(join(tmpdir(), 'os-optics-mains-'))
@@ -128,6 +142,12 @@ async function main(argv) {
       && (await step('catalog', python, ['-m', 'os_optics', 'catalog', 'list'])).ok
   }
   const skipped = []
+  // A runner that finds no test file, or writes no report, may still exit 0.
+  const requireTests = (row) => {
+    if (row.pass > 0) return
+    row.ok = false
+    console.log(`FAILED ${row.name}: no test passed`)
+  }
   const npm = (name, script) => step(name, 'npm', ['run', script], { cwd: plugin })
   const suite = async (name) => {
     const tap = join(out, 'logs', `${name}.tap`)
@@ -135,6 +155,7 @@ async function main(argv) {
       '--test-reporter=tap', `--test-reporter-destination=${tap}`, `test/${name}/*.test.ts`], { cwd: plugin })
     const report = existsSync(tap) ? readFileSync(tap, 'utf8') : ''
     for (const key of ['tests', 'pass', 'fail', 'skipped']) row[key] = Number(report.match(new RegExp(`^# ${key} (\\d+)$`, 'm'))?.[1] ?? NaN)
+    requireTests(row)
     skipped.push(...unexpectedSkips(report, options).map(skip => ({ suite: name, ...skip })))
   }
   if (await prepare() && (await npm('build', 'build')).ok) {
@@ -144,13 +165,20 @@ async function main(argv) {
     if (options.e2e) {
       const report = join(out, 'logs', 'e2e.json')
       const row = await step('e2e', 'npx', ['playwright', 'test', '--reporter=json'], { cwd: plugin, extra: { PLAYWRIGHT_JSON_OUTPUT_NAME: report } })
-      const stats = existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')).stats : {}
+      const results = existsSync(report) ? JSON.parse(readFileSync(report, 'utf8')) : { stats: {} }
+      const stats = results.stats
       Object.assign(row, { pass: stats.expected, fail: stats.unexpected, skipped: stats.skipped, flaky: stats.flaky })
-      if (options.agent !== undefined && stats.skipped > 0) skipped.push({ suite: 'e2e', name: `${stats.skipped} test(s)`, reason: `see ${report}` })
+      requireTests(row)
+      skipped.push(...unexpectedBrowserSkips(results, options).map(skip => ({ suite: 'e2e', ...skip })))
     }
   }
-  const ok = steps.every(row => row.ok) && skipped.length === 0
-  const summary = { ok, harness: spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), sources, steps, skipped }
+  // The tests read the checkouts too, so each must still be the commit recorded at the start.
+  const moved = Object.entries({ harness, ...sources }).filter(([role, commit]) => {
+    try { return cleanCommit(role, role === 'harness' ? root : options[role]) !== commit } catch { return true }
+  }).map(([role]) => role)
+  if (moved.length > 0) console.log(`CHANGED during the run: ${moved.join(', ')}`)
+  const ok = steps.every(row => row.ok) && skipped.length === 0 && moved.length === 0
+  const summary = { ok, harness, sources, moved, steps, skipped }
   writeFileSync(join(out, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`)
   for (const { suite, name, reason } of skipped) console.log(`SKIPPED ${suite}: ${name} (${reason})`)
   console.log(`${ok ? 'PASS' : 'FAIL'}: ${Object.entries(sources).map(([role, commit]) => `${role} ${commit.slice(0, 12)}`).join(', ')}; ${join(out, 'summary.json')}`)
