@@ -130,6 +130,11 @@ starting reviewers. The two components must support the same settings.
 - These controls apply to the OS Optics host and Kit. They cannot prevent copying methods by hand or invoking
   external tools. Record actual calls and any intervention alongside the [assignment](https://github.com/JunLin615/os-optics-kit/blob/main/docs/en/farema.md).
 
+## Passive run observation
+
+A trial host can record one headless run without influencing it, and read back its first stop, optical CPU, interventions
+and coverage. This is off by default and not part of the package build: see [Passive run observation](../../docs/run-observation.md).
+
 ## Team: who did the work, and independent reviews
 
 Two Host modules make the OS Optics design team real at runtime. They add no thresholds on steps, time or agent count. The lead decides how the work is organised; the host starts helpers itself only once per conversation: as the corrective review below, when the lead ignored its checkpoint, or as the delivery check's reviews, when the lead answers after design work nobody reviewed.

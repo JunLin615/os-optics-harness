@@ -1,0 +1,174 @@
+/**
+ * The Kit bridge. `fixtures/run-observation` holds one neutral run, the delivery ledger that the Kit wrote from its plan
+ * and the Kit's replay of it (Kit commit in the README there). OS_OPTICS_KIT_DELIVERY="COMMAND ARG ..." also replays
+ * the ledger with a real Kit.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { ledgerWork, membershipReference, nextSubmission, planSubmissions, reconcile, resolveSubmission, type LedgerDocument } from '../../src/run-observation/kit-bridge.ts'
+import { foldStream, readRun } from '../../src/run-observation/replay.ts'
+import { report } from '../../src/run-observation/report.ts'
+import { INPUT, RUN, boundary, event, receipt, runOf, signal } from '../support/observed-run.ts'
+
+const FIXTURES = new URL('../fixtures/run-observation/', import.meta.url)
+const CLI = fileURLToPath(new URL('../../src/run-observation/cli.ts', import.meta.url))
+const path = (name: string): string => fileURLToPath(new URL(name, FIXTURES))
+const load = (name: string): any => JSON.parse(readFileSync(path(name), 'utf8'))
+const run = () => readRun(readFileSync(path('run.json'), 'utf8'))
+const ledger = (): LedgerDocument & Record<string, any> => load('ledger.json')
+const plans = (events: readonly unknown[], over = {}) => {
+  const plan = planSubmissions(runOf(events, over), { ledgerJobs: ['job-1'] })
+  return { sent: plan.submissions.map(item => `${item.action}:${item.source_id}`), held: plan.withheld.map(item => `${item.reason}:${item.source_id}`), plan }
+}
+const at = (source_id: string, causes: string[] = []) => ({ source_id, causes })
+const cli = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' })
+
+test('the plan of the recorded run is what the Kit committed', () => {
+  const document = ledger()
+  const plan = planSubmissions(run(), ledgerWork(document))
+  const { committed, pending } = reconcile(plan, document)
+  assert.deepEqual([pending, plan.withheld], [[], []])
+  assert.equal(committed.size, plan.submissions.length)
+  assert.ok(document.events.some(item => item.action === 'add' && item.accepted), 'an edit by the designer lies between them')
+})
+
+test('an interruption after any commit continues with the next one and repeats none', () => {
+  const document = ledger()
+  const plan = planSubmissions(run(), ledgerWork(document))
+  const host = document.events.filter(item => item.instance === 'host-1')
+  for (let count = 0; count <= host.length; count++) {
+    const cut = count === 0 ? document.events.indexOf(host[0]!) : document.events.indexOf(host[count - 1]!) + 1
+    const partial = { ...document, events: document.events.slice(0, cut) }
+    const { pending, committed, ledgerRunId } = reconcile(plan, partial)
+    assert.equal(pending.length, host.length - count)
+    if (!pending[0]) continue
+    const next = resolveSubmission(pending[0], committed, ledgerRunId)
+    assert.deepEqual([next.action, next.data], [host[count]!.action, host[count]!.args])
+    assert.deepEqual(next.causes, host[count]!.causes)
+  }
+})
+
+test('a ledger that says something else is refused', () => {
+  const document = ledger()
+  const plan = planSubmissions(run(), ledgerWork(document))
+  const change = (edit: (host: any[], events: any[]) => void) => { const copy = structuredClone(document) as any; edit(copy.events.filter((item: any) => item.instance === 'host-1'), copy.events); return copy }
+  assert.throws(() => reconcile(plan, change(host => { host[0].args.user_us++ })), { code: 'LEDGER_DIVERGED' })
+  assert.throws(() => reconcile(plan, change((host, events) => { events.push({ ...host[0], id: 'd'.repeat(64) }) })), { code: 'LEDGER_DIVERGED' })
+  assert.throws(() => reconcile(plan, { events: [] }), { code: 'LEDGER_INVALID' })
+})
+
+test('membership comes from the Kit replay by reference', () => {
+  const view = load('replay.json')
+  const reference = membershipReference(view, report(foldStream(run())))
+  assert.deepEqual(reference.differences, [])
+  assert.equal(reference.head, ledger().head)
+  for (const [cut, item] of Object.entries(reference.cuts)) {
+    assert.deepEqual([item.seq, item.members], [view.snapshots[cut].seq, view.snapshots[cut].keys.length], cut)
+  }
+  // The edit at 60 % of the budget is not in force at 50 %.
+  assert.deepEqual([reference.cuts['50']!.members, reference.cuts['60']!.members, reference.cuts['100']!.members], [1, 2, 2])
+  assert.ok(!JSON.stringify(reference).includes(view.keys[0]), 'no member is copied')
+  assert.deepEqual(membershipReference({ ...view, stop: 'fatal_fault', spent_us: 1 }, report(foldStream(run()))).differences, ['stop', 'spent_us'])
+  assert.throws(() => membershipReference({ status: 'FAILED' }, report(foldStream(run()))), { code: 'REPLAY_INVALID' })
+})
+
+test('denials and diagnostics never become ledger events, and causes pass through them', () => {
+  const { plan, held } = plans([
+    event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('call'), actor: 'lead-1', role: 'lead' }),
+    event('authorize', { operation: 'ask_user_question', allowed: false, code: 'USER_UNAVAILABLE' }, at('deny', ['call'])),
+    signal('request', 'q1', {}, at('ask', ['deny'])),
+    event('remove', { key: INPUT }, at('edit')),
+    event('job', { job: 'job-9', kind: 'optics', input_sha256: INPUT }, { ...at('job', ['deny']), actor: 'lead-1', role: 'lead' }),
+    event('receipt', { ...receipt('running', 5).args, job: 'job-9' }, at('r9')),
+  ])
+  assert.deepEqual(plan.submissions.map(item => [item.source_id, item.authority, item.causes]), [['call', 'actor', []], ['ask', 'host', ['call']]])
+  assert.deepEqual(held, ['MEMBERSHIP_OWNER:edit', 'DECISION_MISSING:job', 'JOB_UNCOMMITTED:r9'])
+})
+
+test('after the stop only late accounting and one settlement remain', () => {
+  const { sent, held } = plans([
+    receipt('running', 1100, {}, at('limit')), boundary({ pending: true }, at('b1')), receipt('cancelled', 1150, {}, at('final')),
+    boundary({ hard: true }, at('b2')), boundary({ hard: true }, at('b3')), event('settle', { pending: false }, at('s2')),
+  ], { meter: 'host' })
+  assert.deepEqual(sent, ['receipt:limit', 'receipt:final', 'settle:b2'])
+  assert.deepEqual(held, ['AFTER_STOP:b1', 'AFTER_STOP:b3', 'ALREADY_RECONCILED:s2'])
+})
+
+test('a fault at the instant of the limit reaches the ledger first', () => {
+  const at_us = 900_000
+  const { sent } = plans([receipt('running', 400, {}, at('r1')), receipt('failed', 1200, {}, { ...at('r2', ['r1']), at_us }),
+    boundary({ fatal: true }, { ...at('fault', ['r2']), at_us })])
+  assert.deepEqual(sent, ['receipt:r1', 'boundary:fault', 'receipt:r2'])
+})
+
+test('a retry cites the receipt it follows, a mirror and private text stay out', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const { plan, held } = plans([
+    receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, { ...at('again'), ...lead }), receipt('failed', 5, { attempt: 2, execution: 'exec-2' }, at('r2')),
+    signal('request', 'q1', {}, at('q1')), signal('request', 'q1', {}, at('same-transmission')), signal('internal', 'i1', { text: 'private' }, at('i1')),
+  ])
+  assert.deepEqual(plan.submissions.find(item => item.source_id === 'again')?.causes, ['r1'])
+  assert.deepEqual(held, ['TRANSMISSION_SEEN:same-transmission'])
+  assert.ok(!JSON.stringify(plan).includes('private'))
+})
+
+test('a host event waits for the team events it builds on', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const { plan } = plans([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('start'), ...lead }),
+    event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, { ...at('end', ['start']), ...lead }), boundary({ returned: true }, at('stop'))])
+  const entry = (id: string, action: string, args: object, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [], ...over })
+  const init = entry('i0', 'init', { config: { run_id: 'ledger-run' } })
+  const started = entry('i1', 'call-start', { call: 'c1', model: 'mock', started_us: 1 })
+  const open = reconcile(plan, { events: [init, started], head: 'i1' })
+  // Sent now, the ledger would take the return for a running call and never stop.
+  assert.deepEqual(nextSubmission(open), { next: null, blocked_by: 'end' })
+  const ended = entry('i2', 'call-end', { call: 'c1', ended_us: 9, provider_us: null }, { causes: ['i1'] })
+  assert.equal(nextSubmission(reconcile(plan, { events: [init, started, ended], head: 'i2' })).next?.action, 'boundary')
+  const early = entry('i2', 'boundary', plan.submissions.at(-1)!.data, { instance: 'host-1', boundary: 'running' })
+  assert.throws(() => reconcile(plan, { events: [init, started, early], head: 'i2' }), { code: 'LEDGER_DIVERGED' })
+})
+
+test('equal team events are matched by what caused them', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const { plan } = plans([receipt('succeeded', 5, {}, at('r1')), event('observe', {}, { ...at('oA', ['r1']), ...lead }), event('observe', {}, { ...at('oB', ['r1', 'oA']), ...lead }),
+    event('observe', {}, { ...at('none'), ...lead }), event('decision', { decision: 'd' }, { ...at('bare'), ...lead })])
+  assert.deepEqual(plan.withheld.map(item => `${item.reason}:${item.source_id}`), ['CAUSE_MISSING:none', 'CAUSE_MISSING:bare'])
+  const receiptEvent = { id: 'l1', action: 'receipt', instance: 'host-1', accepted: true, args: { ...plan.submissions[0]!.data, run_id: 'ledger-run' }, causes: ['elsewhere'] }
+  const init = { id: 'l0', action: 'init', instance: 'lead-1', accepted: true, args: { config: { run_id: 'ledger-run' } }, causes: [] }
+  assert.throws(() => reconcile(plan, { events: [init, receiptEvent], head: 'l1' }), { code: 'LEDGER_DIVERGED' })
+})
+
+test('only a design post can dispatch again', () => {
+  const { held } = plans([receipt('transient', 10, {}, at('r1')), event('retry', { job: 'job-1' }, at('again')),
+    receipt('failed', 5, { attempt: 2, execution: 'exec-2' }, at('r2'))])
+  assert.deepEqual(held, ['POST_REQUIRED:again', 'RETRY_UNCOMMITTED:r2'])
+})
+
+test('the command line reads a run and names what it cannot do', () => {
+  const file = path('run.json')
+  const shown = cli('report', file)
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.deepEqual(JSON.parse(shown.stdout), report(foldStream(run())))
+  const planned = JSON.parse(cli('plan', file, '--ledger', path('ledger.json')).stdout)
+  assert.deepEqual([planned.pending, planned.next, planned.blocked_by], [[], null, null])
+  for (const [code, args] of [['USAGE', ['report']], ['USAGE', ['unknown', file]], ['ENOENT', ['report', path('absent.json')]],
+    ['KIT_UNSUPPORTED', ['membership', file, '--ledger', path('ledger.json'), '--kit', process.execPath, '-e', 'process.exit(2)']]] as const) {
+    const failed = cli(...args)
+    assert.deepEqual([failed.status, JSON.parse(failed.stderr).error.code], [1, code])
+    assert.equal(failed.stdout, '')
+  }
+})
+
+const kit = process.env.OS_OPTICS_KIT_DELIVERY?.split(' ').filter(Boolean)
+test('a real Kit replays the recorded ledger to the same reference', { skip: !kit && 'set OS_OPTICS_KIT_DELIVERY to a Kit with delivery portfolios' }, () => {
+  const done = cli('membership', path('run.json'), '--ledger', path('ledger.json'), '--head', ledger().head, '--cuts', '50,60,100', '--kit', ...kit!)
+  assert.equal(done.status, 0, done.stderr)
+  assert.deepEqual(JSON.parse(done.stdout), membershipReference(load('replay.json'), report(foldStream(run()))))
+  const other = cli('membership', path('run.json'), '--ledger', path('ledger.json'), '--head', '0'.repeat(64), '--kit', ...kit!)
+  assert.equal(JSON.parse(other.stderr).error.code, 'LEDGER_REFUSED')
+})
+
+test('the fixture belongs to this run', () => { assert.equal(run().header.run_id, RUN) })
