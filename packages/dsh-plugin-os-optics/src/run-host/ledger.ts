@@ -6,11 +6,12 @@
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { HOST_ACTOR, type DeliveryProvider, type DeliveryStart, type FrozenPackets, type ReviewPacketProvider, type RunManifest } from '../team-control/contract.ts'
-import { ObservationError, type ObservationRecord } from '../run-observation/contract.ts'
+import { ObservationError, type ObservationRecord, type StreamRecord } from '../run-observation/contract.ts'
 import { ledgerWork, membershipReference, nextSubmission, planSubmissions, reconcile, workOf, type LedgerDocument, type LedgerEvent,
   type MembershipReference } from '../run-observation/kit-bridge.ts'
 import { foldStream, type ReadStream } from '../run-observation/replay.ts'
 import { report } from '../run-observation/report.ts'
+import { scrubText, type Notes } from '../run-observation/sanitize.ts'
 import { Bridge } from './bridge.ts'
 import type { JobRecord } from './numerical.ts'
 
@@ -38,6 +39,8 @@ export interface LedgerSummary {
   readonly state: 'settled' | 'open' | 'different'
   /** Why the ledger is open: a reason and the event, job or call. */
   readonly open?: { readonly reason: string; readonly at: string }
+  /** The first event that the Kit did not take. Nothing was written after it. */
+  readonly refused?: { readonly action: string; readonly code: string }
   readonly membership: MembershipReference
   /** Reported events that the ledger does not take, by reason. */
   readonly withheld: Readonly<Record<string, number>>
@@ -47,6 +50,8 @@ export interface LedgerSummary {
 const CUTS = [50, 100]
 /** Events come in groups. */
 const DEBOUNCE_MS = 5
+/** A counter of a job that still runs. The next event of any other kind takes the latest one along. */
+const isLive = (record: StreamRecord | undefined): boolean => record?.type === 'event' && record.action === 'receipt' && record.args.status === 'running'
 const seconds = (us: number): string => `${us / 1e6} s`
 
 export class LedgerWriter {
@@ -55,6 +60,7 @@ export class LedgerWriter {
   private blocked: LedgerSummary['open']
   private withheld: Record<string, number> = {}
   private failure: unknown
+  private refused: LedgerSummary['refused']
   private readonly bridge: Bridge
   readonly place: LedgerPlace
   private readonly stream: () => ReadStream
@@ -71,7 +77,9 @@ export class LedgerWriter {
   async drain(): Promise<void> {
     if (this.failure !== undefined) throw this.failure
     try {
-      for (let planned = -1; planned !== this.stream().records.length;) {
+      // Live counters that arrive meanwhile wait, so that a busy meter cannot keep the writer here.
+      let planned: number
+      do {
         const run = this.stream()
         planned = run.records.length
         const ledger = this.read()
@@ -86,6 +94,7 @@ export class LedgerWriter {
           if (next === null) break
           const { source_id, instance, action, data, causes } = next
           const event = await this.bridge.call<LedgerEvent>('write', { instance, fresh: action === 'packet', action, data, causes })
+            .catch((error: { code?: string }) => { this.refused = { action, code: error.code ?? 'FAILED' }; throw error })
           events.push(event)
           if (source_id !== null) {
             committed.set(source_id, event.id)
@@ -96,7 +105,7 @@ export class LedgerWriter {
         this.committed = committed
         this.withheld = {}
         for (const { reason } of plan.withheld) this.withheld[reason] = (this.withheld[reason] ?? 0) + 1
-      }
+      } while (this.stream().records.slice(planned).some(record => !isLive(record)))
     } catch (error) {
       this.failure = error
       throw error
@@ -105,11 +114,13 @@ export class LedgerWriter {
 
   async summary(): Promise<LedgerSummary> {
     const view = await this.bridge.call<{ stop: string | null }>('replay', { path: this.place.ledger, cuts: CUTS })
-    const membership = membershipReference(view, report(foldStream(this.stream())))
+    const run = this.stream()
+    const membership = membershipReference(view, report(foldStream(run)), run.header.budget_us)
     const { settled } = workOf(this.read().events.filter(event => event.accepted))
     const open = this.blocked ?? (settled ? undefined : { reason: 'STOP_MISSING', at: membership.head })
     return { ledger: this.place.ledger, run_id: membership.ledger_run_id, head: membership.head, stop: view.stop,
-      state: open !== undefined ? 'open' : membership.differences.length > 0 ? 'different' : 'settled', ...open === undefined ? {} : { open },
+      state: open !== undefined ? 'open' : membership.differences.length > 0 ? 'different' : 'settled',
+      ...open === undefined ? {} : { open }, ...this.refused === undefined ? {} : { refused: this.refused },
       membership, withheld: this.withheld }
   }
 
@@ -158,8 +169,8 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
   }
 
   /** Something was recorded. */
-  notify(): void {
-    if (this.scheduled || this.holders > 0 || this.writer === undefined || this.result !== undefined) return
+  notify(record?: StreamRecord): void {
+    if (this.scheduled || this.holders > 0 || this.writer === undefined || this.result !== undefined || isLive(record)) return
     this.scheduled = true
     void sleep(DEBOUNCE_MS, undefined, { ref: false }).then(async () => {
       this.scheduled = false
@@ -184,6 +195,18 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
     this.holders--
     this.notify()
     return { closed: this.writer!.read().events.some(event => event.accepted && event.action === 'close') }
+  }
+
+  /** The ledger takes only texts that the record keeps whole, so it can be compared with the run. */
+  unusable(texts: { readonly rules: string; readonly explanations: string }): string | undefined {
+    for (const [part, text] of Object.entries(texts)) {
+      const notes: Notes = {}
+      if (scrubText(text, notes) === text) continue
+      const line = text.split('\n').find(item => scrubText(item, {}) !== item)?.trim()
+      return `The ${part} hold something that is not kept in records: ${Object.keys(notes).join(', ')}.`
+        + `${line === undefined ? '' : ` See ${JSON.stringify(line.slice(0, 120))}.`} Write it without file paths, mail addresses, credentials or a "name = value" that looks like one, and ask again.`
+    }
+    return undefined
   }
 
   freeze({ review }: { review: string }): Promise<FrozenPackets> {

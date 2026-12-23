@@ -5,6 +5,7 @@ the Kit reads the identity of a ledger writer from the environment of the proces
 meter then cancels and settles the jobs that still run.
 """
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,9 +23,20 @@ _out, _lock = os.fdopen(os.dup(1), "w", encoding="utf-8"), threading.Lock()
 os.dup2(2, 1)  # nothing else may write into the answers
 
 
+class NotFinite(ValueError):
+    """JSON has no NaN and no infinity, though Python writes them."""
+
+
+def finite(text):
+    if text in ("NaN", "Infinity", "-Infinity") or not math.isfinite(float(text)):
+        raise NotFinite(text)
+    return float(text)
+
+
 def send(**message):
+    line = json.dumps(message, allow_nan=False)  # a caller answers a failure with an error
     with _lock:
-        _out.write(json.dumps(message) + "\n")
+        _out.write(line + "\n")
         _out.flush()
 
 
@@ -123,7 +135,9 @@ class Meter:
                     found["output"] += f"\n[cut: the whole result has {size} bytes]"
                 if size <= RESULT_MAX:
                     try:
-                        document = json.loads(path.read_bytes())
+                        document = json.loads(path.read_bytes(), parse_float=finite, parse_constant=finite)
+                    except NotFinite:
+                        document = {"measurements": None}  # no readings, and the host tells the agent
                     except ValueError:
                         document = None
                     if isinstance(document, dict):

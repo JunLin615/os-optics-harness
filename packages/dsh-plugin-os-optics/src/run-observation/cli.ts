@@ -39,7 +39,7 @@ function membership(run: ReadStream, argv: readonly string[]): void {
     // A Kit without delivery portfolios answers with a usage error. That is no statement about the membership.
     throw new ObservationError(done.status === 4 ? 'LEDGER_REFUSED' : 'KIT_UNSUPPORTED', 'the Kit did not replay this ledger')
   }
-  print(membershipReference(JSON.parse(done.stdout), report(foldStream(run))))
+  print(membershipReference(JSON.parse(done.stdout), report(foldStream(run)), run.header.budget_us))
 }
 
 function sessions(runId: string, startedUtc: string, files: readonly string[]): void {

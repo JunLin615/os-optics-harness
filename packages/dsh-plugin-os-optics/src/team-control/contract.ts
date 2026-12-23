@@ -334,6 +334,8 @@ export interface ReviewCase {
  */
 export interface ReviewPacketProvider {
   readonly name: string
+  /** Asked before a mission review starts: why its texts cannot be used, for the agent to reword them. Nothing has happened then. */
+  unusable?(texts: { readonly rules: string; readonly explanations: string }): string | undefined
   /** `cut` is the last event whose results belong into the packet. */
   freeze(request: { review: string; kind: ReviewKind; instance: string; cut: string; rules?: string; explanations?: string; rank?: readonly string[] },
          host: { signal: AbortSignal }): Promise<FrozenPackets>

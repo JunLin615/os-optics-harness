@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path'
 import { sha256 } from '../team-control/canonical.ts'
 import type { NumericalProvider, NumericalRequest, NumericalResult, Reading, Receipt, RunManifest } from '../team-control/contract.ts'
 import { TELLING, validReadings } from '../team-control/review-packet.ts'
+import { ObservationError } from '../run-observation/contract.ts'
 import { Bridge, BridgeError } from './bridge.ts'
 
 export const BOUNDARIES = ['local', 'cgroup', 'strict'] as const
@@ -48,22 +49,30 @@ export class KitMeter implements NumericalProvider {
   private readonly coverage = new Set<string>()
   private bridge: Bridge | undefined
   private opened: Promise<unknown> | undefined
+  /** By job and attempt: a late counter of the first attempt is none of the second. */
   private readonly running = new Map<string, (receipt: Receipt) => void>()
   private copies = 0
   private readonly config: NumericalConfig
   private readonly manifest: RunManifest
+  private readonly confined: () => boolean
 
-  constructor(config: NumericalConfig, manifest: RunManifest) {
+  /** @param confined - whether a job starts inside the file sandbox of the agent's shell. */
+  constructor(config: NumericalConfig, manifest: RunManifest, confined: () => boolean = () => false) {
     this.config = config
     this.manifest = manifest
+    this.confined = confined
   }
 
   /** Load the Kit and prove the boundary. */
   async prepare(): Promise<void> {
     const { python, state, boundary = 'auto', cgroup } = this.config
+    // Each of them needs a user namespace, and the Kit's strict one allows none inside.
+    if (boundary === 'strict' && this.confined()) {
+      throw new ObservationError('BOUNDARY_UNAVAILABLE', 'boundary strict cannot hold a job that starts in the file sandbox of the agent\'s shell. Use cgroup or local, or run the agent without that sandbox')
+    }
     mkdirSync(join(state, 'inputs'), { recursive: true, mode: 0o700 })
     this.bridge = await Bridge.start('meter', python)
-    this.bridge.onReceipt = (receipt) => { this.running.get(receipt.job)?.(receipt) }
+    this.bridge.onReceipt = (receipt) => { this.running.get(`${receipt.job}#${receipt.attempt}`)?.(receipt) }
     await this.bridge.call('probe', { boundary, ...(cgroup === undefined ? {} : { cgroup }) })
   }
 
@@ -80,7 +89,7 @@ export class KitMeter implements NumericalProvider {
     writeFileSync(document, input_document, { mode: 0o600 })
     const kept = this.keep(request.inputs)
     await this.open(request.origin_us)
-    this.running.set(job, onReceipt)
+    this.running.set(`${job}#${attempt}`, onReceipt)
     const { id, answer } = this.bridge!.request<Outcome>('run', { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv: launch, cwd,
       env: environment, inputs: [document, ...request.inputs] })
     const cancel = (): void => { void this.bridge!.call('cancel', { job: id }).catch(() => {}) }
@@ -106,7 +115,7 @@ export class KitMeter implements NumericalProvider {
         status: signal.aborted ? 'cancelled' : 'failed', verified: true, started_us: request.now_us, user_us: 0, system_us: 0, wall_us: 0, reconciled: true } }
     } finally {
       signal.removeEventListener('abort', cancel)
-      this.running.delete(job)
+      this.running.delete(`${job}#${attempt}`)
     }
   }
 

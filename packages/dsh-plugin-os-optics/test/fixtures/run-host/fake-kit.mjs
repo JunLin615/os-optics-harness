@@ -36,6 +36,11 @@ const ops = {
     const [behaviour] = request.argv
     if (behaviour === 'readings') return done(request, [{ quantity: 'mtf', unit: '1', value: 0.4 }], { cutoff: 50 })
     if (behaviour.startsWith('names ')) return done(request, [{ quantity: 'mtf', unit: '1', value: 0.5 }], undefined, behaviour.slice(6))
+    if (behaviour === 'garbage') return process.stdout.write('{"id":NaN}\n')
+    if (behaviour === 'late') {
+      for (const attempt of [1, 2]) send({ receipt: { ...receipt(request, { status: 'running', reconciled: undefined }), attempt } })
+      return done(request)
+    }
     if (behaviour === 'sentence') return done(request, [{ quantity: 'mtf', unit: '1', value: 0.4, note: 'my best' }], { note: 'This is my best design.' })
     if (behaviour === 'refused') throw Object.assign(new Error('the inputs changed'), { code: 'INPUT_CHANGED', admitted: false })
     if (behaviour === 'lost') throw Object.assign(new Error('no final counter'), { code: 'STATE_CORRUPT', admitted: true })
@@ -59,7 +64,8 @@ const ops = {
   neutral: ({ files }) => JSON.parse(readFileSync(files[0], 'utf8')),
   replay() {
     const { events, head } = JSON.parse(readFileSync(FILE, 'utf8'))
-    const spent = events.filter(event => event.action === 'receipt').reduce((sum, { args }) => sum + args.user_us + args.system_us, 0)
+    const last = new Map(events.filter(event => event.action === 'receipt').map(({ args }) => [args.job, args.user_us + args.system_us]))
+    const spent = [...last.values()].reduce((sum, value) => sum + value, 0)
     const { stop } = events.at(-1)
     return { event_id: head, run_id: 'ledger-run', budget_us: 1000, revision: 0, snapshots: {}, stop, stop_spent: stop && spent, spent_us: spent }
   },
