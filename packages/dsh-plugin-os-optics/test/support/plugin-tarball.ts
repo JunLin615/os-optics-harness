@@ -1,7 +1,7 @@
-// The packed plugin the integration tests install. `node --test` runs the test files in parallel, and each one used to
-// build (which empties lib/) and pack on its own, so one file could pack while another had just emptied lib/ ("tarball
-// … lacks lib/client.js"). Here the build and the pack run one at a time under a lock folder, and each test process
-// gets its own copy of the tarball, so a later pack never rewrites a file another process is installing.
+// The packed plugin the integration tests install. `node --test` runs the test files in parallel: the build and the pack
+// run one at a time under a lock folder, and each test process gets its own copy of the tarball, so a later pack never
+// rewrites a file another process is installing. (A test may also run from lib/ itself, as headless.test.ts does: the
+// build replaces its files without a moment in which one is missing.)
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'

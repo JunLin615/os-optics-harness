@@ -1,0 +1,145 @@
+/**
+ * Host contracts with the REAL Kit and Engine that need no `dsh web` runtime:
+ *
+ * - a bound requirement: the Host's run publication, the Kit's own recording of the run as a node, a committed run, and
+ *   a solution and a derived requirement started through the Kit and seeded by it, each in its working folder;
+ * - a FAREMA assignment: the Host and the Kit accept the same settings and compute the same digest (the Kit refuses a
+ *   Host-started review whose digest differs).
+ *
+ * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`), and with a
+ * Kit that has no `node lineage`.
+ */
+import { describe, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { DesignBindings, kitSeeder, kitSolutionAnswer, newDesignId, runAction, type ActionRequest } from '../../src/design-binding.ts'
+import { FAREMA_ENV, readTrial } from '../../src/farema.ts'
+import { hostCallEnv } from '../../src/identity-env.ts'
+import { installRunPublish, type PublishOutcome } from '../../src/run-publish.ts'
+import { kitProcessEnv, resolveKitCommand, runKitProcess } from '../../src/team-observer.ts'
+
+const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
+const skip = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding os-optics and os-optics-kit'
+  : !execFileSync(join(BIN, 'os-optics-kit'), ['node', '--help'], { encoding: 'utf8' }).includes('lineage') ? 'this Kit is older than node lineage' : false
+
+/** The environment of a machine that has this Kit on PATH and no other OS Optics or DSH state. */
+function kitMachine(root: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(process.env)) if (!/^(DSH_|OS_OPTICS_|PYTHONPATH$)/.test(key)) env[key] = value
+  return Object.assign(env, { HOME: join(root, 'home'), OS_OPTICS_DATA_DIR: join(root, 'data'), PATH: [BIN, process.env.PATH ?? ''].join(delimiter) })
+}
+
+describe('a bound requirement with the real Kit and Engine', { timeout: 300_000, skip }, () => {
+  test('runs are recorded once as nodes of their solution; the Kit starts and seeds a solution and a derived requirement', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'oso-real-kit-'))
+    const ws = join(root, 'work space é')
+    for (const folder of [ws, join(root, 'home'), join(root, 'data')]) mkdirSync(folder)
+    const env = kitMachine(root)
+    const header = { id: 'S-lead', agentPreset: 'os-optics-lead' }
+    const warnings: string[] = []
+    const store = new DesignBindings()
+    store.configure({ dataDir: join(root, 'data'), header: id => (id === header.id ? header : undefined), stat: async () => undefined, warn: (m) => { warnings.push(m) } })
+    const seed = kitSeeder(env)
+    store.useWorkingCopies({ seed })
+    const binding = () => store.bindingFor(header.id)!
+    const attested = () => hostCallEnv(env, { header, root: header.id, designEnv: store.envOf(store.bindingFor(header.id)) })
+    const act = (request: ActionRequest) => runAction({ store, mode: async () => 'autonomous', now: () => new Date(), newId: newDesignId, seed, running: () => [],
+      kitSolution: async (bound, name, from, caller) => {
+        const kit = await resolveKitCommand({ env })
+        assert.ok(!('missing' in kit), 'the Kit on PATH')
+        const facts = { header: caller.header, root: caller.root, designEnv: store.envOf(bound) }
+        return kitSolutionAnswer(await runKitProcess(kit.file, [...kit.args, 'node', 'solution', 'start', name, '--from', from ?? 'requirement'],
+          { cwd: bound.workspace, env: kitProcessEnv(hostCallEnv(env, facts), kit) }))
+      } }, { id: header.id, header, root: header.id, workspace: ws }, request, 'agent') as Promise<any>
+
+    const outcomes: PublishOutcome[] = []
+    const listeners = new Map<string, any>()
+    const publisher = installRunPublish({ get: (name: string) => (name === 'workingDirectory' ? { get: () => store.bindingFor(header.id)?.dir ?? ws } : undefined),
+                                          on: (event: string, listener: unknown) => { listeners.set(event, listener) } } as never,
+      { env, bindings: store, onPublished: (o) => { outcomes.push(o) } })
+    let calls = 0
+    /** One shell call of the lead in its working folder, through both listeners; the hand-overs it caused. */
+    const shell = async (program: 'os-optics' | 'os-optics-kit', args: string[]) => {
+      const exec = { name: 'bash', callId: `c${++calls}`, arguments: { command: `${program} ${args.join(' ')}` }, agent: { id: header.id, session: { header }, ctx: {} } }
+      await listeners.get('tools/pre-execute')(exec, async () => ({ kind: 'allow' }))
+      const done = spawnSync(join(BIN, program), args, { cwd: binding().dir, env: attested(), encoding: 'utf8', maxBuffer: 1 << 26 })
+      const before = outcomes.length
+      await listeners.get('tools/post-execute')(exec, { isError: false, value: { cwd: binding().dir, exitCode: done.status, stdout: { text: '' } } }, async () => ({ kind: 'accept' }))
+      await publisher.idle()
+      return { exit: done.status, stdout: done.stdout, stderr: done.stderr, handed: outcomes.slice(before).map((o: any) => o.answer) }
+    }
+    const run = (out: string) => shell('os-optics', ['project', 'run', 'project.json', '--progress', 'none', '--out-dir', out])
+
+    const made = await act({ action: 'new', name: 'focus lens', statement: 'Focus 780 nm light at 100 mm.' })
+    assert.equal(made.ok, true, JSON.stringify(made))
+    const example = execFileSync(join(BIN, 'os-optics'), ['project', 'example'], { env, encoding: 'utf8' })
+    writeFileSync(join(binding().dir!, 'project.json'), example)
+
+    const first = await run('runs/a')
+    assert.equal(first.exit, 0, first.stderr)
+    assert.equal(first.handed[0]?.status, 'PUBLISHED', JSON.stringify(first.handed))
+    assert.equal(first.handed[0].node?.solution, 's1')
+    // The channel exists now, so the Kit may publish the next run itself: the Host's hand-over never adds a second attempt.
+    assert.deepEqual((await run('runs/b')).handed.map((answer: any) => answer?.status), ['ALREADY'])
+    const commit = await shell('os-optics-kit', ['node', 'commit', 'project.json', '--run', 'runs/b', '-m', 'baseline'])
+    assert.equal(commit.exit, 0, commit.stderr)
+    const node = JSON.parse(commit.stdout)
+    assert.equal(node.created, false, 'the commit marks the node the run already made')
+    const lineage = await shell('os-optics-kit', ['node', 'lineage'])
+    assert.equal(JSON.parse(lineage.stdout).status, 'COMPLETED')
+
+    // Refused by the Engine or the Kit: nothing is handed over, and the conversation keeps its solution.
+    writeFileSync(join(binding().dir!, 'broken.json'), JSON.stringify({ ...JSON.parse(example), no_such_field: 1 }))
+    const broken = await shell('os-optics', ['project', 'run', 'broken.json', '--progress', 'none', '--out-dir', 'runs/broken'])
+    assert.notEqual(broken.exit, 0)
+    assert.deepEqual(broken.handed, [])
+    const unknown = await act({ action: 'solution', name: 'lost', from: 'f'.repeat(64) })
+    assert.equal(unknown.ok, false)
+    assert.match(unknown.error.message, /NODE_NOT_FOUND/)
+
+    const source = `${binding().design}@${node.node_id}`
+    const solution = await act({ action: 'solution', name: 'aspheric', from: 'current' })
+    assert.equal(solution.ok, true, JSON.stringify(solution))
+    assert.deepEqual([solution.solution?.name, solution.solution?.via], ['aspheric', 'kit'])
+    assert.ok(existsSync(join(binding().dir!, 'project.json')), 'the Kit seeded the new solution from the current node')
+    assert.equal((await run('runs/a')).exit, 0)
+    const status = JSON.parse((await shell('os-optics-kit', ['node', 'status'])).stdout)
+    assert.deepEqual(status.solutions.map((s: any) => s.name).sort(), ['aspheric', 's1'])
+
+    const derived = await act({ action: 'derive', source, name: 'smaller', statement: 'The same focus, smaller.' })
+    assert.equal(derived.ok, true, JSON.stringify(derived))
+    assert.ok(existsSync(join(binding().dir!, 'project.json')))
+    assert.deepEqual(warnings, [])
+  })
+})
+
+test('a FAREMA assignment means the same to the Host and the real Kit: accepted settings, digest and history timing', { timeout: 60_000, skip }, () => {
+  const settings: Record<string, unknown[]> = {
+    unattended: [false], team_arch: ['off', 'conventional_ma', 'farema'], role_isolation: [false], secretary_handoff: [false], task_persistence: [false],
+    optical_review: [false], mission_review: ['off', 'full_history', 'staged'], host_guard: [false], method_inheritance: [false],
+  }
+  const raws = ['{}', '\ufeff{"host_guard":false}', '{ "team_\\u0061rch" : "off", "unattended": false }',
+    ...Object.entries(settings).flatMap(([key, values]) => values.flatMap(value => [{ [key]: value }, { [key]: value, team_arch: key === 'team_arch' ? value : 'conventional_ma' }]))
+      .map(assignment => JSON.stringify(assignment)),
+    // Refused by both.
+    '', '{', '[]', 'null', '{"hostguard":false}', '{"unattended":"true"}', '{"optical_review":0}', '{"mission_review":null}', '{"team_arch":"team"}',
+    '{"host_guard":true,"host_gu\\u0061rd":false}', '{"unattended":true,}']
+  const script = [
+    'import json, sys', 'from os_optics_kit import farema', 'answers = []',
+    'for raw in json.load(sys.stdin):',
+    '    try:', '        trial = farema.Experiment(farema.parse(raw), True)',
+    '        answers.append([trial.receipt()["requested"], trial.receipt()["effective"], trial.receipt()["sha256"]])',
+    '    except Exception as exc:', '        answers.append(getattr(exc, "code", repr(exc)))',
+    'print(json.dumps(answers))',
+  ].join('\n')
+  const answers = JSON.parse(execFileSync(join(BIN, 'python'), ['-I', '-c', script], { input: JSON.stringify(raws), encoding: 'utf8' })) as unknown[]
+  assert.equal(answers.filter(Array.isArray).length, raws.length - 11)
+  raws.forEach((raw, i) => {
+    let host: unknown = 'FAREMA_CONFIG_INVALID'
+    try { const trial = readTrial({ [FAREMA_ENV]: raw })!; host = [trial.requested, trial.effective, trial.sha256] } catch { /* refused */ }
+    assert.deepEqual(answers[i], JSON.parse(JSON.stringify(host)), raw)
+  })
+})

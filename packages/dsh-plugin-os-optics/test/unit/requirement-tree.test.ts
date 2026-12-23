@@ -1754,7 +1754,8 @@ const KIT_SOURCE = process.env.OS_OPTICS_KIT_SOURCE ?? 'E:\\working\\codex\\open
 test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound conversation runs them without a choice and without a new requirement', async () => {
   const reads = ['os-optics-kit requirement list', 'os-optics-kit node status', 'os-optics-kit node status --solution s1',
     'os-optics-kit node status --requirement d-0123456789ab', 'os-optics-kit node verify', 'os-optics-kit node verify HEAD --no-engine',
-    'os-optics-kit node solution list', 'os-optics-kit node solution list --workspace .', 'os-optics-kit node reproduce abcdef12',
+    'os-optics-kit node solution list', 'os-optics-kit node solution list --workspace .', 'os-optics-kit node lineage', 'os-optics-kit node lineage --requirement d-0123456789ab',
+    'os-optics-kit node reproduce abcdef12',
     'os-optics-kit node reproduce abcdef12 --keep out', 'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
     'os-optics-kit node diff a b --metrics-only', 'os-optics-kit node schema tree', 'python -m os_optics_kit requirement list',
     'os-optics-kit.exe node status', 'os-optics-kit node status | head -40', 'os-optics-kit requirement --help', 'os-optics-kit node solution --help']

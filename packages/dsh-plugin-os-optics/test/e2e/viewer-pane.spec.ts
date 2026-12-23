@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openWorkbench, startRuntime, viewerDocument, workbenchProbe, type Runtime } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, viewerDocument, workbenchProbe, type Runtime } from './support.ts'
 import { en, zh } from '../../src/client/locales.ts'
 
 function shotPath(name: string, fallback: string): string {
@@ -77,6 +77,7 @@ test.describe('the Viewer pane', () => {
       await expect(row).toBeVisible({ timeout: 30_000 })
       if (await row.getAttribute('aria-expanded') === 'false') await row.click()
       await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+      await leaveSidebar(page)
       await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
       await expect(viewerState(page)).toHaveAttribute('data-os-optics-viewer-state', 'no-endpoint', { timeout: 30_000 })
       await expect(overlayText(page)).toHaveText(dict['viewer.no-endpoint-project'])
@@ -126,6 +127,7 @@ test.describe('the Viewer pane', () => {
       await expect(row).toBeVisible({ timeout: 30_000 })
       if (await row.getAttribute('aria-expanded') === 'false') await row.click()
       await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+      await leaveSidebar(page)
       await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
       await expect(viewerState(page)).toHaveAttribute('data-os-optics-viewer-state', 'connected', { timeout: 30_000 })
       // The project's Viewer stops (nothing supervises it): the process and its endpoint file are gone.
@@ -175,6 +177,7 @@ test.describe('the Viewer pane', () => {
       await expect(row).toBeVisible({ timeout: 30_000 })
       if (await row.getAttribute('aria-expanded') === 'false') await row.click()
       await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+      await leaveSidebar(page)
       await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
       await expect(viewerState(page)).toHaveAttribute('data-os-optics-viewer-state', 'refused', { timeout: 30_000 })
       // Record what the pane says from now on, at every change (the pool goes refused, connecting, refused ...).

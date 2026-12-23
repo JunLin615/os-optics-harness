@@ -18,7 +18,7 @@ import { test, expect, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { openWorkbench, startRuntime, submitBrief, type Runtime } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, submitBrief, type Runtime } from './support.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { designBindingEn } from '../../src/client/design-binding-locales.ts'
@@ -95,6 +95,7 @@ async function focus(page: Page, sessionId: string): Promise<void> {
   await expect(workspace).toBeVisible()
   if (await workspace.getAttribute('aria-expanded') === 'false') await workspace.click()
   await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+  await leaveSidebar(page)
   await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
 }
 

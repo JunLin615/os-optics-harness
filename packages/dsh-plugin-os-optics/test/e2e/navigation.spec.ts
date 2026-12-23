@@ -24,7 +24,7 @@ import { test, expect, type Browser, type Locator, type Page } from '@playwright
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { expectNoViewerPool, openWorkbench, startRuntime, submitBrief, watchEndpointReads, type EndpointRead, type EndpointReadWatch, type Runtime, type ViewerHandle } from './support.ts'
+import { expectNoViewerPool, leaveSidebar, openWorkbench, startRuntime, submitBrief, watchEndpointReads, type EndpointRead, type EndpointReadWatch, type Runtime, type ViewerHandle } from './support.ts'
 import { en as wbEn } from '../../src/client/locales.ts'
 import { VIEWER_LAYOUT_STORAGE_KEY, workspaceKey } from '../../src/client/viewer-layout.ts'
 
@@ -102,6 +102,7 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<void> {
   await expandWorkspace(page, ws)
   await page.locator(`[data-row-key="workspace:${ws.workspaceId}"]`).hover()
   await page.locator(`button[aria-label="New session in ${ws.name}"]`).click()
+  await leaveSidebar(page)
   await expect(page.locator('[data-os-optics-context]')).toHaveAttribute('title', `${wbEn['header.workspace']}: ${ws.path}`)
 }
 
@@ -209,6 +210,7 @@ test('clicking the active Session row keeps the workbench, its Viewer iframe and
   const loadedBefore = loads(rt.viewer)
 
   await sessionRow(page, sessionId).click()
+  await leaveSidebar(page)
   // Longer than any settle time a follower would need: what shows now is what stays.
   await page.waitForTimeout(2500)
   await expectWorkbench(page, sessionId)
@@ -325,6 +327,7 @@ test('Plugins and Settings stay until the user leaves them, with no Viewer work 
   await expect(page.locator('[data-global-panel]')).toBeVisible()
 
   await sessionRow(page, sessionId).click()
+  await leaveSidebar(page)
   await expectWorkbench(page, sessionId)
   await page.context().close()
 })

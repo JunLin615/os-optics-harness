@@ -1,5 +1,6 @@
 node_modules/
 lib/
+.lib-*/
 dist/
 .e2e-runtime/
 test-results/

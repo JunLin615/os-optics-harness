@@ -25,6 +25,9 @@ it, follow [Changing the pinned runtime](dsh/README.md#changing-the-pinned-runti
 [rebase the desktop patch series](desktop/README.md#re-pinning-and-rebasing-the-series).
 `node scripts/check-runtime-pins.mjs` and `node desktop/scripts/check-pin.mjs` check that everything agrees.
 
+Before a coordinated release, `node scripts/check-upstream-mains.mjs` runs the plugin with the Engine, Kit and Lens library
+built from their `main` checkouts ([how](packages/dsh-plugin-os-optics/README.md#kit-integration-tests)).
+
 ## License
 
 MIT ([LICENSE](LICENSE)) for the code of this repository. The workbench plugin's built module bundles
