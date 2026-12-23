@@ -231,6 +231,7 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   assert.deepEqual([run.report?.coverage.complete, run.report?.coverage.problems, wrong(run.ledger)], [true, [], []], run.why)
   const refused = run.stream.filter(row => row.action === 'authorize' && !row.args.allowed).map(row => row.args.code)
   assert.deepEqual(refused.sort(), ['CAPABILITY_ABSENT', 'EXECUTION_RESERVED', 'EXECUTION_RESERVED'])
+  assert.ok(!JSON.stringify(run.stream).includes('"key-'), 'the shared stream knows every field of this run')
   // The ledger would let this lead do more. This runtime refused it, and the report says so.
   assert.deepEqual(run.delivery?.organization, { arm: 'Full', enforced_by: 'host' })
   assert.equal(run.delivery?.membership.cuts['100']?.members, 2)

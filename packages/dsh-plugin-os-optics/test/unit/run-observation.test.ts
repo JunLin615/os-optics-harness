@@ -8,6 +8,8 @@ import { inspect } from 'node:util'
 import { BOUNDARY_FLAGS, type ObservationRecord, type StreamRecord } from '../../src/run-observation/contract.ts'
 import { createObserver, ndjsonFile, shareRecord } from '../../src/run-observation/observer.ts'
 import { readStream, replayReport } from '../../src/run-observation/replay.ts'
+import { shared } from '../../src/run-observation/sanitize.ts'
+import type { Coverage } from '../../src/team-control/contract.ts'
 import { INPUT, RUN, boundary, event, manifest, receipt, reportOf, runOf, signal, text } from '../support/observed-run.ts'
 
 const STOPS = { fatal: 'fatal_fault', hard: 'hard_boundary', authority_ended: 'authority_ended', waiting: 'terminal_request', returned: 'other_return' } as const
@@ -358,6 +360,12 @@ test('the shared tier opens fields by name, never by how a value looks', () => {
     operation: 'Dr. Jane Doe is leaving: tell no one', label: 'Acme-takeover', invented: 'Acme-field', 'Private-key-name': 3, call: 'c-1', model: 'org/m:1' })
   assert.ok(!/Hunter2|9f86d0818|acme|alice|Merger|Jane|Acme|Private-key/i.test(open), open)
   assert.ok(open.includes('"call":"c-1"') && open.includes('"model":"org/m:1"') && open.includes('sha256'))
+})
+
+test('what a managed run enforces is readable in the shared tier', () => {
+  const coverage: Coverage = { observer: 'attached', numerical: 'provider', review_packets: 'provider', review_omits: ['prescriptions'], delivery: 'ledger',
+    external_information: 'tools-disabled', physical_cores: 'not-enforced-here', capacity: 'not-enforced-here' }
+  assert.deepEqual(shared('run-start', { coverage }), { coverage })
 })
 
 test('the recorder answers quickly on hostile text and shared references', () => {
