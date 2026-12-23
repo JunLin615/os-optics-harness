@@ -9,8 +9,8 @@
 // run by area; a module without a rule runs one spec of every host or interface feature. A path no rule names, or a
 // change that cannot be read, runs every spec. Deleted files and both names of a renamed file count.
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const ROOT = resolve(fileURLToPath(import.meta.url), '../..')
@@ -62,7 +62,9 @@ const RULES = [
   // ---- not this workflow's: they arrive here only beside other files
   { area: 'other workflows', elsewhere: true,
     match: repo('(?:desktop|docs)/.*|README\\.md|LICENSE|dsh/(?:README\\.md|test/.*|examples/magpie/.*)|\\.github/workflows/(?:desktop|model-access)\\.yml') },
-  { area: 'prose', prose: true, specs: 'none', match: pkg('README\\.md|NOTICE\\.md|\\.gitignore|test/.*README\\.md') },
+  // NOTICE.md is prose, but the package must ship it (scripts/pack.mjs): the integration tests pack the plugin.
+  { area: 'packaged notices', specs: 'none', match: pkg('NOTICE\\.md') },
+  { area: 'prose', prose: true, specs: 'none', match: pkg('README\\.md|\\.gitignore|test/.*README\\.md') },
   // ---- what everything else depends on
   { area: 'this workflow and its selection', specs: 'all', match: repo('\\.github/workflows/workbench\\.yml|scripts/(?:test/)?ci-plan.*') },
   { area: 'provider examples built into the Start view', specs: START, match: repo('dsh/examples/providers/.*') },
@@ -82,7 +84,7 @@ const RULES = [
   { area: 'stop', specs: ['design-stop'], match: src('design-stop(?:-contract)?\\.ts') },
   { area: 'policy', specs: ['design-mode', 'progress-updates', 'negative-control'], match: src('policy(?:-contract|-host)?\\.ts') },
   { area: 'run publication', specs: ['attribution', 'viewer-pane'], match: src('run-publish\\.ts') },
-  { area: 'model connection', specs: START, match: src('connection-(?:check|test)\\.ts|default-model\\.ts') },
+  { area: 'model connection', specs: [...START, 'import-undo-model'], match: src('connection-(?:check|test)\\.ts|default-model\\.ts') },
   { area: 'import', specs: IMPORT, match: src('import-(?:continue|contract|files|routes)\\.ts') },
   { area: 'product identity', specs: HEADER, match: src('product-(?:contract|info)\\.ts') },
   { area: 'project Viewers', specs: ['viewer-project', 'viewer-pane', 'start-view'], match: src('workspace-viewer(?:-contract)?\\.ts') },
@@ -138,12 +140,13 @@ function shards(specs) {
 
 /**
  * The plan for a list of changed paths; `files: undefined` means they could not be read.
- * @param {{ files?: string[], specs: string[], support?: Set<string>, problem?: string, landing?: boolean, retest?: boolean }} input
- *   specs: the spec names that exist. support: what browserSupport() found (unknown: all of it counts). landing: the
+ * @param {{ files?: string[], specs: string[], support?: Set<string>, reach?: Map<string, Set<string>>, problem?: string, landing?: boolean, retest?: boolean }} input
+ *   specs: the spec names that exist. support: what browserSupport() found (unknown: all of it counts). reach: the
+ *   files each spec imports, directly or through other files (specReach); a changed one adds that spec. landing: the
  *   run after the merge, which adds the specs the pull request skipped. retest: the merged tree is not the one the
  *   pull request tested, so nothing it ran counts.
  */
-export function plan({ files, specs, support, problem, landing = false, retest = false }) {
+export function plan({ files, specs, support, reach, problem, landing = false, retest = false }) {
   const reasons = []
   const wanted = new Set() // by the rules
   const own = new Set() // changed spec files
@@ -163,6 +166,8 @@ export function plan({ files, specs, support, problem, landing = false, retest =
     if (rule?.elsewhere) continue
     if (rule?.prose) { prose = true; continue }
     product = true
+    // Whatever the rules say, a spec that imports the changed file runs: it asserts on what that file exports.
+    for (const [spec, imported] of reach ?? []) if (imported.has(file)) { wanted.add(spec); for (const core of CORE) wanted.add(core) }
     if (rule?.unlessUnused && support !== undefined && !support.has(supportEntry(file))) continue
     if (rule === undefined || rule.specs === 'all') everything = true
     else if (rule.own) own.add(file.slice(SPEC_DIR.length + 1, -'.spec.ts'.length))
@@ -213,6 +218,8 @@ export function gate(needs) {
   const result = (job) => needs?.[job]?.result ?? 'missing'
   if (result('plan') !== 'success') problems.push(`plan: ${result('plan')}, so nothing says what had to run`)
   if (result('checks') !== 'success') problems.push(`checks: ${result('checks')}, expected success`)
+  const integration = needs?.plan?.outputs?.integration
+  if (integration !== 'true' && integration !== 'false') problems.push(`plan: its integration output is ${JSON.stringify(integration)}`)
   const browser = needs?.plan?.outputs?.browser
   if (browser !== 'true' && browser !== 'false') problems.push(`plan: its browser output is ${JSON.stringify(browser)}`)
   else {
@@ -244,6 +251,45 @@ export function headTreeLanded(cwd = ROOT) {
 
 export const existingSpecs = (root = ROOT) => readdirSync(join(root, SPEC_DIR))
   .filter((name) => /^[\w-]+\.spec\.ts$/.test(name)).map((name) => name.slice(0, -'.spec.ts'.length)).sort()
+
+/**
+ * Test files below test/e2e that Playwright's default testMatch would run but existingSpecs does not list (another
+ * extension, a subfolder, an odd name). The browser jobs pass files by name, so these would never run.
+ */
+export const unlistedSpecs = (root = ROOT) => readdirSync(join(root, SPEC_DIR), { recursive: true })
+  .map((name) => String(name).split(sep).join('/'))
+  .filter((name) => /(?:^|\/)[^/]*\.(?:spec|test)\.[cm]?[jt]sx?$/.test(name) && !/^[\w-]+\.spec\.ts$/.test(name))
+
+const IMPORTS = /(?:\bfrom|\bimport)\s*\(?\s*['"`](\.{1,2}\/[^'"`]+)['"`]/g
+const CODE = /\.(?:[cm]?[jt]sx?)$/
+
+/** The repository paths each spec imports, directly or through the files it imports (relative imports only). */
+export function specReach(root = ROOT, specs = existingSpecs(root)) {
+  const resolveImport = (from, path) => {
+    const base = resolve(dirname(from), path)
+    for (const candidate of [base, base.replace(/\.js$/, '.ts'), base.replace(/\.js$/, '.tsx'), `${base}.ts`, `${base}.tsx`, `${base}.mjs`, `${base}.js`]) {
+      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate
+    }
+    return undefined
+  }
+  const reach = new Map()
+  for (const spec of specs) {
+    const seen = new Set()
+    const visit = (file) => {
+      const path = relative(root, file).split(sep).join('/')
+      if (seen.has(path) || path.startsWith('..')) return
+      seen.add(path)
+      if (!CODE.test(file)) return
+      for (const [, imported] of readFileSync(file, 'utf8').matchAll(IMPORTS)) {
+        const target = resolveImport(file, imported)
+        if (target !== undefined) visit(target)
+      }
+    }
+    visit(join(root, SPEC_DIR, `${spec}.spec.ts`))
+    reach.set(spec, seen)
+  }
+  return reach
+}
 
 /** `support/<name>` or `fixtures/<folder>` of a path below test/, without the extension. */
 const supportEntry = (path) => /(?:^|\/)((?:support|fixtures)\/[\w-]+)/.exec(path)?.[1]
@@ -299,8 +345,15 @@ function main(argv) {
   if (at >= 0 && argv[at + 1] === undefined) throw new Error('--base needs a ref')
   const landing = argv.includes('--landing')
   const ci = process.env.GITHUB_OUTPUT !== undefined
+  // The browser jobs pass spec files by name, so a test Playwright would find under another name would never run.
+  const unlisted = unlistedSpecs()
+  if (unlisted.length > 0) {
+    console.log(`::error title=workbench plan::test/e2e holds tests the plan cannot run (${unlisted.join(', ')}): name each <name>.spec.ts at the top of test/e2e`)
+    return 1
+  }
   const { files, problem } = changedFiles({ base: at >= 0 ? argv[at + 1] : 'origin/main', merge: ci })
-  const p = plan({ files, problem, specs: existingSpecs(), support: browserSupport(), landing, retest: landing && !headTreeLanded() })
+  const p = plan({ files, problem, specs: existingSpecs(), support: browserSupport(), reach: specReach(), landing,
+    retest: landing && !headTreeLanded() })
   if (problem !== undefined) console.log(`::warning title=workbench plan::${problem}; everything runs`)
   console.log(argv.includes('--json') ? JSON.stringify(p, null, 2) : markdown(p))
   if (ci) {

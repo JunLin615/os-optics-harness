@@ -27,13 +27,13 @@ git fetch origin && node scripts/ci-plan.mjs          # committed changes agains
 | Interface wiring (`Workbench.tsx`, `client/index.tsx`), or an interface module without a rule | The core specs and those of every part of the interface | about 10, 7 min |
 | Runtime pin, lockfile, build scripts, shared browser harness, this workflow or its plan, a path no rule names, a change that cannot be read | All | 17, 7.5 min |
 
-The core specs load the plugin, take one brief to its end without a person, and use the Viewer and the chat together. Deleted files and both names of a renamed file count as changed. The run's summary lists the choice, the reason for it and every skip.
+The core specs load the plugin, take one brief to its end without a person, and use the Viewer and the chat together. Besides the rules, a spec always runs when a file it imports changes, directly or through the files that file imports. Deleted files and both names of a renamed file count as changed. The run's summary lists the choice, the reason for it and every skip.
 
 The job **workbench plugin (build, unit, smoke, e2e)** is the result. It fails when the plan failed, and when a chosen job failed, was cancelled, was skipped or is missing. If branch protection is ever turned on, require that job, and first remove the workflow's `paths` filter: a workflow that does not start would leave a required check waiting.
 
 ## After a merge
 
-`workbench` runs once on the merge commit. It repeats the baseline, the integration tests and the core specs, and adds the specs the pull request skipped, so every spec has run against every product change by the time it is on `main`. When the merged tree is not the pull request's own tree, because `main` had moved, nothing the pull request ran counts and every spec runs. Merging `main` into the branch before the merge avoids that. `model-access` and `desktop` run again on `main` for their paths.
+`workbench` runs once on the merge commit. It repeats the baseline, the integration tests and the core specs, and adds the specs the pull request skipped, so every spec has run against every product change by the time it is on `main`. When the merged tree of a product change is not the pull request's own tree, because `main` had moved, nothing the pull request ran counts and every spec runs. That is the common case while several pull requests are open, so expect many landing runs near the upper end of their cost. Merging `main` into the branch before the merge avoids that. `model-access` and `desktop` run again on `main` for their paths.
 
 A failure on `main` is a regression that selection let through or that two changes made together: fix or revert it before other work, and add the missing path to the rules.
 
@@ -66,7 +66,7 @@ Before this policy the `workbench` job took 14.7 runner minutes for every revisi
 ## Changing CI
 
 - **A new source file** needs nothing. Until it has a rule in `scripts/ci-plan.mjs`, it runs one spec of every feature on its side. Add a rule when it belongs to an area.
-- **A new browser spec** needs a rule that names it. Otherwise only its own changes, the changes that run everything and the run after a merge start it. Add its measured seconds as well; they balance the jobs.
+- **A new browser spec** is `test/e2e/<name>.spec.ts`; the plan fails on a test Playwright would find under another name or in a subfolder, because the browser jobs pass specs by name. It needs a rule that names it. Otherwise only its own changes, the changes that run everything and the run after a merge start it. Add its measured seconds as well; they balance the jobs.
 - **A new job or a longer one**: say in the pull request what it catches that nothing else does, when it runs, its runner minutes per run and per week, and what it replaces. Prefer removing repeated work to adding jobs. A job repeats 80 seconds of setup, so do not split below several minutes of tests.
 - **Moving a check off pull requests**: name the run that still executes it.
 - Keep jobs read-only and without secrets on pull requests, and never run a pull request's code with more.

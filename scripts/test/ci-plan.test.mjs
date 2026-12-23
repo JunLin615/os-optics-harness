@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { CORE, ROOT, browserSupport, changedFiles, existingSpecs, gate, headTreeLanded, plan } from '../ci-plan.mjs'
+import { CORE, ROOT, browserSupport, changedFiles, existingSpecs, gate, headTreeLanded, plan, specReach, unlistedSpecs } from '../ci-plan.mjs'
 
 const P = 'packages/dsh-plugin-os-optics/'
 const specs = existingSpecs()
@@ -128,7 +128,7 @@ test('the run after a merge adds what the pull request skipped, and repeats ever
 
 test('the result fails unless each chosen job passed and only the others were skipped', () => {
   const needs = (browserOutput, plan, checks, browser) => ({
-    plan: { result: plan, outputs: { browser: browserOutput } }, checks: { result: checks }, browser: { result: browser },
+    plan: { result: plan, outputs: { browser: browserOutput, integration: 'true' } }, checks: { result: checks }, browser: { result: browser },
   })
   assert.deepEqual(gate(needs('true', 'success', 'success', 'success')), [])
   assert.deepEqual(gate(needs('false', 'success', 'success', 'skipped')), [])
@@ -140,6 +140,9 @@ test('the result fails unless each chosen job passed and only the others were sk
   assert.notDeepEqual(gate(needs('false', 'success', 'success', 'success')), [], 'a job nobody chose ran')
   assert.notDeepEqual(gate(needs(undefined, 'success', 'success', 'skipped')), [], 'the plan said nothing')
   assert.notDeepEqual(gate({}), [])
+  const quiet = needs('true', 'success', 'success', 'success')
+  delete quiet.plan.outputs.integration
+  assert.notDeepEqual(gate(quiet), [], 'the plan said nothing about the integration tests')
   const script = join(ROOT, 'scripts/ci-plan.mjs')
   const run = (value) => spawnSync(process.execPath, [script, '--gate'], { env: { ...process.env, NEEDS: JSON.stringify(value) } }).status
   assert.deepEqual([run(needs('true', 'success', 'success', 'success')), run(needs('true', 'success', 'success', 'failure'))], [0, 1])
@@ -150,7 +153,7 @@ test('the workflow gives the gate every job, and each job name the gate reads ex
   const jobs = [...workflow.matchAll(/^ {2}([\w-]+):$/gm)].map((match) => match[1])
   const needed = /needs: \[([^\]]+)\]\n {4}if: always\(\)/.exec(workflow)[1].split(',').map((name) => name.trim())
   assert.deepEqual(needed.sort(), jobs.filter((job) => job !== 'workbench').sort())
-  const passed = Object.fromEntries(needed.map((job) => [job, { result: 'success', outputs: { browser: 'true' } }]))
+  const passed = Object.fromEntries(needed.map((job) => [job, { result: 'success', outputs: { browser: 'true', integration: 'true' } }]))
   assert.deepEqual(gate(passed), [])
   for (const job of needed) assert.notDeepEqual(gate({ ...passed, [job]: { ...passed[job], result: 'failure' } }), [], job)
 })
@@ -178,4 +181,28 @@ test('the change is read from the merge commit: deletions, both names of a renam
   git('merge', '-q', '--no-ff', '-m', 'merge', 'topic')
   assert.deepEqual(changedFiles({ cwd, base: 'HEAD^1', merge: true }).files, ['topic'])
   assert.equal(headTreeLanded(cwd), false)
+})
+
+test('a spec runs when a file it imports changes, directly or through another file', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'oso-ci-reach-'))
+  t.after(() => { rmSync(root, { recursive: true, force: true }) })
+  const write = (file, text) => { mkdirSync(dirname(join(root, P, file)), { recursive: true }); writeFileSync(join(root, P, file), text) }
+  write('test/e2e/a.spec.ts', "import { x } from '../../src/client/words.ts'\nimport {\n  y,\n} from '../fixtures/model/server.mjs'")
+  write('test/e2e/b.spec.ts', "const m = await import('../../src/other.js')")
+  write('src/client/words.ts', "export { z } from '../shared'")
+  write('src/shared.ts', '')
+  write('src/other.ts', '')
+  write('test/fixtures/model/server.mjs', '')
+  const reach = specReach(root, ['a', 'b'])
+  assert.deepEqual([...reach.get('a')].sort(), [`${P}src/client/words.ts`, `${P}src/shared.ts`, `${P}test/e2e/a.spec.ts`, `${P}test/fixtures/model/server.mjs`])
+  assert.deepEqual([...reach.get('b')].sort(), [`${P}src/other.ts`, `${P}test/e2e/b.spec.ts`])
+  // In this repository: every file a spec imports, planned alone, selects that spec.
+  const real = specReach()
+  for (const [spec, files] of real) {
+    for (const file of files) assert.ok(plan({ files: [file], specs, support, reach: real }).specs.includes(spec), `${file} selects ${spec}`)
+  }
+  write('test/e2e/nested/c.spec.ts', '')
+  write('test/e2e/d.test.ts', '')
+  assert.deepEqual(unlistedSpecs(root).sort(), ['d.test.ts', 'nested/c.spec.ts'])
+  assert.deepEqual(unlistedSpecs(), [])
 })
