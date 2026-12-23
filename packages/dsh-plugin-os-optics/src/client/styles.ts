@@ -59,6 +59,8 @@ export const WORKBENCH_CSS = `
   color: var(--osw-label);
 }
 [data-os-optics-workbench] { container: osw / inline-size; }
+/* On Windows, AppFrame already reserves the native caption above the main panel. */
+:root[data-windows-titlebar] [data-os-optics-workbench] { padding-top: 0; }
 [data-os-optics-workbench] *, [data-os-optics-workbench] *::before, [data-os-optics-workbench] *::after { box-sizing: border-box; }
 .osw-header {
   position: relative; z-index: 3;
