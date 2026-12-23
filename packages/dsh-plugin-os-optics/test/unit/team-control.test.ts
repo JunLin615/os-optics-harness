@@ -1021,6 +1021,49 @@ describe('the mandate of a job', () => {
     await assert.rejects(controller.runJob(other, JOB, never), code('INSTANCE_RETIRED'))
     assert.deepEqual(of('job'), [])
   })
+
+  test('a job that still waits in the provider is withdrawn when its task moves or ends, and a started one goes on', async () => {
+    const end: (() => void)[] = []
+    const { controller, of } = setup({ arm: 'Full' }, { run: (request, { signal, onReceipt }) => new Promise((resolve) => {
+      if (request.job === 'job-1') { onReceipt(receiptOf(request, { status: 'running', user_us: 1 })); end.push(() => { resolve({ receipt: receiptOf(request, {}) }) }) }
+      signal.addEventListener('abort', () => { resolve({ receipt: receiptOf(request, { status: 'cancelled', user_us: 0, system_us: 0 }) }) })
+    }) })
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    const started = compute(controller, 's1', JOB, never)
+    const waiting = assert.rejects(compute(controller, 's1', JOB, never), code('TASK_MOVED'))
+    const told = await controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never)
+    assert.match(told, /go on: job-1\.$/)
+    await waiting
+    end[0]!()
+    assert.equal((await started).receipt.status, 'succeeded')
+    assert.deepEqual(of('cancel'), [{ job: 'job-2' }])
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't2', brief: 'x' }, never)
+    const last = assert.rejects(compute(controller, 's1', JOB, never), code('TASK_MOVED'))
+    controller.finishTask('s1', { task_id: 't2', result: 'r' })
+    await last
+  })
+
+  test('a job asked for while the delivery is being closed waits, and does not start once it is closed', async () => {
+    for (const closed of [true, false]) {
+      const { controller, of } = setup()
+      controller.provideDelivery({ name: 'd', issue: async () => {}, enter: async () => {}, leave: async () => ({ closed }), finish: async () => {} })
+      await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+      const leave = await controller.enterDelivery('root', true, never)
+      const job = compute(controller, 's1', JOB, never)
+      const result = closed ? assert.rejects(job, code('DELIVERY_CLOSED')) : job
+      await new Promise(setImmediate)
+      assert.deepEqual(of('job'), [], 'the ledger may be closing')
+      await leave()
+      await result
+      assert.equal(of('job').length, closed ? 0 : 1)
+    }
+  })
+
+  test('a plugin can keep the run from starting, also without a meter', async () => {
+    const { controller } = setup({ meter: 'manual' })
+    controller.refuseStart(new Error('no record'))
+    await assert.rejects(controller.prepare(async () => { throw new Error('unexpected') }), /no record/)
+  })
 })
 
 describe('the cases of a provider\'s review packet', () => {

@@ -7,6 +7,7 @@ meter then cancels and settles the jobs that still run.
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import threading
@@ -126,7 +127,7 @@ class Meter:
                     except ValueError:
                         document = None
                     if isinstance(document, dict):
-                        found["result"] = {k: document[k] for k in ("measurements", "conditions") if k in document}
+                        found["result"] = {k: document[k] for k in ("measurements", "conditions", "design") if k in document}
             elif last["status"] in ("failed", "transient"):
                 folder = self.runner.state / "executions" / execution
                 found["output"] = "\n".join(filter(None, (tail(folder / "stdout"), tail(folder / "stderr"))))
@@ -155,6 +156,28 @@ class Meter:
     def close(self):
         if self.runner is not None:
             self.runner.close()
+
+
+WORD = re.compile(r"(?!.*//)[A-Za-z0-9+.-][A-Za-z0-9+._:/-]{0,79}")
+
+
+def quiet(project):
+    """An anonymous project for a blind reader: numbers and words, no sentence, web address or name that the team chose.
+    The Kit keeps such text for the attribution of a material and leaves it to a person's release review."""
+    names = {}
+    for index, material in enumerate(project.get("model_materials") or []):
+        names[material.get("material_id")] = f"material-{index}"
+        for key in ("display_name", "basis"):
+            material.pop(key, None)
+
+    def walk(value):
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items() if not isinstance(v, str) or v in names or WORD.fullmatch(v)}
+        if isinstance(value, list):
+            return [walk(v) for v in value if not isinstance(v, str) or v in names or WORD.fullmatch(v)]
+        return names.get(value, value) if isinstance(value, str) else value
+
+    return walk(project)
 
 
 class Ledger:
@@ -210,7 +233,7 @@ class Ledger:
             try:
                 document = json.loads(Path(file).read_bytes())
                 if isinstance(document, dict) and "components" in document:
-                    found.append(native.anonymous_project(document))
+                    found.append(quiet(native.anonymous_project(document)))
             except Exception:  # noqa: BLE001 - other input files are no Projects
                 continue
         return found[0] if len(found) == 1 else None

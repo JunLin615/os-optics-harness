@@ -6,7 +6,7 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { insideFolder, realExisting } from '../design-binding.ts'
 import { canonicalDigest, canonicalJson, sha256 } from './canonical.ts'
-import { JOB_KINDS, RunControlError } from './contract.ts'
+import { JOB_KINDS, READING_UNITS, RunControlError } from './contract.ts'
 import type { Capabilities } from './capabilities.ts'
 import type { JobInput, JobTicket, RunController } from './controller.ts'
 
@@ -62,6 +62,13 @@ export interface ToolHost {
   /** The ticket a `numerical_job` got when it was allowed. */
   ticketOf(exec: object): JobTicket | undefined
 }
+
+/** How a program puts its results on record. A reviewer gets nothing else of them. */
+const READINGS = 'To put results on record, for the team and its reviewers, print one JSON object and nothing else: '
+  + '{"measurements": [{"quantity", "unit", "value", "field", "axis", "wavelength_nm"}], "conditions": {...}, "design": "FILE"}. '
+  + `Quantities and units: ${Object.entries(READING_UNITS).map(([quantity, unit]) => `${quantity} ${unit}`).join(', ')}. The value is a number or null. `
+  + 'field (0, 1, ...), axis (radial, perpendicular, x or y) and wavelength_nm are optional. conditions holds numbers and single words, '
+  + 'such as the frequency. design names the project file the readings belong to. It is needed when the program changed or created that design.'
 
 export function teamTools(controller: RunController, host: ToolHost): ToolDefinition[] {
   const { moveTasks } = controller.rights
@@ -121,7 +128,7 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
     defineTool({
       name: 'team_review', host: 'independent', isConcurrencySafe: () => true, output,
       description: 'Ask for an independent read-only review and wait for it. Optical: a fresh reviewer reads the outcome and readings of every job and '
-        + 'the technical history. Mission: a fresh reviewer first judges the original brief with those outcomes and readings alone, then your rules, ranking and '
+        + 'the technical history. Mission: a fresh reviewer first judges the original brief with those outcomes, readings, designs and conditions alone, then your rules, ranking and '
         + 'explanations. Reviews use the team\'s model calls. You decide what to do with the advice.',
       parameters: {
         kind: { type: 'string', required: true, enum: ['optical', 'mission'], description: 'The review.' },
@@ -145,7 +152,8 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
       name: 'numerical_job', host: 'independent', isConcurrencySafe: () => true, output,
       description: 'Run one numerical program and wait for it: ray tracing, optimization, tolerancing, scripts and any other computation. '
         + 'Its CPU time counts against the team\'s optical budget, including failures. Call it several times in one step to run jobs in parallel. '
-        + 'It runs in your working folder without a shell.',
+        + 'It runs in your working folder without a shell. The output is the JSON or text the program prints. '
+        + READINGS,
       parameters: {
         kind: { type: 'string', required: true, enum: [...JOB_KINDS], description: 'What the program computes.' },
         command: { type: 'array', items: { type: 'string' }, required: true, description: 'The program and its arguments, one item each.' },

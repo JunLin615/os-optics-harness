@@ -1,9 +1,9 @@
 /** The Kit's CPU meter as the numerical provider of a managed run. */
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import { sha256 } from '../team-control/canonical.ts'
 import type { NumericalProvider, NumericalRequest, NumericalResult, Reading, Receipt, RunManifest } from '../team-control/contract.ts'
-import { validReadings } from '../team-control/review-packet.ts'
+import { TELLING, validReadings } from '../team-control/review-packet.ts'
 import { Bridge, BridgeError } from './bridge.ts'
 
 export const BOUNDARIES = ['local', 'cgroup', 'strict'] as const
@@ -20,20 +20,24 @@ export interface NumericalConfig {
   readonly cgroup?: string
 }
 
-/** What a settled job computed, for a review. */
+/** What a settled job computed, for a review. `files`: copies of the JSON files that may hold the design its readings belong to. */
 export interface JobRecord { readonly files: readonly string[]; readonly conditions?: object }
-interface Outcome { receipt: Receipt; reason: string | null; boundary: string; coverage: string; output?: string; result?: { measurements?: unknown; conditions?: unknown } }
+interface Outcome { receipt: Receipt; reason: string | null; boundary: string; coverage: string; output?: string; result?: { measurements?: unknown; conditions?: unknown; design?: unknown } }
 
 /** Conditions reach a blind reviewer, so they are numbers and short words, never sentences. */
 function neutralConditions(value: unknown): object | undefined {
   const plain = (item: unknown): boolean => item === null || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))
-    || (typeof item === 'string' && /^[A-Za-z0-9][A-Za-z0-9._%+-]{0,39}$/.test(item)) || (Array.isArray(item) && item.length <= 1000 && item.every(plain))
+    || (typeof item === 'string' && /^(?!(?:job|case)-\d)[A-Za-z0-9][A-Za-z0-9._%+-]{0,39}$/.test(item)) || (Array.isArray(item) && item.length <= 1000 && item.every(plain))
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const entries = Object.entries(value)
-  return entries.length > 0 && entries.length <= 50 && entries.every(([key, item]) => /^[a-z][a-z0-9_]{0,39}$/.test(key) && plain(item)) ? value : undefined
+  return entries.length > 0 && entries.length <= 50 && entries.every(([key, item]) => /^[a-z][a-z0-9_]{0,39}$/.test(key) && !TELLING.test(key) && plain(item)) ? value : undefined
 }
 
-const READINGS_NOTE = '\n[The measurements in this result are not typed readings, so they are not on record as readings.]'
+const READINGS_NOTE = '\n[The measurements in this result do not have the form that numerical_job describes, so they are not on record as readings.]'
+const DESIGN_NOTE = '\n[A reviewer will not see the design behind these readings. Name its file in "design".]'
+const DESIGN_MAX = 16 * 1024 * 1024
+/** One JSON input: where the program found it and the copy made before it ran. */
+interface Kept { readonly path: string; readonly copy: string }
 
 export class KitMeter implements NumericalProvider {
   readonly name = 'os-optics-kit'
@@ -45,6 +49,7 @@ export class KitMeter implements NumericalProvider {
   private bridge: Bridge | undefined
   private opened: Promise<unknown> | undefined
   private readonly running = new Map<string, (receipt: Receipt) => void>()
+  private copies = 0
   private readonly config: NumericalConfig
   private readonly manifest: RunManifest
 
@@ -73,7 +78,7 @@ export class KitMeter implements NumericalProvider {
     const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, launch, cwd, environment, input_document } = request
     const document = join(this.config.state, 'inputs', sha256(input_document) + '.json')
     writeFileSync(document, input_document, { mode: 0o600 })
-    const files = this.keep(request.inputs)
+    const kept = this.keep(request.inputs)
     await this.open(request.origin_us)
     this.running.set(job, onReceipt)
     const { id, answer } = this.bridge!.request<Outcome>('run', { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv: launch, cwd,
@@ -86,13 +91,14 @@ export class KitMeter implements NumericalProvider {
       this.boundaries.add(boundary)
       this.coverage.add(coverage)
       const conditions = neutralConditions(result?.conditions)
+      const files = this.design(kind, cwd, kept, result?.design)
       this.records.set(job, { files, ...(conditions === undefined ? {} : { conditions }) })
       if (receipt.status !== 'succeeded') {
         return { receipt, output: [...(reason === null ? [] : [`reason: ${reason}`]), ...(output ? [output] : [])].join('\n') }
       }
       const typed = result?.measurements !== undefined && validReadings(result.measurements)
       return { receipt: typed ? { ...receipt, measurements: result!.measurements as readonly Reading[] } : receipt,
-        output: (output ?? '') + (result?.measurements !== undefined && !typed ? READINGS_NOTE : '') }
+        output: (output ?? '') + (result?.measurements === undefined ? '' : !typed ? READINGS_NOTE : files.length === 0 ? DESIGN_NOTE : '') }
     } catch (error) {
       if (!(error instanceof BridgeError) || error.admitted) throw error
       // The Kit started nothing, so the cost is known: none.
@@ -108,15 +114,38 @@ export class KitMeter implements NumericalProvider {
   get quality(): { boundaries: string[]; coverage: string[] } { return { boundaries: [...this.boundaries].sort(), coverage: [...this.coverage].sort() } }
 
   /** Copy the JSON inputs of a job, whose project a later review may describe. The team can change its own files meanwhile. */
-  private keep(inputs: readonly string[]): string[] {
-    const files: string[] = []
-    for (const [index, path] of inputs.entries()) {
-      if (!path.endsWith('.json')) continue
-      const copy = join(this.config.state, 'inputs', `${sha256(path)}-${this.records.size}-${this.running.size}-${index}.json`)
-      try { copyFileSync(path, copy) } catch { continue }
-      files.push(copy)
+  private keep(inputs: readonly string[]): Kept[] {
+    return inputs.filter(path => path.endsWith('.json')).flatMap((path) => {
+      const copy = this.copy(path)
+      return copy === undefined ? [] : [{ path, copy }]
+    })
+  }
+
+  /** A copy of its own for every call. */
+  private copy(path: string): string | undefined {
+    const copy = join(this.config.state, 'inputs', `design-${++this.copies}.json`)
+    try { copyFileSync(path, copy) } catch { return undefined }
+    return copy
+  }
+
+  /**
+   * The files that may hold the design the readings belong to: the one the program names, or its inputs. An input is not that
+   * design when the program optimized it or when the file changed meanwhile. Then nobody claims to know it.
+   */
+  private design(kind: NumericalRequest['kind'], cwd: string, kept: readonly Kept[], named: unknown): string[] {
+    if (named !== undefined) {
+      try {
+        const [root, path] = [realpathSync(cwd), realpathSync(resolve(cwd, String(named)))]
+        const inside = path.startsWith(root + sep) && statSync(path).isFile() && statSync(path).size <= DESIGN_MAX
+        const copy = inside ? this.copy(path) : undefined
+        return copy === undefined ? [] : [copy]
+      } catch { return [] }
     }
-    return files
+    const same = ({ path, copy }: Kept): boolean => { try { return readFileSync(path).equals(readFileSync(copy)) } catch { return false } }
+    const projects = kept.filter(({ copy }) => {
+      try { return statSync(copy).size <= DESIGN_MAX && Object.hasOwn(JSON.parse(readFileSync(copy, 'utf8')), 'components') } catch { return false }
+    })
+    return kind === 'optimizer' || !projects.every(same) ? [] : projects.map(({ copy }) => copy)
   }
 
   close(): Promise<void> { return this.bridge?.close() ?? Promise.resolve() }

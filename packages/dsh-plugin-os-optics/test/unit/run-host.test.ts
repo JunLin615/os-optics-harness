@@ -10,7 +10,7 @@ import { sha256 } from '../../src/team-control/canonical.ts'
 import type { StreamHeader, StreamRecord } from '../../src/run-observation/contract.ts'
 import { createObserver } from '../../src/run-observation/observer.ts'
 import { CONTROL_SOURCE } from '../../src/run-observation/plugin.ts'
-import { PLACE_FILE, checkConfig, resume } from '../../src/run-host/index.ts'
+import { PLACE_FILE, apply, checkConfig, resume } from '../../src/run-host/index.ts'
 import { KitLedger } from '../../src/run-host/ledger.ts'
 import { KitMeter } from '../../src/run-host/numerical.ts'
 
@@ -51,21 +51,39 @@ test('a job is reported as the meter measured it, and what never started costs n
   t.after(() => meter.close())
   await meter.prepare()
   const design = join(root, 'design.json')
-  writeFileSync(design, '{"glass":1}')
+  const project = (glass: number): string => JSON.stringify({ components: [], glass })
+  writeFileSync(design, project(1))
   const run = (job: string, behaviour: string, more: Partial<NumericalRequest> = {}, signal = new AbortController().signal, onReceipt = (): void => {}) =>
     meter.run(request(job, behaviour, more), { signal, onReceipt })
 
   const measured = await run('j1', 'readings', { inputs: [design] })
   assert.equal(measured.receipt.status, 'succeeded')
   assert.deepEqual(measured.receipt.measurements, [{ quantity: 'mtf', unit: '1', value: 0.4 }])
-  writeFileSync(design, '{"glass":2}')
+  writeFileSync(design, project(2))
   const record = meter.records.get('j1')!
   assert.deepEqual(record.conditions, { cutoff: 50 })
-  assert.equal(readFileSync(record.files[0]!, 'utf8'), '{"glass":1}', 'a later review describes the design that was computed')
+  const kept = (job: string): string[] => meter.records.get(job)!.files.map(file => readFileSync(file, 'utf8'))
+  assert.deepEqual(kept('j1'), [project(1)], 'a later review describes the design that was computed')
+  // A second attempt of the same job, and then another job with the same file: each has a copy of its own.
+  await run('j1', 'readings', { inputs: [design], attempt: 2 })
+  writeFileSync(design, project(3))
+  await run('j1b', 'readings', { inputs: [design] })
+  assert.deepEqual([kept('j1'), kept('j1b')], [[project(2)], [project(3)]])
+
+  // The design an optimizer started from is not the one it measured. Only the program can name that.
+  const blind = await run('o1', 'readings', { inputs: [design], kind: 'optimizer' })
+  assert.deepEqual([blind.receipt.status, kept('o1')], ['succeeded', []])
+  assert.match(blind.output!, /Name its file in "design"/)
+  writeFileSync(join(root, 'better.json'), project(4))
+  assert.doesNotMatch((await run('o2', 'names better.json', { inputs: [design], kind: 'optimizer', cwd: root })).output!, /design/)
+  assert.deepEqual(kept('o2'), [project(4)])
+  mkdirSync(join(root, 'inner'))
+  await run('o3', 'names ../better.json', { cwd: join(root, 'inner') })
+  assert.deepEqual(kept('o3'), [], 'only a file of its own folder')
 
   const claimed = await run('j2', 'sentence')
   assert.equal(claimed.receipt.measurements, undefined)
-  assert.match(claimed.output!, /not typed readings/)
+  assert.match(claimed.output!, /not on record as readings/)
   assert.equal(meter.records.get('j2')!.conditions, undefined, 'an opinion is no condition')
 
   const refused = await run('j3', 'refused')
@@ -76,6 +94,19 @@ test('a job is reported as the meter measured it, and what never started costs n
   const cancelled = await run('j5', 'wait', {}, stop.signal, () => { stop.abort() })
   assert.equal(cancelled.receipt.status, 'cancelled')
   assert.deepEqual(meter.quality, { boundaries: ['local'], coverage: ['waited_descendants'] })
+})
+
+test('a plugin that was set up wrongly refuses the run, whatever its meter', (t) => {
+  const root = folder(t)
+  const refusal = (config: object, meter: RunManifest['meter']): string[] => {
+    const refused: string[] = []
+    const control = { manifest: { ...manifest, meter }, observe: () => () => {}, report: () => ({}), provideNumerical() { throw new Error('unexpected') },
+      provideReviewPackets() {}, provideDelivery() { throw new Error('unexpected') }, refuse(error: Error) { refused.push(error.message) } }
+    apply({ inject: (_names: string[], use: (scope: object) => void) => { use({ osOpticsRunControl: control }) }, effect() {}, on() {}, get: () => undefined } as never, config)
+    return refused
+  }
+  assert.match(refusal({ observation: { stream: 'relative', report: join(root, 'r') } }, 'manual')[0]!, /absolute/)
+  assert.match(refusal({ observation: { stream: join(root, 's'), report: join(root, 'r') }, numerical: { python, state: join(root, 'state') } }, 'manual')[0]!, /meter "host"/)
 })
 
 test('a boundary that this machine lacks refuses the run instead of a weaker one', { skip }, async (t) => {

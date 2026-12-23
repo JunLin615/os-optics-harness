@@ -12,8 +12,8 @@ const waiting = new Map()
 const receipt = ({ run_id, job, attempt, input_sha256 }, more) => ({ run_id, job, attempt, execution: `x-${job}`, input_sha256, verified: true,
   reconciled: true, started_us: 1, user_us: 30, system_us: 5, wall_us: 40, ...more })
 const result = 'b'.repeat(64)
-const done = (request, measurements, conditions) => ({ receipt: receipt(request, { status: 'succeeded', result_sha256: result }), reason: null, boundary: 'local',
-  coverage: 'waited_descendants', output: 'text', result: { measurements, conditions } })
+const done = (request, measurements, conditions, design) => ({ receipt: receipt(request, { status: 'succeeded', result_sha256: result }), reason: null, boundary: 'local',
+  coverage: 'waited_descendants', output: 'text', result: { measurements, conditions, design } })
 
 const STOPS = [['fatal', 'fatal_fault'], ['hard', 'hard_boundary'], ['pending', null], ['returned', 'other_return']]
 function append(event) {
@@ -35,6 +35,7 @@ const ops = {
   run(request, id) {
     const [behaviour] = request.argv
     if (behaviour === 'readings') return done(request, [{ quantity: 'mtf', unit: '1', value: 0.4 }], { cutoff: 50 })
+    if (behaviour.startsWith('names ')) return done(request, [{ quantity: 'mtf', unit: '1', value: 0.5 }], undefined, behaviour.slice(6))
     if (behaviour === 'sentence') return done(request, [{ quantity: 'mtf', unit: '1', value: 0.4, note: 'my best' }], { note: 'This is my best design.' })
     if (behaviour === 'refused') throw Object.assign(new Error('the inputs changed'), { code: 'INPUT_CHANGED', admitted: false })
     if (behaviour === 'lost') throw Object.assign(new Error('no final counter'), { code: 'STATE_CORRUPT', admitted: true })

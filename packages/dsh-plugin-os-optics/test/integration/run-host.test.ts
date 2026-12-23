@@ -6,9 +6,11 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { RunManifest } from '../../src/team-control/contract.ts'
+import { Bridge } from '../../src/run-host/bridge.ts'
 import type { HostReport } from '../../src/run-host/index.ts'
 import type { LedgerSummary } from '../../src/run-host/ledger.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
@@ -28,10 +30,10 @@ const HOST = join(PKG_DIR, 'lib/os-optics-run-host.mjs')
 const MANIFEST: RunManifest = { schema: 'os-optics.run.v1', run_id: 'demo-01', task: 'neutral', arm: 'B0', capacity: 2, budget_us: 60_000_000,
   wall_limit_us: 100_000_000, physical_cores: 1, max_calls: 4, model_ref: 'local-fixture', meter: 'host' }
 /** A public case of the Kit. Its source comes first. */
-function seed(root: string): Row {
-  const { status, stderr } = spawnSync(join(BIN, 'os-optics-kit'), ['cases', 'copy', 'beam-expander', '--dest', join(root, 'case')], { cwd: root, encoding: 'utf8' })
+function seed(root: string, name = 'beam-expander'): Row {
+  const { status, stderr } = spawnSync(join(BIN, 'os-optics-kit'), ['cases', 'copy', name, '--dest', join(root, 'case')], { cwd: root, encoding: 'utf8' })
   assert.equal(status, 0, stderr)
-  const file = (readdirSync(join(root, 'case'), { recursive: true }) as string[]).find(name => name.endsWith('project.json'))!
+  const file = (readdirSync(join(root, 'case'), { recursive: true }) as string[]).find(file => file.endsWith('project.json'))!
   return JSON.parse(readFileSync(join(root, 'case', file), 'utf8'))
 }
 
@@ -210,6 +212,23 @@ test('a host that is killed leaves an interrupted run, which is never reported a
   const again = JSON.parse(spawnSync(process.execPath, [HOST, 'report', at('stream.ndjson')], { encoding: 'utf8', env: base as NodeJS.ProcessEnv }).stdout)
   assert.notEqual(again.status, 'settled')
   assert.equal(again.first_stop, null)
+})
+
+test('text that the team wrote into a design does not reach a blind reader', { skip }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'oso-neutral-'))
+  t.after(() => { rmSync(root, { recursive: true, force: true }) })
+  const design = seed(root, 'achromatic-imaging')
+  const [first] = design.model_materials
+  Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass' })
+  writeFileSync(join(root, 'design.json'), JSON.stringify(design))
+  const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
+  t.after(() => bridge.close())
+  const shown = await bridge.call<Row>('neutral', { files: [join(root, 'design.json')] })
+  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet/)
+  assert.deepEqual(shown.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
+  assert.deepEqual(shown.model_materials[0].dispersion, first.dispersion)
+  const media: string[] = shown.optical_models.flatMap((model: Row) => model.model.media ?? [])
+  assert.ok(media.includes('material-0') && !media.includes(first.material_id), 'a renamed material is renamed wherever it is used')
 })
 
 test('the CPU limit is the first stop, and what still ran is cancelled and charged after it', { skip }, async (t) => {

@@ -47,6 +47,7 @@ interface Control {
   provideNumerical(provider: NumericalProvider): void
   provideReviewPackets(provider: ReviewPacketProvider): void
   provideDelivery(provider: DeliveryProvider): void
+  refuse(error: Error): void
 }
 
 /** Record of the ledger's place, in the meter's private folder. */
@@ -95,7 +96,7 @@ export function apply(ctx: ObservationHost, value: unknown): void {
   } catch (error) {
     // A run that was meant to be recorded and measured must not start without it.
     warn(error)
-    return connect((control) => { control.provideDelivery({ name, issue: () => Promise.reject(error), enter: async () => {}, leave: async () => ({ closed: false }), finish: async () => {} }) })
+    return connect((control) => { control.refuse(error as Error) })
   }
 
   let header: StreamHeader | undefined
@@ -107,6 +108,7 @@ export function apply(ctx: ObservationHost, value: unknown): void {
     control = found
     const { numerical, delivery } = config
     if (numerical === undefined) return
+    if (found.manifest.meter !== 'host') return found.refuse(new ObservationError('CONFIG_INVALID', `numerical needs a run with meter "host", and this one has "${found.manifest.meter}"`))
     meter = new KitMeter(numerical, found.manifest)
     found.provideNumerical(meter)
     if (delivery === undefined) return

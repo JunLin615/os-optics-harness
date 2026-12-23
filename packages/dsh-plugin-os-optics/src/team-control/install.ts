@@ -43,6 +43,8 @@ export interface RunControlService {
   provideReviewPackets(provider: ReviewPacketProvider): void
   /** Needs a metered run. The top-level conversation then has a requirement of its own from the start. */
   provideDelivery(provider: DeliveryProvider): void
+  /** Keep the run from starting, for a plugin that cannot do what the host set it up for. */
+  refuse(error: Error): void
   report(): RunReport
 }
 export const RUN_SERVICE = 'osOpticsRunControl'
@@ -104,12 +106,15 @@ const ORGANIZATION = {
   numerical: 'Run every computation with numerical_job. The shell only handles files.',
 }
 
-function organizationText(rights: Capabilities, metered: boolean, owner: boolean): string {
+function organizationText(rights: Capabilities, metered: boolean, owner: boolean, capacity?: number): string {
   return [
     !owner ? ORGANIZATION.member : !rights.delegate ? ORGANIZATION.designer : rights.reorganize ? ORGANIZATION.open : ORGANIZATION.fixed,
     ...(owner && rights.delegate ? ['Assign work with team_delegate. The posts are listed by team_status.'] : []),
     ...(owner && rights.reviews.length > 0 ? [ORGANIZATION.reviews] : []),
     ...(metered ? [ORGANIZATION.numerical] : []),
+    // The same for the owner in every arm.
+    ...(owner && capacity !== undefined ? [`The delivery is the set of designs in your portfolio, at most ${capacity}. It starts with the given design. Commit a design `
+      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work.'] : []),
   ].join('\n')
 }
 
@@ -231,7 +236,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   prompts.section({
     name: 'os-optics:run', order: 101, interpolate: false,
     text: ({ agent }) => agent === undefined || controller.roleOf(agent.id) === undefined ? ''
-      : organizationText(rights, controller.metered, controller.isOwner(agent.id)),
+      : organizationText(rights, controller.metered, controller.isOwner(agent.id), controller.delivers ? manifest.capacity : undefined),
   })
   /** Take the tools out of an agent's sight that this run does not have. */
   const masked = new Map<Agent, Set<string>>()
@@ -405,6 +410,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     provideNumerical: (provider) => { controller.provideNumerical(provider) },
     provideReviewPackets: (provider) => { controller.providePackets(provider) },
     provideDelivery: (provider) => { controller.provideDelivery(provider) },
+    refuse: (error) => { controller.refuseStart(error) },
     report: () => controller.report(),
   }
   ctx.provide(RUN_SERVICE as never, service as never)

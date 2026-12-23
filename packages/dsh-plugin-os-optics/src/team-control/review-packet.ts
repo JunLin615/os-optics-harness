@@ -82,7 +82,7 @@ export function validReadings(rows: unknown): rows is ReviewCase['readings'] {
 }
 
 /** Keys that would tell a blind reviewer what the team thinks, spent or did, at any depth. */
-const TELLING = /^(?:rules?|rank(?:ing|ed)?|explanations?|(?:technical_)?history|spent(?:_us)?|instance|actor|author|session|job)$/i
+export const TELLING = /^(?:rules?|rank(?:ing|ed)?|explanations?|(?:technical_)?history|spent(?:_us)?|instance|actor|author|session|job)$/i
 const ABSOLUTE_PATH = /(?:^|[^\w])\/+[^\s/"']+\/[^\s"']|(?:^|[^A-Za-z])[A-Za-z]:[\\/]|\\\\\w/
 
 /** Every key and string inside a value. */

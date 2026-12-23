@@ -78,7 +78,11 @@ interface Instance {
 }
 interface Post { instance: string | null; dissolved: boolean }
 interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
-interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number }
+interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number
+  /** Whether the provider has reported anything of it. Until then it may still wait for a free place. */
+  started: boolean
+  /** Aborts when the job lost its task before it started. */
+  readonly withdrawn: AbortController }
 /** What is known of one attempt. */
 interface Track {
   /** The highest counters seen, which are charged. */
@@ -172,6 +176,10 @@ export class RunController {
   private delivery: DeliveryProvider | undefined
   /** The owner has closed the delivery. */
   private delivered = false
+  /** Set while a call that closes the delivery runs. */
+  private closing: Promise<void> | undefined
+  /** Why a connected plugin does not let this run start. */
+  private refusal: Error | undefined
   private route: Pick<Route, 'provider' | 'model' | 'effort'> | undefined
   private brief = ''
   private zero: number | undefined
@@ -196,6 +204,8 @@ export class RunController {
   }
 
   get metered(): boolean { return this.manifest.meter !== 'manual' }
+  /** Whether a delivery ledger is connected. */
+  get delivers(): boolean { return this.delivery !== undefined }
   get stop(): RunControlError | undefined { return this.closed }
 
   // ---- connections
@@ -230,6 +240,9 @@ export class RunController {
     this.delivery = provider
   }
 
+  /** A plugin that this run needs cannot do its part, so the run must not start. */
+  refuseStart(error: unknown): void { this.refusal ??= error instanceof Error ? error : new Error('a plugin refused the run') }
+
   /** Get the providers ready before time zero. `start` is asked for only when a delivery has to be issued. */
   async prepare(start: () => Promise<DeliveryStart>): Promise<void> {
     this.assertReady()
@@ -239,6 +252,7 @@ export class RunController {
 
   /** Fail before any model call when a control the manifest requires is not there. */
   assertReady(): void {
+    if (this.refusal !== undefined) throw this.refusal
     if (this.metered && this.numerical === undefined) {
       throw denied('NUMERICAL_PROVIDER_REQUIRED', `meter "${this.manifest.meter}" needs a numerical provider, and none is connected`)
     }
@@ -376,7 +390,10 @@ export class RunController {
   async enterDelivery(actor: string, closes: boolean, signal: AbortSignal): Promise<() => Promise<void>> {
     const provider = this.delivery
     if (provider === undefined) return async () => {}
+    let closed = (): void => {}
     if (closes) {
+      const closing = new Promise<void>((resolve) => { closed = resolve }).then(() => { if (this.closing === closing) this.closing = undefined })
+      this.closing = closing
       this.emit('run-state', { fatal: false, hard: false, pending: this.busy, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' },
         { causes: [this.instances.get(actor)?.lastEvent] })
     }
@@ -392,14 +409,17 @@ export class RunController {
     })
     if (entered === undefined) {
       gone = true
+      closed()
       return async () => {}
     }
     return async () => {
       const left = await wait(() => provider.leave())
-      if (left?.closed !== true || this.delivered || this.closed !== undefined || this.finished) return
-      this.delivered = true
-      const owner = this.posts.get(this.rights.owner)!.instance!
-      this.emit('close', {}, { actor: owner, causes: [this.instances.get(owner)?.lastEvent] })
+      try {
+        if (left?.closed !== true || this.delivered || this.closed !== undefined || this.finished) return
+        this.delivered = true
+        const owner = this.posts.get(this.rights.owner)!.instance!
+        this.emit('close', {}, { actor: owner, causes: [this.instances.get(owner)?.lastEvent] })
+      } finally { closed() }
     }
   }
 
@@ -735,7 +755,7 @@ export class RunController {
       this.record(this.rights.owner, `task ${task.id} moved from ${from} to ${input.post}`, '')
       const former = this.instances.get(this.posts.get(from)?.instance ?? '')
       if (former?.live === true) this.notices.set(former.id, (this.notices.get(former.id) ?? new Set()).add(task.id))
-      const running = [...this.jobs.values()].filter(job => job.task === task.id && !job.terminal).map(job => job.id)
+      const running = this.withdraw(task).map(job => job.id)
       await this.dispatch(actor, input.post, post, task, `This task moves to you from ${from}.\n${taskText(task)}`, task.event, signal)
       return `${input.post} has task ${task.id}. ${from} no longer holds it and can start no more jobs for it.`
         + (running.length === 0 ? '' : ` Jobs ${from} had already started for it go on: ${running.join(', ')}.`)
@@ -750,6 +770,7 @@ export class RunController {
     if (task.post !== instance.role) throw this.refuse(actor, 'finish-task', 'TASK_OWNED', `That task belongs to ${task.post}.`, input.task_id)
     const cause = this.authorize(actor, 'finish-task', task.id)
     task.done = true
+    this.withdraw(task)
     this.emit('finish-task', { task_id: task.id }, { actor, causes: [cause, task.event] })
     this.record(task.post, `task ${task.id} finished`, input.result)
     return `Task ${task.id} is finished.`
@@ -829,6 +850,13 @@ export class RunController {
       : `Name the task this job serves in task_id: ${open.map(task => task.id).join(', ')}.`)
   }
 
+  /** Take back the jobs of a task that have not started. Returns those that have. */
+  private withdraw(task: Task): Job[] {
+    const open = [...this.jobs.values()].filter(job => job.task === task.id && !job.terminal)
+    for (const job of open) if (!job.started) job.withdrawn.abort()
+    return open.filter(job => job.started)
+  }
+
   /** Whether an instance may still spend on a task it started a job for. */
   private holds(instance: Instance, task: Task | undefined): boolean {
     return instance.live && (task === undefined || (!task.done && task.post === instance.role))
@@ -846,6 +874,8 @@ export class RunController {
   /** Run one numerical job under the mandate of its ticket. The command never enters an event. */
   async runJob(ticket: JobTicket, input: JobInput, signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
     const actor = ticket.instance
+    // The ledger may be closing. A job that started now would be missing from it.
+    while (this.closing !== undefined && !signal.aborted && !this.stopped.signal.aborted) await this.closing
     const instance = this.member(actor, 'numerical-job')
     this.undelivered(actor, 'numerical-job')
     const provider = this.numerical
@@ -860,11 +890,12 @@ export class RunController {
     const event = this.emit('job', {
       job: id, kind: input.kind, input_sha256: input.input_sha256, ...(task === undefined ? {} : { task_id: task.id }),
     }, { actor, causes: [cause] })
-    const job: Job = { id, kind: input.kind, event, task: task?.id, terminal: false, charged: 0 }
+    const job: Job = { id, kind: input.kind, event, task: task?.id, terminal: false, charged: 0, started: false, withdrawn: new AbortController() }
     this.jobs.set(id, job)
-    const stop = AbortSignal.any([signal, this.stopped.signal])
+    const withdrawn = job.withdrawn.signal
+    const stop = AbortSignal.any([signal, this.stopped.signal, withdrawn])
     const cancel = (): void => {
-      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined ? actor : HOST_ACTOR, causes: [event] })
+      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined && !withdrawn.aborted ? actor : HOST_ACTOR, causes: [event] })
     }
     stop.addEventListener('abort', cancel, { once: true })
     if (stop.aborted) cancel()
@@ -908,6 +939,9 @@ export class RunController {
         }
         settled = true
         this.publish(job, instance.role, last, receipt)
+        if (withdrawn.aborted && receipt.status === 'cancelled' && !signal.aborted && this.closed === undefined) {
+          throw this.refuse(actor, 'numerical-job', 'TASK_MOVED', `Task ${task!.id} is finished or has left your post, so this job was withdrawn before it ran.`, task!.id)
+        }
         if (receipt.status === 'succeeded' && receipt.verified) this.gave(instance, last)
         const told = receipt.status !== 'cancelled' && this.closed === undefined && result.output !== undefined
         return { job: id, receipt, charged_us: job.charged, ...(told ? { output: result.output } : {}) }
@@ -962,6 +996,7 @@ export class RunController {
     if (receipt.run_id !== this.manifest.run_id || receipt.job !== job.id || receipt.attempt !== attempt || receipt.input_sha256 !== input) {
       bad('a receipt names another job')
     }
+    job.started = true
     let forward = true
     for (const key of ['started_us', 'user_us', 'system_us', 'wall_us'] as const) {
       const [value, before] = [receipt[key], track.counted[key]]
@@ -1029,7 +1064,7 @@ export class RunController {
     const mission = input.kind === 'mission'
     let rank: string[] | undefined
     if (mission) {
-      if (!input.rules || !input.explanations) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'A mission review needs rules and explanations.', input.kind)
+      if (!input.rules?.trim() || !input.explanations?.trim()) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'A mission review needs rules and explanations.', input.kind)
       if (input.rules.length > PUBLIC_TEXT_MAX || input.explanations.length > PUBLIC_TEXT_MAX) {
         throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules and explanations have at most ${PUBLIC_TEXT_MAX} characters each.`, input.kind)
       }
