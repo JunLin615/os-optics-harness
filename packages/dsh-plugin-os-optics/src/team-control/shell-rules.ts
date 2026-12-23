@@ -7,27 +7,65 @@
 const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cmp', 'comm', 'cp', 'cut', 'date', 'diff', 'dirname',
   'du', 'echo', 'false', 'file', 'find', 'git', 'grep', 'head', 'jq', 'ln', 'ls', 'mkdir', 'mktemp', 'mv', 'paste', 'printf', 'pwd',
   'readlink', 'realpath', 'rg', 'rm', 'rmdir', 'sed', 'sha256sum', 'sort', 'stat', 'tail', 'tee', 'test', '[', '[[', 'read', 'touch', 'tr', 'tree',
-  'true', 'uniq', 'wc', 'which', ':', 'sleep', 'exit', 'set', 'export'])
+  'true', 'uniq', 'wc', 'which', ':', 'sleep', 'exit', 'set', 'export', 'break', 'chmod', 'continue', 'local', 'return', 'shift', 'type', 'unset', 'wait'])
 /** Kit commands that keep records and compute no optics. */
 const KIT_RECORDS: ReadonlySet<string> = new Set(['node', 'mode', 'team', 'requirement', 'skill', 'help', '--help', '-h', '--version'])
-const KEYWORDS: ReadonlySet<string> = new Set(['if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'time', '!', '{', '}'])
+const KEYWORDS: ReadonlySet<string> = new Set(['command', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'time', '!', '{', '}'])
 /** Changes to the delivery portfolio, which only the owner may make. */
 const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(['init', 'add', 'remove', 'replace', 'restore', 'close', 'export'])
 
 /** Programs that run the text they are given as shell commands. */
-const SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'fish', 'eval', 'env', 'pwsh', 'powershell', 'cmd'])
-/** Options and subcommands with which a file program starts another program. */
-const STARTERS: Readonly<Record<string, RegExp>> = {
-  find: /^-(?:exec|execdir|ok|okdir)$/,
-  git: /^(?:-c|-x|--exec\b.*|--config-env\b.*|--upload-pack\b.*|--receive-pack\b.*|config|bisect|submodule|filter-branch|difftool|mergetool)$/,
-  rg: /^--pre(?:=|$)/,
-  sort: /^--compress-prog/,
+const SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'fish', 'eval', 'env', 'pwsh', 'powershell', 'cmd', 'su',
+  'trap', 'watch', 'xargs'])
+
+/** Whether a file program's own options start another program. */
+const STARTS: Readonly<Record<string, (args: readonly string[]) => boolean>> = {
+  find: args => args.some(word => /^-(?:exec|execdir|ok|okdir)$/.test(word)),
+  rg: args => args.some(word => /^--pre(?:=|$)/.test(word)),
+  sort: args => args.some(word => /^--compress-prog/.test(word)),
+  git: gitStarts,
+  sed: args => sedScripts(args).some(script => /(?:^|[;{}\n])\s*[\d$,~+]*(?:\/[^/]*\/)?\s*!?\s*e(?:\s|$)/.test(script)
+    || /[^\w\s][gpiImM\d]*e[gpiImM\d]*\s*(?:$|[;}\n]|w\s)/.test(script)),
 }
 
-/** Whether a sed script runs a command: the `e` command, or the `e` flag of a substitution. */
-const sedRuns = (words: readonly string[]): boolean => words.slice(1).map(word => word.replace(/^(?:-[nrEsuz]*e|--expression=)/, ''))
-  .some(script => !script.startsWith('-') && (/(?:^|[;{}\n])\s*[\d$,~+]*(?:\/[^/]*\/)?\s*!?\s*e(?:\s|$)/.test(script)
-    || /[^\w\s][gpiImM\d]*e[gpiImM\d]*(?:$|[;}\n]|\sw\s)/.test(script)))
+function gitStarts(args: readonly string[]): boolean {
+  let at = 0
+  for (; args[at]?.startsWith('-') === true; at++) {
+    // `-c` and `--config-env` can define an alias that runs a program. `-c` after the subcommand is something else.
+    if (/^(?:-c|--config-env|--exec-path=)/.test(args[at]!)) return true
+    if (/^(?:-C|--git-dir|--work-tree|--namespace)$/.test(args[at]!)) at++
+  }
+  const rest = args.slice(at + 1)
+  switch (args[at]) {
+    case 'rebase': return rest.some(word => /^(?:-x|--exec)/.test(word))
+    case 'bisect': return rest[0] === 'run'
+    case 'submodule': return rest.includes('foreach')
+    case 'config': return rest.some(word => /^(?:alias\.|core\.(?:pager|editor|sshcommand|fsmonitor|hookspath)|.*\.(?:cmd|textconv|command|driver|process|clean|smudge)$)/i.test(word))
+    case 'difftool': case 'mergetool': case 'filter-branch': return true
+    default: return rest.some(word => /^--(?:upload-pack|receive-pack)(?:=|$)/.test(word))
+  }
+}
+
+/** The scripts of a sed command line, without its files. */
+function sedScripts(args: readonly string[]): string[] {
+  const scripts: string[] = []
+  let files = false
+  let first: string | undefined
+  for (let at = 0; at < args.length; at++) {
+    const word = args[at]!
+    const long = /^--(expression|file)(?:=([^]*))?$/.exec(word)
+    // `-i` and `-l` take the rest of their word, so an `e` in it is no option.
+    const short = /^-([nrEsuz]*)([ef])([^]*)$/.exec(word)
+    if (long !== null || short !== null) {
+      const own = long === null ? short![3]! : long[2]
+      const value = own === undefined || (long === null && own === '') ? args[++at] ?? '' : own
+      if (long === null ? short![2] === 'e' : long[1] === 'expression') scripts.push(value)
+      files = true
+    } else if (!word.startsWith('-')) first ??= word
+    else if (word === '-l' || word === '--line-length') at++
+  }
+  return files || first === undefined ? scripts : [first]
+}
 
 interface Heredoc { readonly tag: string; readonly tabs: boolean; /** Substitutions in the body run. */ readonly expands: boolean }
 
@@ -68,6 +106,17 @@ function closingBacktick(source: string, from: number): number {
   return source.length
 }
 
+/** The end of a `$'...'` string whose text starts at `from`, and that text with its common escapes resolved. */
+function ansiString(source: string, from: number): { end: number; text: string } {
+  let end = from
+  while (end < source.length && source[end] !== "'") end += source[end] === '\\' ? 2 : 1
+  return { end, text: source.slice(from, end).replace(/\\([^])/g, (_, c: string) => c === 'n' ? '\n' : c === 't' ? '\t' : c) }
+}
+
+/** Whether a `case` is still open in this text, so that a `)` ends a pattern. */
+const inCase = (text: string): boolean => (text.match(/(?:^|[;&|\n(]|\b(?:do|then|else))\s*case\s/g)?.length ?? 0)
+  > (text.match(/(?:^|[;\s])esac\b/g)?.length ?? 0)
+
 /** The index of the parenthesis that closes one opened just before `from`. Quoted text and here-documents do not count. */
 function closingParen(source: string, from: number): number {
   let depth = 1
@@ -81,10 +130,13 @@ function closingParen(source: string, from: number): number {
       else if (quote === '"' && c === '$' && source[i + 1] === '(') i = closingParen(source, i + 2)
       continue
     }
+    if (c === '$' && source[i + 1] === "'") { i = ansiString(source, i + 2).end; continue }
     if (c === "'" || c === '"') quote = c
     else if (c === '(') depth++
-    else if (c === ')' && --depth === 0) return i
-    else if (c === '<') {
+    else if (c === ')') {
+      if (depth === 1 && inCase(source.slice(from, i))) continue
+      if (--depth === 0) return i
+    } else if (c === '<') {
       const found = heredocAt(source, i)
       if (found !== undefined) { docs.push(found.doc); i = found.end - 1 }
     } else if (c === '\n' && docs.length > 0) {
@@ -129,6 +181,7 @@ function parse(source: string): Parsed {
   let word = ''
   let quoted = false
   let quote = ''
+  let depth = 0
   const endWord = (): void => {
     if (word !== '' || quoted) words.push(word)
     word = ''
@@ -147,8 +200,17 @@ function parse(source: string): Parsed {
       continue
     }
     if (c === '\\') {
+      // Inside double quotes a backslash stays unless it escapes one of these.
+      if (quote === '"' && !/[$`"\\\n]/.test(source[i + 1] ?? '')) word += c
       if (source[i + 1] !== '\n') word += source[i + 1] ?? ''
       i++
+      continue
+    }
+    if (c === '$' && source[i + 1] === "'" && quote === '') {
+      const { end, text } = ansiString(source, i + 2)
+      word += text
+      quoted = true
+      i = end
       continue
     }
     if (c === '`' || (c === '$' && source[i + 1] === '(')) {
@@ -174,6 +236,22 @@ function parse(source: string): Parsed {
         continue
       }
     }
+    if (c === '(' && /^\w+\+?=$/.test(word)) {
+      // An array: only substitutions in its elements run.
+      const end = closingParen(source, i + 1)
+      out.commands.push(...substitutions(source.slice(i + 1, end)).commands)
+      i = end
+      continue
+    }
+    if (c === ')') {
+      // Without an open parenthesis this ends a pattern of a `case`.
+      if (depth === 0) { word = ''; quoted = false; words = []; continue }
+      depth--
+    } else if (c === '(') {
+      // A pattern of a `case` may start with a parenthesis of its own.
+      if ((words[0] === 'case' && words.at(-1) === 'in') || (words.length === 0 && word === '' && /;;&?\s*$/.test(source.slice(Math.max(0, i - 200), i)))) continue
+      depth++
+    }
     if (c === '<') {
       const found = heredocAt(source, i)
       if (found !== undefined) {
@@ -183,7 +261,7 @@ function parse(source: string): Parsed {
         continue
       }
     }
-    if (/[;\n()]/.test(c) || c === '|' || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) {
+    if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) {
       endCommand()
       if (c === '\n' && docs.length > 0) {
         const read = heredocBodies(source, i + 1, docs)
@@ -213,7 +291,7 @@ function stripPrefix(words: string[]): string[] {
   let at = 0
   while (at < words.length) {
     const word = words[at]!
-    if (word === 'for' || word === 'case') return []
+    if (word === 'for' || word === 'case' || (word === 'command' && /^-[vV]$/.test(words[at + 1] ?? ''))) return []
     if (KEYWORDS.has(word) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { at++; continue }
     const redirect = /^\d*(?:>>?|<)(.*)$/.exec(word)
     if (redirect === null) break
@@ -257,7 +335,7 @@ function textRefusal(text: string, owner: boolean): Refusal | undefined {
   }
   // Text that is piped or fed to a shell runs as well.
   if (!commands.some(runsText)) return undefined
-  for (const fed of [...bodies, ...commands.filter(words => words.length > 1 && !runsText(words)).map(words => words.slice(1).join(' '))]) {
+  for (const fed of [...bodies, ...commands.filter(words => words.length > 1 && !runsText(words)).map(words => words.slice(1).join(' ').replace(/\\[nt]/g, '\n'))]) {
     const refusal = textRefusal(fed, owner)
     if (refusal !== undefined) return refusal
   }
@@ -269,11 +347,12 @@ function portfolioRule(words: readonly string[], owner: boolean): Refusal | unde
   if (kit === undefined) return undefined
   const at = kit.indexOf('portfolio')
   if (at < 0 || !kit.slice(0, at).includes('node')) return undefined
-  const verb = kit.slice(at + 1).find(word => !word.startsWith('-'))
+  // Options may come first, with values, so the first word that names a change counts.
+  const verb = kit.slice(at + 1).find(word => word === 'event' || PORTFOLIO_CHANGES.has(word))
   if (verb === 'event') {
     return { code: 'HOST_ONLY', reason: 'Only the host records delivery events. Use the portfolio commands for your own changes.' }
   }
-  if (!owner && verb !== undefined && PORTFOLIO_CHANGES.has(verb)) {
+  if (!owner && verb !== undefined) {
     return { code: 'OWNER_ONLY', reason: `Only the lead may ${verb} the delivery portfolio. Send the lead your proposal.` }
   }
   return undefined
@@ -284,10 +363,11 @@ function meteredRefusal(words: readonly string[]): Refusal | undefined {
   const program = programOf(words[0]!)
   const kit = program === 'os-optics-kit' ? words[1] : undefined
   const allowed = program === 'os-optics-kit' ? kit === undefined || KIT_RECORDS.has(kit)
-    : FILE_PROGRAMS.has(program) && !words.slice(1).some(word => STARTERS[program]?.test(word)) && !(program === 'sed' && sedRuns(words))
+    : FILE_PROGRAMS.has(program) && STARTS[program]?.(words.slice(1)) !== true
   return allowed ? undefined : {
     code: 'NUMERICAL_ROUTE_REQUIRED',
-    reason: `Computation is metered in this run, so ${JSON.stringify(program.slice(0, 40))} cannot run in the shell. Run it with the numerical_job tool.`,
+    reason: 'Computation is metered in this run, so the shell only runs basic file commands. '
+      + `${JSON.stringify(words.slice(0, 2).join(' ').slice(0, 60))} is not one of them. Run it with the numerical_job tool.`,
   }
 }
 

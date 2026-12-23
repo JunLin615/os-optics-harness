@@ -155,7 +155,8 @@ An arm is a preset over [independent capabilities](src/team-control/capabilities
 mission review, shared reviewer context and disabled handoffs are refused.
 
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
-  A call without a free slot waits. All calls use the provider, model and effort of the first one.
+  A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
+  calls included.
   A transient failure is repeated once if the provider's retry policy repeats it, and a full context is compacted once. No other
   failure is repeated.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
@@ -170,7 +171,8 @@ mission review, shared reviewer context and disabled handoffs are refused.
 - **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
   cumulative CPU receipts. The shell then only handles files. With `manual`, nothing is metered and the shell is unrestricted.
 - **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
-  provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing.
+  provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing. The
+  process then leaves, even if the provider still holds a program of its own. That program is the provider's to stop.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
 `provideNumerical(provider)` and `provideReviewPackets(provider)`. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.

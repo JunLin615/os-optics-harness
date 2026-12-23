@@ -28,10 +28,12 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { LEAD_PRESET, modeNow } from './policy.ts'
 import { installTeamMode, savedTeamSelection, type PolicyHostContext } from './policy-host.ts'
 import { installRuntime, type RuntimeContext } from './runtime.ts'
-import { RunControlError } from './team-control/contract.ts'
+import { RUN_ENV, RunControlError } from './team-control/contract.ts'
 import { installRunControl, readManagedRun, type RunControl } from './team-control/install.ts'
 
 export const name = 'os-optics-headless'
+/** The launcher's own shutdown takes at most 5 seconds. */
+const LEAVE_AFTER_MS = 6000
 export const inject = ['headlessStartup', 'skills', 'agentPresets', 'agents', 'sessions', 'agentDefaultModel',
   'fs', 'subagents', 'agentTeams', 'sessionQuery', 'permissionPresets', 'approval']
 
@@ -154,7 +156,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
       if (!await ctx.subagents.waitForTreeWork(agent) && agent.status === 'idle' && seq === agent.session.seq) break
     }
     ended = true
-    if (control) reportRun(control, failure !== undefined || reason?.kind !== 'completed')
+    if (control) await reportRun(control, failure !== undefined || reason?.kind !== 'completed')
     await ctx.sessions.flush(agent.session)
     if (failure) throw failure.error
     if (projection) projection.finish(answer, reason)
@@ -162,7 +164,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
     if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
     return reason?.kind === 'completed' ? 0 : 1
   } finally {
-    if (control && !ended) reportRun(control, true)
+    if (control && !ended) await reportRun(control, true)
     stop()
     stopErrors()
     stopStream?.()
@@ -172,8 +174,13 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
 }
 
 /** One line for the person who launched the run. The final answer stays the last line of the output. */
-function reportRun(control: RunControl, failed: boolean): void {
-  process.stderr.write('OS Optics managed run: ' + JSON.stringify(control.finish(failed)) + '\n')
+async function reportRun(control: RunControl, failed: boolean): Promise<void> {
+  process.stderr.write('OS Optics managed run: ' + JSON.stringify(await control.finish(failed)) + '\n')
+}
+
+/** Leave after a managed run even if a provider still holds a process or a timer. The launcher itself only waits. */
+function leaveSoon(code: number): void {
+  setTimeout(() => { process.exit(code) }, LEAVE_AFTER_MS).unref()
 }
 
 async function run(ctx: Context): Promise<number> {
@@ -218,10 +225,15 @@ export function apply(ctx: Context): void {
   const exit = ctx.get('appExit')
   if (!exit) throw new Error('OS Optics headless requires the DSH launcher')
   const json = ctx.headlessStartup.json
-  void run(ctx).then(exit, (error: unknown) => {
+  const managed = process.env[RUN_ENV] !== undefined
+  void run(ctx).then((code) => {
+    if (managed) leaveSoon(code)
+    exit(code)
+  }, (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error)
     if (json) process.stdout.write(boundJsonLine({ type: 'error', message }) + '\n')
     process.stderr.write('OS Optics: ' + message + '\n')
+    if (managed) leaveSoon(1)
     exit(1)
   })
 }

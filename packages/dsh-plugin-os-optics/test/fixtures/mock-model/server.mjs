@@ -48,8 +48,9 @@ const REVIEW_PROMPT = /^(?:Agent \S+ sent a message: )?Independent review\. Judg
 
 /**
  * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
+ * With `overflow`, the server's first request for the final answer fails because the context is full.
  * `reviewer` is the script of the independent reviewers of a managed run.
- * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, overflow?: boolean, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
  * @returns {string}
  */
 export function scriptMarker(script) {
@@ -468,7 +469,8 @@ export function classify(body) {
       return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
                calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult, delayMs }
     }
-    return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop' }
+    return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop',
+             ...(script.overflow === true ? { overflow: true } : {}) }
   }
 
   let scenario = DEFAULT_SCENARIO
@@ -690,6 +692,7 @@ export async function startMockModel({ logFile } = {}) {
     if (logFile) appendFileSync(logFile, JSON.stringify(entry) + '\n')
   }
 
+  let overflowed = false
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', d => chunks.push(d))
@@ -723,6 +726,13 @@ export async function startMockModel({ logFile } = {}) {
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
         const c = classify(body)
         const id = `chatcmpl-os-optics-${n}`
+        if (c.overflow && !overflowed) {
+          overflowed = true
+          record({ ...base, classification: 'overflow', scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 400 })
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: "This model's maximum context length is 128000 tokens.", type: 'invalid_request_error', code: 'context_length_exceeded' } }))
+          return
+        }
         if (c.classification === 'http-error') {
           record({ ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: c.status })
           res.writeHead(c.status, { 'content-type': 'application/json' })
@@ -735,6 +745,7 @@ export async function startMockModel({ logFile } = {}) {
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
+          ...(body?.reasoning_effort === undefined ? {} : { effort: body.reasoning_effort }),
           ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
           ...(c.calls !== undefined ? { toolCalls: c.calls.map(call => call.name) } : {}),
           ...(c.update === undefined ? {} : { update: c.update }),

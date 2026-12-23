@@ -133,13 +133,17 @@ describe('shell rules', () => {
   test('a metered shell only handles files', () => {
     const metered = (command: string) => shellRefusal(command, { owner: true, metered: true })?.code
     for (const command of ['ls -la', 'cat > run.py <<EOF\nprint(1)\nEOF', 'os-optics-kit node log HEAD', 'mkdir -p out && cp a out/', 'echo "$(date) hello"',
-      "sed -n '1,5p' a.txt", "sed -i 's/one/some/g' a.txt", 'git -C sub log -3', "cat > notes.md <<'EOF'\nuse $(python3 x)\nEOF"]) {
+      "sed -n '1,5p' a.txt", "sed -i 's/one/some/g' a.txt", 'git -C sub log -3', 'git switch -c route-b', 'git add config',
+      'git diff -- config', 'git config user.name', 'sed -n "1,20p" src/pipe', 'sed -i "s/x/y/" a/me', 'sed -ne 1p -e 2p a/e', 'command -v python3',
+      'case "$x" in a|b) ls;; (c) cat y;; esac', 'for i in 1 2; do ls; break; done', 'a=(1 2); echo x >| y', "echo $'it\\'s'; ls", "cat > notes.md <<'EOF'\nuse $(python3 x)\nEOF"]) {
       assert.equal(metered(command), undefined, command)
     }
     for (const command of ['python3 run.py', 'FOO=1 ./solve', 'ls; os-optics-kit optimize x.json', 'find . -exec python {} +', 'xargs python',
       'echo "$(python3 x)"', 'bash -c "python x"', 'cat x | node -', '(python x)',
       'cat <<EOF\n$(python3 -c "print(1)")\nEOF', 'echo "see << EOF"\npython3 x.py', 'echo $(( $(python3 x) ))', 'cat <(python3 x)',
-      "sed '1e python3 x' a", "sed 's/a/python3 x/e' a", "git -c alias.x='!python3 x' x", 'rg --pre python3 x', 'sort --compress-program=python3 x']) {
+      "sed '1e python3 x' a", "sed 's/a/python3 x/e' a", "git -c alias.x='!python3 x' x", 'rg --pre python3 x', "sed -n -e 's/a/b/e' x", 'git rebase -x "python3 x" main',
+      'git submodule foreach "python3 x"', "git config alias.x '!python3 x'", "echo $'\\'' ; python3 a", 'case x in x) python3 a;; esac',
+      'echo $(case x in x) python3 a;; esac)', 'a=($(python3 x))', 'command python3 x', 'sort --compress-program=python3 x']) {
       assert.equal(metered(command), 'NUMERICAL_ROUTE_REQUIRED', command)
     }
     assert.equal(shellRefusal('python3 run.py', { owner: true, metered: false }), undefined)
@@ -155,7 +159,9 @@ describe('shell rules', () => {
     for (const command of ['bash -c "os-optics-kit node portfolio close"', "sh -lc 'cd x; os-optics-kit node portfolio close'",
       'cat <<EOF\n$(os-optics-kit node portfolio close)\nEOF', 'bash <<EOF\nos-optics-kit node portfolio close\nEOF', 'eval "os-optics-kit node portfolio close"',
       'echo "os-optics-kit node portfolio close" | bash', 'bash <<< "os-optics-kit node portfolio close"', "timeout 5 bash -c \"bash -c 'os-optics-kit node portfolio close'\"",
-      'env -S "os-optics-kit node portfolio close"', 'python3 -mos_optics_kit node portfolio close']) {
+      'env -S "os-optics-kit node portfolio close"', 'python3 -mos_optics_kit node portfolio close',
+      'os-optics-kit node portfolio --project d close', 'printf "os-optics-kit node portfolio close\\n" | bash', "bash -c $'os-optics-kit node portfolio close'",
+      'trap "os-optics-kit node portfolio close" EXIT']) {
       assert.equal(rule(command, false), 'OWNER_ONLY', command)
       assert.equal(rule(command, true), undefined, command)
     }
@@ -262,7 +268,8 @@ describe('controller', () => {
     ;(await controller.startCall('root', ROUTE)).end('completed')
     await assert.rejects(controller.startCall('root', { ...ROUTE, model: 'other' }), code('MODEL_LOCKED'))
     await assert.rejects(controller.startCall('root', { ...ROUTE, effort: 'high' }), code('MODEL_LOCKED'))
-    ;(await controller.startCall('root', { ...ROUTE, effort: 'low', purpose: 'compaction' })).end('completed')
+    await assert.rejects(controller.startCall('root', { ...ROUTE, effort: 'low', purpose: 'compaction' }), code('MODEL_LOCKED'))
+    ;(await controller.startCall('root', { ...ROUTE, purpose: 'compaction' })).end('completed')
     assert.equal(of('call-start').length, 2)
     assert.deepEqual(of('call-end').map(args => args.provider_us), [null, null])
   })
@@ -295,6 +302,19 @@ describe('controller', () => {
     assert.equal(of('receipt').length, 4)
     assert.equal(controller.report().spent_us, 70)
     assert.ok(controller.report().qualified)
+  })
+
+  test('each of several jobs at once reports its own cost, also when a provider reuses one receipt object', async () => {
+    const { controller } = setup({}, { async run(request, { onReceipt }) {
+      const receipt: any = { ...receiptOf(request, { status: 'running', user_us: 10, system_us: 0 }) }
+      delete receipt.reconciled
+      onReceipt(receipt)
+      await new Promise(resolve => setImmediate(resolve))
+      Object.assign(receipt, receiptOf(request, { user_us: 100, system_us: 0 }))
+      return { receipt }
+    } })
+    const jobs = await Promise.all([1, 2, 3].map(() => controller.runJob('root', JOB, never)))
+    assert.deepEqual([jobs.map(job => job.charged_us), controller.report().spent_us], [[100, 100, 100], 300])
   })
 
   test('a failed attempt is not repeated, and a broken receipt fails the job and the qualification', async () => {

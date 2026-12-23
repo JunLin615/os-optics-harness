@@ -109,6 +109,8 @@ test('B0 works alone: denied delegation, parallel jobs under serial calls, a neu
   assert.ok(['numerical_job', 'team_status', 'bash', 'write', 'read'].every(name => run.requests[0]?.toolNames.includes(name)))
   assert.deepEqual(run.of('run-start')[0].args.max_calls, { requested: 4, effective: 1 })
   assert.deepEqual(overlap(run.log), { total: 1, role: 1 })
+  const costs = toolResults(run.trace).filter(text => text.startsWith('{"job"')).map(text => JSON.parse(text).charged_us)
+  assert.deepEqual(costs, [35_000, 35_000], 'each job reports its own cost')
   const receipts = run.of('receipt').map(event => [event.args.job, event.args.status])
   assert.deepEqual(receipts.slice(0, 2), [['job-1', 'running'], ['job-2', 'running']], 'both jobs run at once')
   assert.equal(run.report?.spent_us, 70_000)
@@ -267,6 +269,17 @@ test('a failing model gets one automatic repeat, though the provider allows thre
   assert.deepEqual(run.of('call-outcome').map(event => event.args.outcome), ['SERVER', 'SERVER'])
 })
 
+test('compaction keeps the reasoning effort of the run', async t => {
+  const { start } = await managed(t, { arm: 'B0' }, { patch: text => text.replace('reasoningEfforts: false', 'reasoningEfforts: { high: high }')
+    .replace(/(- id: agent-default-model\n\s+config:\n)/, '$1    reasoningEffort: high\n') })
+  const step: Step = [{ tool: 'todo_write', args: { todos: [] } }]
+  const run = await start(scriptMarker({ steps: [step, step, step], final: 'Done.', overflow: true }))
+  const routes = run.of('call-route').map(event => [event.args.purpose, event.args.reasoning_effort])
+  assert.ok(routes.some(([purpose]) => purpose === 'compaction'), JSON.stringify(routes))
+  assert.ok(routes.every(([, effort]) => effort === 'high'), JSON.stringify(routes))
+  assert.ok(run.requests.filter(row => row.model !== undefined).every(row => row.effort === 'high'))
+})
+
 test('a refused credential is not repeated, even when the provider would always retry', async t => {
   const { start } = await managed(t, { arm: 'B0', wall_limit_us: 20_000_000 }, { patch: text => text
     .replace(/baseURL: (\S+)\/v1/, 'baseURL: $1/probe/auth/v1')
@@ -279,7 +292,9 @@ test('a refused credential is not repeated, even when the provider would always 
 
 test('the time limit ends the run although a provider ignores it, and the report says what is missing', async t => {
   const { start } = await managed(t, { arm: 'B0', wall_limit_us: 3_000_000 })
-  const run = await start(script([[job('silent')]], 'Too late.'))
+  const before = performance.now()
+  const run = await start(script([[job('silent', 60_000)]], 'Too late.'))
+  assert.ok(performance.now() - before < 50_000, 'the process does not wait for the program of the provider')
   assert.equal(run.code, 1)
   assert.deepEqual([run.report?.stop, run.report?.qualified, run.report?.failed, run.report?.missing],
     ['WALL_LIMIT_REACHED', false, true, ['numerical receipt of job-1']])
@@ -318,6 +333,15 @@ test('without an observer the run works and says that it is not qualified', asyn
   const run = await start(script([[job('ok')]], 'Done.'))
   run.ok()
   assert.deepEqual([run.report?.qualified, run.report?.missing], [false, ['observer absent']])
+})
+
+test('an observer that fails on the very last event is still reported', async t => {
+  const { start } = await managed(t, { arm: 'B0' }, { rejects: 'run-state' })
+  const run = await start(script([], 'Done.'))
+  run.ok()
+  assert.equal(run.of('run-state').length, 1)
+  assert.equal(run.log.at(-1)?.action, 'run-state')
+  assert.deepEqual([run.report?.qualified, run.report?.missing], [false, ['observer failed']])
 })
 
 test('without a manifest an ordinary run has no trace of any of this', async t => {

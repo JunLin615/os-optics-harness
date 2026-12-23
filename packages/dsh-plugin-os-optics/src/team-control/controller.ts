@@ -45,7 +45,7 @@ interface Instance { readonly id: string; readonly role: Role; readonly name: st
 interface Post { instance: string | null; dissolved: boolean }
 interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
 interface Evidence { readonly event: string; readonly job: string; readonly readings: NonNullable<Receipt['measurements']> }
-interface Job { readonly id: string; readonly event: string; terminal: boolean }
+interface Job { readonly id: string; readonly event: string; terminal: boolean; charged: number }
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
@@ -327,6 +327,9 @@ export class RunController {
 
   // ---- model calls
 
+  /** The reasoning effort of the run, once its first call has set it. */
+  get effort(): string | null { return this.route?.effort ?? null }
+
   /** Admit one model call: wait for a slot, then report its start. Rejects when the call must not happen. */
   async startCall(actor: string, route: Route, signal?: AbortSignal): Promise<Call> {
     const instance = this.member(actor, 'model-call')
@@ -335,7 +338,7 @@ export class RunController {
     }
     const locked = this.route
     if (locked === undefined || route.provider !== locked.provider || route.model !== locked.model
-        || (route.purpose === 'conversation' && route.effort !== locked.effort)) {
+        || route.effort !== locked.effort) {
       throw this.refuse(actor, 'model-call', 'MODEL_LOCKED', 'Every call of this run uses the model settings it started with.')
     }
     this.settleCall(actor)
@@ -626,9 +629,8 @@ export class RunController {
     const event = this.emit('job', {
       job: id, kind: input.kind, input_sha256: input.input_sha256, ...(input.task_id === undefined ? {} : { task_id: input.task_id }),
     }, { actor, causes: [cause] })
-    const job: Job = { id, event, terminal: false }
+    const job: Job = { id, event, terminal: false, charged: 0 }
     this.jobs.set(id, job)
-    const before = this.spent
     const stop = AbortSignal.any([signal, this.stopped.signal])
     const cancel = (): void => {
       if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined ? actor : HOST_ACTOR, causes: [event] })
@@ -640,7 +642,8 @@ export class RunController {
     try {
       for (let attempt = 1, last = event; ; attempt++) {
         const track = { execution: undefined as string | undefined, receipt: undefined as Receipt | undefined, last, failed: undefined as Error | undefined }
-        const accept = (receipt: Receipt): void => { this.receive(job, attempt, input.input_sha256, executions, track, receipt) }
+        // A copy, because a provider may update and send the same object again.
+        const accept = (receipt: Receipt): void => { this.receive(job, attempt, input.input_sha256, executions, track, structuredClone(receipt)) }
         const running = provider.run({
           run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
           remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
@@ -671,7 +674,7 @@ export class RunController {
           continue
         }
         this.record(instance.role, `job ${id} (${input.kind}) ${receipt.status}`, receipt.measurements === undefined ? '' : canonicalJson(receipt.measurements))
-        return { job: id, receipt, charged_us: this.spent - before, ...(receipt.status === 'succeeded' && result.output !== undefined ? { output: result.output } : {}) }
+        return { job: id, receipt, charged_us: job.charged, ...(receipt.status === 'succeeded' && result.output !== undefined ? { output: result.output } : {}) }
       }
     } catch (error) {
       if (!(error instanceof RunControlError)) this.missing.add(`numerical receipt of ${id}`)
@@ -728,7 +731,9 @@ export class RunController {
     track.execution = receipt.execution
     track.receipt = receipt
     job.terminal = receipt.status !== 'running'
-    this.spent += receipt.user_us + receipt.system_us - (before === undefined ? 0 : before.user_us + before.system_us)
+    const charge = receipt.user_us + receipt.system_us - (before === undefined ? 0 : before.user_us + before.system_us)
+    job.charged += charge
+    this.spent += charge
     if (!receipt.verified) this.missing.add('verified numerical receipts')
     track.last = this.emit('receipt', receipt, { causes: [track.last] })
     if (receipt.measurements !== undefined && receipt.verified) {

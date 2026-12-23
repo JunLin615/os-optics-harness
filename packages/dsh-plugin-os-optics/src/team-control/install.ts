@@ -116,7 +116,7 @@ export interface RunControl {
   /** Report time zero and start the wall clock. Call it right before the assignment enters the conversation. */
   begin(task: string): void
   /** The conversation is quiet: report the end state. */
-  finish(failed: boolean): RunReport
+  finish(failed: boolean): Promise<RunReport>
 }
 
 export async function installRunControl(ctx: Context, run: ManagedRun): Promise<RunControl> {
@@ -314,9 +314,12 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       controller.commission(task)
       armWallClock(performance.now() + manifest.wall_limit_us / 1000)
     },
-    finish(failed) {
+    async finish(failed) {
       clearTimeout(timer)
-      return controller.finish(failed)
+      controller.finish(failed)
+      // An observer's promise may reject on the last event.
+      await new Promise(resolve => setImmediate(resolve))
+      return controller.report()
     },
   }
 }
@@ -337,6 +340,11 @@ async function* gated(controller: RunController, options: GenerateOptions, next:
     const code = error instanceof RunControlError ? error.code : 'ABORTED'
     const failure = { code: FAILURE + code, message: error instanceof Error ? error.message : 'The call was stopped.' }
     return { type: 'finish', reason: options.signal?.aborted ? { kind: 'aborted', failure } : { kind: 'error', failure } }
+  }
+  // The runtime's own calls, such as compaction, name no effort. They get the one of the run.
+  if ((options.purpose ?? 'conversation') !== 'conversation' && options.reasoningEffort === undefined && controller.effort !== null
+      && !Object.isFrozen(options)) {
+    options.reasoningEffort = controller.effort as NonNullable<GenerateOptions['reasoningEffort']>
   }
   let call: Call
   try {
