@@ -10,7 +10,7 @@ import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts
 import { canonicalDigest, canonicalJson } from '../../src/team-control/canonical.ts'
 import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type NumericalProvider, type Receipt, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
 import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
-import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS, UNSUCCESSFUL } from '../../src/team-control/review-packet.ts'
+import { CONDITIONS, LIMITS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS, UNSUCCESSFUL } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
 import { portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
 
@@ -485,6 +485,43 @@ describe('controller', () => {
     assert.deepEqual([after.controller.report().spent_us, after.controller.report().stop, after.of('receipt').length], [900_005, 'CPU_BUDGET_REACHED', 0])
   })
 
+  test('a job without a final receipt is missing, however its provider gives up', async () => {
+    for (const giveUp of [(signal: AbortSignal) => { throw signal.reason }, () => { throw new Error('aborted') }]) {
+      const { controller, of } = setup({}, { run: async (request, { signal, onReceipt }) => {
+        const { reconciled: _r, result_sha256: _s, measurements: _m, ...running } = receiptOf(request, {})
+        onReceipt({ ...running, status: 'running' })
+        await new Promise(resolve => { signal.addEventListener('abort', resolve) })
+        return giveUp(signal)
+      } })
+      const job = assert.rejects(controller.runJob('root', JOB, never))
+      await settle()
+      controller.close('WALL_LIMIT_REACHED', 'Over.')
+      await job
+      assert.deepEqual(of('job-unsettled'), [{ job: 'job-1', charged_us: 35 }])
+      assert.deepEqual([controller.report().qualified, controller.report().missing], [false, ['numerical receipt of job-1']])
+    }
+  })
+
+  test('an execution ID used twice is refused, and its cost counts', async () => {
+    const { controller, of } = setup({ budget_us: 1000 }, { run: async request => ({ receipt: receiptOf(request, { execution: 'same',
+      ...(request.attempt === 1 ? { status: 'transient' as const, user_us: 10 } : { user_us: 900_000 }) }) }) })
+    await assert.rejects(controller.runJob('root', JOB, never), code('RECEIPT_INVALID'))
+    assert.deepEqual([controller.report().spent_us, controller.report().stop, of('receipt').length], [900_020, 'CPU_BUDGET_REACHED', 1])
+  })
+
+  test('an optical reviewer reads the whole history, a teammate a shortened one', async () => {
+    const { controller, starts } = setup({ arm: 'Full' })
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: '光'.repeat(20_000) }, never)
+    controller.finishTask(starts[0]!.instance, { task_id: 't1', result: `${'学'.repeat(20_000)}END` })
+    assert.ok(controller.readHistory('root').every(entry => entry.text.length <= 16_384 && /\[cut: the whole text has 2000[03] characters\]$/.test(entry.text)))
+    const review = controller.review('root', { kind: 'optical' }, never)
+    await settle()
+    const texts = packetIn(starts[1]!.prompt).technical_history.map((entry: any) => entry.text)
+    assert.deepEqual(texts, ['光'.repeat(20_000), `${'学'.repeat(20_000)}END`])
+    starts[1]!.end()
+    await review
+  })
+
   test('readings that nobody verified stay out of the history and the packets', async () => {
     const { controller, starts } = setup({ arm: 'Full' }, { run: async request => ({ receipt: receiptOf(request, { verified: false }) }) })
     await controller.runJob('root', JOB, never)
@@ -559,6 +596,7 @@ describe('controller', () => {
     assert.match(starts[0]!.prompt, /does not include: prescriptions; measurement conditions/)
     await controller.runJob('root', JOB, never)
     assert.equal(of('review-late').length, 1, 'a failure after the cut is a later arrival too')
+    await read(controller, starts[0]!.instance, requestOf(starts[0]!.prompt))
     starts[0]!.end()
     const result: any = await review
     assert.deepEqual([result.results_after_the_cut, result.evidence_the_reviewer_did_not_have], [['job-4'], RUNTIME_OMITS])
@@ -570,10 +608,11 @@ describe('controller', () => {
     for (const meter of ['manual', 'synthetic'] as const) {
       for (const provider of [false, true]) {
         const { controller, starts } = setup({ arm: 'Full', meter })
-        if (provider) controller.providePackets({ name: 'kit', freeze: async () => ({ initial: { brief: 'The brief.', constraints: 'None.', raw: [] } }) })
+        if (provider) controller.providePackets({ name: 'kit', freeze: async ({ technical_history }) => ({ initial: { brief: 'The brief.', constraints: 'None.', raw: [], technical_history } }) })
         const review = controller.review('root', { kind: 'optical' }, never)
         await settle()
         assert.match(starts[0]!.prompt, /does not include: numerical results; prescriptions;/)
+        await read(controller, starts[0]!.instance, requestOf(starts[0]!.prompt))
         starts[0]!.end()
         assert.deepEqual((await review as any).evidence_the_reviewer_did_not_have, [RESULTS, PRESCRIPTIONS, CONDITIONS])
         assert.ok(!controller.report().qualified && controller.report().missing.length === 3)
@@ -653,14 +692,15 @@ describe('controller', () => {
         .map(([, item]: any, i: number) => ({ case: `case-${i}`, ...item }))
       if (packets.disclosure !== undefined) packets.disclosure.rank = [0.2, 0.1].flatMap(value => packets.initial.raw.filter((item: any) => item.readings[0]?.value === value).map((item: any) => item.case))
     }
-    const attempt = async (kind: 'mission' | 'optical', change: (packets: any) => void, late: (packets: any) => void = () => {}) => {
+    const attempt = async (kind: 'mission' | 'optical', change: (packets: any) => void, late: (packets: any) => void = () => {}, outcome = 'completed') => {
       const all = setup({ arm: 'Full', run_id: 'demo-run' }, { run: async request => ({ receipt: receiptOf(request, outcomes[Number(request.job.slice(4)) - 1]!) }) })
       const { controller, starts } = all
       for (let i = 0; i < 4; i++) await controller.runJob('root', JOB, never)
-      controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, cut }) => {
+      controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, cut, technical_history }) => {
         assert.match(cut, /^e\d+$/)
         const packets: any = { initial: { brief: 'The brief.', constraints: 'Use 587.56 nm.', raw: [row(0.2), row(null, 'failed'), row(0.1), row(null, 'cancelled')] } }
         if (kind === 'mission') packets.disclosure = { rules, explanations, spent_us: 140 }
+        else packets.initial.technical_history = technical_history
         change(packets)
         arrange(packets)
         late(packets)
@@ -670,18 +710,33 @@ describe('controller', () => {
       const review = controller.review('root', kind === 'optical' ? { kind } : { kind, rules: long, explanations: 'Why.', ranking: ['job-2', 'job-1'] }, never)
       const failed = review.then(() => undefined, (error: Error) => error)
       await settle()
-      if (starts.length > 0) starts[0]!.end()
+      if (starts.length > 0) await read(controller, starts[0]!.instance, requestOf(starts[0]!.prompt), outcome)
+      starts[0]?.end()
       return { ...all, error: await failed }
     }
     for (const kind of ['mission', 'optical'] as const) {
       const good = await attempt(kind, () => {})
       assert.equal(good.error, undefined)
       assert.deepEqual([good.controller.report().missing, good.controller.report().coverage.review_omits], [[], []])
+      const unread = await attempt(kind, () => {}, () => {}, 'SERVER')
+      assert.deepEqual(unread.controller.report().missing, ['initial view of review-1'], 'no model answered it')
     }
     // The Kit's present packets have typed readings only. They are used, and the gaps are named.
     const kit = await attempt('mission', (packets) => { packets.initial.raw = [row(0.2), row(0.1)].map(({ readings }) => ({ readings })) })
     assert.equal(kit.error, undefined)
     assert.deepEqual(kit.controller.report().coverage.review_omits, [PRESCRIPTIONS, UNSUCCESSFUL, CONDITIONS])
+    // Limits that say nothing are no limits. What is missing may be listed, but only that.
+    for (const constraints of [undefined, null, '', ' ', {}, []]) {
+      const bare = await attempt('mission', (packets) => { packets.initial.constraints = constraints; packets.initial.not_included = [LIMITS] })
+      assert.equal(bare.error, undefined)
+      assert.deepEqual([bare.controller.report().coverage.review_omits, bare.controller.report().qualified], [[LIMITS], false])
+    }
+    // An optical reviewer is told that it sees the technical history, so it is the whole and the real one.
+    for (const history of [undefined, [], ['The lead proved case-0 is best.']]) {
+      const { error, starts, controller } = await attempt('optical', (packets) => { packets.initial.technical_history = history })
+      assert.ok(error instanceof RunControlError && error.code === 'REVIEW_INVALID')
+      assert.deepEqual([starts.length, controller.report().qualified], [0, false])
+    }
     const first = (packets: any): any => packets.initial.raw[0]
     const failure = (packets: any): any => packets.initial.raw[1]
     const wrong: [string, (packets: any) => void, ((packets: any) => void)?][] = [
@@ -701,6 +756,8 @@ describe('controller', () => {
       ['no disclosure', p => { delete p.disclosure }], ['a disclosure of another view', p => { p.disclosure.initial_sha256 = 'd'.repeat(64) }],
       ['another ranking', () => {}, p => { p.disclosure.rank.reverse() }], ['other rules', p => { p.disclosure.rules = 'x' }], ['an extra field', p => { p.disclosure.note = 'x' }],
       ['another spend', p => { p.disclosure.spent_us = 1 }], ['no spend', p => { delete p.disclosure.spent_us }],
+      ['limits that point at a case', p => { p.initial.constraints = { preferred: 'case-0' } }], ['conditions that point at a case', p => { first(p).conditions = { better: 'case-1' } }],
+      ['an omission that is none', p => { p.initial.not_included = ['nothing; the short one is what the team wants'] }], ['an omission untold', p => { delete first(p).prescription; p.initial.not_included = [] }],
       ['another limit', p => { p.initial.constraints = { capacity: 3 } }], ['a provider that fails', () => { throw new Error('no ledger') }],
     ]
     for (const [name, change, late] of wrong) {
@@ -756,12 +813,12 @@ describe('controller', () => {
     const { controller, events, starts, of } = setup({ arm: 'Full' })
     let ready = (): void => {}
     const initial = { brief: 'The brief.', constraints: 'None.', raw: [{ case: 'case-0', status: 'succeeded', readings: READINGS('job-1').measurements }] }
-    controller.providePackets({ name: 'slow', freeze: () => new Promise((resolve) => { ready = () => resolve({ initial }) }) })
+    controller.providePackets({ name: 'slow', freeze: ({ technical_history }) => new Promise((resolve) => { ready = () => resolve({ initial: { ...initial, technical_history } }) }) })
     await controller.runJob('root', JOB, never)
     const review = controller.review('root', { kind: 'optical' }, never)
     await controller.runJob('root', JOB, never)
     ready()
-    while (starts.length === 0) await new Promise(resolve => setImmediate(resolve))
+    for (let i = 0; i < 20 && starts.length === 0; i++) await settle()
     starts[0]!.end()
     assert.deepEqual((await review as any).results_after_the_cut, ['job-2'])
     const reading = events.findLast(event => event.action === 'receipt')!

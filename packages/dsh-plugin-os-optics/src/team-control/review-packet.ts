@@ -38,6 +38,7 @@ export const PRESCRIPTIONS = 'prescriptions'
 export const CONDITIONS = 'measurement conditions beyond field, axis and wavelength'
 export const UNSUCCESSFUL = 'jobs without a result'
 export const RESULTS = 'numerical results'
+export const LIMITS = 'public limits'
 /** This runtime sees receipts, not design files, so its own packets always lack these two. */
 export const RUNTIME_OMITS: readonly string[] = Object.freeze([PRESCRIPTIONS, CONDITIONS])
 /** With no settled job, as always when nobody meters the work, there is no result to judge either. */
@@ -104,7 +105,6 @@ export function checkPackets(packets: Packets, input: Material, names: readonly 
   if (!isRecord(initial)) return refuse('its first view is not an object')
   if (!only(initial, ['brief', 'constraints', 'raw', 'not_included', ...(mission ? [] : ['technical_history'])])) refuse('its first view has an unexpected field')
   if (typeof initial.brief !== 'string' || initial.brief.trim() !== input.brief.trim()) refuse('it does not hold the original brief')
-  if (initial.constraints === undefined) refuse('it has no public limits')
   if (isRecord(initial.constraints)) {
     for (const key of ['capacity', 'budget_us', 'wall_limit_us', 'physical_cores'] as const) {
       if (Object.hasOwn(initial.constraints, key) && initial.constraints[key] !== input.manifest[key]) refuse(`its limit ${key} is not the one of this run`)
@@ -128,23 +128,28 @@ export function checkPackets(packets: Packets, input: Material, names: readonly 
     left.splice(match, 1)
   }
   if (ranked(left).length > 0) refuse('it leaves out readings of the evidence cut')
+  if (!mission && canonicalDigest(initial.technical_history) !== canonicalDigest(input.history)) refuse('it does not hold the technical history of the cut')
 
   const omits: string[] = []
   const given = (value: unknown): boolean => isRecord(value) && Object.keys(value).length > 0
+  if (typeof initial.constraints === 'string' ? initial.constraints.trim() === '' : !given(initial.constraints)) omits.push(LIMITS)
   if (raw.length === 0) omits.push(RESULTS)
   if (raw.length === 0 || !raw.every(row => given(row.prescription))) omits.push(PRESCRIPTIONS)
   if (left.length > 0 || (!stated.includes('status') && input.cut.some(item => item.readings.length === 0))) omits.push(UNSUCCESSFUL)
   if (raw.length === 0 || !raw.every(row => given(row.conditions))) omits.push(CONDITIONS)
+  if (initial.not_included !== undefined && (!Array.isArray(initial.not_included)
+      || canonicalDigest([...initial.not_included].sort()) !== canonicalDigest([...omits].sort()))) refuse('its not_included is not what it leaves out')
   if (!mission) return omits
 
-  const { brief: _brief, ...rest } = initial
+  // The brief and the case names are as they should be. No other text may point at a case.
+  const rest = { constraints: initial.constraints, raw: raw.map(({ case: _name, ...row }) => row) }
   const statements = [input.rules!, input.explanations!].map(text => text.trim()).filter(text => text.length > 16)
   const words = names.filter(name => name.length > 3).map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  const identity = new RegExp(`(?<![\\w-])(?:job-\\d+${words.map(word => `|${word}`).join('')})(?![\\w-])`)
+  const identity = new RegExp(`(?<![\\w-])(?:(?:job|case)-\\d+${words.map(word => `|${word}`).join('')})(?![\\w-])`)
   for (const { key, text } of texts(rest)) {
     if (key !== undefined && TELLING.test(key)) refuse(`its first view has a field ${key}`)
     const written = key ?? text!
-    if (identity.test(written) || ABSOLUTE_PATH.test(written)) refuse('its first view names a member, a job or a path')
+    if (identity.test(written) || ABSOLUTE_PATH.test(written)) refuse('its first view names a member, a job, a case or a path')
     if (statements.some(statement => written.includes(statement))) refuse('its first view holds the team\'s rules or explanations')
   }
 

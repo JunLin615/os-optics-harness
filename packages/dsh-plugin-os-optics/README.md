@@ -168,11 +168,13 @@ reviewer context and disabled handoffs are refused.
   workspace instructions, runtime context or history. A mission reviewer first gets the brief, the public limits and every settled
   job under a neutral name, with its outcome and accepted readings. Rules, ranking, explanations and spend follow after its first
   judgment is sealed. Later results, failures included, are listed separately. Each reviewer request is compared with the frozen
-  material before it goes out. A stage counts as delivered once the model has answered it. A failed attempt is reported as such.
+  material before it goes out. A stage counts as delivered once the model has answered it. A failed attempt is reported as such,
+  and a run in which no attempt succeeded is not `qualified`.
 - **What a reviewer lacks.** The runtime sees receipts, not design files, so its own packets hold no prescriptions and no
   measurement conditions beyond a reading's field, axis and wavelength. Without a settled job, as always with `manual`, they hold no
-  results either. The reviewer and the lead are told, and a run with such a
-  review is not `qualified`. A connected packet provider can supply them. Its packets are compared with the run's own record first.
+  results either. The reviewer and the lead are told, and a run with such a review is not `qualified`. A connected packet provider
+  can supply them. Its packets are compared with the run's own record first. What they say about designs, conditions and limits
+  beyond that record is the provider's responsibility.
 - **Questions.** Nobody answers. Each question is reported as its own request, with its options and their descriptions, before it is
   filtered. The agent reads only `User unavailable.`
   A tool that asks for approval gets the same answer. Running jobs continue. The host sends no reminders, starts no reviewers
@@ -182,7 +184,7 @@ reviewer context and disabled handoffs are refused.
   cumulative CPU receipts. The shell then only handles files and Kit records. A Kit command that runs the Engine, such as
   `node reproduce`, needs a job too. A job runs in the solution folder of the conversation's requirement, under the same rules as
   a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its cost counts even
-  when its result is refused. A result reaches the team and its reviewers only with an accepted final receipt. With `manual`,
+  when its result is refused. A result reaches the team and its reviewers only with an accepted, verified final receipt. With `manual`,
   nothing is metered and the shell is unrestricted, so a post without a task is told, not stopped.
 - **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
   provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing. The

@@ -306,6 +306,7 @@ test('a reviewer whose model keeps failing leaves an incomplete review, and the 
   assert.deepEqual([review.complete, review.judgments], [false, []])
   assert.deepEqual(run.of('review-material').map(event => event.args.delivered), [false])
   assert.deepEqual([run.of('packet').length, run.report?.stop], [0, null])
+  assert.ok(run.report?.missing.includes('initial view of review-1'))
 })
 
 test('a review of unmetered work says that the reviewer had no results, and the run is not qualified', async t => {

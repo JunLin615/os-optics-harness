@@ -110,7 +110,7 @@ export interface Receipt {
   readonly reconciled?: boolean
   /** Required on, and only allowed with, `succeeded`. */
   readonly result_sha256?: string
-  /** Only with `succeeded`. */
+  /** Only with `succeeded`. Those of an unverified receipt are reported as such and reach no history, packet or ranking. */
   readonly measurements?: readonly Reading[]
   readonly step?: number
 }
@@ -287,14 +287,16 @@ export interface ReviewCase {
  *
  * `initial` is `{ brief, constraints, raw: ReviewCase[], not_included? }`, for an optical review with `technical_history`.
  * `disclosure`, for a mission review only, is `{ initial_sha256, rules, rank, explanations, spent_us }`, where `rank` lists case
- * names and `spent_us` is the spend at the cut. The runtime compares every stated field with its own record of the cut and
- * refuses the review when they differ or when a mission's first view names a member, a job, a path, a rule or a ranking. All
- * cases state the same fields. A packet that lacks failed jobs, prescriptions or conditions is used, but the run is then
- * not qualified. What `prescription` and `conditions` say beyond that is the provider's responsibility.
+ * names and `spent_us` is the spend at the cut. The runtime compares these fields with its own record of the cut and refuses the
+ * review when they differ or when a mission's first view names a member, a job, a path, a rule or a ranking. All cases state
+ * the same fields, `technical_history` is the one of the request, and `not_included` lists exactly what is missing. A packet
+ * without public limits, failed jobs, prescriptions or conditions is used, but the run is then not qualified. What
+ * `constraints`, `prescription` and `conditions` say beyond that is the provider's responsibility.
  */
 export interface ReviewPacketProvider {
   readonly name: string
-  /** `cut` is the last event whose results belong into the packet. */
-  freeze(request: { review: string; kind: ReviewKind; instance: string; cut: string; rules?: string; explanations?: string; rank?: readonly string[] },
+  /** `cut` is the last event whose results belong into the packet. `technical_history` comes with an optical review only. */
+  freeze(request: { review: string; kind: ReviewKind; instance: string; cut: string; rules?: string; explanations?: string; rank?: readonly string[];
+                    technical_history?: readonly unknown[] },
          host: { signal: AbortSignal }): Promise<{ initial: unknown; disclosure?: unknown }>
 }

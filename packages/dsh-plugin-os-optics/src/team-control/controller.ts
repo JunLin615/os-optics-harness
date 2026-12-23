@@ -13,7 +13,7 @@ import {
   type Coverage, type DesignPost, type DiagnosticArgs, type JobKind, type LedgerArgs, type NumericalProvider, type Observe,
   type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
 } from './contract.ts'
-import { buildPackets, checkPackets, PacketError, ranked, RUNTIME_OMITS, runtimeOmits, validReadings, type Evidence } from './review-packet.ts'
+import { buildPackets, checkPackets, PacketError, ranked, RUNTIME_OMITS, runtimeOmits, validReadings, type Evidence, type Packets } from './review-packet.ts'
 
 /** What the controller needs from the runtime. */
 export interface TeamHost {
@@ -248,7 +248,7 @@ export class RunController {
   }
 
   private record(from: string, kind: string, text: string): void {
-    this.history.push({ seq: this.history.length + 1, from, kind, text: fit(text) })
+    this.history.push({ seq: this.history.length + 1, from, kind, text })
   }
 
   // ---- the run
@@ -667,7 +667,8 @@ export class RunController {
   readHistory(actor: string, after = 0): readonly HistoryEntry[] {
     this.member(actor, 'history')
     if (!this.rights.sharedHistory) throw this.refuse(actor, 'history', 'CAPABILITY_ABSENT', 'This run has a single designer.')
-    return this.history.filter(entry => entry.seq > after)
+    // A tool result has a size limit, so an agent gets long texts shortened. A reviewer reads the whole record.
+    return this.history.filter(entry => entry.seq > after).map(entry => ({ ...entry, text: fit(entry.text) }))
   }
 
   // ---- numerical work
@@ -763,8 +764,9 @@ export class RunController {
         return { job: id, receipt, charged_us: job.charged, ...(receipt.status === 'succeeded' && result.output !== undefined ? { output: result.output } : {}) }
       }
     } catch (error) {
-      if (!(error instanceof RunControlError)) this.missing.add(`numerical receipt of ${id}`)
       if (!settled) {
+        // Whatever ended it, also the run's own limit: nobody knows what this job cost in the end.
+        this.missing.add(`numerical receipt of ${id}`)
         if (!this.finished) this.emit('job-unsettled', { job: id, charged_us: job.charged }, { causes: [last] })
         this.publish(job, instance.role, event)
       }
@@ -810,7 +812,6 @@ export class RunController {
     if (receipt.run_id !== this.manifest.run_id || receipt.job !== job.id || receipt.attempt !== attempt || receipt.input_sha256 !== input) {
       bad('a receipt names another job')
     }
-    if (used.has(receipt.execution)) bad('every attempt needs one execution ID of its own')
     let forward = true
     for (const key of ['started_us', 'user_us', 'system_us', 'wall_us'] as const) {
       const [value, before] = [receipt[key], track.counted[key]]
@@ -825,6 +826,7 @@ export class RunController {
       if (track.failed !== undefined) throw track.failed
       const repeated = track.latest !== undefined && canonicalJson(track.latest) === canonicalJson(receipt)
       if (!repeated) {
+        if (used.has(receipt.execution)) bad('every attempt needs one execution ID of its own')
         this.checkReceipt(track, receipt, forward, bad)
         track.latest = receipt
       }
@@ -903,19 +905,22 @@ export class RunController {
       this.missing.add(`usable review packet from ${token(provider!.name)}`)
       return this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${why}.`, input.kind)
     }
-    let frozen = buildPackets(material)
+    const written = (frozen: Packets): Review['packets'] =>
+      ({ initial: sortedJson(frozen.initial), ...(mission ? { disclosure: sortedJson(frozen.disclosure) } : {}) })
+    let packets = written(buildPackets(material))
     let omits: readonly string[] = runtimeOmits(cut)
     if (provider !== undefined) {
       try {
-        frozen = structuredClone(await within(provider.freeze({ ...stated, cut: lastCut }, { signal: stop }), stop, 0,
+        const request = { ...stated, cut: lastCut, ...(mission ? {} : { technical_history: structuredClone(material.history) }) }
+        const frozen = structuredClone(await within(provider.freeze(request, { signal: stop }), stop, 0,
           () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.')))
         omits = checkPackets(frozen, material, this.names())
+        packets = written(frozen)
       } catch (error) {
         if (stop.aborted) throw error
         throw unusable(error instanceof PacketError ? error.message : `${token(provider.name)} failed`)
       }
     }
-    const packets = { initial: sortedJson(frozen.initial), ...(mission ? { disclosure: sortedJson(frozen.disclosure) } : {}) }
     if ((packets.disclosure?.length ?? 0) > DISCLOSURE_MAX) {
       throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${packets.disclosure!.length} of at most ${DISCLOSURE_MAX} characters.`, input.kind)
     }
@@ -947,6 +952,9 @@ export class RunController {
       await this.retire(reviewer)
     }
     const complete = review.judgments.length === Object.keys(review.packets).length
+    // Material the reviewer's model never answered was no review. What the reviewer does with it is its own affair.
+    const open = this.openStage(review)
+    if (open !== undefined && review.delivered[open] === undefined && !stop.aborted) this.missing.add(`${open} view of ${id}`)
     this.record(input.kind, `review ${id}${complete ? '' : ' (incomplete)'}`, review.judgments.map(j => `${j.stage}: ${j.verdict}. ${j.finding}`).join('\n'))
     return {
       review: id, kind: input.kind, complete, judgments: review.judgments,
