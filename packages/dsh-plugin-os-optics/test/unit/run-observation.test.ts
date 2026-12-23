@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { inspect } from 'node:util'
 import { BOUNDARY_FLAGS, type ObservationRecord, type StreamRecord } from '../../src/run-observation/contract.ts'
 import { createObserver, ndjsonFile, shareRecord } from '../../src/run-observation/observer.ts'
 import { readStream, replayReport } from '../../src/run-observation/replay.ts'
@@ -290,6 +291,23 @@ test('secrets are found by their name in text, headers, flags and objects', () =
   for (const args of [...leaks, ...objects]) assert.ok(!/Zx81value|81818181/.test(recorded(args).local), JSON.stringify(args))
   const kept = 'The secretary wrote: tokens 512, max_tokens=4096. Reasoning: the crown element is stronger. Basic optics.'
   assert.ok(recorded({ output: kept }).local.includes(kept))
+})
+
+test('named reasoning and secrets are removed from printed objects, whole', () => {
+  const S = 'SECRETTHOUGHT hide it'
+  const long = `${S}\n`.repeat(12)
+  const messages = [{ role: 'a', reasoning_content: S, content: 'kept-1' }, { reasoning: long, content: 'kept-1' }, { reasoningContent: `it's "${S}"`, content: 'kept-1' },
+    { password: long, content: 'kept-1' }, { reasoning_details: [{ text: `it's "${S}" }` }], content: 'kept-1' }, { note: 1, thinking: `it's ${S}`, content: 'kept-1' }]
+  const python = [`{'reasoning_content': 'We compare first. The '\n                      'second ${S} '\n                      "it's ${S}",\n 'content': 'kept-1'}`,
+    `{'password': 'one '\r\n             'two ${S}',\r\n 'content': 'kept-1'}`, `{'password': b'one ${S}', 'content': 'kept-1'}`, `Message(reasoning_content='one ${S}', content='kept-1')`]
+  for (const output of [...messages.flatMap(item => [item, { choices: [{ message: item }] }, [item]]).flatMap(item => [inspect(item, { depth: 9 }), inspect(item, { depth: 9, compact: false }), inspect(item, { depth: 9, breakLength: Infinity })]),
+    ...python, ...python.map(text => JSON.stringify({ stdout: text }))]) {
+    const text = recorded({ output }).local
+    assert.ok(!text.includes('SECRETTHOUGHT') && text.includes('kept-1'), `${output}\n=> ${text}`)
+  }
+  for (const kept of ['reasoning: the crown is cheaper', 'My reasoning: "crown" first', '{ reasoning: null, thinking: 3 }']) {
+    assert.ok(recorded({ output: kept }).local.includes(JSON.stringify(kept).slice(1, -1)), kept)
+  }
 })
 
 test('reasoning blocks printed by a tool are removed, what surrounds them stays', () => {

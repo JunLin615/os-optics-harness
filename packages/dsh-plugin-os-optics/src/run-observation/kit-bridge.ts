@@ -56,6 +56,8 @@ export interface Plan {
   readonly withheld: readonly Withheld[]
   /** The first withheld job, call or charge that the ledger could still take. */
   readonly waits_for: string | null
+  /** Set when the report is settled: its stop, and whether the ledger may lack a later charge. */
+  readonly settled: { readonly stop: string; readonly uncertain: boolean } | null
 }
 
 export interface PlanOptions {
@@ -173,7 +175,8 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
       ...action === 'boundary' ? { boundary: state.boundaries.at(-1)!.result } : {}, ...lacking !== undefined ? { waits_for: lacking } : {},
       ...(action === 'settle' ? !supported.settle || chargesLost : !stopped && state.stop !== null && !supported.stop) ? { uncertain: true } : {} })
   }
-  return { submissions: [...submissions.values()], withheld, waits_for: lacking ?? null }
+  return { submissions: [...submissions.values()], withheld, waits_for: lacking ?? null,
+    settled: supported.settle ? { stop: whole.stop!.source_id, uncertain: chargesLost } : null }
 }
 
 export interface LedgerEvent {
@@ -214,6 +217,7 @@ export interface Reconciliation {
   readonly committed: ReadonlyMap<string, string>
   readonly pending: readonly Submission[]
   readonly waits_for: string | null
+  readonly settled: Plan['settled']
   readonly ledger: LedgerWork
 }
 /** What the ledger will judge the next boundary by. The design posts write to it too, so it can be behind the run or ahead of it. */
@@ -224,6 +228,8 @@ interface LedgerWork {
   readonly requests: ReadonlySet<string>
   readonly ended: boolean
   readonly settled: boolean
+  /** The instance that may write host events. */
+  readonly host: string | null
 }
 /** `next` is null when nothing is left, or when it is too early: `blocked_by` then names the event, job or call, and `reason` the cause. */
 export interface NextSubmission {
@@ -235,21 +241,27 @@ export interface NextSubmission {
 function workOf(events: readonly LedgerEvent[]): LedgerWork {
   const open = new Set<string>()
   const requests = new Set<string>()
+  /** A mirror of a request does not ask again. */
+  const asked = new Set<string>()
   let ended = false
   // As in the Kit: outside work is unknown to a host meter until its first boundary.
-  let quiet = (events[0]!.args.config as { meter?: unknown }).meter !== 'host'
+  const { meter, host } = events[0]!.args.config as { meter?: unknown; host?: unknown }
+  let quiet = meter !== 'host'
   for (const { action, args, boundary, stop } of events) {
     if (action === 'job' || action === 'retry') open.add(`job ${String(args.job)}`)
     if (action === 'receipt' && args.status !== 'running') open.delete(`job ${String(args.job)}`)
     if (action === 'call-start') open.add(`call ${String(args.call)}`)
     if (action === 'call-end') open.delete(`call ${String(args.call)}`)
-    if (action === 'signal' && args.kind === 'request') requests.add(String(args.logical_id))
+    if (action === 'signal' && args.kind === 'request' && !asked.has(String(args.logical_id))) {
+      asked.add(String(args.logical_id))
+      requests.add(String(args.logical_id))
+    }
     if (action === 'signal' && args.sender === 'human') requests.delete(String(args.request_id))
     if (action === 'boundary') quiet = args.pending === false && boundary !== 'unknown'
     if (action === 'settle') quiet = true
     ended ||= stops(boundary) || (stop !== undefined && stop !== null)
   }
-  return { open: [...open], requests, ended, settled: ended && quiet && open.size === 0 }
+  return { open: [...open], requests, ended, settled: ended && quiet && open.size === 0, host: typeof host === 'string' ? host : null }
 }
 
 /**
@@ -271,7 +283,11 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   const claimed = new Set<string>()
   const hostEvents = accepted.filter(event => (HOST_ACTIONS as readonly string[]).includes(event.action))
   let next = 0
-  /** Submissions up to the last committed host event. A quiet boundary among them that is missing was left out. */
+  /** The ledger can end or settle without these, so the host may have left one out. */
+  const optional = ({ action, boundary }: Submission): boolean => action === 'settle' || (action === 'boundary' && !stops(boundary))
+  /** A settlement that follows from the whole run answers to no single event. */
+  const passSettle = (): void => { while (plan.settled && hostEvents[next]?.action === 'settle') next++ }
+  /** Submissions up to the last committed host event. An optional one among them that is missing was left out. */
   let passed = 0
   for (const [index, submission] of plan.submissions.entries()) {
     const key = IDENTITY[submission.action]
@@ -281,10 +297,11 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
       if (event.args.input_sha256 !== submission.data.input_sha256) throw new ObservationError('LEDGER_DIVERGED', `the ledger's job is not ${submission.source_id}`)
       committed.set(submission.source_id, event.id)
     } else if (submission.authority === 'host') {
+      if (submission.action !== 'settle') passSettle()
       const event = hostEvents[next]
       if (!event) continue
       if (!same(submission, event)) {
-        if (submission.action === 'boundary' && !stops(submission.boundary)) continue
+        if (optional(submission)) continue
         throw new ObservationError('LEDGER_DIVERGED', `the ledger's host event ${next} is not ${submission.source_id}`)
       }
       committed.set(submission.source_id, event.id)
@@ -295,14 +312,15 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
       if (event) { claimed.add(event.id); committed.set(submission.source_id, event.id) }
     }
   }
+  passSettle()
   if (next < hostEvents.length) throw new ObservationError('LEDGER_DIVERGED', 'the ledger holds host events this run did not observe')
-  const left = (submission: Submission, index: number): boolean => index < passed && submission.action === 'boundary'
+  const left = (submission: Submission, index: number): boolean => index < passed && optional(submission)
   return { ledgerRunId: runId, committed, pending: plan.submissions.filter((submission, index) => !committed.has(submission.source_id) && !left(submission, index)),
-    waits_for: plan.waits_for, ledger: workOf(accepted) }
+    waits_for: plan.waits_for, settled: plan.settled, ledger: workOf(accepted) }
 }
 
 /** The host's next ledger event, once the ledger holds every earlier job, call, charge and cause it depends on. */
-export function nextSubmission({ pending, committed, ledgerRunId, waits_for, ledger }: Reconciliation): NextSubmission {
+export function nextSubmission({ pending, committed, ledgerRunId, waits_for, settled, ledger }: Reconciliation): NextSubmission {
   const wait = (blocked_by: string, reason: NextSubmission['reason']): NextSubmission => ({ next: null, blocked_by, reason })
   for (const submission of pending) {
     const { source_id, action, data } = submission
@@ -324,7 +342,15 @@ export function nextSubmission({ pending, committed, ledgerRunId, waits_for, led
     }
     return { next: { instance: submission.instance, ...resolveSubmission(submission, committed, ledgerRunId) }, blocked_by: null, reason: null }
   }
-  return waits_for === null ? { next: null, blocked_by: null, reason: null } : wait(waits_for, 'WORK_MISSING')
+  if (waits_for !== null) return wait(waits_for, 'WORK_MISSING')
+  // The run is settled. If the ledger is not, the boundary that said so was left out, or came before the ledger ended.
+  if (settled && ledger.host !== null && !ledger.settled) {
+    if (!ledger.ended) return wait(settled.stop, 'EVENT_MISSING')
+    if (ledger.open[0] !== undefined) return wait(ledger.open[0], 'WORK_OPEN')
+    if (settled.uncertain) return wait(settled.stop, 'STOP_UNCERTAIN')
+    return { next: { instance: ledger.host, action: 'settle', data: { pending: false }, causes: [] }, blocked_by: null, reason: null }
+  }
+  return { next: null, blocked_by: null, reason: null }
 }
 
 /** Jobs, retries and calls that the ledger holds, for {@link planSubmissions}. */

@@ -192,6 +192,40 @@ test('a boundary is left out when the ledger, ahead of the run, would end on it'
   assert.equal(nextSubmission(state(all, [...events, entry('i3', 'signal', asked.data, { instance: 'host-1' }), entry('i4', 'close', {}, { stop: 'closed' })])).reason, 'STOP_UNCERTAIN')
 })
 
+test('a ledger that ended without the word that nothing is pending is offered its settlement', () => {
+  const lead = { actor: 'lead-1', role: 'lead' }
+  const entry = (id: string, action: string, args: Record<string, unknown>, over = {}) => ({ id, action, instance: 'lead-1', accepted: true, args, causes: [] as string[], ...over })
+  const seen = [event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('c'), ...lead }), boundary({ returned: true }, at('early')),
+    event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, { ...at('e', ['c']), ...lead }), receipt('succeeded', 1100, {}, at('limit')), event('settle', { pending: false }, at('drained')), signal('reply', 'r1', {}, at('note'))]
+  const plan = (more: readonly unknown[] = []) => planSubmissions(runOf([...seen, ...more], { meter: 'host' }), { ledgerJobs: ['job-1'] })
+  const charge = plan().submissions.find(item => item.source_id === 'limit')!
+  const base = [entry('i0', 'init', { config: { run_id: 'ledger-run', host: 'host-1', meter: 'host' } }), entry('i1', 'job', { job: 'job-1', input_sha256: INPUT }),
+    entry('i2', 'call-start', { call: 'c1', model: 'mock', started_us: 1 }), entry('i3', 'call-end', { call: 'c1', ended_us: 9, provider_us: null })]
+  const host = { instance: 'host-1' }
+  const limit = entry('i4', 'receipt', { ...charge.data, run_id: 'ledger-run' }, { ...host, stop: 'hard_boundary' })
+  const next = (events: readonly LedgerDocument['events'][number][], more: readonly unknown[] = []) => nextSubmission(reconcile(plan(more), { events, head: 'x' }))
+  // The early boundary was left out here, because the ledger already held the end of the call.
+  const settle = next([...base, limit]).next!
+  assert.deepEqual(settle, { instance: 'host-1', action: 'settle', data: { pending: false }, causes: [] })
+  const settled = [...base, limit, entry('i5', 'settle', { ...settle.data }, host)]
+  assert.deepEqual(next(settled), { next: null, blocked_by: null, reason: null })
+  // Host events after it are matched past the settlement, in either order.
+  const late = signal('request', 'q2', {}, at('late'))
+  const ask = next(settled, [late]).next!
+  assert.equal(ask.action, 'signal')
+  assert.equal(next([...settled, entry('i6', 'signal', ask.data, host)], [late]).next, null)
+  assert.equal(next([...base, limit, entry('i5', 'signal', ask.data, host)], [late]).next?.action, 'settle')
+  assert.equal(next([...base, limit, entry('i5', 'call-start', { call: 'c7', model: 'mock', started_us: 1 })]).reason, 'WORK_OPEN')
+})
+
+test('a mirror does not reopen an answered request', () => {
+  const entry = (id: string, action: string, args: Record<string, unknown>) => ({ id, action, instance: 'host-1', accepted: true, args, causes: [] as string[] })
+  const events = [entry('i0', 'init', { config: { run_id: 'ledger-run' } }), entry('i1', 'signal', { kind: 'request', logical_id: 'q1' }), entry('i2', 'signal', { kind: 'reply', sender: 'human', request_id: 'q1' }), entry('i3', 'signal', { kind: 'request', logical_id: 'q1' })]
+  assert.throws(() => reconcile(planSubmissions(runOf([])), { events, head: 'i3' }), { code: 'LEDGER_DIVERGED' })
+  const { ledger } = reconcile({ submissions: events.slice(1).map((item, index) => ({ source_id: `s${index}`, instance: 'host-1', authority: 'host', action: 'signal', data: item.args, causes: [] })), withheld: [], waits_for: null, settled: null }, { events, head: 'i3' })
+  assert.equal(ledger.requests.size, 0)
+})
+
 test('a long chain of diagnostics still leads to its cause', () => {
   const chain = Array.from({ length: 6000 }, (_, index) => event('authorize', { operation: 'a', allowed: true }, at(`d${index}`, [index ? `d${index - 1}` : 'c'])))
   const { plan } = plans([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, { ...at('c'), actor: 'lead-1', role: 'lead' }), ...chain, signal('request', 'q1', {}, at('ask', ['d5999']))])
