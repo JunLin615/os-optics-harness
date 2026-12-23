@@ -27,6 +27,10 @@ test('a host change runs the integration tests, the core specs and the specs of 
   assert.ok(!p.specs.includes('boundary'))
   assert.match(p.skips.join('\n'), /boundary.*when the pull request lands/)
   assert.ok(p.kit && /KIT BOUNDARY/.test(p.skips.join('\n')), 'the missing Kit coverage is named')
+  for (const file of ['run-host/bridge.ts', 'run-host/bridge.py', 'run-observation/kit-bridge.ts', 'team-control/controller.ts']) {
+    const q = plan({ files: [`${P}src/${file}`], specs })
+    assert.ok(q.kit && q.integration && q.specs.length > CORE.length, `${file}: host specs and the Kit note`)
+  }
 })
 
 test('an interface change runs the specs that look at it', () => {

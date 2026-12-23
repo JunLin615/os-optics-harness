@@ -118,7 +118,7 @@ const RULES = [
 ]
 
 /** Host files that speak to the Kit: hosted CI has no Kit, so these need the local check docs/ci.md describes. */
-const KIT_FACING = src('(?:design-binding|run-publish|team-observer|delivery-review|farema|headless|workspace-viewer)(?:-contract)?\\.ts|client/(?:viewer-(?:auth|endpoint|pool|protocol)|layout-events)\\.ts')
+const KIT_FACING = src('(?:design-binding|run-publish|team-observer|delivery-review|farema|headless|workspace-viewer)(?:-contract)?\\.ts|(?:run-host|run-observation|team-control)/.*|client/(?:viewer-(?:auth|endpoint|pool|protocol)|layout-events)\\.ts')
 
 const seconds = (spec) => SECONDS[spec] ?? DEFAULT_SECONDS
 const total = (specs) => specs.reduce((sum, spec) => sum + seconds(spec), 0)

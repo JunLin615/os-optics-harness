@@ -43,7 +43,7 @@ There are no scheduled or manually started runs, and none on pushes to other bra
 
 ## What hosted CI does not run
 
-- **Tests against a real Kit.** Hosted CI has no Kit, so those tests skip. A change to a file that speaks to the Kit (design binding, run publication, team observer, delivery review, FAREMA, headless runs, project Viewers, Viewer protocol) needs `node scripts/check-upstream-mains.mjs` against clean checkouts of the current mains ([how](../packages/dsh-plugin-os-optics/README.md#kit-integration-tests)). Record in the pull request the exact commit of each repository from its `sources.json`, and the result. The plan names this when it applies.
+- **Tests against a real Kit.** Hosted CI has no Kit, so those tests skip. A change to a file that speaks to the Kit (design binding, run publication, team observer, delivery review, FAREMA, headless runs, the run host, run observation, team control, project Viewers, Viewer protocol) needs `node scripts/check-upstream-mains.mjs` against clean checkouts of the current mains ([how](../packages/dsh-plugin-os-optics/README.md#kit-integration-tests)). Record in the pull request the exact commit of each repository from its `sources.json`, and the result. The plan names this when it applies.
 - **The desktop app itself.** It is built and smoke-tested where it is packaged ([desktop](../desktop/README.md#tests-ci-and-the-smoke)).
 
 Local results are evidence for a reviewer. They never replace a failed or missing hosted job.
