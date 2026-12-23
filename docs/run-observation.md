@@ -90,7 +90,8 @@ reply.
 
 ## The host of a managed run
 
-`lib/os-optics-run-host.mjs` in the package is one file for the launcher of a managed run (see
+`lib/os-optics-run-host.mjs` in the package is one file for the launcher of a managed run. It imports the runtime's own packages, so keep it
+where they resolve, as for `os-optics-headless.mjs` (see
 [Managed runs](../packages/dsh-plugin-os-optics/README.md#managed-runs)). It records the run, runs its numerical jobs with
 the OS Optics Kit's meter, keeps the Kit's delivery ledger and takes the review packets from it. Nothing loads it by
 default. The launcher writes a row into the run's private profile:
@@ -124,13 +125,15 @@ the Kit refuses ends the run before its first model call. The plugin needs no en
   that were in force. `cgroup` and `strict` need a delegated cgroup. `accept` is the host's own word that it trusts a
   boundary. Without it the receipts stay unverified and the run cannot settle. `strict` cannot hold a job that starts in the
   file sandbox of the agent's shell, so that pair is refused at the start.
-  `study imaging evaluate` and `os-optics project run` exit with 1, 2 or 3 as their verdict on a design. Such a job succeeds and keeps
-  its result. Any other nonzero exit is a failure.
-- **Readings.** A job whose output is a JSON object can put typed readings into `measurements` and plain numbers or words into
-  `conditions`. A result with NaN or an infinity has no readings. `design` names the JSON file of the design that the readings
+  A job whose command is `os-optics-kit study imaging evaluate` succeeds with exit code 1, 2 or 3 too, and one whose command is
+  `os-optics project run` with 1 or 2, because there the code is a verdict on the design. Any other nonzero code is a failure, also
+  that of a shell line or a script that calls these commands.
+- **Readings.** A job whose output is a JSON object can put typed readings into `measurements` and the settings of the
+  measurement into `conditions`: numbers, true or false under names such as `frequency_cyc_per_mm` or `pupil_samples`. Anything else
+  there is left out, and the agent is told. A result with NaN or an infinity has no readings. `design` names the JSON file of the design that the readings
   belong to, in the job's folder. Without it that is the native Project among the inputs, as it was when the job started. No
   design is shown for an `optimizer` job that names none, or when an input changed meanwhile. A blind reader gets numbers and
-  single words, and no text that the team wrote. A mission review whose rules or explanations hold a path, a mail address or
+  fixed words, and no text that the team wrote. A mission review whose rules or explanations hold a path, a mail address or
   something like a credential is refused before it starts, because the ledger could not keep them as they are.
 - **Ledger.** The plugin issues the delivery in the owner's requirement, and is its only host writer. It writes the events of the
   team too, each under the instance that acted. The owner edits the set with `os-optics-kit node portfolio`; the ledger is up
@@ -138,7 +141,7 @@ the Kit refuses ends the run before its first model call. The plugin needs no en
   the run does not qualify. `delivery.refused` names that event's action and the Kit's code. Of the counters of a running job
   the ledger gets the last one before each other event.
 - **Report.** The run report with `numerical` and `delivery`. `delivery.state` is `settled` when the ledger has ended, has no open
-  work and agrees with the recorded run, `different` with the facts in `membership.differences`, `open` with the reason,
+  work and agrees with the recorded run, `different` with the facts in `membership.differences` or the event in `refused`, `open` with the reason,
   `interrupted` when the run did not reach its end, or `refused` when no delivery was issued.
   `delivery.organization` has the ledger's `arm` and who enforces the rights of the team: the `ledger`, or for a team with an
   assignment the `host`, because the Kit has no rights that narrow.

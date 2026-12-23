@@ -3,8 +3,7 @@ import { copyFileSync, mkdirSync, readFileSync, realpathSync, statSync, writeFil
 import { join, resolve, sep } from 'node:path'
 import { sha256 } from '../team-control/canonical.ts'
 import type { NumericalProvider, NumericalRequest, NumericalResult, Reading, Receipt, RunManifest } from '../team-control/contract.ts'
-import { launched } from '../team-control/shell-rules.ts'
-import { TELLING, validReadings } from '../team-control/review-packet.ts'
+import { validReadings } from '../team-control/review-packet.ts'
 import { ObservationError } from '../run-observation/contract.ts'
 import { Bridge, BridgeError } from './bridge.ts'
 
@@ -26,19 +25,37 @@ export interface NumericalConfig {
 export interface JobRecord { readonly files: readonly string[]; readonly conditions?: object }
 interface Outcome { receipt: Receipt; reason: string | null; exit_code?: number | null; boundary: string; coverage: string; output?: string; result?: { measurements?: unknown; conditions?: unknown; design?: unknown } }
 
-/** Conditions reach a blind reviewer, so they are numbers and short words, never sentences. */
-function neutralConditions(value: unknown): object | undefined {
-  const plain = (item: unknown): boolean => item === null || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))
-    || (typeof item === 'string' && /^(?!(?:job|case)-\d)[A-Za-z0-9][A-Za-z0-9._%+-]{0,39}$/.test(item)) || (Array.isArray(item) && item.length <= 1000 && item.every(plain))
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+/** Settings of a measurement by name, with a unit or without. */
+const CONDITION = new RegExp('^(?:(?:spatial_)?frequency|cutoff|wavelengths?|temperature|pressure|f_number|numerical_aperture|aperture(?:_diameter)?|pupil_samples|samples|sampling'
+  + '|grid|rays|ray_count|fields?|image_height|object_distance|image_distance|defocus|focus(?:_shift)?|shift|tilt|decenter|rotation|magnification|pixel(?:_pitch)?|beam_diameter'
+  + '|waist_radius|seed|converged)(?:_(?:nm|um|mm|m|deg|mrad|rad|c|k|pa|atm|cyc(?:les)?_per_mm|lp_(?:per_)?mm))?$')
+const setting = (value: unknown): boolean => value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+  || (Array.isArray(value) && value.length <= 1000 && value.every(setting))
+/** Conditions reach a blind reviewer before its first judgment. A free name or a word can carry the team's conclusion, so neither is let through. */
+function neutralConditions(value: unknown): { kept?: object; left: boolean } {
+  if (value === undefined) return { left: false }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return { left: true }
   const entries = Object.entries(value)
-  return entries.length > 0 && entries.length <= 50 && entries.every(([key, item]) => /^[a-z][a-z0-9_]{0,39}$/.test(key) && !TELLING.test(key) && plain(item)) ? value : undefined
+  const kept = entries.filter(([key, item]) => CONDITION.test(key) && setting(item))
+  return { ...kept.length === 0 ? {} : { kept: Object.fromEntries(kept) }, left: kept.length < entries.length }
+}
+
+/**
+ * The exit codes other than 0 with which a command still leaves its whole result, because they are its verdict on the design. Only
+ * for the command itself: in a shell line or a script the code can come from anything.
+ */
+function verdictExits(argv: readonly string[]): readonly number[] {
+  const module = /^python[\d.]*$/.test(argv[0] ?? '') && argv[1] === '-m'
+  const [program, ...args] = module ? argv.slice(2) : argv
+  if (program === (module ? 'os_optics_kit' : 'os-optics-kit')) return args.slice(0, 3).join(' ') === 'study imaging evaluate' ? [1, 2, 3] : []
+  // Code 3 says that the calculation did not complete, and another contract gives the codes other meanings.
+  const run = program === (module ? 'os_optics' : 'os-optics') && args.slice(0, 2).join(' ') === 'project run'
+  return run && !args.some(arg => arg.startsWith('--st')) ? [1, 2] : []
 }
 
 const READINGS_NOTE = '\n[The measurements in this result do not have the form that numerical_job describes, so they are not on record as readings.]'
 const DESIGN_NOTE = '\n[A reviewer will not see the design behind these readings. Name its file in "design".]'
-/** With these commands an exit code of 1 to 3 is a verdict on the design (missed, undecided, out of the model), and the result is whole. */
-const VERDICTS = ['os-optics-kit study imaging evaluate', 'os-optics project run']
+const CONDITIONS_NOTE = '\n[Some conditions are not on record. Only numbers, true and false under the name of a setting are, such as frequency_cyc_per_mm.]'
 const DESIGN_MAX = 16 * 1024 * 1024
 /** One JSON input: where the program found it and the copy made before it ran. */
 interface Kept { readonly path: string; readonly copy: string }
@@ -88,14 +105,14 @@ export class KitMeter implements NumericalProvider {
 
   async run(request: NumericalRequest, { signal, onReceipt }: { signal: AbortSignal; onReceipt(receipt: Receipt): void }): Promise<NumericalResult> {
     const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv, launch, cwd, environment, input_document } = request
-    const started = launched(argv).join(' ')
+    const result_exits = verdictExits(argv)
     const document = join(this.config.state, 'inputs', sha256(input_document) + '.json')
     writeFileSync(document, input_document, { mode: 0o600 })
     const kept = this.keep(request.inputs)
     await this.open(request.origin_us)
     this.running.set(`${job}#${attempt}`, onReceipt)
     const { id, answer } = this.bridge!.request<Outcome>('run', { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv: launch, cwd,
-      env: environment, inputs: [document, ...request.inputs], ...VERDICTS.some(name => `${started} `.startsWith(`${name} `)) ? { result_exits: [1, 2, 3] } : {} })
+      env: environment, inputs: [document, ...request.inputs], ...result_exits.length === 0 ? {} : { result_exits } })
     const cancel = (): void => { void this.bridge!.call('cancel', { job: id }).catch(() => {}) }
     if (signal.aborted) cancel()
     else signal.addEventListener('abort', cancel, { once: true })
@@ -103,7 +120,7 @@ export class KitMeter implements NumericalProvider {
       const { receipt, reason, output, result, boundary, coverage, exit_code } = await answer
       this.boundaries.add(boundary)
       this.coverage.add(coverage)
-      const conditions = neutralConditions(result?.conditions)
+      const { kept: conditions, left } = neutralConditions(result?.conditions)
       const files = this.design(kind, cwd, kept, result?.design)
       this.records.set(job, { files, ...(conditions === undefined ? {} : { conditions }) })
       if (receipt.status !== 'succeeded') {
@@ -112,7 +129,7 @@ export class KitMeter implements NumericalProvider {
       const typed = result?.measurements !== undefined && validReadings(result.measurements)
       const verdict = exit_code ? `\n[The command ended with exit code ${exit_code}, which is its verdict on the design.]` : ''
       return { ...files.length === 1 ? { design_sha256: sha256(readFileSync(files[0]!)) } : {}, receipt: typed ? { ...receipt, measurements: result!.measurements as readonly Reading[] } : receipt,
-        output: (output ?? '') + verdict + (result?.measurements === undefined ? '' : !typed ? READINGS_NOTE : files.length === 0 ? DESIGN_NOTE : '') }
+        output: (output ?? '') + verdict + (result?.measurements === undefined ? '' : !typed ? READINGS_NOTE : files.length === 0 ? DESIGN_NOTE : '') + (left ? CONDITIONS_NOTE : '') }
     } catch (error) {
       if (!(error instanceof BridgeError) || error.admitted) throw error
       // The Kit started nothing, so the cost is known: none.

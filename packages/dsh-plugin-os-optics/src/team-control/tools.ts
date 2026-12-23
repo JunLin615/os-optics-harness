@@ -78,8 +78,8 @@ export interface ToolHost {
 const READINGS = 'To put results on record, for the team and its reviewers, print one JSON object and nothing else: '
   + '{"measurements": [{"quantity", "unit", "value", "field", "axis", "wavelength_nm"}], "conditions": {...}, "design": "FILE"}. '
   + `Quantities and units: ${Object.entries(READING_UNITS).map(([quantity, unit]) => `${quantity} ${unit}`).join(', ')}. The value is a number or null. `
-  + 'field (0, 1, ...), axis (radial, perpendicular, x or y) and wavelength_nm are optional. conditions holds numbers and single words, '
-  + 'such as the frequency. design names the project file the readings belong to. It is needed when the program changed or created that design.'
+  + 'field (0, 1, ...), axis (radial, perpendicular, x or y) and wavelength_nm are optional. conditions holds settings '
+  + 'of the measurement as numbers, true or false, such as frequency_cyc_per_mm, temperature_c or pupil_samples, and nothing else is kept. design names the project file the readings belong to. It is needed when the program changed or created that design.'
 
 export function teamTools(controller: RunController, host: ToolHost): ToolDefinition[] {
   const { moveTasks } = controller.rights
@@ -134,7 +134,7 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
         task_id: { type: 'string', required: true, description: 'The task.' },
         result: { type: 'string', required: true, description: 'The result with its evidence and open questions.' },
       },
-      execute: async (args, exec) => controller.finishTask(caller(exec), args),
+      execute: async (args, exec) => { await controller.whileOpen(exec.signal); return controller.finishTask(caller(exec), args) },
     }),
     defineTool({
       name: 'team_record', host: 'independent', output,
@@ -142,7 +142,7 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
       parameters: Object.fromEntries(RECORD_PARTS.map(part => [part, { type: 'string' as const, description: {
         brief: 'What the assignment asks for, with its limits.', decisions: 'The decisions so far, each with its reason and evidence.',
         open_items: 'What is unresolved: questions, doubts and missing evidence.' }[part] }])),
-      execute: async (args, exec) => controller.keepRecord(caller(exec), args),
+      execute: async (args, exec) => { await controller.whileOpen(exec.signal); return controller.keepRecord(caller(exec), args) },
     }),
     defineTool({
       name: 'team_review', host: 'independent', isConcurrencySafe: () => true, output,

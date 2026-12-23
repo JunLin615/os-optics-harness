@@ -389,6 +389,14 @@ export class RunController {
   // ---- the delivery ledger
 
   /**
+   * While the owner closes the delivery nothing new may begin: the Kit has perhaps closed it already, and would refuse the event. Work
+   * that others ask for meanwhile waits for the outcome.
+   */
+  async whileOpen(signal?: AbortSignal): Promise<void> {
+    while (this.closing !== undefined && signal?.aborted !== true && !this.stopped.signal.aborted) await this.closing
+  }
+
+  /**
    * Bring the ledger up to date before a call that uses the Kit and keep it still until the returned function is called. A
    * provider that fails or stays silent does not stop the call. The run is then not qualified.
    * @param closes - the owner is about to close the delivery, so the ledger has to know what is still open.
@@ -515,6 +523,7 @@ export class RunController {
     const asked = this.time()
     const admission = await this.gate.acquire(instance.review === undefined ? instance.role : actor, signal)
     try {
+      if (this.closing !== undefined) await this.whileOpen(signal)
       this.member(actor, 'model-call')
       if (!this.isOwner(actor)) this.undelivered(actor, 'model-call')
     } catch (error) {
@@ -907,8 +916,7 @@ export class RunController {
   /** Run one numerical job under the mandate of its ticket. The command never enters an event. */
   async runJob(ticket: JobTicket, input: JobInput, signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
     const actor = ticket.instance
-    // The ledger may be closing. A job that started now would be missing from it.
-    while (this.closing !== undefined && !signal.aborted && !this.stopped.signal.aborted) await this.closing
+    if (this.closing !== undefined) await this.whileOpen(signal)
     const instance = this.member(actor, 'numerical-job')
     this.undelivered(actor, 'numerical-job')
     const provider = this.numerical

@@ -86,6 +86,17 @@ test('a job is reported as the meter measured it, and what never started costs n
   assert.match(claimed.output!, /not on record as readings/)
   assert.equal(meter.records.get('j2')!.conditions, undefined, 'an opinion is no condition')
 
+  const told = await run('j2b', 'conditions {"frequency_cyc_per_mm":50,"pupil_samples":[64,128],"preferred_design":"refocused","lead_verdict":"rebent-is-worse-drop-it","spent_percent":53,"focus_mm":"best"}')
+  assert.deepEqual(meter.records.get('j2b')!.conditions, { frequency_cyc_per_mm: 50, pupil_samples: [64, 128] }, 'settings only, under the name of a setting')
+  assert.match(told.output!, /Some conditions are not on record/)
+
+  // Only the command itself has a verdict in its exit code. The job log of the stand-in shows what the Kit was asked for.
+  const asked = async (job: string, argv: string[]): Promise<unknown> => JSON.parse((await run(job, 'exits', { argv })).output!)
+  assert.deepEqual(await asked('v1', ['os-optics-kit', 'study', 'imaging', 'evaluate', 'a.json']), [1, 2, 3])
+  assert.deepEqual(await asked('v2', ['python3', '-m', 'os_optics', 'project', 'run', 'project.json']), [1, 2], 'code 3 says that it did not complete')
+  for (const [i, argv] of [['bash', '-c', 'os-optics project run project.json; python3 measure.py'], ['python3', 'driver.py', 'os-optics', 'project', 'run'],
+    ['os-optics', 'project', 'run', 'project.json', '--status-contract', 'execution'], ['./os-optics', 'project', 'run', 'project.json']].entries()) assert.deepEqual(await asked(`w${i}`, argv), [])
+
   const refused = await run('j3', 'refused')
   assert.deepEqual([refused.receipt.status, refused.receipt.user_us, refused.receipt.system_us, refused.receipt.verified], ['failed', 0, 0, true])
   await assert.rejects(run('j4', 'lost'), { code: 'STATE_CORRUPT' }, 'an unknown charge is never reported as none')

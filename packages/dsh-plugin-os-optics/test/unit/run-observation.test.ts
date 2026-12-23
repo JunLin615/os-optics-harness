@@ -186,6 +186,9 @@ test('only the owner closes a delivery, and only the caller or the host ends a c
     assert.deepEqual([result.first_stop, result.stop_spent_us, result.coverage.problems.map(item => item.code)], ['other_return', 400, ['OWNER_REQUIRED']], role)
   }
   assert.equal(reportOf([...work, event('close', {}, { actor: 'lead-1', role: 'lead' })]).first_stop, 'closed')
+  // A close that work overlaps is no stop here, and then nobody knows whether a later one was the first.
+  const overlapped = reportOf([receipt('running', 100), event('close', {}, { actor: 'lead-1', role: 'lead' }), receipt('succeeded', 200), boundary({ returned: true })])
+  assert.notEqual(overlapped.stop_evidence?.certain, true)
 
   const lead = { actor: 'lead-1', role: 'lead' }
   const end = (who: object) => reportOf([event('call-start', { call: 'c1', model: 'mock', started_us: 1 }, lead), event('call-end', { call: 'c1', ended_us: 9, provider_us: null }, who), boundary({ returned: true })])

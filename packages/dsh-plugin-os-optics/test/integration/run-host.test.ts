@@ -221,6 +221,8 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   const run = await start(scriptMarker({ steps: [
     [delegate('secretary', 'notes', [[{ tool: 'team_record', args: { brief: 'The goal.', decisions: 'None yet.' } }], [finish('notes')]])], [wait],
     [PREPARE, job(0.2), { tool: 'team_reorganize', args: { action: 'move-task', post: 'secretary', task_id: 'notes' } }],
+    // A design in a note is still the lead's own work.
+    [{ tool: 'write', args: { file_path: 'plan.md', content: JSON.stringify(second) } }], [sh('os-optics-kit node commit plan.md')],
     [delegate('executor', 't1', [[PREPARE], [job(0.2)], [sh(`cat > project.json <<'EOF'\n${JSON.stringify(second)}\nEOF\nos-optics-kit node commit project.json`)], [job(0.3)], [finish('t1')]])], [wait],
     [sh(`${KIT} add s1 --expect 0`)],
     [{ tool: 'team_review', args: { kind: 'mission', rules: 'The larger value.', explanations: 'Two results.', ranking: ['job-2', 'job-1'] } }],
@@ -230,7 +232,7 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   assert.deepEqual([run.control?.qualified, run.control?.missing, run.delivery?.state, run.report?.first_stop], [true, [], 'settled', 'closed'], run.why)
   assert.deepEqual([run.report?.coverage.complete, run.report?.coverage.problems, wrong(run.ledger)], [true, [], []], run.why)
   const refused = run.stream.filter(row => row.action === 'authorize' && !row.args.allowed).map(row => row.args.code)
-  assert.deepEqual(refused.sort(), ['CAPABILITY_ABSENT', 'EXECUTION_RESERVED', 'EXECUTION_RESERVED'])
+  assert.deepEqual(refused.sort(), ['CAPABILITY_ABSENT', 'EXECUTION_RESERVED', 'EXECUTION_RESERVED', 'EXECUTION_RESERVED'])
   assert.ok(!JSON.stringify(run.stream).includes('"key-'), 'the shared stream knows every field of this run')
   // The ledger would let this lead do more. This runtime refused it, and the report says so.
   assert.deepEqual(run.delivery?.organization, { arm: 'Full', enforced_by: 'host' })
@@ -240,6 +242,18 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   const inputs = run.stream.filter(row => row.action === 'job-source').map(row => row.args.designs)
   assert.deepEqual([designs.length, new Set(designs).size, inputs], [2, 2, designs.map(design => [design])], run.why)
   assert.deepEqual(run.stream.filter(row => row.action === 'record').map(row => row.args.kind), ['brief', 'decisions'])
+})
+
+test('a post that is at work while the lead closes the delivery does not spoil the ledger', { skip }, async (t) => {
+  const { start } = await managed(t, { arm: 'B1' })
+  const run = await start(scriptMarker({ steps: [
+    [delegate('lens-designer', 't1', [[PREPARE], [job(0.2)], [sh('sleep 3')], [finish('t1')]])],
+    // By now the post sleeps in a shell call, and wakes while this command runs.
+    [sh(`sleep 3; os-optics-kit node log > /dev/null; sleep 2; ${KIT} close --expect 0; sleep 2`)],
+  ], final: 'Handed over.' }))
+  assert.equal(run.delivery?.refused, undefined, run.why)
+  assert.deepEqual([run.report?.first_stop, run.delivery?.state, wrong(run.ledger).filter(event => event.action !== 'close')], ['closed', 'settled', []], run.why)
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
 })
 
 test('a flexible team without reviews adds a post and moves a task in the ledger', { skip }, async (t) => {
@@ -328,11 +342,12 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   const design = seed(root, 'achromatic-imaging')
   const [first] = design.model_materials
   Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass' })
+  design.observations[0].medium = 'the-second-one-is-better'
   writeFileSync(join(root, 'design.json'), JSON.stringify(design))
   const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
   t.after(() => bridge.close())
   const shown = await bridge.call<Row>('neutral', { files: [join(root, 'design.json')] })
-  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet/)
+  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one/)
   assert.deepEqual(shown.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
   assert.deepEqual(shown.model_materials[0].dispersion, first.dispersion)
   const media: string[] = shown.optical_models.flatMap((model: Row) => model.model.media ?? [])

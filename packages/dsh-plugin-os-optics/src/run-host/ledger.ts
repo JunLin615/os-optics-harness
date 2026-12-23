@@ -130,7 +130,7 @@ export class LedgerWriter {
     const chosen = run.records.some(record => record.type === 'event' && record.action === 'run-start' && record.args.assignment !== undefined)
     const open = this.blocked ?? (settled ? undefined : { reason: 'STOP_MISSING', at: membership.head })
     return { ledger: this.place.ledger, run_id: membership.ledger_run_id, head: membership.head, stop: view.stop,
-      state: open !== undefined ? 'open' : membership.differences.length > 0 ? 'different' : 'settled',
+      state: open !== undefined ? 'open' : membership.differences.length > 0 || this.refused !== undefined ? 'different' : 'settled',
       ...open === undefined ? {} : { open }, ...this.refused === undefined ? {} : { refused: this.refused },
       organization: { arm, enforced_by: chosen && arm !== 'B0' ? 'host' : 'ledger' }, membership, withheld: this.withheld }
   }

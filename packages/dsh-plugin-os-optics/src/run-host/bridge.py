@@ -174,22 +174,24 @@ class Meter:
 
 
 WORD = re.compile(r"(?!.*//)[A-Za-z0-9+.-][A-Za-z0-9+._:/-]{0,79}")
+FREE_TEXT = ("display_name", "basis", "source_edition", "note", "notes", "description", "title", "label")
 
 
 def quiet(project):
-    """An anonymous project for a blind reader: numbers and words, no sentence, web address or name that the team chose.
+    """An anonymous project for a blind reader: numbers and fixed words, no sentence, web address or text that the team chose.
     The Kit keeps such text for the attribution of a material and leaves it to a person's release review."""
-    names = {}
-    for index, material in enumerate(project.get("model_materials") or []):
-        names[material.get("material_id")] = f"material-{index}"
-        for key in ("display_name", "basis"):
-            material.pop(key, None)
+    names = {material.get("material_id"): f"material-{index}" for index, material in enumerate(project.get("model_materials") or [])}
 
-    def walk(value):
+    def shown(key, value):
+        if not isinstance(value, str) or value in names:
+            return True
+        return key not in FREE_TEXT and WORD.fullmatch(value) and (key != "medium" or value in ("air", "vacuum"))
+
+    def walk(value, key=None):
         if isinstance(value, dict):
-            return {k: walk(v) for k, v in value.items() if not isinstance(v, str) or v in names or WORD.fullmatch(v)}
+            return {k: walk(v, k) for k, v in value.items() if shown(k, v)}
         if isinstance(value, list):
-            return [walk(v) for v in value if not isinstance(v, str) or v in names or WORD.fullmatch(v)]
+            return [walk(v, key) for v in value if shown(key, v)]
         return names.get(value, value) if isinstance(value, str) else value
 
     return walk(project)

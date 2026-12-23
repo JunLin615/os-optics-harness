@@ -430,10 +430,43 @@ export function shellRefusal(command: string, options: { owner: boolean; metered
   return undefined
 }
 
-/** Kit commands that select or publish a design as it is. The first one keeps a copy of a project file under a digest. */
-const SELECTS: ReadonlySet<string> = new Set(['commit', 'mark', 'unmark', 'verify'])
+/** Kit commands that select or publish a design as it is. */
+const SELECTS: ReadonlySet<string> = new Set(['mark', 'unmark', 'verify'])
+/** Options of `node commit` that take a value: names and words, and files that go into the record. Any other option is refused. */
+const COMMIT_WORDS: ReadonlySet<string> = new Set(['--branch', '--solution', '--parent', '-m', '--message', '--expect-head', '--mark', '--physical-parent', '--architecture'])
+const COMMIT_FILES: ReadonlySet<string> = new Set(['--metrics', '--artifact', '--prescription', '--run'])
+/**
+ * Whether a commit keeps a copy of files that this member cannot have written. It can write Markdown, whatever the text in it, so
+ * neither the project nor its evidence may be a Markdown file, a stream or a name that the shell completes.
+ */
+function commitsWhatExists(args: readonly string[]): boolean {
+  const foreign = (path: string): boolean => path !== '' && path !== '-' && !/[*?[\]{}~]|\.md$|(?:^|\/)(?:dev|proc)\//i.test(path)
+  const projects: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!
+    if (word === '--no-mark') continue
+    if (!word.startsWith('-')) { projects.push(word); continue }
+    const at = word.startsWith('--') ? word.indexOf('=') : -1
+    const name = at < 0 ? word : word.slice(0, at)
+    if (!COMMIT_WORDS.has(name) && !COMMIT_FILES.has(name)) return false
+    const value = at < 0 ? args[++i] : word.slice(at + 1)
+    if (value === undefined || (COMMIT_FILES.has(name) && !foreign(name === '--artifact' ? value.slice(value.indexOf('=') + 1) : value))) return false
+  }
+  return projects.length === 1 && /\.json$/i.test(projects[0]!) && foreign(projects[0]!)
+}
 const selects = (args: readonly string[]): boolean => args[0] === 'node'
-  && (SELECTS.has(args[1] ?? '') || (args[1] === 'portfolio' && args.some(word => word !== 'event' && PORTFOLIO_CHANGES.has(word))))
+  && (SELECTS.has(args[1] ?? '') || (args[1] === 'commit' && commitsWhatExists(args.slice(2)))
+    || (args[1] === 'portfolio' && args.some(word => word !== 'event' && PORTFOLIO_CHANGES.has(word))))
+
+/** Words that the general lookup rule takes for a request for help or misses as an output file, and that a program does not. */
+function writesUnseen(words: readonly string[]): boolean {
+  const program = programOf(words[0] ?? '')
+  if (program === 'sort') return words.some(word => /^--(?:o|com)/.test(word))
+  if (program === 'git') return words.some(word => /^--ou(?!rs)/.test(word))
+  const args = kitArguments(words) ?? (Object.hasOwn(PROGRAMS, program) ? words.slice(1) : undefined)
+  // Only the word `help` in the first place or an option of its own asks for help. In a title or a message it does not.
+  return args !== undefined && args.slice(1).some(word => word !== '-h' && word !== '--help' && /(?:^|\s)(?:-h|--help|--version|help)(?=\s|$)/.test(word))
+}
 
 /**
  * The rule for a member that directs or keeps records and executes nothing: its shell only reads, and the owner's may also
@@ -442,9 +475,9 @@ const selects = (args: readonly string[]): boolean => args[0] === 'node'
 export function inspectionRefusal(command: string, options: { owner: boolean; pwsh: boolean }): Refusal | undefined {
   const refusal = shellRefusal(command, { owner: options.owner, metered: true })
   if (refusal !== undefined && refusal.code !== 'NUMERICAL_ROUTE_REQUIRED') return refusal
-  if (refusal === undefined && readOnlyCommand(command, { pwsh: options.pwsh, ...(options.owner ? { alsoKit: selects } : {}) })) return undefined
+  if (refusal === undefined && !shellCommands(command).some(writesUnseen) && readOnlyCommand(command, { pwsh: options.pwsh, ...(options.owner ? { alsoKit: selects } : {}) })) return undefined
   return { code: 'EXECUTION_RESERVED', reason: options.owner
-    ? 'In this run you direct and select, and a post does the work. Your shell only reads files and records, and commits, marks or selects designs as they are, one plain command each. Delegate the rest.'
+    ? 'In this run you direct and select, and a post does the work. Your shell only reads files and records, and commits, marks or selects designs that a post made, one plain command each. Delegate the rest.'
     : 'You keep the record of this team. Your shell only reads files and records.' }
 }
 

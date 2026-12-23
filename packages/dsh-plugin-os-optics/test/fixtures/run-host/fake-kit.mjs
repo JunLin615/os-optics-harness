@@ -36,6 +36,8 @@ const ops = {
     const [behaviour] = request.argv
     if (behaviour === 'readings') return done(request, [{ quantity: 'mtf', unit: '1', value: 0.4 }], { cutoff: 50 })
     if (behaviour.startsWith('names ')) return done(request, [{ quantity: 'mtf', unit: '1', value: 0.5 }], undefined, behaviour.slice(6))
+    if (behaviour.startsWith('conditions ')) return done(request, [{ quantity: 'mtf', unit: '1', value: 0.5 }], JSON.parse(behaviour.slice(11)))
+    if (behaviour === 'exits') return { ...done(request), output: JSON.stringify(request.result_exits ?? []) }
     if (behaviour === 'garbage') return process.stdout.write('{"id":NaN}\n')
     if (behaviour === 'late') {
       for (const attempt of [1, 2]) send({ receipt: { ...receipt(request, { status: 'running', reconciled: undefined }), attempt } })

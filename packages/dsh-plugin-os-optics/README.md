@@ -165,7 +165,8 @@ A manifest can instead put a team together choice by choice. `arm` then selects 
 - `roster`: `single` (arm `B0`, one `designer`), `fixed` (`B1`, a `lead` and an `executor`) or `flexible` (`Full`, the same at the start, and
   the lead may add and dissolve posts and move tasks). Nothing else differs between a fixed and a flexible team with the same other choices.
 - `execution`: with `posts` the lead directs, inspects, delegates, selects and closes, and executes nothing. It has no `numerical_job`.
-  Its shell reads files and records and may commit, mark or select a design as it is. It writes only Markdown notes, and any tool that is
+  Its shell reads files and records and may commit, mark or select a design that a post made. It writes only Markdown notes, which it cannot
+  commit as a design or as evidence, and any tool that is
   not known to be harmless is refused (`EXECUTION_RESERVED`). With `owner` it may also do the work itself. A single designer needs `owner`.
 - `reviews`: the independent reviews the lead may ask for, in either roster.
 - `secretary`: a post that keeps the brief, the decisions and the open items with `team_record`. Everybody reads them, and a new instance
@@ -254,7 +255,7 @@ Known limits:
 ## Passive run observation
 
 A trial host can record one headless run without influencing it, and read back its first stop, optical CPU, interventions
-and coverage. This is off by default and not part of the package build: see [Passive run observation](../../docs/run-observation.md).
+and coverage. This is off by default. The package contains it as part of the run host: see [Passive run observation](../../docs/run-observation.md).
 
 ## Team: who did the work, and independent reviews
 

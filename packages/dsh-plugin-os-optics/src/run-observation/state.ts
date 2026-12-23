@@ -68,7 +68,7 @@ export interface EvidenceUse {
 
 const CHANNEL_OF: Readonly<Record<string, Channel>> = Object.freeze({
   authorize: 'authorization', signal: 'signals', 'question-text': 'signals', boundary: 'boundary', 'run-state': 'boundary', settle: 'boundary', receipt: 'receipts',
-  job: 'team', cancel: 'team', retry: 'team', 'job-source': 'team', 'job-design': 'team', record: 'team', 'kit-command': 'tools',
+  job: 'team', cancel: 'team', retry: 'team', 'job-source': 'team', 'job-design': 'team', 'job-unsettled': 'team', record: 'team', 'kit-command': 'tools',
   assign: 'team', delegate: 'team', reassign: 'team', 'finish-task': 'team', task: 'team', 'call-start': 'model-calls', 'call-end': 'model-calls',
   invite: 'reviews', packet: 'reviews', judgment: 'reviews', init: 'delivery', add: 'delivery', remove: 'delivery', replace: 'delivery',
   restore: 'delivery', close: 'delivery', candidate: 'delivery', decision: 'delivery', observe: 'delivery',
@@ -235,7 +235,8 @@ export class RunState {
         if (!OWNERS.has(record.role ?? '')) this.problem(record, 'OWNER_REQUIRED', false)
         else if (this.stop) break
         else if (this.reconciled) this.end(record, 'closed')
-        else this.problem(record, 'WORK_PENDING', false)
+        // The delivery may have ended here, so no later stop is certain to be the first.
+        else this.problem(record, 'WORK_PENDING')
         break
       case 'candidate': {
         const member = args.candidate as { key?: unknown } | undefined

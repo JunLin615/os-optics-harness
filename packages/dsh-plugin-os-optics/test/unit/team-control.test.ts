@@ -108,6 +108,12 @@ describe('assignment', () => {
       'os-optics-kit node commit $(python3 x)', 'os-optics-kit node commit a > project.json']) {
       for (const owner of [true, false]) assert.equal(rule(command, owner), 'EXECUTION_RESERVED', command)
     }
+    // What it wrote as a note is no design and no evidence, and a word in a message is no request for help.
+    for (const command of ['commit plan.md', 'commit ./plan.MD -m x', 'commit project.json --metrics plan.md', 'commit project.json --metrics=plan.md', 'commit project.json --artifact report=plan.md',
+      'commit --branch s1.json plan.md', 'commit /dev/stdin', 'commit plan*', 'commit {plan.md,a.json}', 'commit project.json --metr plan.md', 'checkout HEAD --out help', 'solution start alt --title "help the edge"',
+      'commit plan.md -m "may help here"']) assert.equal(rule(`os-optics-kit node ${command}`, true), 'EXECUTION_RESERVED', command)
+    for (const command of ['os-optics-kit node commit a.json -m "may help"', 'sort plan.md --outp=project.json', 'git diff --outpu=project.json']) assert.equal(rule(command, false), 'EXECUTION_RESERVED', command)
+    for (const command of ['commit out/project.json --metrics out/m.json --solution s2 -m "Better than plan.md" --no-mark', 'commit --help', 'log --help']) assert.equal(rule(`os-optics-kit node ${command}`, true), undefined, command)
   })
 
   test('what a command starts is reported in words of the tools alone', () => {
@@ -1177,6 +1183,23 @@ describe('the mandate of a job', () => {
       await leave()
       await result
       assert.equal(of('job').length, closed ? 0 : 1)
+    }
+  })
+
+  test('a post that thinks while the lead closes the delivery waits, so no event reaches a closed ledger', async () => {
+    for (const closed of [true, false]) {
+      const { controller, of } = setup()
+      controller.provideDelivery({ name: 'd', issue: async () => {}, enter: async () => {}, leave: async () => ({ closed }), finish: async () => {} })
+      await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+      const leave = await controller.enterDelivery('root', true, never)
+      const before = of('call-start').length
+      const call = controller.startCall('s1', ROUTE)
+      const result = closed ? assert.rejects(call, code('DELIVERY_CLOSED')) : call
+      await new Promise(setImmediate)
+      assert.equal(of('call-start').length, before)
+      await leave()
+      await result
+      assert.equal(of('call-start').length, closed ? before : before + 1)
     }
   })
 
