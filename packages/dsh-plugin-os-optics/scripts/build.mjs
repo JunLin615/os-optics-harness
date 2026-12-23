@@ -51,6 +51,19 @@ await build({
   alias: { '@deepseek-ai/dsh-headless/src/json-stream.ts': join(root, 'node_modules/@deepseek-ai/dsh-headless/src/json-stream.ts') },
   legalComments: 'none',
 })
+// The host's side of a managed run, for the launcher's own profile row. Nothing loads it by default.
+await build({
+  absWorkingDir: root,
+  entryPoints: ['src/run-host/index.ts'],
+  outfile: join(staging, 'os-optics-run-host.mjs'),
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node22',
+  packages: 'external',
+  legalComments: 'none',
+  define: { __OS_OPTICS_RUN_BRIDGE__: JSON.stringify(readFileSync(join(root, 'src/run-host/bridge.py'), 'utf8')) },
+})
 writeFileSync(join(staging, 'os-optics-headless.patch.yml'), headlessPatch(join(root, '../../dsh/composition')))
 
 await build({
@@ -79,4 +92,4 @@ mkdirSync(lib, { recursive: true })
 const files = readdirSync(staging)
 for (const file of files) renameSync(join(staging, file), join(lib, file))
 for (const file of readdirSync(lib)) if (!files.includes(file)) rmSync(join(lib, file), { recursive: true, force: true })
-console.log(`built ${pkg.name}@${pkg.version}: lib/index.js, lib/client.js, headless module and overlay`)
+console.log(`built ${pkg.name}@${pkg.version}: lib/index.js, lib/client.js, headless module and overlay, run host`)

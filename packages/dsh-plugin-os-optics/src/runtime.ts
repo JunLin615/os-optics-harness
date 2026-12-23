@@ -1,6 +1,6 @@
 /** OS Optics runtime for all front ends. Requires no browser, settings UI or HTTP connection. */
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
-import { installTrial, readTrial } from './farema.ts'
+import { installTrial, installTrialEnv, readTrial, type Trial } from './farema.ts'
 import { currentMode } from './policy.ts'
 import { installAutonomyGuard, policySources, type GuardContext } from './autonomy-guard.ts'
 import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
@@ -43,9 +43,14 @@ function kitHost(hostEnv: NodeJS.ProcessEnv): KitHostRunner {
   }
 }
 
-export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) => boolean = () => false) {
-  const trial = readTrial(process.env)
-  if (trial) installTrial(ctx as unknown as ProgressHostContext & IdentityContext, trial)
+/**
+ * @param managed - the trial of a managed run (`team-control/`). Its controller owns every role right, question and review,
+ *   so the prompt of the trial, the question guard and the team observer stay out.
+ */
+export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) => boolean = () => false, managed?: Trial) {
+  const trial = managed ?? readTrial(process.env)
+  if (managed) installTrialEnv(ctx as unknown as IdentityContext, managed)
+  else if (trial) installTrial(ctx as unknown as ProgressHostContext & IdentityContext, trial)
   let provider: ProjectSkillProvider | undefined
   if (trial?.effective.method_inheritance !== false) {
     ctx.skills.registerProvider((control) => {
@@ -54,10 +59,12 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
     })
   }
   let presets: { composedPreset(ctx: unknown): string | undefined } | undefined
-  installAutonomyGuard(ctx as unknown as GuardContext, policySources(process.env, (agent) => {
-    const agentCtx = (agent as { ctx?: unknown }).ctx
-    return agentCtx === undefined ? undefined : presets?.composedPreset(agentCtx)
-  }))
+  if (!managed) {
+    installAutonomyGuard(ctx as unknown as GuardContext, policySources(process.env, (agent) => {
+      const agentCtx = (agent as { ctx?: unknown }).ctx
+      return agentCtx === undefined ? undefined : presets?.composedPreset(agentCtx)
+    }))
+  }
   // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
   installProgressUpdates(ctx as unknown as ProgressHostContext)
   // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,
@@ -66,7 +73,7 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env), kit: kitHost(process.env) })
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
-  const team = installTeamObserver(ctx as unknown as ObserverContext, {
+  const team = managed ? { reviewExpected: () => false } : installTeamObserver(ctx as unknown as ObserverContext, {
     trial, modeInForce: () => currentMode(process.env), isStopped, bindings: designBindings,
   })
   installIdentityEnv(ctx as unknown as IdentityContext, { reviewExpected: root => team.reviewExpected(root) })

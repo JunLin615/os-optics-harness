@@ -28,8 +28,12 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { LEAD_PRESET, modeNow } from './policy.ts'
 import { installTeamMode, savedTeamSelection, type PolicyHostContext } from './policy-host.ts'
 import { installRuntime, type RuntimeContext } from './runtime.ts'
+import { RUN_ENV, RunControlError } from './team-control/contract.ts'
+import { installRunControl, readManagedRun, type RunControl } from './team-control/install.ts'
 
 export const name = 'os-optics-headless'
+/** The launcher's own shutdown takes at most 5 seconds. */
+const LEAVE_AFTER_MS = 6000
 export const inject = ['headlessStartup', 'skills', 'agentPresets', 'agents', 'sessions', 'agentDefaultModel',
   'fs', 'subagents', 'agentTeams', 'sessionQuery', 'permissionPresets', 'approval']
 
@@ -106,7 +110,7 @@ async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promis
 }
 
 /** Finish only after the answer survives the delivery check and every helper wake. */
-async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Promise<number> {
+async function drive(ctx: Context, agent: Agent, cwd: string, task: string, control?: RunControl): Promise<number> {
   const json = ctx.headlessStartup.json
   const projection = json ? projectJsonRun(ctx, agent, process.stdout, { cwd }) : undefined
   let answer = ''
@@ -142,13 +146,17 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Pro
       if (failure && event.seq >= failure.seq) failure = undefined
     }
   })
+  let ended = false
   try {
+    control?.begin(task)
     agent.followup(createUserMessage({ content: [{ type: 'text', text: task }], source: { kind: 'user' } }))
     for (;;) {
       await agent.whenIdle()
       const seq = agent.session.seq
       if (!await ctx.subagents.waitForTreeWork(agent) && agent.status === 'idle' && seq === agent.session.seq) break
     }
+    ended = true
+    if (control) await reportRun(control, failure !== undefined || reason?.kind !== 'completed', answer)
     await ctx.sessions.flush(agent.session)
     if (failure) throw failure.error
     if (projection) projection.finish(answer, reason)
@@ -156,6 +164,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Pro
     if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
     return reason?.kind === 'completed' ? 0 : 1
   } finally {
+    if (control && !ended) await reportRun(control, true)
     stop()
     stopErrors()
     stopStream?.()
@@ -164,15 +173,33 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Pro
   }
 }
 
+/** One line for the person who launched the run. The final answer stays the last line of the output. */
+async function reportRun(control: RunControl, failed: boolean, answer?: string): Promise<void> {
+  process.stderr.write('OS Optics managed run: ' + JSON.stringify(await control.finish(failed, answer)) + '\n')
+}
+
+/** Leave after a managed run even if a provider still holds a process or a timer. The launcher itself only waits. */
+function leaveSoon(code: number): void {
+  setTimeout(() => { process.exit(code) }, LEAVE_AFTER_MS).unref()
+}
+
 async function run(ctx: Context): Promise<number> {
-  const trial = installRuntime(ctx as unknown as RuntimeContext)
+  const managed = readManagedRun(process.env)
+  if (managed && ctx.headlessStartup.sessionId !== undefined) {
+    throw new RunControlError('RESUME_UNSUPPORTED', 'a managed run starts a new session')
+  }
+  const trial = installRuntime(ctx as unknown as RuntimeContext, undefined, managed?.trial)
   const farema = (trial?.effective.team_arch ?? 'farema') === 'farema'
-  const mode = farema ? modeNow(process.env).mode : 'user-directed'
+  // Every agent of a managed run has the same preset, whatever the organization. The controller adds the team tools.
+  const mode = farema && !managed ? modeNow(process.env).mode : 'user-directed'
   installTeamMode(ctx as unknown as PolicyHostContext, () => mode)
   await ctx.get('loader')?.await()
   for (const service of ['systemPrompt', 'shellEnv', 'tools'] as const) {
     if (!ctx.get(service)) throw new Error('Missing OS Optics runtime service: ' + service)
   }
+  const control = managed && await installRunControl(ctx, managed)
+  // Plugins that connect to the run's service load now. A missing one is refused before the first model call.
+  if (control) await ctx.get('loader')?.await()
   const { task, permissionMode, approvalPolicy, additionalWritableRoots } = ctx.headlessStartup
   if (permissionMode !== undefined) ctx.permissionPresets.resolve(permissionMode)
   if (additionalWritableRoots?.some(root => !ctx.get('sandboxPolicy')?.additionalWritableRoots?.includes(root))) {
@@ -191,17 +218,23 @@ async function run(ctx: Context): Promise<number> {
   if (approvalPolicy !== undefined && ctx.approval.overrideOf(agent.session) !== approvalPolicy) {
     setApprovalPolicy(agent.session, approvalPolicy)
   }
-  return drive(ctx, agent, cwd, prompt)
+  await control?.prepare(agent, prompt)
+  return drive(ctx, agent, cwd, prompt, control)
 }
 
 export function apply(ctx: Context): void {
   const exit = ctx.get('appExit')
   if (!exit) throw new Error('OS Optics headless requires the DSH launcher')
   const json = ctx.headlessStartup.json
-  void run(ctx).then(exit, (error: unknown) => {
+  const managed = process.env[RUN_ENV] !== undefined
+  void run(ctx).then((code) => {
+    if (managed) leaveSoon(code)
+    exit(code)
+  }, (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error)
     if (json) process.stdout.write(boundJsonLine({ type: 'error', message }) + '\n')
     process.stderr.write('OS Optics: ' + message + '\n')
+    if (managed) leaveSoon(1)
     exit(1)
   })
 }

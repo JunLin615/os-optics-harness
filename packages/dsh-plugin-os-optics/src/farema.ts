@@ -99,14 +99,18 @@ export function trialText(trial: Trial): string {
 
 /** Register only for an explicit trial. The same launch snapshot goes to host commands and shell tools. */
 export function installTrial(ctx: ProgressHostContext & IdentityContext, trial: Trial): void {
-  const value = JSON.stringify(trial.requested)
   const text = trialText(trial)
   const prompts: ProgressHostContext = ctx
-  const shells: IdentityContext = ctx
   prompts.inject(['systemPrompt', 'agentPresets'], child => {
     child.systemPrompt.section({ name: 'os-optics:farema', order: 101, text: () => text })
   })
-  shells.inject(['shellEnv'], child => {
+  installTrialEnv(ctx, trial)
+}
+
+/** The launch snapshot for shell tools alone, without a prompt. */
+export function installTrialEnv(ctx: IdentityContext, trial: Trial): void {
+  const value = JSON.stringify(trial.requested)
+  ctx.inject(['shellEnv'], child => {
     child.shellEnv.register({
       name: 'os-optics-farema', variables: { [SHELL_TRIAL]: { description: 'FAREMA trial settings from the OS Optics host.' } },
       resolve: () => ({ [SHELL_TRIAL]: value }),

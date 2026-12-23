@@ -42,11 +42,15 @@ const DELAY_MARKER = /\[os-optics-mock-delay:([0-9]{1,5})\]/i
 const TAG_MARKER = /\[os-optics-mock-tag:([a-z0-9-]{1,32})\]/i
 export const MAX_DELAY_MS = 60_000
 /** Optional: a per-agent script of tool-call steps (see `scriptMarker`). */
-const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/
+const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/g
+/** A managed run's reviewer prompt (src/team-control/controller.ts `REVIEW_OPENING`), behind the runtime's sender line. */
+const REVIEW_PROMPT = /^(?:Agent \S+ sent a message: )?Independent review\. Judge only the material in this message\./
 
 /**
  * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
- * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string }} script
+ * With `overflow`, the server's first request for the final answer fails because the context is full.
+ * `reviewer` is the script of the independent reviewers of a managed run.
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, overflow?: boolean, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
  * @returns {string}
  */
 export function scriptMarker(script) {
@@ -65,6 +69,17 @@ const HOST_LINE = /^(?:\d+\. d-[0-9a-f]{12} "|Requirement: d-[0-9a-f]{12} |OS Op
 const promptText = m => contentText(m?.content).replace(HOST_LINE, '')
 
 /**
+ * A script the test keeps outside the conversation (`startMockModel().script`), so that no prompt has to carry it:
+ * `reviewer` for an independent reviewer of a managed run, `lead` for any other conversation. Steps count from the start.
+ */
+function heldScript(messages, held) {
+  const at = messages.findIndex(m => m?.role === 'user')
+  if (held === undefined || at < 0) return undefined
+  const script = REVIEW_PROMPT.test(promptText(messages[at])) ? held.reviewer : held.lead
+  return script === undefined ? undefined : { ...script, at }
+}
+
+/**
  * The script of a conversation: that of its last user message carrying a marker (a later prompt of the same
  * conversation starts a new script), with the index of that message (`at`): steps are counted from there. The Host's
  * own lines are not read (`HOST_LINE`).
@@ -73,10 +88,13 @@ function scriptOf(messages) {
   for (let at = messages.length - 1; at >= 0; at--) {
     const m = messages[at]
     if (m?.role !== 'user') continue
-    const hit = SCRIPT_MARKER.exec(promptText(m))
-    if (hit === null) continue
+    // A message may quote an earlier one, as a task quotes the assignment: its own marker is the last.
+    const hit = [...promptText(m).matchAll(SCRIPT_MARKER)].at(-1)
+    if (hit === undefined) continue
     try {
-      const script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
+      let script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
+      // A reviewer sees the assignment but no task of its own, so the assignment's script carries the reviewer's.
+      if (REVIEW_PROMPT.test(promptText(m))) script = script.reviewer
       return Array.isArray(script?.steps) ? { ...script, at } : null
     } catch {
       return null
@@ -438,7 +456,7 @@ function contentText(c) {
  * Classify one parsed chat-completions body. Exported for unit tests.
  * @returns {{ classification: 'title'|'tool-call'|'final'|'unexpected', scenario: string|null, toolName?: string, text?: string, lastRole: string|null, toolResult: string|null }}
  */
-export function classify(body) {
+export function classify(body, held) {
   const messages = Array.isArray(body?.messages) ? body.messages : null
   if (!messages || messages.length === 0) {
     return { classification: 'unexpected', scenario: null, text: 'MOCK-UNEXPECTED: request had no messages.', lastRole: null, toolResult: null }
@@ -451,7 +469,7 @@ export function classify(body) {
   const scripted = classifyScript(messages, lastRole, toolResult)
   if (scripted !== undefined) return scripted
 
-  const script = scriptOf(messages)
+  const script = heldScript(messages, held) ?? scriptOf(messages)
   if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }
   if (script !== undefined) {
     const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
@@ -462,7 +480,8 @@ export function classify(body) {
       return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
                calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult, delayMs }
     }
-    return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop' }
+    return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop',
+             ...(script.overflow === true ? { overflow: true } : {}) }
   }
 
   let scenario = DEFAULT_SCENARIO
@@ -673,7 +692,7 @@ function redactAuthorization(value) {
 /**
  * Start the mock on 127.0.0.1 with an OS-assigned port.
  * @param {{ logFile?: string }} [options] - JSONL request log (one line per request); omitted = memory only.
- * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[] }>}
+ * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[], bodies(): object[], script(scripts: object): void }>}
  */
 export async function startMockModel({ logFile } = {}) {
   if (logFile) mkdirSync(dirname(logFile), { recursive: true })
@@ -684,6 +703,10 @@ export async function startMockModel({ logFile } = {}) {
     if (logFile) appendFileSync(logFile, JSON.stringify(entry) + '\n')
   }
 
+  let overflowed = false
+  let held
+  let failures = 0
+  const bodies = []
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', d => chunks.push(d))
@@ -715,8 +738,23 @@ export async function startMockModel({ logFile } = {}) {
         let body
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
-        const c = classify(body)
+        bodies.push(body)
+        const c = classify(body, held)
+        if (failures > 0 && REVIEW_PROMPT.test(contentText(body?.messages?.find(m => m?.role === 'user')?.content))) {
+          failures--
+          record({ ...base, classification: 'http-error', scenario: 'script', toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 500 })
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'os-optics mock: scripted failure', type: 'server_error' } }))
+          return
+        }
         const id = `chatcmpl-os-optics-${n}`
+        if (c.overflow && !overflowed) {
+          overflowed = true
+          record({ ...base, classification: 'overflow', scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 400 })
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: "This model's maximum context length is 128000 tokens.", type: 'invalid_request_error', code: 'context_length_exceeded' } }))
+          return
+        }
         if (c.classification === 'http-error') {
           record({ ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: c.status })
           res.writeHead(c.status, { 'content-type': 'application/json' })
@@ -729,6 +767,7 @@ export async function startMockModel({ logFile } = {}) {
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
+          ...(body?.reasoning_effort === undefined ? {} : { effort: body.reasoning_effort }),
           ...(c.classification === 'tool-call' ? { toolCall: c.toolName } : { text: c.text }),
           ...(c.calls !== undefined ? { toolCalls: c.calls.map(call => call.name) } : {}),
           ...(c.update === undefined ? {} : { update: c.update }),
@@ -770,6 +809,10 @@ export async function startMockModel({ logFile } = {}) {
     port,
     baseURL: `${origin}/v1`,
     requests: () => entries.slice(),
+    /** Every chat request body, as it arrived. */
+    bodies: () => bodies.slice(),
+    /** Scripts by conversation (`heldScript`). `reviewerFailures`: how many requests of reviewers fail first. */
+    script({ reviewerFailures = 0, ...scripts }) { held = scripts; failures = reviewerFailures },
     stop() {
       stopped ??= new Promise(resolve => {
         server.close(() => resolve())

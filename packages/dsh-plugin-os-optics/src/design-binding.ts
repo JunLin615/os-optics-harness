@@ -824,9 +824,22 @@ export interface ScopeInput {
   readonly realpath?: (path: string) => string
 }
 
-/** Whether a call is a shell call (`SHELL_TOOLS`, or any other tool with a string `command` that is not a file tool). */
+/**
+ * Tools that run one program without a shell, with an array `command` (a managed run's `numerical_job`). It gets the file
+ * sandbox of the agent's shell, but what it writes cannot be told beforehand, so every call counts as a write.
+ */
+export const PROGRAM_TOOLS: ReadonlySet<string> = new Set(['numerical_job'])
+
+/** The command text of a shell or program call. */
+function commandText(tool: string, args: unknown): string | undefined {
+  const command = (args as { command?: unknown } | null)?.command
+  return typeof command === 'string' ? command : PROGRAM_TOOLS.has(tool) && Array.isArray(command) ? command.map(String).join(' ') : undefined
+}
+
+/** Whether a call runs in a folder like a shell call (`SHELL_TOOLS`, `PROGRAM_TOOLS`, or any other tool with a string
+ *  `command` that is not a file tool). */
 export function isShellCall(tool: string, args: unknown): boolean {
-  if (SHELL_TOOLS.has(tool)) return true
+  if (SHELL_TOOLS.has(tool) || PROGRAM_TOOLS.has(tool)) return true
   return !FILE_WRITE_TOOLS.has(tool) && typeof (args as { command?: unknown } | null)?.command === 'string'
 }
 
@@ -992,6 +1005,10 @@ export function unavailableMessage(workspace: string, targets: readonly string[]
   return `The runtime could not prepare a working folder for this write: ${cause}. ${todo}; nothing ran and no file `
     + 'was changed.'
 }
+
+/** What a requirement that the Host registers is called and says. */
+export interface RequirementFields { readonly name: string; readonly statement: string }
+type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<DesignBinding | undefined>
 
 /** The Host's design bindings, by Session id. */
 export class DesignBindings {
@@ -1326,20 +1343,21 @@ export class DesignBindings {
     }
   }
 
-  private registrar: ((agent: AgentRef) => Promise<DesignBinding | undefined>) | undefined
+  private registrar: DesignRegistrar | undefined
 
   /** How {@link ensureDesign} registers a design (set by `installDesignBinding`). */
-  useRegistrar(registrar: ((agent: AgentRef) => Promise<DesignBinding | undefined>) | undefined): void { this.registrar = registrar }
+  useRegistrar(registrar: DesignRegistrar | undefined): void { this.registrar = registrar }
 
   /**
    * The agent's binding, registering a new design for its conversation first when it has none: for design work the
    * Host itself starts on a conversation's behalf (a host-started review), exactly as the gate does before an
    * agent's first design write. Without the Host wiring (unit tests): `ensureBinding`.
+   * @param fields - the name and statement of a new design (default: from the conversation's first message).
    */
-  async ensureDesign(agent: AgentRef): Promise<DesignBinding | undefined> {
+  async ensureDesign(agent: AgentRef, fields?: RequirementFields): Promise<DesignBinding | undefined> {
     const bound = await this.ensureBinding(agent)
     if (bound !== undefined || this.registrar === undefined) return bound
-    return this.registrar(agent)
+    return this.registrar(agent, fields)
   }
 
   /** Record a Session's own binding (persisted). */
@@ -1403,13 +1421,15 @@ export type KitCommandKind = 'read' | 'write'
  * Every subcommand of the Kit's tree commands (`os-optics-kit node ...`, `os-optics-kit requirement ...`), classified on
  * purpose: a `read` runs in a conversation that has no requirement yet without creating or asking for one; a `write` is
  * its first write. A subcommand that is not here is a write. `test/unit/requirement-tree.test.ts` fails when the Kit's
- * `node_tool.py` or `requirement_tool.py` gains a subcommand this table does not know.
+ * `node_tool.py`, `requirement_tool.py` or `delivery/` gains a subcommand this table does not know.
  *
  * - `node status`, `verify`, `log`, `lineage`, `show`, `diff`, `schema`, `solution list`, and `requirement list`: lookups.
  * - `node reproduce`: runs the Engine on a private checkout of a node and compares; it never writes to the tree.
  * - `node commit`, `mark`, `unmark`, `ref`, `gc`, `solution start|status|title`: they change the tree.
  * - `node checkout`: writes a Project file into the working folder (and outside a host moves HEAD).
  * - `node layout`: journals a hint in the tree's event log.
+ * - `node portfolio list|snapshot|replay`: lookups; `init`, `add`, `remove`, `replace`, `restore`, `close` and `event` change
+ *   the delivery ledger, `export` writes files.
  * - `requirement new|use|set`: they change the workspace's requirements (refused by the Kit inside a host).
  */
 export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly<Record<string, KitCommandKind | Readonly<Record<string, KitCommandKind>>>>>> = Object.freeze({
@@ -1417,6 +1437,10 @@ export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly
     commit: 'write', status: 'read', mark: 'write', unmark: 'write', verify: 'read', log: 'read', lineage: 'read', show: 'read',
     diff: 'read', checkout: 'write', ref: 'write', gc: 'write', layout: 'write', schema: 'read', reproduce: 'read',
     solution: Object.freeze({ start: 'write', list: 'read', status: 'write', title: 'write' }),
+    portfolio: Object.freeze({
+      init: 'write', add: 'write', remove: 'write', replace: 'write', restore: 'write', close: 'write', event: 'write', export: 'write',
+      list: 'read', snapshot: 'read', replay: 'read',
+    }),
   }),
   requirement: Object.freeze({ list: 'read', new: 'write', use: 'write', set: 'write' }),
 })
@@ -1759,7 +1783,7 @@ function readingBlock(masked: string, body: string): boolean {
 }
 
 /** Whether one segment of a command line (no `;`, `&&`, `||`, `|`, `&` or newline inside) is a read-only lookup. */
-function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
+function lookupSegment(segment: string, mask: string, pwsh: boolean, alsoKit?: (args: readonly string[]) => boolean): boolean {
   const shell = shellWords(segment, pwsh)
   const all = shell.map(word => word.text)
   if (all.length === 0) return true
@@ -1794,7 +1818,7 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
   else if (plain === 'os-optics') engine = rest
   else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics_kit') kit = rest.slice(2)
   else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics') engine = rest.slice(2)
-  if (kit !== undefined) return !kitWrites(kit.join(' '))
+  if (kit !== undefined) return !kitWrites(kit.join(' ')) || alsoKit?.(kit) === true
   if (engine !== undefined) return !engineWrites(engine.join(' '))
   if (PYTHON.test(plain) && rest[0] !== undefined && /(?:^|[\\/])outcome\.py$/.test(rest[0])) {
     return HELP.test(rest.slice(1).join(' ')) || words(rest.slice(1).join(' '))[0] !== 'write'
@@ -1834,9 +1858,9 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean): boolean {
  * `Add-Content`/`tee`. Anything else, an unknown program included, is a write.
  * It decides only in a workspace that has no requirement yet (whether a command registers the first one); it never
  * refuses anything.
- * @param options - `pwsh`: PowerShell (program names are case-insensitive).
+ * @param options - `pwsh`: PowerShell (program names are case-insensitive). `alsoKit`: other Kit commands that may run, by their words.
  */
-export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {}): boolean {
+export function readOnlyCommand(command: string, options: { pwsh?: boolean; alsoKit?: (args: readonly string[]) => boolean } = {}): boolean {
   const pwsh = options.pwsh === true
   if (command.includes('$(') || command.includes('`') || WRITERS.test(command)) return false
   const mask = unquoted(command, pwsh)
@@ -1858,7 +1882,7 @@ export function readOnlyCommand(command: string, options: { pwsh?: boolean } = {
     start = separator.index + separator[0].length
   }
   segments.push([text.slice(start), cleaned.slice(start)])
-  return segments.every(([segment, segmentMask]) => lookupSegment(segment, segmentMask, pwsh))
+  return segments.every(([segment, segmentMask]) => lookupSegment(segment, segmentMask, pwsh, options.alsoKit))
 }
 
 const FILE_WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
@@ -1881,11 +1905,12 @@ function inside(folder: string, path: string): boolean {
 
 /**
  * Whether a tool call of a conversation working in `workspace` needs a design first: a shell command that is not a
- * clearly read-only lookup (`readOnlyCommand`), or a file tool writing inside the workspace (relative paths from
- * `cwd`). Without a workspace nothing does.
+ * clearly read-only lookup (`readOnlyCommand`), a program call (`PROGRAM_TOOLS`), or a file tool writing inside the
+ * workspace (relative paths from `cwd`). Without a workspace nothing does.
  */
 export function isDesignWrite(tool: string, args: unknown, workspace: string | undefined, cwd: string | undefined): boolean {
   if (workspace === undefined) return false
+  if (PROGRAM_TOOLS.has(tool)) return true
   const command = (args as { command?: unknown } | null)?.command
   if (typeof command === 'string' && !FILE_WRITE_TOOLS.has(tool)) return !readOnlyCommand(command, { pwsh: tool === 'pwsh' })
   if (!FILE_WRITE_TOOLS.has(tool)) return false
@@ -3053,13 +3078,14 @@ export function autoFields(firstMessage: string | undefined, now: Date): { title
  * Before a write of an unbound conversation: register a new requirement for it (fallback fields) and bind its lead to
  * the requirement's first solution (`auto`).
  * @param unanswered - the conversation was asked to choose a requirement and wrote again without choosing.
+ * @param given - the name and statement, when the Host knows them.
  */
 export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessage: () => Promise<string | undefined>,
-                                   unanswered = false): Promise<DesignBinding | undefined> {
+                                   unanswered = false, given?: RequirementFields): Promise<DesignBinding | undefined> {
   const existing = deps.store.bindingFor(caller.id)
   if (existing !== undefined) return existing
   if (caller.workspace === undefined || !isAbsolute(caller.workspace)) return undefined
-  const fields = autoFields(await firstMessage(), deps.now())
+  const fields = given ?? autoFields(await firstMessage(), deps.now())
   // Bound while the first message was read (the person chose in the workbench, or the lead did): that choice stands.
   const chosen = deps.store.bindingFor(caller.id)
   if (chosen !== undefined) return chosen
@@ -3775,10 +3801,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
    */
   const routing = new Map<string, Promise<void>>()
   // One registration per conversation, even when two of its agents (or the Host) write at once.
-  const register = async (caller: Caller, unanswered = false): Promise<DesignBinding | undefined> => {
+  const register = async (caller: Caller, unanswered = false, given?: RequirementFields): Promise<DesignBinding | undefined> => {
     let pending = registering.get(caller.root)
     if (pending === undefined) {
-      pending = autoRegister(deps, caller, () => firstMessage(caller.root), unanswered).finally(() => registering.delete(caller.root))
+      pending = autoRegister(deps, caller, () => firstMessage(caller.root), unanswered, given).finally(() => registering.delete(caller.root))
       registering.set(caller.root, pending)
     }
     const bound = await pending
@@ -3787,7 +3813,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     }
     return bound
   }
-  store.useRegistrar(async agent => register(callerOf(agent as LiveAgent)))
+  store.useRegistrar(async (agent, fields) => register(callerOf(agent as LiveAgent), false, fields))
 
   const deny = (code: DesignGateCode | 'DESIGN_ENV_RESERVED', reason: string): PreDecision =>
     ({ kind: 'deny', reason, info: { name: DENIAL_INFO_NAME, code } })
@@ -4029,12 +4055,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   // refuses the call; nothing falls back to the workspace root.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
-    if (typeof command === 'string' && overridesBindingEnv(command)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
+    const text = commandText(exec.name, exec.arguments)
+    if (text !== undefined && overridesBindingEnv(text)) return deny('DESIGN_ENV_RESERVED', ENV_DENIAL)
     const agent = exec.agent
     if (agent === undefined) return next()
     try { await store.ensureBinding(agent) } catch (error) { ctx.logger?.warn(`os-optics design binding: lineage of ${agent.id}: ${errorText(error)}`) }
     const writes = FILE_WRITE_TOOLS.has(exec.name)
     const shell = isShellCall(exec.name, exec.arguments)
+    const program = PROGRAM_TOOLS.has(exec.name)
     const bound = store.bindingFor(agent.id)
     if (bound !== undefined) {
       // Held read-only before a restart, or bound while it could not be reached: its mode comes back first.
@@ -4071,7 +4099,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       // chooses first is never switched at all.
       const held = (shell || writes) && holdReadOnly(agent, caller.root)
       const escalates = held && (exec.arguments as { sandbox_permissions?: unknown } | null)?.sandbox_permissions !== undefined
-      const fileWrite = writes && isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))
+      // A program cannot run read-only as a shell command can, so it waits for the choice like a file write.
+      const fileWrite = (writes || program) && isDesignWrite(exec.name, exec.arguments, caller.workspace, workingDirectory(agent, agent.session.header))
       if (!escalates && !fileWrite) {
         const decision = await next()
         // It runs read-only: its result is the hold's, also when the conversation chooses before the result comes back.
@@ -4093,7 +4122,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     }
     // A workspace without requirements: nothing to choose, so nothing runs read-only. The first write registers a
     // requirement before it runs (`readOnlyCommand` tells a shell command that only reads, which registers nothing).
-    const candidate = writes || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
+    const candidate = writes || program || (shell && typeof command === 'string' && !readOnlyCommand(command, { pwsh: exec.name === 'pwsh' }))
     if (!candidate || caller === undefined) return next()
     const decision = await next()
     if (decision.kind === 'deny' || decision.kind === 'cancel' || exec.signal?.aborted === true) return decision
