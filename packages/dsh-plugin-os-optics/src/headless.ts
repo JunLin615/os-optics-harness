@@ -28,6 +28,8 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { LEAD_PRESET, modeNow } from './policy.ts'
 import { installTeamMode, savedTeamSelection, type PolicyHostContext } from './policy-host.ts'
 import { installRuntime, type RuntimeContext } from './runtime.ts'
+import { RunControlError } from './team-control/contract.ts'
+import { installRunControl, readManagedRun, type RunControl } from './team-control/install.ts'
 
 export const name = 'os-optics-headless'
 export const inject = ['headlessStartup', 'skills', 'agentPresets', 'agents', 'sessions', 'agentDefaultModel',
@@ -106,7 +108,7 @@ async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promis
 }
 
 /** Finish only after the answer survives the delivery check and every helper wake. */
-async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Promise<number> {
+async function drive(ctx: Context, agent: Agent, cwd: string, task: string, control?: RunControl): Promise<number> {
   const json = ctx.headlessStartup.json
   const projection = json ? projectJsonRun(ctx, agent, process.stdout, { cwd }) : undefined
   let answer = ''
@@ -142,13 +144,17 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Pro
       if (failure && event.seq >= failure.seq) failure = undefined
     }
   })
+  let ended = false
   try {
+    control?.begin(task)
     agent.followup(createUserMessage({ content: [{ type: 'text', text: task }], source: { kind: 'user' } }))
     for (;;) {
       await agent.whenIdle()
       const seq = agent.session.seq
       if (!await ctx.subagents.waitForTreeWork(agent) && agent.status === 'idle' && seq === agent.session.seq) break
     }
+    ended = true
+    if (control) reportRun(control, failure !== undefined || reason?.kind !== 'completed')
     await ctx.sessions.flush(agent.session)
     if (failure) throw failure.error
     if (projection) projection.finish(answer, reason)
@@ -156,6 +162,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Pro
     if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
     return reason?.kind === 'completed' ? 0 : 1
   } finally {
+    if (control && !ended) reportRun(control, true)
     stop()
     stopErrors()
     stopStream?.()
@@ -164,15 +171,28 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string): Pro
   }
 }
 
+/** One line for the person who launched the run. The final answer stays the last line of the output. */
+function reportRun(control: RunControl, failed: boolean): void {
+  process.stderr.write('OS Optics managed run: ' + JSON.stringify(control.finish(failed)) + '\n')
+}
+
 async function run(ctx: Context): Promise<number> {
-  const trial = installRuntime(ctx as unknown as RuntimeContext)
+  const managed = readManagedRun(process.env)
+  if (managed && ctx.headlessStartup.sessionId !== undefined) {
+    throw new RunControlError('RESUME_UNSUPPORTED', 'a managed run starts a new session')
+  }
+  const trial = installRuntime(ctx as unknown as RuntimeContext, undefined, managed?.trial)
   const farema = (trial?.effective.team_arch ?? 'farema') === 'farema'
-  const mode = farema ? modeNow(process.env).mode : 'user-directed'
+  // Every agent of a managed run has the same preset, whatever the organization. The controller adds the team tools.
+  const mode = farema && !managed ? modeNow(process.env).mode : 'user-directed'
   installTeamMode(ctx as unknown as PolicyHostContext, () => mode)
   await ctx.get('loader')?.await()
   for (const service of ['systemPrompt', 'shellEnv', 'tools'] as const) {
     if (!ctx.get(service)) throw new Error('Missing OS Optics runtime service: ' + service)
   }
+  const control = managed && await installRunControl(ctx, managed)
+  // Plugins that connect to the run's service load now. A missing one is refused before the first model call.
+  if (control) await ctx.get('loader')?.await()
   const { task, permissionMode, approvalPolicy, additionalWritableRoots } = ctx.headlessStartup
   if (permissionMode !== undefined) ctx.permissionPresets.resolve(permissionMode)
   if (additionalWritableRoots?.some(root => !ctx.get('sandboxPolicy')?.additionalWritableRoots?.includes(root))) {
@@ -191,7 +211,7 @@ async function run(ctx: Context): Promise<number> {
   if (approvalPolicy !== undefined && ctx.approval.overrideOf(agent.session) !== approvalPolicy) {
     setApprovalPolicy(agent.session, approvalPolicy)
   }
-  return drive(ctx, agent, cwd, prompt)
+  return drive(ctx, agent, cwd, prompt, control)
 }
 
 export function apply(ctx: Context): void {

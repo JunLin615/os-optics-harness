@@ -42,11 +42,14 @@ const DELAY_MARKER = /\[os-optics-mock-delay:([0-9]{1,5})\]/i
 const TAG_MARKER = /\[os-optics-mock-tag:([a-z0-9-]{1,32})\]/i
 export const MAX_DELAY_MS = 60_000
 /** Optional: a per-agent script of tool-call steps (see `scriptMarker`). */
-const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/
+const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/g
+/** A managed run's reviewer prompt (src/team-control/controller.ts `REVIEW_OPENING`), behind the runtime's sender line. */
+const REVIEW_PROMPT = /^(?:Agent \S+ sent a message: )?Independent review\. Judge only the material in this message\./
 
 /**
  * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
- * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string }} script
+ * `reviewer` is the script of the independent reviewers of a managed run.
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
  * @returns {string}
  */
 export function scriptMarker(script) {
@@ -73,10 +76,13 @@ function scriptOf(messages) {
   for (let at = messages.length - 1; at >= 0; at--) {
     const m = messages[at]
     if (m?.role !== 'user') continue
-    const hit = SCRIPT_MARKER.exec(promptText(m))
-    if (hit === null) continue
+    // A message may quote an earlier one, as a task quotes the assignment: its own marker is the last.
+    const hit = [...promptText(m).matchAll(SCRIPT_MARKER)].at(-1)
+    if (hit === undefined) continue
     try {
-      const script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
+      let script = JSON.parse(Buffer.from(hit[1], 'base64url').toString('utf8'))
+      // A reviewer sees the assignment but no task of its own, so the assignment's script carries the reviewer's.
+      if (REVIEW_PROMPT.test(promptText(m))) script = script.reviewer
       return Array.isArray(script?.steps) ? { ...script, at } : null
     } catch {
       return null

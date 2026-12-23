@@ -1,0 +1,371 @@
+/**
+ * Connects a managed run to the runtime's real dispatch points. Ordinary runs never load any of it: `headless.ts` calls
+ * `installRunControl` only when the host named a run manifest.
+ *
+ * Model calls are gated on `llm/stream`, which every attempt, retry and compaction passes. Tool calls are gated on
+ * `tools/pre-execute`, ahead of every other listener. An agent that the controller did not start cannot be created.
+ */
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-subagent'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type { ToolExecution } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import type { Trial } from '../farema.ts'
+import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
+import { parseManifest, RUN_ENV, RunControlError, type NumericalProvider, type Observe, type ReviewPacketProvider, type RunManifest,
+  type RunReport } from './contract.ts'
+import { NEUTRAL_REPLY, RunController, type Call } from './controller.ts'
+import { portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
+import { teamTools, toolNames } from './tools.ts'
+
+/** What a plugin of the same profile can connect to while a managed run is on. */
+export interface RunControlService {
+  readonly manifest: RunManifest
+  /** Attach a passive sink. It receives everything reported so far, then each event as it happens. */
+  observe(listener: Observe): () => void
+  provideNumerical(provider: NumericalProvider): void
+  provideReviewPackets(provider: ReviewPacketProvider): void
+  report(): RunReport
+}
+export const RUN_SERVICE = 'osOpticsRunControl'
+declare module '@deepseek-ai/cordis' {
+  interface Context { osOpticsRunControl?: RunControlService }
+}
+
+export interface ManagedRun { readonly manifest: RunManifest; readonly rights: Capabilities; readonly trial: Trial }
+
+/** Read the manifest the host named, once. The path does not stay in the environment that shells inherit. */
+export function readManagedRun(env: NodeJS.ProcessEnv): ManagedRun | undefined {
+  const path = env[RUN_ENV]
+  if (path === undefined) return undefined
+  delete env[RUN_ENV]
+  let value: unknown
+  try {
+    if (!isAbsolute(path)) throw new Error('relative path')
+    value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
+  } catch {
+    throw new RunControlError('RUN_MANIFEST_INVALID', `${RUN_ENV} must be the absolute path of a readable JSON file`)
+  }
+  const manifest = parseManifest(value)
+  const trial = trialFor(manifest, env)
+  return Object.freeze({ manifest, trial, rights: capabilitiesOf(manifest, trial.effective) })
+}
+
+/** Tools that start agents or turns outside the team's control, or plan with a user who is not there. */
+const UNMANAGED_TOOLS = /^(?:subagent(?:_.*)?|list_subagent_models|workflow|ralph|(?:create|update|get)_goal|plan|schedule_.*|session_.*|team_task_.*|interrupt_agent|terminal_.*|plugin_.*|cordis_.*)$/
+const MESSAGE_TOOLS: ReadonlySet<string> = new Set(['send_message', 'wait_agent', 'list_agents'])
+const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
+/** Texts the runtime adds on its own to push a model on. */
+const NUDGES: ReadonlySet<string> = new Set(['repeat-tool-reminder', 'todo-reminder', 'goal', 'tool-goal', 'session-auto-resume'])
+const TRANSIENT: ReadonlySet<string> = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+const FAILURE = 'RUN_CONTROL_'
+const REVIEWER_PRESET = 'os-optics-run-reviewer'
+const MAX_TIMER_MS = 2 ** 31 - 1
+
+const INFO_NAME = 'OsOpticsRunControl'
+const denial = (error: RunControlError) => ({
+  kind: 'deny' as const, reason: error.message.slice(error.code.length + 2), info: { name: INFO_NAME, code: error.code },
+})
+
+const ORGANIZATION = {
+  designer: 'You are the sole designer with authority to plan, execute, verify and close this assignment. You may organize notes, build tools, '
+    + 'run parallel optical computations, compare alternatives and revisit past work. Make the design decisions yourself.',
+  fixed: 'You lead a team with four standing roles. You assign work, manage the shared budget, choose which designs to retain and decide when to '
+    + 'close. The lens designer explores configurations. The imaging optimizer refines optical performance. The assembly verifier checks '
+    + 'feasibility and robustness and reviews the team\'s work. All four roles share the design history, can question prior conclusions and may '
+    + 'revisit decisions. Repeat assignments as needed. Keep the four roles fixed throughout.',
+  open: 'You lead a team that starts with a lens designer, an imaging optimizer and an assembly verifier. You own the mission, may add or '
+    + 'dissolve posts, and decide how to allocate resources, retain designs and close the task. Keep the task, evidence, decisions and '
+    + 'unresolved questions available across handoffs. Distinguish measurements from interpretations and final criteria from proxies and '
+    + 'diagnostics.',
+  reviews: 'You may ask for independent read-only reviews when warranted. Reviewers advise you and cannot act on the design.',
+  member: 'You share the design history, can question prior conclusions and choose your methods within the assigned scope. The lead decides what '
+    + 'the team delivers and when it closes. Finish a task with team_finish_task.',
+  numerical: 'Run every computation with numerical_job. The shell only handles files.',
+}
+
+function organizationText(rights: Capabilities, metered: boolean, owner: boolean): string {
+  return [
+    !owner ? ORGANIZATION.member : !rights.delegate ? ORGANIZATION.designer : rights.reorganize ? ORGANIZATION.open : ORGANIZATION.fixed,
+    ...(owner && rights.delegate ? ['Assign work with team_delegate. The posts are listed by team_status.'] : []),
+    ...(owner && rights.reviews.length > 0 ? [ORGANIZATION.reviews] : []),
+    ...(metered ? [ORGANIZATION.numerical] : []),
+  ].join('\n')
+}
+
+/** The question a tool call asks, as public text. */
+function questionText(args: unknown): string {
+  const questions = (args as { questions?: unknown } | null)?.questions
+  if (!Array.isArray(questions)) return ''
+  return questions.map((item: { question?: unknown; options?: unknown }) => [String(item?.question ?? ''),
+    ...(Array.isArray(item?.options) ? item.options.map((option: { label?: unknown }) => `- ${String(option?.label ?? '')}`) : [])].join('\n')).join('\n')
+}
+
+export interface RunControl {
+  /** Report time zero and start the wall clock. Call it right before the assignment enters the conversation. */
+  begin(task: string): void
+  /** The conversation is quiet: report the end state. */
+  finish(failed: boolean): RunReport
+}
+
+export async function installRunControl(ctx: Context, run: ManagedRun): Promise<RunControl> {
+  const { manifest, rights } = run
+  const need = <T>(name: string): T => {
+    const service = ctx.get(name as never) as T | undefined
+    if (service === undefined) throw new RunControlError('RUNTIME_UNSUPPORTED', `a managed run needs the ${name} service`)
+    return service
+  }
+  const tools = need<Context['tools']>('tools')
+  const prompts = need<Context['systemPrompt']>('systemPrompt')
+  const folders = need<Context['workingDirectory']>('workingDirectory')
+  let root: Agent | undefined
+  let timer: NodeJS.Timeout | undefined
+
+  const live = (id: string): Agent | undefined => ctx.agents.get(id as SessionId)
+  const controller: RunController = new RunController(manifest, rights, {
+    now: () => Number(process.hrtime.bigint() / 1000n),
+    newInstance: () => 'session-' + randomUUID(),
+    async start({ instance, name, label, kind, prompt, signal }) {
+      const activation = await ctx.subagents.startActivation({
+        provider: 'spawn', childId: instance as SessionId, name, label, prompt: [{ type: 'text', text: prompt }], parent: root!, signal,
+        agentPreset: kind === 'review' ? REVIEWER_PRESET : 'standard',
+        // A post's result reaches the lead as a message; a review returns through the tool that asked for it.
+        delivery: kind === 'review' ? 'caller' : 'parent',
+      })
+      void activation.result.catch(() => undefined)
+      return { done: activation.result }
+    },
+    async send(from, to, text, signal) {
+      await ctx.subagents.sendMessage(live(from)!, to as SessionId, [{ type: 'text', text }], { signal })
+    },
+    async retire(instance) {
+      const agent = live(instance)
+      if (agent === undefined) return
+      agent.cancel({ kind: 'parent' })
+      await agent.whenIdle()
+    },
+    stopAll(reason) {
+      // Let the operation that hit the limit report first.
+      setImmediate(() => { for (const agent of ctx.agents.list()) agent.cancel({ kind: 'hook', reason }) })
+    },
+  })
+
+  // ---- agents
+
+  const registry = new AgentToolRegistry()
+  const team = teamTools(controller, (agent, signal) => folders.ensure(agent, signal))
+  const teamToolNames: ReadonlySet<string> = new Set(team.map(tool => tool.name))
+  for (const tool of team) registry.register(tool)
+  tools.include(registry)
+  const visible = toolNames(rights, controller.metered)
+  // A reviewer's whole composition: one instruction, no workspace instructions, no runtime context, no other tool.
+  await ctx.agentPresets.register({
+    id: REVIEWER_PRESET,
+    plugins: [{ id: 'persona', name: '@deepseek-ai/dsh-persona', config: { complete: true, includeRuntimeContext: false,
+      prefix: 'You are an independent reviewer. You judge the material you are given and you change nothing.' } }],
+  })
+  prompts.section({
+    name: 'os-optics:run', order: 101, interpolate: false,
+    text: ({ agent }) => agent === undefined || controller.roleOf(agent.id) === undefined ? ''
+      : organizationText(rights, controller.metered, controller.isOwner(agent.id)),
+  })
+  ctx.on('agent/created', ({ agent, source }) => {
+    const child = agent.session.header.origin === 'subagent'
+    if (!child && source !== 'startup') throw new RunControlError('RESUME_UNSUPPORTED', 'a managed run starts a new session')
+    if (!child) {
+      controller.adoptRoot(agent.id)
+      root = agent
+    } else if (!controller.admits(agent.id)) {
+      throw new RunControlError('NOT_A_MEMBER', 'only the lead\'s team tools start agents in a managed run')
+    }
+    const scoped = agent.ctx.get('tools')!
+    if (controller.isReviewer(agent.id)) {
+      // The preset leaves out runtime context, but the working folder is a required entry of it. A path can name the project
+      // or the trial, so an entry of the same name that is not required takes its place.
+      agent.ctx.get('systemPrompt')!.context({ name: 'working-directory:current', order: prompts.getContextOrder('WORKING_DIRECTORY'), text: '' })
+      registry.set(agent, visible.reviewer)
+      scoped.restrict({ allow: visible.reviewer })
+    } else {
+      registry.set(agent, controller.isOwner(agent.id) ? visible.owner : visible.member)
+      const hidden = scoped.getAll(agent as never).map(tool => tool.name)
+        .filter(name => UNMANAGED_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name)))
+      if (hidden.length > 0) scoped.restrict({ deny: hidden })
+    }
+    return undefined
+  })
+  ctx.on('subagent/end', (info) => {
+    controller.reported(info.id, extractTextContent([...info.lastAssistantMessage ?? []]))
+  })
+
+  // ---- model calls
+
+  ctx.on('llm/stream', (options, next) => gated(controller, options, next), { prepend: true })
+  ctx.on('session/event', (session, event) => { if (event.type === 'step/end') controller.settleCall(session.id) })
+  // The provider's own retry policy applies, but never beyond one repeat of an attempt, and never to a refusal.
+  const repeated = new Map<string, string>()
+  ctx.on('agent/request-error', async ({ agent, turn, step, failure }, next) => {
+    if (failure.code.startsWith(FAILURE)) return undefined
+    if (!TRANSIENT.has(failure.code)) return next()
+    const at = `${turn}:${step}`
+    if (repeated.get(agent.id) === at) return undefined
+    repeated.set(agent.id, at)
+    return next()
+  }, { prepend: true })
+  ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter' || !decision.messages.some(message => NUDGES.has(message.source.kind))) return decision
+    return { ...decision, messages: decision.messages.filter(message => !NUDGES.has(message.source.kind)) }
+  }, { prepend: true })
+
+  // ---- tool calls
+
+  const refusalOf = (exec: ToolExecution, agent: Agent): Refusal | undefined => {
+    const { name } = exec
+    if (controller.isReviewer(agent.id)) {
+      return name === 'review_submit' ? undefined : { code: 'REVIEWER_READ_ONLY', reason: 'A reviewer only judges the material it was given.' }
+    }
+    if (UNMANAGED_TOOLS.test(name)) return { code: 'TOOL_DISABLED', reason: `${name} is not available in this run.` }
+    if (!rights.delegate && MESSAGE_TOOLS.has(name)) return { code: 'CAPABILITY_ABSENT', reason: 'This run has a single designer.' }
+    const args = exec.arguments as { command?: unknown } | null
+    const owner = controller.isOwner(agent.id)
+    // A team tool the caller does not have still reaches this point, so the attempt is reported with its reason.
+    if (teamToolNames.has(name) && !(owner ? visible.owner : visible.member).includes(name)) {
+      if (name === 'review_submit') return { code: 'REVIEWER_ONLY', reason: 'Only a reviewer seals a judgment.' }
+      return visible.owner.includes(name) ? { code: 'OWNER_ONLY', reason: `Only the ${rights.owner} may do this.` }
+        : { code: 'CAPABILITY_ABSENT', reason: `${name} is not part of your work in this run.` }
+    }
+    if (SHELL_TOOLS.has(name) && typeof args?.command === 'string') return shellRefusal(args.command, { owner, metered: controller.metered })
+    if (name === 'numerical_job' && Array.isArray(args?.command)) return portfolioRefusal(args.command.map(String), owner)
+    return undefined
+  }
+  const unanswered = new WeakSet<object>()
+  const ask = (exec: ToolExecution, agent: Agent, question: string) => {
+    unanswered.add(exec)
+    return { kind: 'deny' as const, reason: controller.question(agent.id, question), info: { name: INFO_NAME, code: 'USER_UNAVAILABLE' } }
+  }
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const { agent } = exec
+    if (agent === undefined) return next()
+    if (exec.name === 'ask_user_question') return ask(exec, agent, questionText(exec.arguments))
+    try {
+      controller.checkTool(agent.id, `tool:${exec.name}`, refusalOf(exec, agent))
+      if (exec.name === 'send_message') {
+        const { agent: target, message } = exec.arguments as { agent?: unknown; message?: unknown }
+        controller.message(agent.id, String(target ?? ''), String(message ?? ''))
+      }
+    } catch (error) {
+      if (error instanceof RunControlError) return denial(error)
+      throw error
+    }
+    const decision = await next()
+    return decision.kind === 'ask' ? ask(exec, agent, decision.reason ?? `Approve ${exec.name}?`) : decision
+  }, { prepend: true })
+  ctx.on('tools/post-execute', async (exec, _result, next) => {
+    const decision = await next()
+    // The agent reads the neutral reply and nothing else.
+    if (unanswered.has(exec)) return { kind: 'accept', content: [{ type: 'text', text: NEUTRAL_REPLY }] }
+    const contexts = decision.additionalContexts
+    return contexts?.some(message => NUDGES.has(message.source.kind))
+      ? { ...decision, additionalContexts: contexts.filter(message => !NUDGES.has(message.source.kind)) } : decision
+  }, { prepend: true })
+
+  // ---- connections
+
+  const service: RunControlService = {
+    manifest,
+    observe: listener => controller.observe(listener),
+    provideNumerical: (provider) => { controller.provideNumerical(provider) },
+    provideReviewPackets: (provider) => { controller.providePackets(provider) },
+    report: () => controller.report(),
+  }
+  ctx.provide(RUN_SERVICE as never, service as never)
+
+  const armWallClock = (deadline: number): void => {
+    const left = deadline - performance.now()
+    if (left <= 0) return controller.close('WALL_LIMIT_REACHED', 'The time limit of this run is reached.')
+    timer = setTimeout(() => { armWallClock(deadline) }, Math.min(Math.ceil(left), MAX_TIMER_MS))
+  }
+  ctx.effect(() => () => { clearTimeout(timer) })
+  return {
+    begin(task) {
+      controller.commission(task)
+      armWallClock(performance.now() + manifest.wall_limit_us / 1000)
+    },
+    finish(failed) {
+      clearTimeout(timer)
+      return controller.finish(failed)
+    },
+  }
+}
+
+/** Resolves when `signal` has aborted, or after a second if it never does. */
+async function aborted(signal: AbortSignal | undefined): Promise<void> {
+  if (signal === undefined || signal.aborted) return
+  await new Promise<void>((resolve) => {
+    const done = (): void => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve() }
+    const timer = setTimeout(done, 1000)
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
+/** One model attempt behind the gate. A refusal is a terminal failure of the attempt, so no adapter is ever reached. */
+async function* gated(controller: RunController, options: GenerateOptions, next: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> {
+  const failed = (error: unknown): StreamChunk => {
+    const code = error instanceof RunControlError ? error.code : 'ABORTED'
+    const failure = { code: FAILURE + code, message: error instanceof Error ? error.message : 'The call was stopped.' }
+    return { type: 'finish', reason: options.signal?.aborted ? { kind: 'aborted', failure } : { kind: 'error', failure } }
+  }
+  let call: Call
+  try {
+    call = await controller.startCall(options.sessionId ?? 'unattributed', {
+      provider: options.provider, model: options.model, effort: options.reasoningEffort ?? null, purpose: options.purpose ?? 'conversation',
+    }, options.signal)
+  } catch (error) {
+    yield failed(error)
+    return
+  }
+  const { signal } = controller.stopped
+  let stop: (() => void) | undefined
+  const stopped = new Promise<'stopped'>((resolve) => {
+    stop = () => { resolve('stopped') }
+    if (signal.aborted) stop()
+    else signal.addEventListener('abort', stop, { once: true })
+  })
+  const chunks = next()[Symbol.asyncIterator]()
+  let done = false
+  try {
+    for (;;) {
+      const step = await Promise.race([chunks.next(), stopped])
+      if (step === 'stopped') {
+        // `stopAll` cancels the agent next. Its signal is what closes the request, so the turn must not end before that.
+        await aborted(options.signal)
+        call.end(controller.stop?.code ?? 'stopped')
+        yield failed(controller.stop)
+        return
+      }
+      if (step.done === true) { done = true; return }
+      if (step.value.type === 'finish') {
+        const { reason } = step.value
+        call.end('failure' in reason ? reason.failure.code : 'completed')
+      }
+      yield step.value
+    }
+  } catch (error) {
+    call.end('threw')
+    throw error
+  } finally {
+    signal.removeEventListener('abort', stop!)
+    call.end('unfinished')
+    // The adapter may be waiting on the network, so its cleanup is not awaited.
+    if (!done) void Promise.resolve(chunks.return?.()).catch(() => undefined)
+  }
+}

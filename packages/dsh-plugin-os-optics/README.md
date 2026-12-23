@@ -130,6 +130,61 @@ starting reviewers. The two components must support the same settings.
 - These controls apply to the OS Optics host and Kit. They cannot prevent copying methods by hand or invoking
   external tools. Record actual calls and any intervention alongside the [assignment](https://github.com/JunLin615/os-optics-kit/blob/main/docs/en/farema.md).
 
+## Managed runs
+
+A managed run enforces one team organization on every real dispatch and reports what happened. It is off unless the
+host names a run manifest. Ordinary sessions, the FAREMA settings above and the workbench behave as before.
+
+```sh
+OS_OPTICS_RUN_MANIFEST=/absolute/path/run.json launch.sh --headless "TASK"
+```
+
+Keep the file outside the team's workspace. The [contract](src/team-control/contract.ts) defines the manifest
+(`os-optics.run.v1`), the events and the provider interfaces, and imports nothing. The runner reads the file once and removes
+the variable before any shell starts.
+
+| `arm` | Posts | Model calls at once | Team |
+| --- | --- | --- | --- |
+| `B0` | `designer` | 1 | One designer. No helpers or messages. |
+| `B1` | `lead`, `lens-designer`, `imaging-optimizer`, `assembly-verifier` | up to 4 | Fixed posts, shared history, repeated delegation, replacement |
+| `Full` | The same at the start | up to 4 | Also adds and dissolves posts, moves tasks, and can ask for optical and mission reviews |
+
+An arm is a preset over [independent capabilities](src/team-control/capabilities.ts). A smaller `max_calls` lowers the limit. Without
+`OS_OPTICS_FAREMA` the matching settings follow from the arm. A given value must agree with it: `off`, `conventional_ma`, or
+`farema` with `host_guard` off. `optical_review`, `mission_review` and `task_persistence` each narrow `Full`. A full-history
+mission review, shared reviewer context and disabled handoffs are refused.
+
+- **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
+  A call without a free slot waits. All calls use the provider, model and effort of the first one. The
+  provider's retry policy applies, with at most one repeat of a failed attempt.
+- **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
+  post when a fresh instance takes over. The replaced instance can no longer call a model or a tool.
+- **Reviews.** The lead decides whether to have any. A reviewer is a fresh session with one tool, `review_submit`. Its composition has no
+  workspace instructions, runtime context or history. A mission reviewer first gets the brief, public limits and raw readings
+  under neutral names. Rules, ranking, explanations and spend follow after its first judgment is sealed. Later results are listed
+  separately.
+- **Questions.** Nobody answers. A question is reported before it is filtered, and the agent reads only `User unavailable.`
+  Running jobs continue. The host sends no reminders, starts no reviewers and does not continue a finished run.
+- **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
+  cumulative CPU receipts. The shell then only handles files. With `manual`, nothing is metered and the shell is unrestricted.
+- **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work.
+
+A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
+`provideNumerical(provider)` and `provideReviewPackets(provider)`. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
+The runner ends with one line on standard error, `OS Optics managed run: {...}`, that says whether every required control
+was present (`qualified`) and what was missing.
+
+The run stops before any model call when the manifest is invalid, the FAREMA settings conflict, the session is resumed or a
+required numerical provider is missing. The workbench refuses to start with a manifest.
+
+Known limits:
+
+- This package ships no numerical provider and does not record events in a Kit ledger.
+- `physical_cores` and `capacity` are passed on, not enforced.
+- Shell rules read the command text. They are no sandbox, and a script can hide what it runs.
+- The runtime does not report the provider's own time for a call, so `provider_us` is always null.
+- Whether the last answer asks the user for something is left unknown (`waiting: null`).
+
 ## Team: who did the work, and independent reviews
 
 Two Host modules make the OS Optics design team real at runtime. They add no thresholds on steps, time or agent count. The lead decides how the work is organised; the host starts helpers itself only once per conversation: as the corrective review below, when the lead ignored its checkpoint, or as the delivery check's reviews, when the lead answers after design work nobody reviewed.

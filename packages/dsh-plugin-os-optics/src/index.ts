@@ -10,6 +10,7 @@ import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from 
 import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 import { installDesignStop, isDesignStopped, type DesignStopHostContext } from './design-stop.ts'
+import { RUN_ENV } from './team-control/contract.ts'
 import { installWorkspaceViewer, type WorkspaceViewerHostContext } from './workspace-viewer.ts'
 
 export const name = 'os-optics-workbench'
@@ -36,6 +37,7 @@ export interface HostConfig {
 
 type HostContext = {
   readonly fiber: unknown
+  get(name: 'appExit'): ((code: number) => void) | undefined
   inject(names: string[], callback: (ctx: {
     settings: { configure(presentation: { auto?: boolean }, owner?: unknown): () => void }
     effect(execute: () => () => void): unknown
@@ -43,6 +45,12 @@ type HostContext = {
 } & RuntimeContext
 
 export function apply(ctx: HostContext, config: HostConfig): void {
+  if (process.env[RUN_ENV] !== undefined) {
+    // Only the command line enforces a managed run. Going on here would silently ignore the policy the host asked for.
+    process.stderr.write(`OS Optics: ${RUN_ENV} needs the command-line runner (--headless). The workbench does not start with it.\n`)
+    ctx.get('appExit')?.(1)
+    throw new Error(`${RUN_ENV} is not supported in the workbench`)
+  }
   // "Use for new chats" (Start view) sets the default model only after Test connection passed for it here.
   const passes = new RecentPasses()
   installConnectionTest(ctx as unknown as ConnectionHostContext, process.env, (result) => { passes.record(result) })

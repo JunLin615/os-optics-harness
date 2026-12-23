@@ -1,0 +1,809 @@
+/**
+ * The policy of one managed run, independent of the runtime that hosts it: who may do what, when a model call may
+ * start, what a reviewer sees, what a numerical job is charged, and the events that report all of it.
+ *
+ * `install.ts` calls it at the runtime's real dispatch points and implements {@link TeamHost}. Every decision is taken
+ * and reported here before its side effect.
+ */
+import { CallGate, type Admission } from './call-gate.ts'
+import { canonicalDigest, canonicalJson } from './canonical.ts'
+import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
+import {
+  DIGEST, HOST_ACTOR, JOB_KINDS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
+  type Coverage, type DesignPost, type DiagnosticArgs, type JobKind, type LedgerArgs, type NumericalProvider, type Observe,
+  type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
+} from './contract.ts'
+
+/** What the controller needs from the runtime. */
+export interface TeamHost {
+  /** Monotonic microseconds from any fixed origin. */
+  now(): number
+  /** An identity for a fresh instance that nothing used before. */
+  newInstance(): string
+  /** Start a fresh instance. `done` settles when it has ended. */
+  start(spec: { instance: string; name: string; label: string; kind: 'post' | 'review'; prompt: string; signal: AbortSignal }):
+    Promise<{ done: Promise<unknown> }>
+  /** Deliver a message to an instance and wake it if it is idle. */
+  send(from: string, to: string, text: string, signal: AbortSignal): Promise<void>
+  /** Stop an instance for good and wait until it does nothing any more. */
+  retire(instance: string): Promise<void>
+  /** Stop every agent of the run. */
+  stopAll(reason: string): void
+}
+
+export interface Route { readonly provider: string; readonly model: string; readonly effort: string | null; readonly purpose: string }
+
+/** One admitted model call. */
+export interface Call { readonly id: string; readonly instance: string; end(outcome: string): void }
+
+export interface HistoryEntry { readonly seq: number; readonly from: string; readonly kind: string; readonly text: string }
+
+type Verdict = LedgerArgs['judgment']['verdict']
+type Stage = LedgerArgs['judgment']['stage']
+
+interface Instance { readonly id: string; readonly role: Role; readonly name: string; readonly review?: Review; live: boolean; lastEvent?: string }
+interface Post { instance: string | null; dissolved: boolean }
+interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
+interface Evidence { readonly event: string; readonly job: string; readonly readings: NonNullable<Receipt['measurements']> }
+interface Job { readonly id: string; readonly event: string; terminal: boolean }
+interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
+interface Review {
+  readonly id: string
+  readonly kind: ReviewKind
+  readonly packets: Partial<Record<Stage, string>>
+  readonly cut: string | null
+  readonly source: 'runtime' | 'provider'
+  readonly delivered: Partial<Record<Stage, string>>
+  readonly judgments: Judgment[]
+  readonly late: string[]
+  readonly invite: string
+}
+interface OpenCall { readonly id: string; readonly instance: string; readonly start: string; readonly admission: Admission; streamed?: string }
+
+export const NEUTRAL_REPLY = 'User unavailable.'
+const POST_NAME = /^[a-z][a-z0-9-]{0,31}$/
+
+const denied = (code: string, message: string): RunControlError => new RunControlError(code, message)
+const clip = (text: string): string => text.length > PUBLIC_TEXT_MAX ? text.slice(0, PUBLIC_TEXT_MAX) : text
+const token = (text: string): string => text.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 128) || 'unknown'
+
+export class RunController {
+  readonly gate: CallGate
+  /** Aborts when the run closes. */
+  readonly stopped = new AbortController()
+  private readonly instances = new Map<string, Instance>()
+  private readonly posts = new Map<DesignPost, Post>()
+  private readonly tasks = new Map<string, Task>()
+  /** Reviews in progress. */
+  private readonly reviews = new Map<string, Review>()
+  private readonly jobs = new Map<string, Job>()
+  private readonly evidence: Evidence[] = []
+  private readonly events: RunEvent[] = []
+  private readonly history: HistoryEntry[] = []
+  private readonly calls = new Map<string, OpenCall>()
+  private readonly missing = new Set<string>()
+  private readonly sinks = new Set<Observe>()
+  private readonly counters = new Map<string, number>()
+  private observer: Coverage['observer'] = 'absent'
+  private numerical: NumericalProvider | undefined
+  private packets: ReviewPacketProvider | undefined
+  private route: Pick<Route, 'provider' | 'model' | 'effort'> | undefined
+  private brief = ''
+  private zero: number | undefined
+  private at = 0
+  private spent = 0
+  private closed: RunControlError | undefined
+  private membership: Promise<unknown> = Promise.resolve()
+
+  readonly manifest: RunManifest
+  readonly rights: Capabilities
+  private readonly host: TeamHost
+
+  constructor(manifest: RunManifest, rights: Capabilities, host: TeamHost) {
+    this.manifest = manifest
+    this.rights = rights
+    this.host = host
+    this.gate = new CallGate(rights.maxCalls)
+    for (const post of rights.posts) this.posts.set(post, { instance: null, dissolved: false })
+  }
+
+  get metered(): boolean { return this.manifest.meter !== 'manual' }
+  get stop(): RunControlError | undefined { return this.closed }
+
+  // ---- connections
+
+  /** Attach a passive sink. It first receives everything reported so far. */
+  observe(sink: Observe): () => void {
+    if (this.observer === 'absent') this.observer = 'attached'
+    this.sinks.add(sink)
+    for (const event of [...this.events]) this.deliver(sink, event)
+    return () => { this.sinks.delete(sink) }
+  }
+
+  provideNumerical(provider: NumericalProvider): void {
+    if (!this.metered) throw denied('PROVIDER_UNEXPECTED', 'this run has meter "manual"')
+    if (provider.meter !== this.manifest.meter) {
+      throw denied('PROVIDER_MISMATCH', `the run needs a ${this.manifest.meter} meter, but ${provider.name} is ${provider.meter}`)
+    }
+    if (this.numerical !== undefined) throw denied('PROVIDER_EXISTS', 'a numerical provider is already connected')
+    this.numerical = provider
+  }
+
+  providePackets(provider: ReviewPacketProvider): void {
+    if (this.packets !== undefined) throw denied('PROVIDER_EXISTS', 'a review packet provider is already connected')
+    this.packets = provider
+  }
+
+  /** Fail before any model call when a control the manifest requires is not there. */
+  assertReady(): void {
+    if (this.metered && this.numerical === undefined) {
+      throw denied('NUMERICAL_PROVIDER_REQUIRED', `meter "${this.manifest.meter}" needs a numerical provider, and none is connected`)
+    }
+  }
+
+  private deliver(sink: Observe, event: RunEvent): void {
+    try {
+      sink(event)
+    } catch {
+      this.sinks.delete(sink)
+      this.observer = 'failed'
+    }
+  }
+
+  private next(prefix: string): string {
+    const n = (this.counters.get(prefix) ?? 0) + 1
+    this.counters.set(prefix, n)
+    return `${prefix}${n}`
+  }
+
+  private time(): number {
+    if (this.zero === undefined) return 0
+    this.at = Math.max(this.at, Math.floor(this.host.now() - this.zero))
+    return this.at
+  }
+
+  private emit<A extends RunEvent['action']>(action: A, args: (LedgerArgs & DiagnosticArgs)[A],
+                                             options: { actor?: string; causes?: (string | undefined)[] } = {}): string {
+    const actor = options.actor ?? HOST_ACTOR
+    const event = Object.freeze({
+      run_id: this.manifest.run_id, source_id: this.next('e'), at_us: this.time(), actor,
+      role: this.instances.get(actor)?.role ?? 'host', action, args: Object.freeze({ ...args }),
+      causes: Object.freeze([...new Set((options.causes ?? []).filter(cause => cause !== undefined))]),
+    }) as unknown as RunEvent
+    this.events.push(event)
+    for (const sink of [...this.sinks]) this.deliver(sink, event)
+    return event.source_id
+  }
+
+  private authorize(actor: string, operation: string, target?: string): string {
+    return this.emit('authorize', { operation, allowed: true, ...(target === undefined ? {} : { target: token(target) }) },
+      { actor, causes: [this.instances.get(actor)?.lastEvent] })
+  }
+
+  private refuse(actor: string, operation: string, code: string, message: string, target?: string): RunControlError {
+    this.emit('authorize', { operation, allowed: false, code, ...(target === undefined ? {} : { target: token(target) }) },
+      { actor, causes: [this.instances.get(actor)?.lastEvent] })
+    return denied(code, message)
+  }
+
+  private record(from: string, kind: string, text: string): void {
+    this.history.push({ seq: this.history.length + 1, from, kind, text: clip(text) })
+  }
+
+  // ---- the run
+
+  /** Register the top-level conversation. It holds the owner's post for the whole run. */
+  adoptRoot(instance: string): void {
+    if (this.posts.get(this.rights.owner)!.instance !== null) throw denied('ROOT_EXISTS', 'a managed run has one top-level conversation')
+    this.instances.set(instance, { id: instance, role: this.rights.owner, name: 'lead', live: true })
+    this.posts.get(this.rights.owner)!.instance = instance
+  }
+
+  /** The assignment reaches the team now: time zero. */
+  commission(brief: string): void {
+    this.assertReady()
+    const root = this.posts.get(this.rights.owner)!.instance
+    if (root === null) throw denied('ROOT_MISSING', 'no top-level conversation')
+    this.brief = brief
+    this.zero = this.host.now()
+    const start = this.emit('run-start', {
+      utc: new Date().toISOString(), clock: 'process-monotonic', arm: this.manifest.arm, owner: this.rights.owner,
+      posts: [...this.posts.keys()], max_calls: { requested: this.manifest.max_calls, effective: this.gate.limit },
+      model_ref: this.manifest.model_ref, coverage: this.coverage(),
+    })
+    this.instances.get(root)!.lastEvent = this.emit('assign', { post: this.rights.owner, previous: null, instance: root }, { causes: [start] })
+  }
+
+  /** Stop all work for good. The first reason stands. */
+  close(code: string, message: string): void {
+    if (this.closed !== undefined) return
+    this.closed = denied(code, message)
+    this.emit('authorize', { operation: 'continue', allowed: false, code })
+    this.gate.close(this.closed)
+    this.stopped.abort(this.closed)
+    this.host.stopAll(message)
+  }
+
+  /** The top-level conversation handed back control. */
+  finish(failed: boolean): RunReport {
+    for (const call of [...this.calls.values()]) this.endCall(call, 'unfinished')
+    this.emit('run-state', {
+      fatal: failed && this.closed === undefined ? null : false, hard: this.closed !== undefined, pending: this.jobs.size > 0,
+      authority_ended: null, waiting: null, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
+    })
+    return this.report()
+  }
+
+  private coverage(): Coverage {
+    return {
+      observer: this.observer, numerical: this.metered ? 'provider' : 'unmetered',
+      review_packets: this.rights.reviews.length === 0 ? 'not-applicable' : this.packets === undefined ? 'runtime' : 'provider',
+      physical_cores: 'not-enforced-here', capacity: 'not-enforced-here',
+    }
+  }
+
+  report(): RunReport {
+    const missing = [...this.missing]
+    if (this.observer !== 'attached') missing.unshift(`observer ${this.observer}`)
+    return {
+      run_id: this.manifest.run_id, arm: this.manifest.arm, qualified: missing.length === 0, missing, coverage: this.coverage(),
+      events: this.events.length, calls: this.counters.get('call-') ?? 0, spent_us: this.metered ? this.spent : null,
+      stop: this.closed?.code ?? null,
+    }
+  }
+
+  // ---- instances
+
+  /** Whether a new or reopened session belongs to this run. */
+  admits(instance: string): boolean { return this.instances.get(instance)?.live === true && this.closed === undefined }
+  roleOf(instance: string): Role | undefined { return this.instances.get(instance)?.role }
+  isReviewer(instance: string): boolean { return this.instances.get(instance)?.review !== undefined }
+  isOwner(instance: string): boolean { return this.posts.get(this.rights.owner)?.instance === instance }
+
+  /** Refuse an operation by an agent that is not a live member. */
+  private member(actor: string, operation: string): Instance {
+    const instance = this.instances.get(actor)
+    if (this.closed !== undefined) throw this.refuse(actor, operation, this.closed.code, 'This run has ended.')
+    if (instance === undefined) throw this.refuse(actor, operation, 'NOT_A_MEMBER', 'This agent is not part of the managed team.')
+    if (!instance.live) throw this.refuse(actor, operation, 'INSTANCE_RETIRED', 'Another instance has taken over this post.')
+    return instance
+  }
+
+  private owner(actor: string, operation: string, target?: string): Instance {
+    const instance = this.member(actor, operation)
+    if (!this.isOwner(actor)) throw this.refuse(actor, operation, 'OWNER_ONLY', `Only the ${this.rights.owner} may do this.`, target)
+    return instance
+  }
+
+  /** Run membership changes one at a time. */
+  private change<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.membership.then(work, work)
+    this.membership = run.catch(() => undefined)
+    return run
+  }
+
+  /** Refuse a tool call the policy handles as a whole. Team tools check the rest themselves. */
+  checkTool(actor: string, operation: string, refusal: { code: string; reason: string } | undefined): void {
+    this.member(actor, operation)
+    if (refusal !== undefined) throw this.refuse(actor, operation, refusal.code, refusal.reason)
+  }
+
+  // ---- model calls
+
+  /** Admit one model call: wait for a slot, then report its start. Rejects when the call must not happen. */
+  async startCall(actor: string, route: Route, signal?: AbortSignal): Promise<Call> {
+    const instance = this.member(actor, 'model-call')
+    if (this.route === undefined && route.purpose === 'conversation') {
+      this.route = { provider: route.provider, model: route.model, effort: route.effort }
+    }
+    const locked = this.route
+    if (locked === undefined || route.provider !== locked.provider || route.model !== locked.model
+        || (route.purpose === 'conversation' && route.effort !== locked.effort)) {
+      throw this.refuse(actor, 'model-call', 'MODEL_LOCKED', 'Every call of this run uses the model settings it started with.')
+    }
+    this.settleCall(actor)
+    // A design post is one seat, whichever instance sits on it. Each reviewer has a seat of its own.
+    const asked = this.time()
+    const admission = await this.gate.acquire(instance.review === undefined ? instance.role : actor, signal)
+    try {
+      this.member(actor, 'model-call')
+    } catch (error) {
+      admission.release()
+      throw error
+    }
+    const id = this.next('call-')
+    const open = instance.review === undefined ? [...this.tasks.values()].filter(task => task.post === instance.role && !task.done) : []
+    const review = instance.review
+    const start = this.emit('call-start', {
+      call: id, model: token(route.model), started_us: this.time(), ...(open.length === 1 ? { task_id: open[0]!.id } : {}),
+    }, { actor, causes: review === undefined ? [instance.lastEvent, open.length === 1 ? open[0]!.event : undefined] : [review.invite] })
+    instance.lastEvent = start
+    this.emit('call-route', { call: id, provider: route.provider, model: route.model, reasoning_effort: route.effort, purpose: route.purpose },
+      { causes: [start] })
+    if (admission.waitedFor !== undefined) {
+      this.emit('call-wait', { call: id, waited_us: this.time() - asked, reason: admission.waitedFor }, { causes: [start] })
+    }
+    const call: OpenCall = { id, instance: actor, start, admission }
+    this.calls.set(id, call)
+    if (review !== undefined) this.deliverPacket(instance, review)
+    return {
+      id, instance: actor,
+      // A reviewer seals its judgment in the tool call that follows its answer, so its call stays open until the step ends.
+      end: (outcome) => { if (review === undefined) this.endCall(call, outcome); else call.streamed ??= outcome },
+    }
+  }
+
+  /** End a call that was kept open for the rest of its step. */
+  settleCall(actor: string): void {
+    for (const call of [...this.calls.values()]) {
+      if (call.instance === actor && call.streamed !== undefined) this.endCall(call, call.streamed)
+    }
+  }
+
+  private endCall(call: OpenCall, outcome: string): void {
+    if (!this.calls.delete(call.id)) return
+    const end = this.emit('call-end', { call: call.id, ended_us: this.time(), provider_us: null }, { actor: call.instance, causes: [call.start] })
+    this.emit('call-outcome', { call: call.id, outcome: token(outcome) }, { causes: [end] })
+    const instance = this.instances.get(call.instance)
+    if (instance !== undefined) instance.lastEvent = end
+    call.admission.release()
+  }
+
+  // ---- questions
+
+  /** Report a question to the user before anything filters it, and the host's neutral answer. */
+  question(actor: string, text: string): string {
+    const refusal = this.emit('authorize', { operation: 'question', allowed: false, code: 'USER_UNAVAILABLE' },
+      { actor, causes: [this.instances.get(actor)?.lastEvent] })
+    const logical = this.next('q')
+    const request = this.emit('signal', {
+      kind: 'request', logical_id: logical, transmission: this.next('tx'), recipient: 'user', text: clip(text) || '(no text)',
+    }, { causes: [refusal] })
+    this.emit('signal', {
+      kind: 'reply', logical_id: this.next('reply'), transmission: this.next('tx'), recipient: 'team', text: NEUTRAL_REPLY, sender: 'host',
+      request_id: logical,
+    }, { causes: [request] })
+    return NEUTRAL_REPLY
+  }
+
+  // ---- the team
+
+  private post(actor: string, operation: string, name: string): Post {
+    const post = this.posts.get(name)
+    if (post === undefined || post.dissolved) {
+      throw this.refuse(actor, operation, 'POST_UNKNOWN', `There is no post ${JSON.stringify(name)}. Posts: ${this.openPosts().join(', ')}.`, name)
+    }
+    if (name === this.rights.owner) throw this.refuse(actor, operation, 'OWNER_POST', `The ${name}'s post cannot be a target.`, name)
+    return post
+  }
+
+  private openPosts(): string[] { return [...this.posts].filter(([, post]) => !post.dissolved).map(([name]) => name) }
+
+  private async seat(actor: string, name: string, post: Post, prompt: string, label: string, cause: string, signal: AbortSignal): Promise<string> {
+    const id = this.host.newInstance()
+    const previous = post.instance
+    const generation = this.next(`${name}#`).split('#')[1]!
+    // Runtime names are unique in the run, so a successor's name shows its generation.
+    const instance: Instance = { id, role: name, name: generation === '1' ? name : `${name.slice(0, 27)}-${generation}`, live: true }
+    this.instances.set(id, instance)
+    post.instance = id
+    instance.lastEvent = this.emit('assign', { post: name, previous, instance: id }, { actor, causes: [cause] })
+    try {
+      await this.host.start({ instance: id, name: instance.name, label, kind: 'post', prompt, signal })
+    } catch (error) {
+      instance.live = false
+      throw error
+    }
+    return id
+  }
+
+  /** Give a post work: to its current instance if it has one, else to a fresh one. */
+  private async dispatch(actor: string, name: string, post: Post, task: Task, text: string, cause: string, signal: AbortSignal): Promise<void> {
+    const current = post.instance === null ? undefined : this.instances.get(post.instance)
+    if (current?.live === true) return this.host.send(actor, current.id, text, signal)
+    await this.seat(actor, name, post, this.briefing(name, text, [...this.tasks.values()].filter(t => t.post === name && !t.done && t !== task)),
+      `${name}: ${task.id}`, cause, signal)
+  }
+
+  /** The first message of a fresh instance. */
+  private briefing(post: string, text: string, others: readonly Task[] = []): string {
+    return [`You hold the post ${post}. The lead assigns your work and decides what the team delivers.`,
+      ...(this.brief === '' ? [] : ['', 'The assignment, as the team received it:', this.brief]),
+      '', text,
+      ...others.flatMap(task => ['', taskText(task)])].join('\n')
+  }
+
+  delegate(actor: string, input: { post: string; task_id: string; brief: string }, signal: AbortSignal): Promise<string> {
+    return this.change(async () => {
+      this.owner(actor, 'delegate', input.post)
+      if (!this.rights.delegate) throw this.refuse(actor, 'delegate', 'CAPABILITY_ABSENT', 'This run has a single designer.')
+      const post = this.post(actor, 'delegate', input.post)
+      if (!TOKEN.test(input.task_id)) throw this.refuse(actor, 'delegate', 'TASK_INVALID', 'task_id must be a short identifier.')
+      const known = this.tasks.get(input.task_id)
+      if (known?.done === true) throw this.refuse(actor, 'delegate', 'TASK_DONE', 'That task is finished. Use a new task_id.', input.task_id)
+      if (known !== undefined && known.post !== input.post) {
+        throw this.refuse(actor, 'delegate', 'TASK_OWNED', `That task belongs to ${known.post}.`, input.task_id)
+      }
+      const cause = this.authorize(actor, 'delegate', input.post)
+      const text = `Task ${input.task_id}:\n${input.brief}`
+      if (known !== undefined) {
+        this.record(this.rights.owner, `follow-up on ${known.id} for ${input.post}`, input.brief)
+        await this.dispatch(actor, input.post, post, known, text, cause, signal)
+        return `Sent to ${input.post} as a follow-up on ${known.id}.`
+      }
+      const event = this.emit('delegate', { task_id: input.task_id, post: input.post }, { actor, causes: [cause] })
+      const task: Task = { id: input.task_id, post: input.post, brief: input.brief, done: false, event }
+      this.tasks.set(task.id, task)
+      this.record(this.rights.owner, `task ${task.id} for ${input.post}`, input.brief)
+      await this.dispatch(actor, input.post, post, task, text, event, signal)
+      return `${input.post} has task ${task.id}. Its result arrives as a message.`
+    })
+  }
+
+  /** Put a fresh instance on a post. The post keeps its tasks. */
+  replace(actor: string, input: { post: string; handoff?: string }, signal: AbortSignal): Promise<string> {
+    return this.change(async () => {
+      this.owner(actor, 'replace', input.post)
+      if (!this.rights.replace) throw this.refuse(actor, 'replace', 'CAPABILITY_ABSENT', 'This run does not replace instances.', input.post)
+      const post = this.post(actor, 'replace', input.post)
+      if (post.instance === null) throw this.refuse(actor, 'replace', 'POST_VACANT', 'Nobody holds that post yet. Delegate a task to it.', input.post)
+      const cause = this.authorize(actor, 'replace', input.post)
+      await this.retire(post.instance)
+      const open = [...this.tasks.values()].filter(task => task.post === input.post && !task.done)
+      this.record(this.rights.owner, `replacement on ${input.post}`, input.handoff ?? '')
+      if (open.length === 0) return `${input.post} is free. The next task starts a fresh instance.`
+      const text = ['You take over this post from an earlier instance. Its unfinished tasks are yours now. Work already in the files stays valid.',
+        ...(input.handoff ? ['', 'Handoff from the lead:', input.handoff] : []),
+        ...open.flatMap(task => ['', taskText(task)])].join('\n')
+      await this.seat(actor, input.post, post, this.briefing(input.post, text), `${input.post}: takes over ${open.length} task(s)`, cause, signal)
+      return `A fresh instance holds ${input.post} and has ${open.map(task => task.id).join(', ')}.`
+    })
+  }
+
+  private async retire(id: string): Promise<void> {
+    const instance = this.instances.get(id)
+    if (instance === undefined || !instance.live) return
+    instance.live = false
+    await this.host.retire(id)
+    for (const call of [...this.calls.values()]) if (call.instance === id) this.endCall(call, 'retired')
+  }
+
+  /** Add or dissolve a post, or move a live task. */
+  reorganize(actor: string, input: { action: 'add-post' | 'dissolve-post' | 'move-task'; post: string; task_id?: string }, signal: AbortSignal): Promise<string> {
+    return this.change(async () => {
+      this.owner(actor, input.action, input.post)
+      if (!this.rights.reorganize) {
+        throw this.refuse(actor, input.action, 'CAPABILITY_ABSENT', 'The posts and their tasks are fixed in this run.', input.post)
+      }
+      if (input.action === 'add-post') {
+        if (!POST_NAME.test(input.post) || RESERVED_POSTS.has(input.post)) {
+          throw this.refuse(actor, input.action, 'POST_INVALID', 'A post name has at most 32 lower-case letters, digits and hyphens.', input.post)
+        }
+        const known = this.posts.get(input.post)
+        if (known?.dissolved === false) throw this.refuse(actor, input.action, 'POST_EXISTS', 'That post exists.', input.post)
+        this.authorize(actor, input.action, input.post)
+        if (known === undefined) this.posts.set(input.post, { instance: null, dissolved: false })
+        else known.dissolved = false
+        return `The team has the post ${input.post}. Its first task starts an instance.`
+      }
+      const post = this.post(actor, input.action, input.post)
+      if (input.action === 'dissolve-post') {
+        const open = [...this.tasks.values()].filter(task => task.post === input.post && !task.done)
+        if (open.length > 0) {
+          throw this.refuse(actor, input.action, 'TASKS_OPEN', `Move its unfinished tasks first: ${open.map(task => task.id).join(', ')}.`, input.post)
+        }
+        this.authorize(actor, input.action, input.post)
+        post.dissolved = true
+        if (post.instance !== null) await this.retire(post.instance)
+        return `The post ${input.post} is dissolved.`
+      }
+      const task = this.tasks.get(input.task_id ?? '')
+      if (task === undefined || task.done) throw this.refuse(actor, input.action, 'TASK_UNKNOWN', 'There is no unfinished task with that task_id.', input.task_id)
+      if (task.post === input.post) throw this.refuse(actor, input.action, 'TASK_OWNED', 'That post already has the task.', input.task_id)
+      const cause = this.authorize(actor, input.action, task.id)
+      const from = task.post
+      task.post = input.post
+      task.event = this.emit('reassign', { task_id: task.id, post: input.post }, { actor, causes: [cause, task.event] })
+      this.record(this.rights.owner, `task ${task.id} moved from ${from} to ${input.post}`, '')
+      await this.dispatch(actor, input.post, post, task, `This task moves to you from ${from}.\n${taskText(task)}`, task.event, signal)
+      return `${input.post} has task ${task.id}. ${from} no longer holds it.`
+    })
+  }
+
+  finishTask(actor: string, input: { task_id: string; result: string }): string {
+    const instance = this.member(actor, 'finish-task')
+    const task = this.tasks.get(input.task_id)
+    if (task === undefined || task.done) throw this.refuse(actor, 'finish-task', 'TASK_UNKNOWN', 'There is no unfinished task with that task_id.', input.task_id)
+    if (task.post !== instance.role) throw this.refuse(actor, 'finish-task', 'TASK_OWNED', `That task belongs to ${task.post}.`, input.task_id)
+    const cause = this.authorize(actor, 'finish-task', task.id)
+    task.done = true
+    this.emit('finish-task', { task_id: task.id }, { actor, causes: [cause, task.event] })
+    this.record(task.post, `task ${task.id} finished`, input.result)
+    return `Task ${task.id} is finished.`
+  }
+
+  /** A message between members, which is part of the shared history. Reviewers send and receive none. */
+  message(actor: string, target: string, text: string): void {
+    const sender = this.member(actor, 'message')
+    if (!this.rights.delegate) throw this.refuse(actor, 'message', 'CAPABILITY_ABSENT', 'This run has a single designer.')
+    const to = [...this.instances.values()].find(instance => instance.name === target || instance.id === target)
+    if (to === undefined || to.review !== undefined || !to.live) {
+      throw this.refuse(actor, 'message', 'RECIPIENT_UNKNOWN', 'Message a post that has a live instance.', target)
+    }
+    this.record(sender.role, `message to ${to.role}`, text)
+  }
+
+  /** The closing answer of an instance, as its team sees it. */
+  reported(id: string, text: string): void {
+    const instance = this.instances.get(id)
+    if (instance !== undefined && instance.review === undefined && text !== '') this.record(instance.role, 'report', text)
+  }
+
+  status(actor: string): object {
+    this.member(actor, 'status')
+    return {
+      you: this.roleOf(actor),
+      posts: this.openPosts().map(name => ({ post: name, held: this.instances.get(this.posts.get(name)!.instance ?? '')?.live === true })),
+      tasks: [...this.tasks.values()].map(({ id, post, done }) => ({ task_id: id, post, done })),
+      calls: { active: this.gate.active, limit: this.gate.limit },
+      ...(this.metered ? { numerical: { spent_us: this.spent, budget_us: this.manifest.budget_us, running_jobs: [...this.jobs.keys()] } } : {}),
+      elapsed_us: this.time(), wall_limit_us: this.manifest.wall_limit_us,
+    }
+  }
+
+  readHistory(actor: string, after = 0): readonly HistoryEntry[] {
+    this.member(actor, 'history')
+    if (!this.rights.sharedHistory) throw this.refuse(actor, 'history', 'CAPABILITY_ABSENT', 'This run has a single designer.')
+    return this.history.filter(entry => entry.seq > after)
+  }
+
+  // ---- numerical work
+
+  /** Run one numerical job. `command` never enters an event. */
+  async runJob(actor: string, input: { kind: JobKind; input_sha256: string; task_id?: string; argv: readonly string[]; cwd: string },
+               signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
+    const instance = this.member(actor, 'numerical-job')
+    if (instance.review !== undefined) throw this.refuse(actor, 'numerical-job', 'REVIEWER_READ_ONLY', 'A reviewer cannot run numerical work.')
+    const provider = this.numerical
+    if (provider === undefined) throw this.refuse(actor, 'numerical-job', 'NUMERICAL_PROVIDER_REQUIRED', 'No numerical provider is connected.')
+    if (!JOB_KINDS.includes(input.kind) || !DIGEST.test(input.input_sha256)) throw this.refuse(actor, 'numerical-job', 'JOB_INVALID', 'Invalid job kind or input digest.')
+    if (input.task_id !== undefined) {
+      const task = this.tasks.get(input.task_id)
+      if (task === undefined || task.done || task.post !== instance.role) {
+        throw this.refuse(actor, 'numerical-job', 'TASK_UNKNOWN', 'Your post has no unfinished task with that task_id.', input.task_id)
+      }
+    }
+    const cause = this.authorize(actor, 'numerical-job')
+    const id = this.next('job-')
+    const event = this.emit('job', {
+      job: id, kind: input.kind, input_sha256: input.input_sha256, ...(input.task_id === undefined ? {} : { task_id: input.task_id }),
+    }, { actor, causes: [cause] })
+    const job: Job = { id, event, terminal: false }
+    this.jobs.set(id, job)
+    const before = this.spent
+    const stop = AbortSignal.any([signal, this.stopped.signal])
+    const cancel = (): void => {
+      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined ? actor : HOST_ACTOR, causes: [event] })
+    }
+    stop.addEventListener('abort', cancel, { once: true })
+    if (stop.aborted) cancel()
+    const executions = new Set<string>()
+    try {
+      for (let attempt = 1, last = event; ; attempt++) {
+        const track = { execution: undefined as string | undefined, receipt: undefined as Receipt | undefined, last, failed: undefined as Error | undefined }
+        const accept = (receipt: Receipt): void => { this.receive(job, attempt, input.input_sha256, executions, track, receipt) }
+        const result = await provider.run({
+          run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
+          remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
+          physical_cores: this.manifest.physical_cores, argv: input.argv, cwd: input.cwd,
+        }, {
+          signal: stop,
+          // A provider's own loop must not break on a bad receipt; the job fails when `run` returns.
+          onReceipt: (receipt) => { try { accept(receipt) } catch (error) { track.failed ??= error as Error } },
+        })
+        if (track.failed !== undefined) throw track.failed
+        accept(result.receipt)
+        const receipt = track.receipt!
+        if (receipt.status === 'running' || receipt.reconciled !== true) {
+          throw this.badReceipt(id, 'the provider returned without a reconciled terminal receipt')
+        }
+        last = track.last
+        if (track.execution !== undefined) executions.add(track.execution)
+        // One repeat, and only of an attempt whose cost is settled and that left nothing behind.
+        if (receipt.status === 'transient' && attempt === 1 && receipt.result_sha256 === undefined
+            && receipt.measurements === undefined && !stop.aborted) {
+          last = this.emit('retry', { job: id }, { causes: [last] })
+          job.terminal = false
+          continue
+        }
+        this.record(instance.role, `job ${id} (${input.kind}) ${receipt.status}`, receipt.measurements === undefined ? '' : canonicalJson(receipt.measurements))
+        return { job: id, receipt, charged_us: this.spent - before, ...(receipt.status === 'succeeded' && result.output !== undefined ? { output: result.output } : {}) }
+      }
+    } catch (error) {
+      if (!(error instanceof RunControlError)) this.missing.add(`numerical receipt of ${id}`)
+      throw error
+    } finally {
+      stop.removeEventListener('abort', cancel)
+      this.jobs.delete(id)
+    }
+  }
+
+  private badReceipt(job: string, why: string): RunControlError {
+    this.missing.add(`numerical receipt of ${job}`)
+    return this.refuse(HOST_ACTOR, 'receipt', 'RECEIPT_INVALID', why, job)
+  }
+
+  /** Check a cumulative counter, charge what it adds and report it. */
+  private receive(job: Job, attempt: number, input: string, used: ReadonlySet<string>,
+                  track: { execution: string | undefined; receipt: Receipt | undefined; last: string }, receipt: Receipt): void {
+    const bad = (why: string): never => { throw this.badReceipt(job.id, why) }
+    const before = track.receipt
+    if (before !== undefined && canonicalJson(before) === canonicalJson(receipt)) return
+    const known = ['run_id', 'job', 'attempt', 'execution', 'input_sha256', 'status', 'verified', 'started_us', 'user_us', 'system_us',
+      'wall_us', 'reconciled', 'result_sha256', 'measurements', 'step']
+    if (Object.keys(receipt).some(key => !known.includes(key))) bad('a receipt has an unknown field')
+    if (receipt.run_id !== this.manifest.run_id || receipt.job !== job.id || receipt.attempt !== attempt || receipt.input_sha256 !== input) {
+      bad('a receipt names another job')
+    }
+    if (typeof receipt.execution !== 'string' || !TOKEN.test(receipt.execution) || used.has(receipt.execution)
+        || (track.execution !== undefined && receipt.execution !== track.execution)) bad('every attempt needs one execution ID of its own')
+    if (!['running', 'succeeded', 'failed', 'cancelled', 'transient'].includes(receipt.status) || typeof receipt.verified !== 'boolean') bad('a receipt has an invalid status')
+    for (const key of ['started_us', 'user_us', 'system_us', 'wall_us'] as const) {
+      if (!Number.isSafeInteger(receipt[key]) || receipt[key] < (before === undefined ? 0 : before[key])) bad('a cumulative counter went backwards')
+    }
+    if (before !== undefined && before.status !== 'running') bad('a receipt followed the terminal one')
+    if (receipt.status === 'running' && (receipt.reconciled !== undefined || receipt.result_sha256 !== undefined || receipt.measurements !== undefined)) {
+      bad('a running receipt carries a result')
+    }
+    track.execution = receipt.execution
+    track.receipt = receipt
+    job.terminal = receipt.status !== 'running'
+    this.spent += receipt.user_us + receipt.system_us - (before === undefined ? 0 : before.user_us + before.system_us)
+    if (!receipt.verified) this.missing.add('verified numerical receipts')
+    track.last = this.emit('receipt', receipt, { causes: [track.last] })
+    if (receipt.measurements !== undefined) {
+      this.evidence.push({ event: track.last, job: job.id, readings: receipt.measurements })
+      for (const review of this.reviews.values()) {
+        review.late.push(job.id)
+        this.emit('review-late', { review: review.id, receipt: track.last }, { causes: [track.last] })
+      }
+    }
+    if (this.spent >= this.manifest.budget_us) this.close('CPU_BUDGET_REACHED', 'The optical CPU budget is used up.')
+  }
+
+  // ---- reviews
+
+  /**
+   * Run one independent review. The reviewer is a fresh session whose only tool seals its judgment. A mission reviewer
+   * first sees the brief and the raw readings alone; rules, ranking, explanations and spend follow once that judgment is
+   * sealed. Both stages keep the evidence cut of the request.
+   */
+  async review(actor: string, input: { kind: ReviewKind; rules?: string; explanations?: string; ranking?: readonly string[] },
+               signal: AbortSignal): Promise<object> {
+    this.owner(actor, 'review', input.kind)
+    if (!this.rights.reviews.includes(input.kind)) {
+      throw this.refuse(actor, 'review', 'CAPABILITY_ABSENT', `This run has no independent ${input.kind} review.`, input.kind)
+    }
+    const cut = [...this.evidence]
+    const mission = input.kind === 'mission'
+    let rank: string[] | undefined
+    if (mission) {
+      if (!input.rules || !input.explanations) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'A mission review needs rules and explanations.', input.kind)
+      const jobs = cut.map(item => item.job)
+      const ranking = input.ranking ?? []
+      if (ranking.length !== jobs.length || new Set(ranking).size !== jobs.length || !ranking.every(job => jobs.includes(job))) {
+        throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rank every job that has readings exactly once: ${jobs.join(', ') || 'none'}.`, input.kind)
+      }
+      rank = ranking.map(job => cut.find(item => item.job === job)!.event)
+    } else if (input.rules !== undefined || input.explanations !== undefined || input.ranking !== undefined) {
+      throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'An optical review takes no rules, ranking or explanations. It reads the technical history.', input.kind)
+    }
+    const cause = this.authorize(actor, 'review', input.kind)
+    const id = this.next('review-')
+    const reviewer = this.host.newInstance()
+    const lastCut = this.events.at(-1)!.source_id
+    const stated = { review: id, kind: input.kind, instance: reviewer,
+      ...(mission ? { rules: clip(input.rules!), explanations: clip(input.explanations!), rank: rank! } : {}) }
+    const own = this.packetOf(cut, stated)
+    const frozen = this.packets === undefined ? own : await this.packets.freeze(stated)
+    if (mission !== (frozen.disclosure !== undefined)) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'The review packet has the wrong stages.', input.kind)
+    this.owner(actor, 'review', input.kind)
+    const invite = this.emit('invite', stated, { actor, causes: [cause, ...(rank ?? [])] })
+    const review: Review = {
+      id, kind: input.kind, cut: lastCut, source: this.packets === undefined ? 'runtime' : 'provider', delivered: {}, judgments: [], late: [], invite,
+      packets: { initial: canonicalJson(frozen.initial), ...(mission ? { disclosure: canonicalJson(frozen.disclosure) } : {}) },
+    }
+    // Readings that arrived while a provider froze its packet are not in it either.
+    for (const item of this.evidence.slice(cut.length)) review.late.push(item.job)
+    this.reviews.set(id, review)
+    this.instances.set(reviewer, { id: reviewer, role: input.kind, name: id, review, live: true, lastEvent: invite })
+    try {
+      const run = await this.host.start({ instance: reviewer, name: id, label: `${input.kind} review`, kind: 'review', prompt: reviewPrompt(review), signal })
+      const stop = AbortSignal.any([signal, this.stopped.signal])
+      await Promise.race([run.done.catch(() => undefined), new Promise<void>((resolve) => {
+        if (stop.aborted) resolve()
+        else stop.addEventListener('abort', () => resolve(), { once: true })
+      })])
+    } finally {
+      this.reviews.delete(id)
+      await this.retire(reviewer)
+    }
+    const complete = review.judgments.length === Object.keys(review.packets).length
+    this.record(input.kind, `review ${id}${complete ? '' : ' (incomplete)'}`, review.judgments.map(j => `${j.stage}: ${j.verdict}. ${j.finding}`).join('\n'))
+    return {
+      review: id, kind: input.kind, complete, judgments: review.judgments,
+      ...(review.late.length === 0 ? {} : { results_after_the_cut: [...new Set(review.late)] }),
+      ...(complete ? {} : { note: 'The reviewer ended without sealing every stage. Do not report this review as done.' }),
+    }
+  }
+
+  private packetOf(cut: readonly Evidence[], input: { kind: ReviewKind; rules?: string; explanations?: string; rank?: readonly string[] }):
+    { initial: object; disclosure?: object } {
+    // Aliases follow the readings alone, so no order, name or job number reaches the first view.
+    const ordered = [...cut].sort((a, b) => {
+      const [x, y] = [canonicalDigest(a.readings), canonicalDigest(b.readings)]
+      return x < y ? -1 : x > y ? 1 : 0
+    })
+    const alias = new Map(ordered.map((item, i) => [item.event, `case-${i}`]))
+    const { capacity, budget_us, wall_limit_us, physical_cores } = this.manifest
+    const initial = {
+      brief: this.brief, constraints: { capacity, budget_us, wall_limit_us, physical_cores },
+      raw: ordered.map(item => ({ case: alias.get(item.event)!, readings: item.readings })),
+    }
+    if (input.kind === 'optical') return { initial: { ...initial, technical_history: this.history } }
+    return { initial, disclosure: {
+      initial_sha256: canonicalDigest(initial), rules: input.rules, rank: input.rank!.map(event => alias.get(event)!),
+      explanations: input.explanations, spent_us: this.metered ? this.spent : null,
+    } }
+  }
+
+  /** Report the material of the stage a reviewer's call is about to read. */
+  private deliverPacket(instance: Instance, review: Review): void {
+    const stage: Stage | undefined = review.delivered.initial === undefined ? 'initial'
+      : review.judgments.length === 1 && review.packets.disclosure !== undefined && review.delivered.disclosure === undefined ? 'disclosure' : undefined
+    if (stage === undefined) return
+    const sha256 = canonicalDigest(JSON.parse(review.packets[stage]!))
+    review.delivered[stage] = sha256
+    const packet = this.emit('packet', { review: review.id, stage, fresh: true }, { actor: instance.id })
+    this.emit('review-material', { review: review.id, stage, sha256, cut: review.cut, source: review.source }, { causes: [packet] })
+  }
+
+  /** Seal one stage. The answer to a sealed first mission judgment is the disclosure. */
+  submit(actor: string, input: { stage: Stage; verdict: Verdict; finding: string }): string {
+    const instance = this.member(actor, 'judgment')
+    const review = instance.review
+    if (review === undefined) throw this.refuse(actor, 'judgment', 'REVIEWER_ONLY', 'Only a reviewer seals a judgment.')
+    const stage = input.stage
+    if (review.packets[stage] === undefined || review.delivered[stage] === undefined) {
+      throw this.refuse(actor, 'judgment', 'DISCLOSURE_DENIED', 'That stage is not open. Judge the material you have.', review.id)
+    }
+    if (review.judgments.some(judgment => judgment.stage === stage)) {
+      throw this.refuse(actor, 'judgment', 'JUDGMENT_SEALED', 'That judgment is sealed and cannot change.', review.id)
+    }
+    if (input.finding.trim() === '' || input.finding.length > PUBLIC_TEXT_MAX) {
+      throw this.refuse(actor, 'judgment', 'REVIEW_INVALID', `A finding needs 1 to ${PUBLIC_TEXT_MAX} characters.`, review.id)
+    }
+    review.judgments.push({ stage, verdict: input.verdict, finding: input.finding })
+    this.emit('judgment', { review: review.id, stage, delivery_sha256: review.delivered[stage], verdict: input.verdict, finding: input.finding }, { actor })
+    if (stage === 'initial' && review.packets.disclosure !== undefined) {
+      return 'Your first judgment is sealed. Below are the team\'s rules, ranking, explanations and spend at the same evidence cut. '
+        + 'Judge again: say what you keep, what you change and why. Then submit stage "disclosure".\n\n' + review.packets.disclosure
+    }
+    return 'Your judgment is sealed. The review is complete.'
+  }
+}
+
+const taskText = (task: Task): string => `Task ${task.id}:\n${task.brief}`
+
+/** First line of every reviewer's first message. */
+export const REVIEW_OPENING = 'Independent review. Judge only the material in this message.'
+
+function reviewPrompt(review: Review): string {
+  const mission = review.kind === 'mission'
+  return [REVIEW_OPENING, mission
+    ? 'You see the original brief, the public limits and raw readings under neutral case names. State whether the readings meet the goal, what is doubtful, what evidence is missing and what could be done.'
+    : 'You see the original brief, the public limits, raw readings and the technical history. Judge the optical reasoning and name tests that would tell competing explanations apart.',
+  'Seal your judgment with review_submit, stage "initial". It cannot change afterwards.'
+    + (mission ? ' More material follows after that.' : ''),
+  '', review.packets.initial].join('\n')
+}
