@@ -2,7 +2,7 @@
 // numerical jobs. Nothing is computed and no CPU time is measured; the counters are fixed numbers.
 //
 // The job's command is `synthetic MODE [MS]`: `ok` succeeds after MS, `transient` fails once without a result and then
-// succeeds, `rewind` sends a counter that goes backwards.
+// succeeds, `rewind` sends a counter that goes backwards, `silent` never returns, not even when it is told to stop.
 import { appendFileSync } from 'node:fs'
 
 export const name = 'run-probe'
@@ -11,6 +11,7 @@ export const inject = ['osOpticsRunControl']
 export function apply(ctx, config) {
   const control = ctx.osOpticsRunControl
   if (config.events) control.observe(event => { appendFileSync(config.events, JSON.stringify(event) + '\n') })
+  if (config.rejects) control.observe(async event => { if (event.action === config.rejects) throw new Error('the sink failed') })
   if (config.meter) control.provideNumerical(syntheticProvider())
 }
 
@@ -26,6 +27,7 @@ export function syntheticProvider() {
       }
       const running = { ...base, status: 'running', user_us: 20000, system_us: 4000, wall_us: 1000 }
       onReceipt(running)
+      if (mode === 'silent') return new Promise(() => {})
       if (mode === 'rewind') onReceipt({ ...running, user_us: 10000 })
       await new Promise(resolve => {
         const timer = setTimeout(resolve, Number(ms))

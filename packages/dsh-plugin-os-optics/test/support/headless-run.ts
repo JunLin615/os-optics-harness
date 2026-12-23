@@ -18,9 +18,9 @@ type Options = { trial?: string; resume?: string; lan?: boolean; stdin?: boolean
   /** A run manifest file for `OS_OPTICS_RUN_MANIFEST`. */
   manifest?: string }
 
-export async function fixture(t: TestContext, { rows = '', retries = 0 }: {
+export async function fixture(t: TestContext, { rows = '', patch = text => text }: {
   /** Extra rows of the private profile. */ rows?: string
-  /** Repeats the model provider itself allows. */ retries?: number } = {}) {
+  /** Changes the rest of the private profile. */ patch?: (text: string) => string } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'oso-cli-'))
   const home = join(root, 'private')
   const workspace = join(root, 'workspace')
@@ -31,7 +31,7 @@ export async function fixture(t: TestContext, { rows = '', retries = 0 }: {
     rmSync(root, { recursive: true, force: true, maxRetries: 4 })
   })
   for (const folder of [workspace, profile, join(root, 'tmp'), join(root, 'data')]) mkdirSync(folder, { recursive: true })
-  writeFileSync(join(profile, 'cordis.patch.yml'), profilePatch(mock.baseURL, { gui: false }).replace('maxRetries: 0', `maxRetries: ${retries}`) + rows)
+  writeFileSync(join(profile, 'cordis.patch.yml'), patch(profilePatch(mock.baseURL, { gui: false })) + rows)
   const base = {
     HOME: root, USERPROFILE: root, DSH_HOME: home, DSH_AGENTS_HOME: join(root, 'agents'),
     OS_OPTICS_DATA_DIR: join(root, 'data'), OS_OPTICS_MOCK_API_KEY: 'test-only',

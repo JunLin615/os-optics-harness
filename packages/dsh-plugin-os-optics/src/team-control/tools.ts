@@ -130,11 +130,13 @@ export function teamTools(controller: RunController, folderOf: (agent: Agent, si
       },
       async execute(args, exec) {
         const actor = caller(exec)
-        if (args.command.length === 0) throw new RunControlError('JOB_INVALID', 'The command is empty.')
+        if (args.command.length === 0) throw controller.invalidJob(actor, new RunControlError('JOB_INVALID', 'The command is empty.'))
         const cwd = await folderOf(exec.agent!, exec.signal)
+        const input_sha256 = await inputDigest(args.command, args.inputs ?? [], cwd)
+          .catch((error: unknown) => { throw controller.invalidJob(actor, error) })
         const { job, receipt, output: result, charged_us } = await controller.runJob(actor, {
           kind: args.kind as typeof JOB_KINDS[number], argv: args.command, cwd, ...(args.task_id === undefined ? {} : { task_id: args.task_id }),
-          input_sha256: await inputDigest(args.command, args.inputs ?? [], cwd),
+          input_sha256,
         }, exec.signal)
         return say({ job, status: receipt.status, charged_us, ...(receipt.measurements === undefined ? {} : { readings: receipt.measurements }),
                      ...(result === undefined ? {} : { output: result }) })

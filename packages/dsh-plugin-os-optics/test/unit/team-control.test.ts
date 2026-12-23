@@ -8,7 +8,7 @@ import { apply as applyWorkbench } from '../../src/index.ts'
 import { CallGate } from '../../src/team-control/call-gate.ts'
 import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts'
 import { canonicalDigest, canonicalJson } from '../../src/team-control/canonical.ts'
-import { parseManifest, RUN_ENV, RunControlError, type NumericalProvider, type Receipt, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
+import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type NumericalProvider, type Receipt, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
 import { NEUTRAL_REPLY, RunController, type TeamHost } from '../../src/team-control/controller.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
 import { portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
@@ -118,15 +118,28 @@ describe('shell rules', () => {
     assert.deepEqual(shellCommands('cat > a.py <<\'EOF\'\nimport os; run()\nEOF\nls'), [['cat', '>', 'a.py', '<<EOF'], ['ls']])
     assert.deepEqual(shellCommands('if test -f x; then `node y`; fi').map(words => words[0]), ['test', 'node', '$'])
     assert.deepEqual(shellCommands('echo $((1+2)) 2>&1 # python'), [['echo', '$', '2>&1']])
+    // A quoted operator starts no here-document, and an unquoted tag leaves substitutions in the body active.
+    assert.deepEqual(shellCommands('echo "see << EOF"\nnode x').map(words => words[0]), ['echo', 'node'])
+    assert.deepEqual(shellCommands('cat <<EOF\n$(node x) `node y`\nEOF\nls').map(words => words[0]), ['cat', 'node', 'node', 'ls'])
+    assert.deepEqual(shellCommands("cat <<-'E F'\n\t$(node x)\n\tE F\nls").map(words => words[0]), ['cat', 'ls'])
+    assert.deepEqual(shellCommands('git commit -m "$(cat <<\'EOF\'\nit\'s (done\nEOF\n)" && ls').map(words => words[0]), ['cat', 'git', 'ls'])
+    // Without a terminator, or in arithmetic, `<<` hides nothing.
+    assert.deepEqual(shellCommands('cat <<EOF\nnode x').map(words => words[0]), ['cat', 'node'])
+    assert.deepEqual(shellCommands('((a << b))\nnode x\nb').map(words => words[0]), ['node', 'b'])
+    assert.deepEqual(shellCommands('echo $(( $(node x) + 1 ))').map(words => words[0]), ['node', 'echo'])
+    assert.deepEqual(shellCommands('echo $((node x); (ls))').map(words => words[0]), ['node', 'ls', 'echo'])
   })
 
   test('a metered shell only handles files', () => {
     const metered = (command: string) => shellRefusal(command, { owner: true, metered: true })?.code
-    for (const command of ['ls -la', 'cat > run.py <<EOF\nprint(1)\nEOF', 'os-optics-kit node log HEAD', 'mkdir -p out && cp a out/', 'echo "$(date) hello"']) {
+    for (const command of ['ls -la', 'cat > run.py <<EOF\nprint(1)\nEOF', 'os-optics-kit node log HEAD', 'mkdir -p out && cp a out/', 'echo "$(date) hello"',
+      "sed -n '1,5p' a.txt", "sed -i 's/one/some/g' a.txt", 'git -C sub log -3', "cat > notes.md <<'EOF'\nuse $(python3 x)\nEOF"]) {
       assert.equal(metered(command), undefined, command)
     }
     for (const command of ['python3 run.py', 'FOO=1 ./solve', 'ls; os-optics-kit optimize x.json', 'find . -exec python {} +', 'xargs python',
-      'echo "$(python3 x)"', 'bash -c "python x"', 'cat x | node -', '(python x)']) {
+      'echo "$(python3 x)"', 'bash -c "python x"', 'cat x | node -', '(python x)',
+      'cat <<EOF\n$(python3 -c "print(1)")\nEOF', 'echo "see << EOF"\npython3 x.py', 'echo $(( $(python3 x) ))', 'cat <(python3 x)',
+      "sed '1e python3 x' a", "sed 's/a/python3 x/e' a", "git -c alias.x='!python3 x' x", 'rg --pre python3 x', 'sort --compress-program=python3 x']) {
       assert.equal(metered(command), 'NUMERICAL_ROUTE_REQUIRED', command)
     }
     assert.equal(shellRefusal('python3 run.py', { owner: true, metered: false }), undefined)
@@ -139,6 +152,16 @@ describe('shell rules', () => {
     assert.equal(rule('os-optics-kit node portfolio close', true), undefined)
     assert.equal(rule('os-optics-kit node portfolio status', false), undefined)
     assert.equal(rule('os-optics-kit node portfolio event receipt', true), 'HOST_ONLY')
+    for (const command of ['bash -c "os-optics-kit node portfolio close"', "sh -lc 'cd x; os-optics-kit node portfolio close'",
+      'cat <<EOF\n$(os-optics-kit node portfolio close)\nEOF', 'bash <<EOF\nos-optics-kit node portfolio close\nEOF', 'eval "os-optics-kit node portfolio close"',
+      'echo "os-optics-kit node portfolio close" | bash', 'bash <<< "os-optics-kit node portfolio close"', "timeout 5 bash -c \"bash -c 'os-optics-kit node portfolio close'\"",
+      'env -S "os-optics-kit node portfolio close"', 'python3 -mos_optics_kit node portfolio close']) {
+      assert.equal(rule(command, false), 'OWNER_ONLY', command)
+      assert.equal(rule(command, true), undefined, command)
+    }
+    assert.equal(rule("cat > note.md <<'EOF'\nThe lead runs: os-optics-kit node portfolio close\nEOF", false), undefined)
+    assert.equal(rule(`${'sh '.repeat(400)}x`, false), undefined)
+    assert.equal(portfolioRefusal(['bash', '-c', 'os-optics-kit node portfolio close'], false)?.code, 'OWNER_ONLY')
     assert.equal(portfolioRefusal(['/opt/bin/os-optics-kit', 'node', 'portfolio', 'add', 'x'], false)?.code, 'OWNER_ONLY')
   })
 })
@@ -152,6 +175,7 @@ function setup(change: Partial<RunManifest> = {}, provider: Partial<NumericalPro
   const manifest = { ...MANIFEST, ...change }
   let clock = 0
   let sessions = 0
+  let failing = false
   const log: string[] = []
   const starts: { instance: string; name: string; kind: string; prompt: string; end(): void }[] = []
   const events: RunEvent[] = []
@@ -159,6 +183,7 @@ function setup(change: Partial<RunManifest> = {}, provider: Partial<NumericalPro
     now: () => clock += 10,
     newInstance: () => `s${++sessions}`,
     async start(spec) {
+      if (failing) { failing = false; throw new Error('no start') }
       let end = (): void => {}
       const done = new Promise<void>((resolve) => { end = resolve })
       starts.push({ ...spec, end })
@@ -175,16 +200,18 @@ function setup(change: Partial<RunManifest> = {}, provider: Partial<NumericalPro
   }
   controller.adoptRoot('root')
   controller.commission('The brief.')
-  return { controller, events, starts, log, of: (action: string) => events.filter(event => event.action === action).map(event => event.args as any) }
+  return { controller, events, starts, log, failNextStart: () => { failing = true }, of: (action: string) => events.filter(event => event.action === action).map(event => event.args as any) }
 }
 
 function receiptOf(request: { run_id: string; job: string; attempt: number; input_sha256: string }, change: Partial<Receipt>): Receipt {
   return {
     run_id: request.run_id, job: request.job, attempt: request.attempt, execution: `x-${request.job}-${request.attempt}`,
     input_sha256: request.input_sha256, status: 'succeeded', verified: true, started_us: 1, user_us: 30, system_us: 5, wall_us: 50, reconciled: true,
-    measurements: [{ quantity: 'mtf', unit: '1', value: Number(request.job.slice(4)) / 10 }], ...change,
+    ...(change.status === undefined || change.status === 'succeeded' ? { result_sha256: 'b'.repeat(64) } : {}),
+    ...(change.status === undefined || change.status === 'succeeded' ? READINGS(request.job) : {}), ...change,
   }
 }
+const READINGS = (job: string): Pick<Receipt, 'measurements'> => ({ measurements: [{ quantity: 'mtf', unit: '1', value: Number(job.slice(4)) / 10 }] })
 const JOB = { kind: 'optics' as const, input_sha256: 'a'.repeat(64), argv: ['x'], cwd: '/w' }
 
 describe('controller', () => {
@@ -254,13 +281,11 @@ describe('controller', () => {
     const attempts: number[] = []
     const { controller, of } = setup({}, { async run(request, { onReceipt }) {
       attempts.push(request.attempt)
-      const running = receiptOf(request, { status: 'running', user_us: 20, system_us: 4, reconciled: undefined, measurements: undefined })
+      const running = receiptOf(request, { status: 'running', user_us: 20, system_us: 4 })
       delete (running as any).reconciled
-      delete (running as any).measurements
       onReceipt(running)
       onReceipt(running)
       const end = receiptOf(request, request.attempt === 1 ? { status: 'transient' } : {})
-      if (request.attempt === 1) delete (end as any).measurements
       onReceipt(end)
       return { receipt: end, output: 'text' }
     } })
@@ -277,8 +302,12 @@ describe('controller', () => {
     const failing = setup({}, { async run(request) { runs++; return { receipt: receiptOf(request, { status: 'failed' }), output: 'secret' } } })
     const failed = await failing.controller.runJob('root', JOB, never)
     assert.deepEqual([runs, failed.receipt.status, failed.output], [1, 'failed', undefined])
-    for (const change of [{ user_us: -1 }, { job: 'job-9' }, { reconciled: false }, { status: 'running' as const }, { extra: 1 }]) {
-      const broken = setup({}, { run: async request => ({ receipt: receiptOf(request, change as Partial<Receipt>) }) })
+    for (const change of [{ user_us: -1 }, { job: 'job-9' }, { reconciled: false }, { status: 'running' as const }, { extra: 1 },
+      { result_sha256: undefined }, { status: 'failed' as const, ...READINGS('job-1') },
+      { measurements: [{ quantity: 'mtf', unit: '1', value: 0.4, label: 'made by lens-designer' }] },
+      { measurements: [{ quantity: 'best-one', unit: '1', value: 0.4 }] }, { measurements: [{ quantity: 'mtf', unit: 'job-1', value: 0.4 }] },
+      { measurements: [{ quantity: 'mtf', unit: '1', value: '0.4' }] }, { measurements: [{ quantity: 'mtf', unit: '1', value: 0.4, axis: 'mine' }] }]) {
+      const broken = setup({}, { run: async request => ({ receipt: receiptOf(request, change as unknown as Partial<Receipt>) }) })
       await assert.rejects(broken.controller.runJob('root', JOB, never), code('RECEIPT_INVALID'), JSON.stringify(change))
       assert.ok(!broken.controller.report().qualified)
     }
@@ -341,6 +370,74 @@ describe('controller', () => {
     starts[0]!.end()
     const result: any = await pending
     assert.deepEqual([result.complete, result.judgments], [false, []])
+  })
+
+  test('a stop does not wait for a provider that ignores it', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const silent = setup({}, { run: () => new Promise(() => {}) })
+    const job = silent.controller.runJob('root', JOB, never)
+    const lost = assert.rejects(job, code('PROVIDER_UNRESPONSIVE'))
+    silent.controller.close('WALL_LIMIT_REACHED', 'over')
+    t.mock.timers.tick(PROVIDER_GRACE_MS)
+    await lost
+    const report = silent.controller.finish(true)
+    assert.deepEqual([report.stop, report.failed, report.missing], ['WALL_LIMIT_REACHED', true, ['numerical receipt of job-1']])
+    assert.equal(silent.of('run-state')[0].pending, true, 'the job may still run')
+
+    const prompt = setup({}, { run: (request, { signal }) => new Promise((resolve) => {
+      signal.addEventListener('abort', () => { resolve({ receipt: receiptOf(request, { status: 'cancelled' }) }) })
+    }) })
+    const cancelled = prompt.controller.runJob('root', JOB, never)
+    prompt.controller.close('WALL_LIMIT_REACHED', 'over')
+    assert.equal((await cancelled).receipt.status, 'cancelled')
+    assert.ok(prompt.controller.finish(true).qualified)
+
+    const review = setup({ arm: 'Full' })
+    let told: AbortSignal | undefined
+    review.controller.providePackets({ name: 'stuck', freeze: (_request, { signal }) => { told = signal; return new Promise(() => {}) } })
+    const stuck = assert.rejects(review.controller.review('root', { kind: 'optical' }, never), code('REVIEW_STOPPED'))
+    review.controller.close('WALL_LIMIT_REACHED', 'over')
+    t.mock.timers.tick(0)
+    await stuck
+    assert.equal(told?.aborted, true)
+  })
+
+  test('a fresh instance gets the whole task with a follow-up, and names never clash', async () => {
+    const { controller, starts } = setup({ arm: 'Full' })
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'Explore.' }, never)
+    await controller.replace('root', { post: 'lens-designer' }, never)
+    assert.equal(starts[1]!.name, 'lens-designer-2')
+    await assert.rejects(controller.reorganize('root', { action: 'add-post', post: 'lens-designer-2' }, never), code('POST_INVALID'))
+    await controller.reorganize('root', { action: 'add-post', post: 'lens-designer-3' }, never)
+    await controller.replace('root', { post: 'lens-designer' }, never)
+    assert.equal(starts[2]!.name, 'lens-designer-4')
+
+    const failing = setup()
+    failing.failNextStart()
+    await assert.rejects(failing.controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'Explore.' }, never), /no start/)
+    await failing.controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'Go on.' }, never)
+    assert.match(failing.starts[0]!.prompt, /Task t1:\nExplore\.[^]*Go on\./)
+  })
+
+  test('review texts that are too long are refused, not cut', async () => {
+    const { controller } = setup({ arm: 'Full' })
+    await controller.runJob('root', JOB, never)
+    const long = 'x'.repeat(16_385)
+    await assert.rejects(controller.review('root', { kind: 'mission', rules: long, explanations: 'e', ranking: ['job-1'] }, never), code('REVIEW_INVALID'))
+  })
+
+  test('an observer that rejects later or leaves early shows in the report', async () => {
+    const later = setup()
+    later.controller.observe(async () => { throw new Error('sink') })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(later.controller.report().missing, ['observer failed'])
+    const { controller } = setup()
+    const leave = controller.observe(() => {})
+    leave()
+    assert.ok(controller.report().qualified, 'another sink is still there')
+    const alone = new RunController({ ...MANIFEST, meter: 'manual' }, capabilitiesOf(MANIFEST, trialFor(MANIFEST, {}).effective), {} as TeamHost)
+    alone.observe(() => {})()
+    assert.deepEqual(alone.report().missing, ['observer detached'])
   })
 
   test('an absent or failing observer leaves the run unqualified but working', async () => {

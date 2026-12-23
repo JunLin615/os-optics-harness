@@ -11,6 +11,7 @@ import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -18,6 +19,7 @@ import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type { Trial } from '../farema.ts'
 import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
@@ -210,14 +212,17 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
 
   ctx.on('llm/stream', (options, next) => gated(controller, options, next), { prepend: true })
   ctx.on('session/event', (session, event) => { if (event.type === 'step/end') controller.settleCall(session.id) })
-  // The provider's own retry policy applies, but never beyond one repeat of an attempt, and never to a refusal.
-  const repeated = new Map<string, string>()
+  // A transient failure may be repeated once, if the provider's retry policy repeats it at all. A full context may be
+  // compacted once. Nothing else is repeated, whatever that policy says.
+  const repeated = new Map<string, Set<string>>()
   ctx.on('agent/request-error', async ({ agent, turn, step, failure }, next) => {
-    if (failure.code.startsWith(FAILURE)) return undefined
-    if (!TRANSIENT.has(failure.code)) return next()
-    const at = `${turn}:${step}`
-    if (repeated.get(agent.id) === at) return undefined
-    repeated.set(agent.id, at)
+    const reason = failure.code === CONTEXT_WINDOW_EXCEEDED_CODE ? 'context' : TRANSIENT.has(failure.code) ? 'transient' : undefined
+    if (reason === undefined) return undefined
+    const at = `${turn}:${step}:${reason}`
+    const past = repeated.get(agent.id) ?? new Set()
+    repeated.set(agent.id, past)
+    if (past.has(at)) return undefined
+    past.add(at)
     return next()
   }, { prepend: true })
   ctx.on('agent/pre-step', async (_payload, next) => {
@@ -248,6 +253,15 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     return undefined
   }
   const unanswered = new WeakSet<object>()
+  // A tool that asks for approval while it runs, such as for a wider sandbox. The runtime logs every such request before it
+  // decides, under any approval policy. The answer is always no.
+  const asked = new Set<string>()
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'approval/asked' || controller.roleOf(session.id) === undefined) return
+    controller.question(session.id, event.data.reason ?? `Approve ${event.data.toolName}?`)
+    if (event.data.callId !== undefined) asked.add(`${session.id}:${event.data.callId}`)
+  })
+  ctx.on('approval/request', async () => 'rejected', { prepend: true })
   const ask = (exec: ToolExecution, agent: Agent, question: string) => {
     unanswered.add(exec)
     return { kind: 'deny' as const, reason: controller.question(agent.id, question), info: { name: INFO_NAME, code: 'USER_UNAVAILABLE' } }
@@ -272,7 +286,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   ctx.on('tools/post-execute', async (exec, _result, next) => {
     const decision = await next()
     // The agent reads the neutral reply and nothing else.
-    if (unanswered.has(exec)) return { kind: 'accept', content: [{ type: 'text', text: NEUTRAL_REPLY }] }
+    if (unanswered.has(exec) || asked.delete(`${exec.agent?.id}:${exec.callId}`)) return { kind: 'accept', content: [{ type: 'text', text: NEUTRAL_REPLY }] }
     const contexts = decision.additionalContexts
     return contexts?.some(message => NUDGES.has(message.source.kind))
       ? { ...decision, additionalContexts: contexts.filter(message => !NUDGES.has(message.source.kind)) } : decision

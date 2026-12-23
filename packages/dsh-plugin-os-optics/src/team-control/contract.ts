@@ -79,9 +79,14 @@ export type Role = 'host' | ReviewKind | DesignPost
 export type JobKind = 'optics' | 'external' | 'optimizer' | 'proxy' | 'tolerance' | 'cache'
 export const JOB_KINDS: readonly JobKind[] = Object.freeze(['optics', 'external', 'optimizer', 'proxy', 'tolerance', 'cache'])
 
+/** The quantities a reading may have, with the unit of each, as in the Kit's ledger. */
+export const READING_UNITS = Object.freeze({
+  mtf: '1', illumination: '1', distortion: '1', ttl: 'mm', rear: 'mm', efl: 'mm', f_number: '1', yield: '1', throughput: '1',
+} as const)
+
 /** One raw reading that may enter a blind review packet: typed numbers only, no names or free text. */
 export interface Reading {
-  readonly quantity: string
+  readonly quantity: keyof typeof READING_UNITS
   readonly unit: string
   readonly value: number | null
   readonly field?: number
@@ -103,7 +108,9 @@ export interface Receipt {
   readonly system_us: number
   readonly wall_us: number
   readonly reconciled?: boolean
+  /** Required on, and only allowed with, `succeeded`. */
   readonly result_sha256?: string
+  /** Only with `succeeded`. */
   readonly measurements?: readonly Reading[]
   readonly step?: number
 }
@@ -173,15 +180,19 @@ export type RunEvent = { readonly [A in keyof ArgsOf]: {
   readonly causes: readonly string[]
 } }[keyof ArgsOf]
 
-/** The passive sink. It is called synchronously at the policy boundary; what it returns is ignored. */
-export type Observe = (event: RunEvent) => void
+/**
+ * The passive sink, called synchronously at the policy boundary. A sink that throws or whose promise rejects is dropped and
+ * leaves the run unqualified. It never stops the run.
+ */
+export type Observe = (event: RunEvent) => unknown
 export const HOST_ACTOR = 'host-1'
 
 // ---- coverage
 
 /** What this runtime enforces, observes or leaves to somebody else in one run. */
 export interface Coverage {
-  readonly observer: 'attached' | 'absent' | 'failed'
+  /** `detached`: the last sink left before the end. */
+  readonly observer: 'attached' | 'absent' | 'detached' | 'failed'
   readonly numerical: 'provider' | 'unmetered'
   readonly review_packets: 'runtime' | 'provider' | 'not-applicable'
   /** Neither is enforced by this plugin; the host or the numerical provider must do it. */
@@ -199,10 +210,15 @@ export interface RunReport {
   readonly events: number
   readonly calls: number
   readonly spent_us: number | null
+  /** The limit that stopped the run. */
   readonly stop: string | null
+  /** Whether the conversation ended without a completed answer: by a limit, an error or an interruption. */
+  readonly failed: boolean
 }
 
 // ---- the numerical provider
+
+export const PROVIDER_GRACE_MS = 5000
 
 /** One authorized execution. `argv` and `cwd` stay on this machine and are never part of an event. */
 export interface NumericalRequest {
@@ -226,7 +242,11 @@ export interface NumericalResult {
   /** Text returned to the calling agent, for a finished job only. */
   readonly output?: string
 }
-/** Whoever runs and measures numerical work. The runtime checks authority and limits before it calls `run`. */
+/**
+ * Whoever runs and measures numerical work. The runtime checks authority and limits before it calls `run`. When `signal`
+ * aborts, the provider stops the work and returns its final receipt within {@link PROVIDER_GRACE_MS}. After that the run
+ * goes on without it and reports the receipt as missing.
+ */
 export interface NumericalProvider {
   readonly name: string
   readonly meter: Exclude<Meter, 'manual'>
@@ -236,6 +256,6 @@ export interface NumericalProvider {
 /** Freezes the material of one review. The Kit's own packets can be supplied here; by default the runtime builds them. */
 export interface ReviewPacketProvider {
   readonly name: string
-  freeze(request: { review: string; kind: ReviewKind; instance: string; rules?: string; explanations?: string; rank?: readonly string[] }):
-    Promise<{ initial: unknown; disclosure?: unknown }>
+  freeze(request: { review: string; kind: ReviewKind; instance: string; rules?: string; explanations?: string; rank?: readonly string[] },
+         host: { signal: AbortSignal }): Promise<{ initial: unknown; disclosure?: unknown }>
 }

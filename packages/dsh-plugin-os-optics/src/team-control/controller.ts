@@ -9,7 +9,7 @@ import { CallGate, type Admission } from './call-gate.ts'
 import { canonicalDigest, canonicalJson } from './canonical.ts'
 import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
 import {
-  DIGEST, HOST_ACTOR, JOB_KINDS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
+  DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, READING_UNITS, RunControlError, TOKEN,
   type Coverage, type DesignPost, type DiagnosticArgs, type JobKind, type LedgerArgs, type NumericalProvider, type Observe,
   type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
 } from './contract.ts'
@@ -65,6 +65,32 @@ const POST_NAME = /^[a-z][a-z0-9-]{0,31}$/
 
 const denied = (code: string, message: string): RunControlError => new RunControlError(code, message)
 const clip = (text: string): string => text.length > PUBLIC_TEXT_MAX ? text.slice(0, PUBLIC_TEXT_MAX) : text
+
+/** `work`, or an error once `signal` has aborted and `graceMs` more have passed. What the work does later is ignored. */
+function within<T>(work: Promise<T>, signal: AbortSignal, graceMs: number, late: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let timer: NodeJS.Timeout | undefined
+    const stopped = (): void => { timer = setTimeout(() => { reject(late()) }, graceMs) }
+    const clear = (): void => { clearTimeout(timer); signal.removeEventListener('abort', stopped) }
+    work.then((value) => { clear(); resolve(value) }, (error: unknown) => { clear(); reject(error as Error) })
+    if (signal.aborted) stopped()
+    else signal.addEventListener('abort', stopped, { once: true })
+  })
+}
+
+/** Whether these are typed raw readings and nothing else, which is all that may cross into a blind packet. */
+function validReadings(rows: unknown): boolean {
+  const number = (value: unknown): boolean => typeof value === 'number' && Number.isFinite(value)
+  return Array.isArray(rows) && rows.every((row: Record<string, unknown> | null) => row !== null && typeof row === 'object'
+    && Object.keys(row).every(key => ['quantity', 'unit', 'value', 'field', 'axis', 'wavelength_nm'].includes(key))
+    && typeof row.quantity === 'string' && Object.hasOwn(READING_UNITS, row.quantity)
+    && row.unit === READING_UNITS[row.quantity as keyof typeof READING_UNITS]
+    && (row.value === null || number(row.value))
+    && (row.field === undefined || (Number.isSafeInteger(row.field) && row.field as number >= 0))
+    && (row.axis === undefined || ['radial', 'perpendicular', 'x', 'y'].includes(row.axis as string))
+    && (row.wavelength_nm === undefined || (number(row.wavelength_nm) && row.wavelength_nm as number > 0)))
+}
+
 const token = (text: string): string => text.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 128) || 'unknown'
 
 export class RunController {
@@ -93,6 +119,9 @@ export class RunController {
   private at = 0
   private spent = 0
   private closed: RunControlError | undefined
+  /** Set at the end; nothing is reported after it. */
+  private finished = false
+  private failed = false
   private membership: Promise<unknown> = Promise.resolve()
 
   readonly manifest: RunManifest
@@ -114,10 +143,12 @@ export class RunController {
 
   /** Attach a passive sink. It first receives everything reported so far. */
   observe(sink: Observe): () => void {
-    if (this.observer === 'absent') this.observer = 'attached'
+    if (this.observer !== 'failed') this.observer = 'attached'
     this.sinks.add(sink)
     for (const event of [...this.events]) this.deliver(sink, event)
-    return () => { this.sinks.delete(sink) }
+    return () => {
+      if (this.sinks.delete(sink) && this.sinks.size === 0 && this.observer === 'attached' && !this.finished) this.observer = 'detached'
+    }
   }
 
   provideNumerical(provider: NumericalProvider): void {
@@ -142,11 +173,15 @@ export class RunController {
   }
 
   private deliver(sink: Observe, event: RunEvent): void {
-    try {
-      sink(event)
-    } catch {
+    const failed = (): void => {
       this.sinks.delete(sink)
       this.observer = 'failed'
+    }
+    try {
+      const result = sink(event)
+      if (result !== undefined) void Promise.resolve(result).catch(failed)
+    } catch {
+      failed()
     }
   }
 
@@ -226,11 +261,13 @@ export class RunController {
 
   /** The top-level conversation handed back control. */
   finish(failed: boolean): RunReport {
+    this.failed = failed || this.closed !== undefined
     for (const call of [...this.calls.values()]) this.endCall(call, 'unfinished')
     this.emit('run-state', {
       fatal: failed && this.closed === undefined ? null : false, hard: this.closed !== undefined, pending: this.jobs.size > 0,
       authority_ended: null, waiting: null, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
     })
+    this.finished = true
     return this.report()
   }
 
@@ -248,7 +285,7 @@ export class RunController {
     return {
       run_id: this.manifest.run_id, arm: this.manifest.arm, qualified: missing.length === 0, missing, coverage: this.coverage(),
       events: this.events.length, calls: this.counters.get('call-') ?? 0, spent_us: this.metered ? this.spent : null,
-      stop: this.closed?.code ?? null,
+      stop: this.closed?.code ?? null, failed: this.failed,
     }
   }
 
@@ -379,12 +416,18 @@ export class RunController {
 
   private openPosts(): string[] { return [...this.posts].filter(([, post]) => !post.dissolved).map(([name]) => name) }
 
+  /** Runtime names are unique in the run, so a successor gets a number that no instance or post has. */
+  private runtimeName(post: string): string {
+    const used = new Set([...this.instances.values()].map(instance => instance.name))
+    for (let n = 1, name = post; ; name = `${post.slice(0, 27)}-${++n}`) {
+      if (!used.has(name) && (n === 1 || !this.posts.has(name))) return name
+    }
+  }
+
   private async seat(actor: string, name: string, post: Post, prompt: string, label: string, cause: string, signal: AbortSignal): Promise<string> {
     const id = this.host.newInstance()
     const previous = post.instance
-    const generation = this.next(`${name}#`).split('#')[1]!
-    // Runtime names are unique in the run, so a successor's name shows its generation.
-    const instance: Instance = { id, role: name, name: generation === '1' ? name : `${name.slice(0, 27)}-${generation}`, live: true }
+    const instance: Instance = { id, role: name, name: this.runtimeName(name), live: true }
     this.instances.set(id, instance)
     post.instance = id
     instance.lastEvent = this.emit('assign', { post: name, previous, instance: id }, { actor, causes: [cause] })
@@ -428,7 +471,9 @@ export class RunController {
       const text = `Task ${input.task_id}:\n${input.brief}`
       if (known !== undefined) {
         this.record(this.rights.owner, `follow-up on ${known.id} for ${input.post}`, input.brief)
-        await this.dispatch(actor, input.post, post, known, text, cause, signal)
+        const holder = post.instance === null ? undefined : this.instances.get(post.instance)
+        // A fresh instance has not seen the task itself.
+        await this.dispatch(actor, input.post, post, known, holder?.live === true ? text : `${taskText(known)}\n\nFollow-up:\n${input.brief}`, cause, signal)
         return `Sent to ${input.post} as a follow-up on ${known.id}.`
       }
       const event = this.emit('delegate', { task_id: input.task_id, post: input.post }, { actor, causes: [cause] })
@@ -480,6 +525,9 @@ export class RunController {
           throw this.refuse(actor, input.action, 'POST_INVALID', 'A post name has at most 32 lower-case letters, digits and hyphens.', input.post)
         }
         const known = this.posts.get(input.post)
+        if (known === undefined && [...this.instances.values()].some(instance => instance.name === input.post)) {
+          throw this.refuse(actor, input.action, 'POST_INVALID', 'An instance has that name. Choose another one.', input.post)
+        }
         if (known?.dissolved === false) throw this.refuse(actor, input.action, 'POST_EXISTS', 'That post exists.', input.post)
         this.authorize(actor, input.action, input.post)
         if (known === undefined) this.posts.set(input.post, { instance: null, dissolved: false })
@@ -588,11 +636,12 @@ export class RunController {
     stop.addEventListener('abort', cancel, { once: true })
     if (stop.aborted) cancel()
     const executions = new Set<string>()
+    let abandoned = false
     try {
       for (let attempt = 1, last = event; ; attempt++) {
         const track = { execution: undefined as string | undefined, receipt: undefined as Receipt | undefined, last, failed: undefined as Error | undefined }
         const accept = (receipt: Receipt): void => { this.receive(job, attempt, input.input_sha256, executions, track, receipt) }
-        const result = await provider.run({
+        const running = provider.run({
           run_id: this.manifest.run_id, job: id, attempt, kind: input.kind, input_sha256: input.input_sha256,
           remaining_us: Math.max(0, this.manifest.budget_us - this.spent), deadline_us: this.manifest.wall_limit_us, now_us: this.time(),
           physical_cores: this.manifest.physical_cores, argv: input.argv, cwd: input.cwd,
@@ -600,6 +649,11 @@ export class RunController {
           signal: stop,
           // A provider's own loop must not break on a bad receipt; the job fails when `run` returns.
           onReceipt: (receipt) => { try { accept(receipt) } catch (error) { track.failed ??= error as Error } },
+        })
+        const result = await within(running, stop, PROVIDER_GRACE_MS, () => {
+          abandoned = true
+          this.missing.add(`numerical receipt of ${id}`)
+          return denied('PROVIDER_UNRESPONSIVE', 'The numerical provider did not stop in time, so the cost of this job is unknown.')
         })
         if (track.failed !== undefined) throw track.failed
         accept(result.receipt)
@@ -624,8 +678,14 @@ export class RunController {
       throw error
     } finally {
       stop.removeEventListener('abort', cancel)
-      this.jobs.delete(id)
+      // A job whose provider went silent may still run, so it stays pending.
+      if (!abandoned) this.jobs.delete(id)
     }
+  }
+
+  /** Report a job that was refused before it had an input digest. */
+  invalidJob(actor: string, error: unknown): unknown {
+    return error instanceof RunControlError ? this.refuse(actor, 'numerical-job', error.code, error.message.slice(error.code.length + 2)) : error
   }
 
   private badReceipt(job: string, why: string): RunControlError {
@@ -636,6 +696,7 @@ export class RunController {
   /** Check a cumulative counter, charge what it adds and report it. */
   private receive(job: Job, attempt: number, input: string, used: ReadonlySet<string>,
                   track: { execution: string | undefined; receipt: Receipt | undefined; last: string }, receipt: Receipt): void {
+    if (this.finished) return
     const bad = (why: string): never => { throw this.badReceipt(job.id, why) }
     const before = track.receipt
     if (before !== undefined && canonicalJson(before) === canonicalJson(receipt)) return
@@ -655,13 +716,22 @@ export class RunController {
     if (receipt.status === 'running' && (receipt.reconciled !== undefined || receipt.result_sha256 !== undefined || receipt.measurements !== undefined)) {
       bad('a running receipt carries a result')
     }
+    if ((receipt.status === 'succeeded') !== (receipt.result_sha256 !== undefined)
+        || (receipt.result_sha256 !== undefined && (typeof receipt.result_sha256 !== 'string' || !DIGEST.test(receipt.result_sha256)))) {
+      bad('a succeeded receipt, and no other, names the digest of its result')
+    }
+    if (receipt.measurements !== undefined && (receipt.status !== 'succeeded' || !validReadings(receipt.measurements))) {
+      bad('readings must be typed numbers of a succeeded job')
+    }
+    if (receipt.step !== undefined && !Number.isSafeInteger(receipt.step)) bad('a receipt has an invalid step')
+    if (receipt.reconciled !== undefined && typeof receipt.reconciled !== 'boolean') bad('a receipt has an invalid reconciled flag')
     track.execution = receipt.execution
     track.receipt = receipt
     job.terminal = receipt.status !== 'running'
     this.spent += receipt.user_us + receipt.system_us - (before === undefined ? 0 : before.user_us + before.system_us)
     if (!receipt.verified) this.missing.add('verified numerical receipts')
     track.last = this.emit('receipt', receipt, { causes: [track.last] })
-    if (receipt.measurements !== undefined) {
+    if (receipt.measurements !== undefined && receipt.verified) {
       this.evidence.push({ event: track.last, job: job.id, readings: receipt.measurements })
       for (const review of this.reviews.values()) {
         review.late.push(job.id)
@@ -689,6 +759,9 @@ export class RunController {
     let rank: string[] | undefined
     if (mission) {
       if (!input.rules || !input.explanations) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'A mission review needs rules and explanations.', input.kind)
+      if (input.rules.length > PUBLIC_TEXT_MAX || input.explanations.length > PUBLIC_TEXT_MAX) {
+        throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules and explanations have at most ${PUBLIC_TEXT_MAX} characters each.`, input.kind)
+      }
       const jobs = cut.map(item => item.job)
       const ranking = input.ranking ?? []
       if (ranking.length !== jobs.length || new Set(ranking).size !== jobs.length || !ranking.every(job => jobs.includes(job))) {
@@ -703,9 +776,11 @@ export class RunController {
     const reviewer = this.host.newInstance()
     const lastCut = this.events.at(-1)!.source_id
     const stated = { review: id, kind: input.kind, instance: reviewer,
-      ...(mission ? { rules: clip(input.rules!), explanations: clip(input.explanations!), rank: rank! } : {}) }
+      ...(mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}) }
     const own = this.packetOf(cut, stated)
-    const frozen = this.packets === undefined ? own : await this.packets.freeze(stated)
+    const stop = AbortSignal.any([signal, this.stopped.signal])
+    const frozen = this.packets === undefined ? own : await within(this.packets.freeze(stated, { signal: stop }), stop, 0,
+      () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.'))
     if (mission !== (frozen.disclosure !== undefined)) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'The review packet has the wrong stages.', input.kind)
     this.owner(actor, 'review', input.kind)
     const invite = this.emit('invite', stated, { actor, causes: [cause, ...(rank ?? [])] })
@@ -719,7 +794,6 @@ export class RunController {
     this.instances.set(reviewer, { id: reviewer, role: input.kind, name: id, review, live: true, lastEvent: invite })
     try {
       const run = await this.host.start({ instance: reviewer, name: id, label: `${input.kind} review`, kind: 'review', prompt: reviewPrompt(review), signal })
-      const stop = AbortSignal.any([signal, this.stopped.signal])
       await Promise.race([run.done.catch(() => undefined), new Promise<void>((resolve) => {
         if (stop.aborted) resolve()
         else stop.addEventListener('abort', () => resolve(), { once: true })

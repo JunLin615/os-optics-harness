@@ -25,14 +25,16 @@ const question = { tool: 'ask_user_question', args: { questions: [{ id: 'q', hea
   options: [{ label: 'Short', description: 'a' }, { label: 'Long', description: 'b' }], multi_select: false }] } }
 const wait = { tool: 'wait_agent', args: { timeout_ms: 30_000 } }
 
-async function managed(t: TestContext, change: Partial<RunManifest> = {}, { probe = true, observe = true, retries = 0 } = {}) {
+async function managed(t: TestContext, change: Partial<RunManifest> = {}, 
+                       { probe = true, observe = true, rejects = 'null', patch = (text: string) => text } = {}) {
   const manifest = { ...MANIFEST, ...change }
   let events = ''
-  const setup = await fixture(t, { retries, rows: probe ? `- insert:
+  const setup = await fixture(t, { patch, rows: probe ? `- insert:
     - id: run-probe
       name: ./run-probe.mjs
       config:
         events: ${observe ? '!!js process.env.HOME + "/events.ndjson"' : 'null'}
+        rejects: ${rejects}
         meter: ${manifest.meter === 'manual' ? 'null' : manifest.meter}
 ` : '' })
   events = join(setup.root, 'events.ndjson')
@@ -92,14 +94,15 @@ test('B0 works alone: denied delegation, parallel jobs under serial calls, a neu
     [{ tool: 'subagent', args: { name: 'x', description: 'x', prompt: 'x' } }, { tool: 'team_delegate', args: { post: 'lens-designer', task_id: 't', brief: 'x' } },
       { tool: 'send_message', args: { agent: 'x', message: 'x' } }],
     [job('ok', 700), job('ok', 700)],
-    [question, { tool: 'bash', args: { command: 'python3 -c "print(1)"', description: 'compute' } }],
+    [question, { tool: 'bash', args: { command: 'python3 -c "print(1)"', description: 'compute' } },
+      { tool: 'numerical_job', args: { kind: 'optics', command: ['synthetic'], inputs: ['../run.json'] } }],
   ], 'The design is delivered.'))
   run.ok()
   consistent(run.log)
   assert.equal(run.children.length, 0)
   assert.equal(run.events.at(-1)?.text, 'The design is delivered.')
   assert.deepEqual(run.denied(), ['tool:subagent TOOL_DISABLED', 'tool:team_delegate CAPABILITY_ABSENT', 'tool:send_message CAPABILITY_ABSENT',
-    'question USER_UNAVAILABLE', 'tool:bash NUMERICAL_ROUTE_REQUIRED'])
+    'question USER_UNAVAILABLE', 'tool:bash NUMERICAL_ROUTE_REQUIRED', 'numerical-job JOB_INVALID'])
   for (const name of ['subagent', 'subagent_fork', 'workflow', 'create_goal', 'send_message', 'wait_agent', 'team_delegate', 'team_review', 'review_submit']) {
     assert.ok(!run.requests[0]?.toolNames.includes(name), name)
   }
@@ -257,11 +260,42 @@ test('the time limit cuts a model call in flight and starts nothing more', async
 })
 
 test('a failing model gets one automatic repeat, though the provider allows three', async t => {
-  const { start } = await managed(t, { arm: 'B0' }, { retries: 3 })
+  const { start } = await managed(t, { arm: 'B0' }, { patch: text => text.replace('maxRetries: 0', 'maxRetries: 3') })
   const run = await start('[os-optics-mock:server-error]')
   assert.equal(run.code, 1)
   assert.equal(run.requests.length, 2)
   assert.deepEqual(run.of('call-outcome').map(event => event.args.outcome), ['SERVER', 'SERVER'])
+})
+
+test('a refused credential is not repeated, even when the provider would always retry', async t => {
+  const { start } = await managed(t, { arm: 'B0', wall_limit_us: 20_000_000 }, { patch: text => text
+    .replace(/baseURL: (\S+)\/v1/, 'baseURL: $1/probe/auth/v1')
+    .replace(/mode: normal\n\s+maxRetries: 0/, 'mode: always\n          backoff: { initialDelayMs: 100, maxDelayMs: 200 }') })
+  const run = await start('Design.')
+  assert.equal(run.code, 1)
+  assert.deepEqual(run.of('call-outcome').map(event => event.args.outcome), ['AUTH'])
+  assert.deepEqual([run.report?.stop, run.report?.failed], [null, true])
+})
+
+test('the time limit ends the run although a provider ignores it, and the report says what is missing', async t => {
+  const { start } = await managed(t, { arm: 'B0', wall_limit_us: 3_000_000 })
+  const run = await start(script([[job('silent')]], 'Too late.'))
+  assert.equal(run.code, 1)
+  assert.deepEqual([run.report?.stop, run.report?.qualified, run.report?.failed, run.report?.missing],
+    ['WALL_LIMIT_REACHED', false, true, ['numerical receipt of job-1']])
+  assert.equal((run.log.at(-1)?.args as any).pending, true)
+})
+
+test('an approval asked inside a tool is a question to the user as well', async t => {
+  const { start } = await managed(t, { arm: 'B0' }, { rejects: 'signal' })
+  const run = await start(script([[{ tool: 'bash', args: { command: 'touch x.txt', description: 'write',
+    sandbox_permissions: 'danger-full-access', justification: 'May I write outside the workspace?' } }]], 'Done.'))
+  run.ok()
+  assert.deepEqual(run.denied(), ['question USER_UNAVAILABLE'])
+  assert.match(run.of('signal')[0].args.text, /May I write outside the workspace\?/)
+  assert.deepEqual(toolResults(run.trace), ['User unavailable.'])
+  // The second sink's promise rejected on that signal. The run went on and says so.
+  assert.deepEqual([run.report?.qualified, run.report?.missing], [false, ['observer failed']])
 })
 
 test('a run whose required controls are missing or conflict is refused before any model call', async t => {

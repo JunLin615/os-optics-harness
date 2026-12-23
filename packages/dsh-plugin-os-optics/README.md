@@ -155,8 +155,9 @@ An arm is a preset over [independent capabilities](src/team-control/capabilities
 mission review, shared reviewer context and disabled handoffs are refused.
 
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
-  A call without a free slot waits. All calls use the provider, model and effort of the first one. The
-  provider's retry policy applies, with at most one repeat of a failed attempt.
+  A call without a free slot waits. All calls use the provider, model and effort of the first one.
+  A transient failure is repeated once if the provider's retry policy repeats it, and a full context is compacted once. No other
+  failure is repeated.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
   post when a fresh instance takes over. The replaced instance can no longer call a model or a tool.
 - **Reviews.** The lead decides whether to have any. A reviewer is a fresh session with one tool, `review_submit`. Its composition has no
@@ -164,15 +165,18 @@ mission review, shared reviewer context and disabled handoffs are refused.
   under neutral names. Rules, ranking, explanations and spend follow after its first judgment is sealed. Later results are listed
   separately.
 - **Questions.** Nobody answers. A question is reported before it is filtered, and the agent reads only `User unavailable.`
-  Running jobs continue. The host sends no reminders, starts no reviewers and does not continue a finished run.
+  A tool that asks for approval gets the same answer. Running jobs continue. The host sends no reminders, starts no reviewers
+  and does not continue a finished run.
 - **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
   cumulative CPU receipts. The shell then only handles files. With `manual`, nothing is metered and the shell is unrestricted.
-- **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work.
+- **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
+  provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
 `provideNumerical(provider)` and `provideReviewPackets(provider)`. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
 The runner ends with one line on standard error, `OS Optics managed run: {...}`, that says whether every required control
-was present (`qualified`) and what was missing.
+was present (`qualified`), what was missing, which limit stopped the run (`stop`) and whether it ended without a completed
+answer (`failed`).
 
 The run stops before any model call when the manifest is invalid, the FAREMA settings conflict, the session is resumed or a
 required numerical provider is missing. The workbench refuses to start with a manifest.
@@ -181,7 +185,8 @@ Known limits:
 
 - This package ships no numerical provider and does not record events in a Kit ledger.
 - `physical_cores` and `capacity` are passed on, not enforced.
-- Shell rules read the command text. They are no sandbox, and a script can hide what it runs.
+- Shell rules read the command text, including text handed to another shell. They are no sandbox: a script file, a program's
+  own options or configuration, or text put together at run time can hide what runs.
 - The runtime does not report the provider's own time for a call, so `provider_us` is always null.
 - Whether the last answer asks the user for something is left unknown (`waiting: null`).
 

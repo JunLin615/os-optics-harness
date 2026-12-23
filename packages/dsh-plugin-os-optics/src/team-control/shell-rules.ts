@@ -14,20 +14,50 @@ const KEYWORDS: ReadonlySet<string> = new Set(['if', 'then', 'elif', 'else', 'fi
 /** Changes to the delivery portfolio, which only the owner may make. */
 const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(['init', 'add', 'remove', 'replace', 'restore', 'close', 'export'])
 
-/** Drop here-document bodies: they are data for the program that reads them, and that program is checked itself. */
-function withoutHeredocs(command: string): string {
-  const out: string[] = []
-  const open: { tag: string; tabs: boolean }[] = []
-  for (const line of command.split('\n')) {
-    const current = open[0]
-    if (current !== undefined) {
-      if ((current.tabs ? line.replace(/^\t+/, '') : line) === current.tag) open.shift()
-      continue
+/** Programs that run the text they are given as shell commands. */
+const SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh', 'fish', 'eval', 'env', 'pwsh', 'powershell', 'cmd'])
+/** Options and subcommands with which a file program starts another program. */
+const STARTERS: Readonly<Record<string, RegExp>> = {
+  find: /^-(?:exec|execdir|ok|okdir)$/,
+  git: /^(?:-c|-x|--exec\b.*|--config-env\b.*|--upload-pack\b.*|--receive-pack\b.*|config|bisect|submodule|filter-branch|difftool|mergetool)$/,
+  rg: /^--pre(?:=|$)/,
+  sort: /^--compress-prog/,
+}
+
+/** Whether a sed script runs a command: the `e` command, or the `e` flag of a substitution. */
+const sedRuns = (words: readonly string[]): boolean => words.slice(1).map(word => word.replace(/^(?:-[nrEsuz]*e|--expression=)/, ''))
+  .some(script => !script.startsWith('-') && (/(?:^|[;{}\n])\s*[\d$,~+]*(?:\/[^/]*\/)?\s*!?\s*e(?:\s|$)/.test(script)
+    || /[^\w\s][gpiImM\d]*e[gpiImM\d]*(?:$|[;}\n]|\sw\s)/.test(script)))
+
+interface Heredoc { readonly tag: string; readonly tabs: boolean; /** Substitutions in the body run. */ readonly expands: boolean }
+
+/** The here-document operator at `at`, with the index after its tag. An unusual tag is not recognized, so its body counts as commands. */
+function heredocAt(source: string, at: number): { doc: Heredoc; end: number } | undefined {
+  if (!source.startsWith('<<', at) || source[at + 2] === '<' || source[at - 1] === '<') return undefined
+  const hit = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\\$`\n]+)"|(\\?)([\w.+%!-]+))(?=[\s;&|<>()]|$)/.exec(source.slice(at, at + 200))
+  if (hit === null) return undefined
+  return { end: at + hit[0].length,
+           doc: { tag: hit[2] ?? hit[3] ?? hit[5]!, tabs: hit[1] === '-', expands: hit[5] !== undefined && hit[4] === '' } }
+}
+
+/** The bodies that start at `from`, and the index after the last terminator. Undefined when a terminator is missing. */
+function heredocBodies(source: string, from: number, docs: readonly Heredoc[]): { bodies: string[]; end: number } | undefined {
+  const bodies: string[] = []
+  let at = from
+  for (const doc of docs) {
+    const lines: string[] = []
+    for (;;) {
+      if (at >= source.length) return undefined
+      const stop = source.indexOf('\n', at)
+      const end = stop < 0 ? source.length : stop
+      const line = source.slice(at, end)
+      at = end + 1
+      if ((doc.tabs ? line.replace(/^\t+/, '') : line) === doc.tag) break
+      lines.push(line)
     }
-    for (const hit of line.matchAll(/(?<!<)<<(-?)\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\2/g)) open.push({ tag: hit[3]!, tabs: hit[1] === '-' })
-    out.push(line)
+    bodies.push(lines.join('\n'))
   }
-  return out.join('\n')
+  return { bodies, end: Math.min(at, source.length) }
 }
 
 function closingBacktick(source: string, from: number): number {
@@ -38,24 +68,63 @@ function closingBacktick(source: string, from: number): number {
   return source.length
 }
 
-/** The index of the parenthesis that closes one opened just before `from`; quoted parentheses do not count. */
+/** The index of the parenthesis that closes one opened just before `from`. Quoted text and here-documents do not count. */
 function closingParen(source: string, from: number): number {
   let depth = 1
   let quote = ''
+  let docs: Heredoc[] = []
   for (let i = from; i < source.length; i++) {
     const c = source[i]!
-    if (c === '\\' && quote !== "'") i++
-    else if (quote !== '') { if (c === quote) quote = '' }
-    else if (c === "'" || c === '"') quote = c
+    if (c === '\\' && quote !== "'") { i++; continue }
+    if (quote !== '') {
+      if (c === quote) quote = ''
+      else if (quote === '"' && c === '$' && source[i + 1] === '(') i = closingParen(source, i + 2)
+      continue
+    }
+    if (c === "'" || c === '"') quote = c
     else if (c === '(') depth++
     else if (c === ')' && --depth === 0) return i
+    else if (c === '<') {
+      const found = heredocAt(source, i)
+      if (found !== undefined) { docs.push(found.doc); i = found.end - 1 }
+    } else if (c === '\n' && docs.length > 0) {
+      const read = heredocBodies(source, i + 1, docs)
+      docs = []
+      if (read !== undefined) i = read.end - 1
+    }
   }
   return source.length
 }
 
-/** The simple commands in a shell text, as words. Command substitutions count as commands of their own. */
-export function shellCommands(text: string): string[][] {
-  const commands: string[][] = []
+interface Parsed { readonly commands: string[][]; /** Here-document bodies, as text. */ readonly bodies: string[] }
+
+/** The substitution at `at` (a backtick or `$(`): its commands, and the index of its last character. */
+function substitution(source: string, at: number, out: Parsed): number {
+  const tick = source[at] === '`'
+  const from = at + (tick ? 1 : 2)
+  const end = tick ? closingBacktick(source, from) : closingParen(source, from)
+  // `$((...))` is arithmetic, in which only substitutions run. `$((a); (b))` is not.
+  const arithmetic = !tick && source[from] === '(' && closingParen(source, from + 1) === end - 1
+  const inner = source.slice(from, end)
+  const nested = arithmetic ? substitutions(inner) : parse(tick ? inner.replace(/\\([\\`$])/g, '$1') : inner)
+  out.commands.push(...nested.commands)
+  out.bodies.push(...nested.bodies)
+  return end
+}
+
+/** The commands that run inside text that is no command itself: a here-document body or arithmetic. */
+function substitutions(text: string): Parsed {
+  const out: Parsed = { commands: [], bodies: [] }
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') i++
+    else if (text[i] === '`' || (text[i] === '$' && text[i + 1] === '(')) i = substitution(text, i, out)
+  }
+  return out
+}
+
+function parse(source: string): Parsed {
+  const out: Parsed = { commands: [], bodies: [] }
+  let docs: Heredoc[] = []
   let words: string[] = []
   let word = ''
   let quoted = false
@@ -67,10 +136,9 @@ export function shellCommands(text: string): string[][] {
   }
   const endCommand = (): void => {
     endWord()
-    if (words.length > 0) commands.push(words)
+    if (words.length > 0) out.commands.push(words)
     words = []
   }
-  const source = withoutHeredocs(text)
   for (let i = 0; i < source.length; i++) {
     const c = source[i]!
     if (quote === "'") {
@@ -84,12 +152,8 @@ export function shellCommands(text: string): string[][] {
       continue
     }
     if (c === '`' || (c === '$' && source[i + 1] === '(')) {
-      const end = c === '`' ? closingBacktick(source, i + 1) : closingParen(source, i + 2)
-      const inner = source.slice(c === '`' ? i + 1 : i + 2, end)
-      // `$((...))` is arithmetic, not a command.
-      if (!(c === '$' && inner.startsWith('('))) commands.push(...shellCommands(inner))
+      i = substitution(source, i, out)
       word += '$'
-      i = end
       continue
     }
     if (quote === '"') {
@@ -102,13 +166,47 @@ export function shellCommands(text: string): string[][] {
       while (i + 1 < source.length && source[i + 1] !== '\n') i++
       continue
     }
-    if (/[;\n()]/.test(c) || c === '|' || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) { endCommand(); continue }
+    if (c === '(' && source[i + 1] === '(' && word === '' && (words.length === 0 || words[0] === 'for')) {
+      const end = closingParen(source, i + 2)
+      if (source[end + 1] === ')') {
+        out.commands.push(...substitutions(source.slice(i + 2, end)).commands)
+        i = end + 1
+        continue
+      }
+    }
+    if (c === '<') {
+      const found = heredocAt(source, i)
+      if (found !== undefined) {
+        docs.push(found.doc)
+        word += `<<${found.doc.tag}`
+        i = found.end - 1
+        continue
+      }
+    }
+    if (/[;\n()]/.test(c) || c === '|' || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) {
+      endCommand()
+      if (c === '\n' && docs.length > 0) {
+        const read = heredocBodies(source, i + 1, docs)
+        if (read !== undefined) {
+          read.bodies.forEach((body, at) => {
+            out.bodies.push(body)
+            if (docs[at]!.expands) out.commands.push(...substitutions(body).commands)
+          })
+          i = read.end - 1
+        }
+        docs = []
+      }
+      continue
+    }
     if (/\s/.test(c)) { endWord(); continue }
     word += c
   }
   endCommand()
-  return commands.map(stripPrefix).filter(command => command.length > 0)
+  return { commands: out.commands.map(stripPrefix).filter(command => command.length > 0), bodies: out.bodies }
 }
+
+/** The simple commands in a shell text, as words. Commands that a substitution runs count as commands of their own. */
+export function shellCommands(text: string): string[][] { return parse(text).commands }
 
 /** Without leading keywords, assignments and redirections, and without the header of a `for` loop. */
 function stripPrefix(words: string[]): string[] {
@@ -130,14 +228,43 @@ const programOf = (word: string): string => (word.split(/[\\/]/).at(-1) ?? word)
 export function kitArguments(words: readonly string[]): readonly string[] | undefined {
   const named = words.findIndex(word => programOf(word) === 'os-optics-kit')
   if (named >= 0) return words.slice(named + 1)
+  const joined = words.indexOf('-mos_optics_kit')
+  if (joined >= 0) return words.slice(joined + 1)
   const module = words.indexOf('-m')
   return module >= 0 && words[module + 1] === 'os_optics_kit' ? words.slice(module + 2) : undefined
 }
 
 export interface Refusal { readonly code: string; readonly reason: string }
 
-/** Rules about delivery authority, for shell commands and job command lines alike. */
+const runsText = (words: readonly string[]): boolean => words.some(word => SHELLS.has(programOf(word)))
+
+/**
+ * Rules about delivery authority, for shell commands and job command lines alike. A command line that a shell receives as
+ * text (`bash -c "..."`) is read too.
+ */
 export function portfolioRefusal(words: readonly string[], owner: boolean): Refusal | undefined {
+  const direct = portfolioRule(words, owner)
+  if (direct !== undefined) return direct
+  const shell = words.findIndex(word => SHELLS.has(programOf(word)))
+  return shell < 0 ? undefined : textRefusal(words.slice(shell + 1).join(' '), owner)
+}
+
+function textRefusal(text: string, owner: boolean): Refusal | undefined {
+  const { commands, bodies } = parse(text.replaceAll('<<<', ' '))
+  for (const words of commands) {
+    const refusal = portfolioRefusal(words, owner)
+    if (refusal !== undefined) return refusal
+  }
+  // Text that is piped or fed to a shell runs as well.
+  if (!commands.some(runsText)) return undefined
+  for (const fed of [...bodies, ...commands.filter(words => words.length > 1 && !runsText(words)).map(words => words.slice(1).join(' '))]) {
+    const refusal = textRefusal(fed, owner)
+    if (refusal !== undefined) return refusal
+  }
+  return undefined
+}
+
+function portfolioRule(words: readonly string[], owner: boolean): Refusal | undefined {
   const kit = kitArguments(words)
   if (kit === undefined) return undefined
   const at = kit.indexOf('portfolio')
@@ -157,7 +284,7 @@ function meteredRefusal(words: readonly string[]): Refusal | undefined {
   const program = programOf(words[0]!)
   const kit = program === 'os-optics-kit' ? words[1] : undefined
   const allowed = program === 'os-optics-kit' ? kit === undefined || KIT_RECORDS.has(kit)
-    : FILE_PROGRAMS.has(program) && !(program === 'find' && words.some(word => /^-(?:exec|execdir|ok|okdir)$/.test(word)))
+    : FILE_PROGRAMS.has(program) && !words.slice(1).some(word => STARTERS[program]?.test(word)) && !(program === 'sed' && sedRuns(words))
   return allowed ? undefined : {
     code: 'NUMERICAL_ROUTE_REQUIRED',
     reason: `Computation is metered in this run, so ${JSON.stringify(program.slice(0, 40))} cannot run in the shell. Run it with the numerical_job tool.`,
@@ -166,9 +293,11 @@ function meteredRefusal(words: readonly string[]): Refusal | undefined {
 
 /** The first rule a shell command breaks. */
 export function shellRefusal(command: string, options: { owner: boolean; metered: boolean }): Refusal | undefined {
+  const refusal = textRefusal(command, options.owner)
+  if (refusal !== undefined || !options.metered) return refusal
   for (const words of shellCommands(command)) {
-    const refusal = portfolioRefusal(words, options.owner) ?? (options.metered ? meteredRefusal(words) : undefined)
-    if (refusal !== undefined) return refusal
+    const unmetered = meteredRefusal(words)
+    if (unmetered !== undefined) return unmetered
   }
   return undefined
 }
