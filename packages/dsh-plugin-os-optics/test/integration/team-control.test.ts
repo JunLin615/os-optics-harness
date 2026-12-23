@@ -527,7 +527,8 @@ test('the delivery has a requirement before the first call, is held for Kit call
   const close = run.of('close')
   assert.deepEqual([close.length, close[0].actor], [1, run.id])
   const before = run.log.slice(0, run.log.indexOf(close[0])).findLast(event => event.action === 'run-state')!
-  assert.deepEqual(before.args, { fatal: false, hard: false, pending: true, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' })
+  // The call that asked for it has ended and no job runs.
+  assert.deepEqual(before.args, { fatal: false, hard: false, pending: false, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' })
   assert.deepEqual(run.denied(), ['numerical-job DELIVERY_CLOSED'])
   assert.deepEqual([run.report?.qualified, run.report?.coverage.delivery, run.events.at(-1)?.text], [true, 'ledger', 'The set is closed.'])
 })
