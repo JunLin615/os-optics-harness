@@ -2,8 +2,8 @@
 // numerical jobs. Nothing is computed and no CPU time is measured; the counters are fixed numbers.
 //
 // The job's command is `synthetic MODE [MS]`: `ok` succeeds after MS, `transient` fails once without a result and then
-// succeeds, `rewind` sends a counter that goes backwards, `silent` never returns, not even when it is told to stop, and
-// keeps a program running for MS.
+// succeeds, `fail` fails, `loose` returns readings in a receipt that is not reconciled, `rewind` sends a counter that
+// goes backwards, `silent` never returns, not even when it is told to stop, and keeps a program running for MS.
 import { spawn } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 
@@ -14,14 +14,16 @@ export function apply(ctx, config) {
   const control = ctx.osOpticsRunControl
   if (config.events) control.observe(event => { appendFileSync(config.events, JSON.stringify(event) + '\n') })
   if (config.rejects) control.observe(async event => { if (event.action === config.rejects) throw new Error('the sink failed') })
-  if (config.meter) control.provideNumerical(syntheticProvider())
+  if (config.meter) control.provideNumerical(syntheticProvider(config.jobs))
 }
 
-export function syntheticProvider() {
+/** @param {string} [jobs] - a file that gets the folder of every job, one line each. */
+export function syntheticProvider(jobs) {
   let executions = 0
   return {
     name: 'synthetic', meter: 'synthetic',
     async run(request, { signal, onReceipt }) {
+      if (jobs) appendFileSync(jobs, JSON.stringify({ job: request.job, cwd: request.cwd }) + '\n')
       const [, mode = 'ok', ms = '0'] = request.argv
       const base = {
         run_id: request.run_id, job: request.job, attempt: request.attempt, execution: `exec-${++executions}`,
@@ -42,9 +44,10 @@ export function syntheticProvider() {
       const end = { ...base, user_us: 30000, system_us: 5000, wall_us: 1000 + Number(ms) * 1000, reconciled: true }
       if (signal.aborted) return { receipt: { ...end, status: 'cancelled' } }
       if (mode === 'transient' && request.attempt === 1) return { receipt: { ...end, status: 'transient' } }
+      if (mode === 'fail') return { receipt: { ...end, status: 'failed' } }
       return {
         receipt: {
-          ...end, status: 'succeeded', result_sha256: 'b'.repeat(64),
+          ...end, ...(mode === 'loose' ? { reconciled: false } : {}), status: 'succeeded', result_sha256: 'b'.repeat(64),
           measurements: [{ quantity: 'mtf', unit: '1', value: 0.41 + executions / 100, field: 0, axis: 'radial' }],
         },
         output: `finished ${request.job}`,

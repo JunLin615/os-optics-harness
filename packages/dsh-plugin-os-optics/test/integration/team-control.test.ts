@@ -4,8 +4,9 @@
  */
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, relative, sep } from 'node:path'
+import { canonicalDigest } from '../../src/team-control/canonical.ts'
 import type { RunEvent, RunManifest, RunReport } from '../../src/team-control/contract.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
@@ -25,18 +26,32 @@ const question = { tool: 'ask_user_question', args: { questions: [{ id: 'q', hea
   options: [{ label: 'Short', description: 'a' }, { label: 'Long', description: 'b' }], multi_select: false }] } }
 const wait = { tool: 'wait_agent', args: { timeout_ms: 30_000 } }
 
+const WEB_ROWS = `- id: web
+  config:
+    searchProvider: probe
+    fetchProvider: http
+- insert:
+    - id: web-probe
+      name: ./web-probe.mjs
+      config:
+        uses: !!js process.env.HOME + "/web.txt"
+`
+const packetIn = (text: string): any => JSON.parse(text.slice(text.lastIndexOf('\n') + 1))
+
 async function managed(t: TestContext, change: Partial<RunManifest> = {},
-                       { probe = true, observe = true, rejects = 'null', patch = (text: string) => text } = {}) {
+                       { probe = true, observe = true, rejects = 'null', web = false, patch = (text: string) => text } = {}) {
   const manifest = { ...MANIFEST, ...change }
   let events = ''
-  const setup = await fixture(t, { patch, rows: probe ? `- insert:
+  const setup = await fixture(t, { patch, rows: (web ? WEB_ROWS : '') + (probe ? `- insert:
     - id: run-probe
       name: ./run-probe.mjs
       config:
         events: ${observe ? '!!js process.env.HOME + "/events.ndjson"' : 'null'}
+        jobs: !!js process.env.HOME + "/jobs.ndjson"
         rejects: ${rejects}
         meter: ${manifest.meter === 'manual' ? 'null' : manifest.meter}
-` : '' })
+` : '') })
+  if (web) copyFileSync(join(PKG_DIR, 'test/fixtures/run-probe/web.mjs'), join(setup.profile, 'web-probe.mjs'))
   events = join(setup.root, 'events.ndjson')
   if (probe) copyFileSync(join(PKG_DIR, 'test/fixtures/run-probe/index.mjs'), join(setup.profile, 'run-probe.mjs'))
   const file = join(setup.root, 'run.json')
@@ -223,6 +238,7 @@ test('Full: a mission reviewer judges raw evidence first, in a session that can 
   }
   assert.ok(JSON.stringify(trace[sealed]).includes('RULE-TEXT'))
   const reviewer = run.requests.filter(row => row.toolNames.includes('review_submit'))
+  assert.ok(!JSON.stringify(trace.filter(row => row.type === 'user/message')).includes('working directory'), 'the runtime\'s own notices stay out')
   assert.ok(reviewer.length > 0 && reviewer.every(row => row.toolNames.length === 1))
   const own = run.log.filter(event => event.actor === child.header.id)
   assert.deepEqual(own.flatMap(event => event.action === 'authorize' ? [event.args.operation + ' ' + event.args.code] : []),
@@ -233,7 +249,128 @@ test('Full: a mission reviewer judges raw evidence first, in a session that can 
   assert.deepEqual(answers.map(answer => [answer.kind, answer.complete]), [['mission', true], ['optical', true]])
   assert.deepEqual(answers[0].results_after_the_cut, ['job-4'])
   assert.ok(overlap(run.log).total <= 4)
-  assert.ok(run.report?.qualified, JSON.stringify(run.report))
+  // The reviewers judged receipts alone. Nothing in this run could show them the designs, so it is not a qualified one.
+  assert.deepEqual([run.report?.qualified, run.report?.missing], [false, OMITTED.map(item => `review evidence: ${item}`)])
+})
+const OMITTED = ['prescriptions', 'measurement conditions beyond field, axis and wavelength']
+
+test('a reviewer\'s real request holds the frozen material and nothing else, and only an answered one is a delivery', async t => {
+  const { start, mock, workspace } = await managed(t, { arm: 'Full' }, { patch: text => text.replace('maxRetries: 0', 'maxRetries: 3') })
+  writeFileSync(join(workspace, 'AGENTS.md'), 'WORKSPACE-NOTE: we already prefer form two.\n')
+  // The scripts stay with the mock server, so the requests are the ones a real model would get.
+  const [rules, explanations] = ['RULE-TEXT '.repeat(1600), 'WHY-TEXT '.repeat(1800)]
+  mock.script({ reviewerFailures: 1, lead: { steps: [
+    [job('ok'), job('fail'), job('loose')],
+    [{ tool: 'team_review', args: { kind: 'mission', rules, explanations, ranking: ['job-1'] } }, { ...job('fail', 300) }],
+  ], final: 'Delivered.' }, reviewer: { steps: [
+    [{ tool: 'review_submit', args: { stage: 'initial', verdict: 'unknown', finding: 'One result, one failure.' } }],
+    [{ tool: 'review_submit', args: { stage: 'disclosure', verdict: 'reject', finding: 'The explanation skips the failure.' } }],
+  ], final: 'Over.' } })
+  const run = await start('Improve the lens for the edge of the field.')
+  run.ok()
+  consistent(run.log)
+  const requests: any[] = mock.bodies().filter((body: any) => JSON.stringify(body.tools ?? []).includes('review_submit'))
+  assert.equal(requests.length, 4, 'one failed attempt, its repeat, the second stage and the end')
+  const text = (message: any): string => typeof message.content === 'string' ? message.content : message.content.map((part: any) => part.text ?? '').join('')
+  for (const body of requests.slice(0, 2)) {
+    assert.deepEqual(body.tools.map((tool: any) => tool.function.name), ['review_submit'])
+    assert.deepEqual(body.messages.map((message: any) => message.role), ['system', 'user'])
+    assert.equal(text(body.messages[0]), 'You are an independent reviewer. You judge the material you are given and you change nothing.')
+    const packet = packetIn(text(body.messages[1]))
+    assert.deepEqual(Object.keys(packet), ['brief', 'constraints', 'not_included', 'raw'])
+    assert.equal(packet.brief, 'Improve the lens for the edge of the field.')
+    assert.deepEqual(packet.raw.map((row: any) => [row.status, row.readings.length]).sort(), [['failed', 0], ['succeeded', 1], ['unknown', 0]])
+    assert.deepEqual(packet.not_included, OMITTED)
+    for (const hidden of ['RULE-TEXT', 'WHY-TEXT', 'WORKSPACE-NOTE', 'job-', 'spent', 'designer', 'demo-01', 'Full', workspace]) assert.ok(!JSON.stringify(body).includes(hidden), hidden)
+  }
+  const first = packetIn(text(requests[1].messages[1]))
+  const second = packetIn(text(requests[2].messages.at(-1)))
+  assert.deepEqual([second.rules, second.explanations, second.initial_sha256], [rules, explanations, canonicalDigest(first)])
+  const material = run.of('review-material').map(event => [event.args.stage, event.args.delivered, event.args.sha256])
+  assert.deepEqual(material, [['initial', false, canonicalDigest(first)], ['initial', true, canonicalDigest(first)], ['disclosure', true, canonicalDigest(second)]])
+  assert.deepEqual(run.of('packet').map(event => event.args.stage), ['initial', 'disclosure'])
+  assert.deepEqual(run.of('judgment').map(event => event.args.delivery_sha256), [canonicalDigest(first), canonicalDigest(second)])
+  const failed = run.of('call-outcome').find(event => event.args.outcome === 'SERVER')
+  assert.equal(run.of('review-material')[0].args.call, failed.args.call)
+  assert.ok(run.report?.missing.includes('numerical receipt of job-3'), 'the refused receipt keeps the run unqualified')
+})
+
+test('a reviewer whose model keeps failing leaves an incomplete review, and the lead goes on', async t => {
+  const { start, mock } = await managed(t, { arm: 'Full' })
+  mock.script({ reviewerFailures: 9, lead: { steps: [[job('ok')], [{ tool: 'team_review', args: { kind: 'optical' } }]], final: 'Delivered.' } })
+  const run = await start('Improve the lens.')
+  run.ok()
+  consistent(run.log)
+  const [review] = toolResults(run.trace).filter(text => text.includes('"review-1"')).map(text => JSON.parse(text))
+  assert.deepEqual([review.complete, review.judgments], [false, []])
+  assert.deepEqual(run.of('review-material').map(event => event.args.delivered), [false])
+  assert.deepEqual([run.of('packet').length, run.report?.stop], [0, null])
+})
+
+test('a post whose task moved away stays, is told at its next step and can start no job', async t => {
+  const { start } = await managed(t, { arm: 'Full' })
+  const run = await start(script([
+    // Both posts get this brief. The first one is still thinking when the lead moves the task.
+    [delegate('lens-designer', 'form', script([[{ tool: 'todo_write', args: { todos: [] }, delayMs: 3000 }], [job('ok')]], 'Report.'))],
+    [{ tool: 'team_reorganize', args: { action: 'move-task', post: 'imaging-optimizer', task_id: 'form' }, delayMs: 500 }],
+    [wait], [wait],
+  ], 'Delivered.'))
+  run.ok()
+  consistent(run.log)
+  const [former, holder] = ['lens-designer', 'imaging-optimizer'].map(post => run.of('assign').find(event => event.args.post === post).args.instance)
+  assert.deepEqual(run.of('job').map(event => [event.actor, event.args.task_id]), [[holder, 'form']])
+  assert.deepEqual(run.log.flatMap(event => event.action === 'authorize' && !event.args.allowed ? [[event.actor, event.args.code]] : []), [[former, 'TASK_REQUIRED']])
+  const child = run.children.find(item => item.header.id === former)!
+  assert.match(JSON.stringify(readJsonl(child.file).filter((row: Row) => row.type === 'user/message')), /Task form has moved from your post to imaging-optimizer/)
+  assert.equal(run.of('assign').length, 3, 'nobody was replaced')
+})
+
+test('two questions of one call are two requests, and a running job goes on', async t => {
+  const { start } = await managed(t)
+  const questions = [{ id: 'a', header: 'Form', question: 'Which form?', options: [{ label: 'Short', description: 'fits the housing' }, { label: 'Long', description: 'sharper' }], multi_select: true },
+    { id: 'b', header: 'Glass', question: 'Which glass?', options: [{ label: 'N-BK7', description: 'cheap' }, { label: 'N-SF6', description: 'dense' }], multi_select: false }]
+  const run = await start(script([[delegate('lens-designer', 'form', script([[job('ok', 3000)]], 'Report.'))],
+    [{ tool: 'ask_user_question', args: { questions }, delayMs: 1500 }], [wait]], 'Done.'))
+  run.ok()
+  const signals = run.of('signal').map(event => event.args)
+  assert.deepEqual(signals.map(args => args.kind), ['request', 'reply', 'request', 'reply'])
+  assert.equal(signals[0].text, '[Form]\nWhich form?\n- Short: fits the housing\n- Long: sharper\n(more than one may be chosen)')
+  assert.equal(signals[2].text, '[Glass]\nWhich glass?\n- N-BK7: cheap\n- N-SF6: dense')
+  assert.equal(new Set([signals[0].logical_id, signals[2].logical_id]).size, 2)
+  assert.equal(toolResults(run.trace).filter(result => result === 'User unavailable.').length, 1, 'one neutral answer')
+  const at = (test: (event: RunEvent) => boolean): number => run.log.findIndex(test)
+  assert.ok(at(event => event.action === 'receipt' && event.args.status === 'running') < at(event => event.action === 'signal'))
+  assert.ok(run.log.findLastIndex(event => event.action === 'signal') < at(event => event.action === 'receipt' && event.args.status === 'succeeded'))
+  assert.equal(run.of('cancel').length, 0)
+})
+
+test('a managed run takes no answers from the web, though the profile has it ready', async t => {
+  const web = [{ tool: 'web_search', args: { queries: ['50 mm lens patent'] } }, { tool: 'web_fetch', args: { url: 'http://127.0.0.1:9/' } }, { tool: 'mcp__catalog__find', args: {} }]
+  const { start, root } = await managed(t, {}, { web: true })
+  const run = await start(script([web, [delegate('lens-designer', 'form', script([web], 'Report.'))], [wait]], 'Done.'))
+  run.ok()
+  assert.ok(run.requests.length > 3 && run.requests.every(row => !row.toolNames.some((name: string) => name.startsWith('web_'))))
+  assert.deepEqual(run.denied(), [...web, ...web].map(({ tool }) => `tool:${tool} EXTERNAL_INFORMATION`))
+  assert.ok(!existsSync(join(root, 'web.txt')))
+  // The same profile without a manifest keeps its tools.
+  const { run: ordinary, profile } = await fixture(t, { rows: WEB_ROWS })
+  copyFileSync(join(PKG_DIR, 'test/fixtures/run-probe/web.mjs'), join(profile, 'web-probe.mjs'))
+  const plain = await ordinary('[os-optics-mock:harmless-tool]')
+  plain.ok()
+  assert.ok(['web_search', 'web_fetch'].every(name => plain.requests[0]?.toolNames.includes(name)))
+})
+
+test('the first job registers the design and runs in its folder, not in the workspace', async t => {
+  const { start, workspace, root } = await managed(t, { arm: 'B0' })
+  const run = await start(script([[job('ok', 200), job('ok', 200)], [{ tool: 'write', args: { file_path: 'lens.json', content: '{}' } }], [job('ok')]], 'Done.'))
+  run.ok()
+  assert.deepEqual(run.denied(), [])
+  const folders = readFileSync(join(root, 'jobs.ndjson'), 'utf8').trim().split('\n').map(line => relative(workspace, JSON.parse(line).cwd))
+  assert.equal(folders.length, 3)
+  assert.equal(new Set(folders).size, 1)
+  assert.match(folders[0]!.split(sep).join('/'), /^designs\/[^/]+\/s1$/)
+  assert.ok(existsSync(join(workspace, folders[0]!, 'lens.json')), 'the files of the design are in the same folder')
+  assert.equal(readdirSync(join(workspace, '.os-optics/designs')).length, 1)
 })
 
 test('Full can finish without any review, and the host starts none', async t => {

@@ -18,8 +18,10 @@ export interface Capabilities {
   readonly sharedHistory: boolean
   /** The owner may put a fresh instance on a post, which takes over its unfinished tasks. */
   readonly replace: boolean
-  /** The owner may add or dissolve posts and move live tasks. */
+  /** The owner may add or dissolve posts. */
   readonly reorganize: boolean
+  /** The owner may move an unfinished task to another post, which succeeds the first one on it. */
+  readonly moveTasks: boolean
   /** Independent read-only reviews the owner may ask for. None is ever started by the host. */
   readonly reviews: readonly ReviewKind[]
 }
@@ -32,11 +34,11 @@ const TEAM_CALLS = 4
 /** The presets. */
 export const PRESETS: Readonly<Record<Arm, Capabilities>> = Object.freeze({
   B0: Object.freeze({ owner: 'designer', posts: Object.freeze(['designer']), maxCalls: 1, delegate: false, sharedHistory: false,
-                      replace: false, reorganize: false, reviews: Object.freeze([]) }),
+                      replace: false, reorganize: false, moveTasks: false, reviews: Object.freeze([]) }),
   B1: Object.freeze({ owner: 'lead', posts: Object.freeze(['lead', ...SPECIALISTS]), maxCalls: TEAM_CALLS, delegate: true,
-                      sharedHistory: true, replace: true, reorganize: false, reviews: Object.freeze([]) }),
+                      sharedHistory: true, replace: true, reorganize: false, moveTasks: false, reviews: Object.freeze([]) }),
   Full: Object.freeze({ owner: 'lead', posts: Object.freeze(['lead', ...SPECIALISTS]), maxCalls: TEAM_CALLS, delegate: true,
-                        sharedHistory: true, replace: true, reorganize: true,
+                        sharedHistory: true, replace: true, reorganize: true, moveTasks: true,
                         reviews: Object.freeze(['optical', 'mission'] as const) }),
 })
 
@@ -48,7 +50,9 @@ export function capabilitiesOf(manifest: Pick<RunManifest, 'arm' | 'max_calls'>,
     ...preset,
     maxCalls: Math.min(preset.maxCalls, manifest.max_calls),
     // An ordinary team keeps its own handoffs. FAREMA's switch for persistent tasks applies to a FAREMA team only.
+    // Without it one instance does each task from start to end, so nobody succeeds it on the same post or another one.
     replace: preset.replace && (!farema || policy.task_persistence),
+    moveTasks: preset.moveTasks && (!farema || policy.task_persistence),
     reviews: Object.freeze(preset.reviews.filter(kind => kind === 'optical' ? policy.optical_review : policy.mission_review !== 'off')),
   })
 }

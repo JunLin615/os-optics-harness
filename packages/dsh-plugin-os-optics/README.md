@@ -151,8 +151,9 @@ the variable before any shell starts.
 
 An arm is a preset over [independent capabilities](src/team-control/capabilities.ts). A smaller `max_calls` lowers the limit. Without
 `OS_OPTICS_FAREMA` the matching settings follow from the arm. A given value must agree with it: `off`, `conventional_ma`, or
-`farema` with `host_guard` off. `optical_review`, `mission_review` and `task_persistence` each narrow `Full`. A full-history
-mission review, shared reviewer context and disabled handoffs are refused.
+`farema` with `host_guard` off. `optical_review`, `mission_review` and `task_persistence` each narrow `Full`. Without
+`task_persistence` a task ends where it began: no replacement and no move to another post. A full-history mission review, shared
+reviewer context and disabled handoffs are refused.
 
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
   A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
@@ -160,17 +161,28 @@ mission review, shared reviewer context and disabled handoffs are refused.
   A transient failure is repeated once if the provider's retry policy repeats it, and a full context is compacted once. No other
   failure is repeated.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
-  post when a fresh instance takes over. The replaced instance can no longer call a model or a tool.
+  post when a fresh instance takes over. The replaced instance can no longer call a model or a tool. A post other than the lead
+  starts numerical jobs only for an unfinished task it holds now. When a task moves, its former holder stays on its post, is told
+  at its next step and is not woken for it. Jobs it had already started finish.
 - **Reviews.** The lead decides whether to have any. A reviewer is a fresh session with one tool, `review_submit`. Its composition has no
-  workspace instructions, runtime context or history. A mission reviewer first gets the brief, public limits and raw readings
-  under neutral names. Rules, ranking, explanations and spend follow after its first judgment is sealed. Later results are listed
-  separately.
-- **Questions.** Nobody answers. A question is reported before it is filtered, and the agent reads only `User unavailable.`
+  workspace instructions, runtime context or history. A mission reviewer first gets the brief, the public limits and every settled
+  job under a neutral name, with its outcome and accepted readings. Rules, ranking, explanations and spend follow after its first
+  judgment is sealed. Later results, failures included, are listed separately. Each reviewer request is compared with the frozen
+  material before it goes out. A stage counts as delivered once the model has answered it. A failed attempt is reported as such.
+- **What a reviewer lacks.** The runtime sees receipts, not design files, so its own packets hold no prescriptions and no
+  measurement conditions beyond a reading's field, axis and wavelength. The reviewer and the lead are told, and a run with such a
+  review is not `qualified`. A connected packet provider can supply them. Its packets are compared with the run's own record first.
+- **Questions.** Nobody answers. Each question is reported as its own request, with its options and their descriptions, before it is
+  filtered. The agent reads only `User unavailable.`
   A tool that asks for approval gets the same answer. Running jobs continue. The host sends no reminders, starts no reviewers
   and does not continue a finished run.
+- **Outside information.** No agent has the web, MCP or desktop tools, even if the profile offers them.
 - **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
   cumulative CPU receipts. The shell then only handles files and Kit records. A Kit command that runs the Engine, such as
-  `node reproduce`, needs a job too. With `manual`, nothing is metered and the shell is unrestricted.
+  `node reproduce`, needs a job too. A job runs in the solution folder of the conversation's requirement, under the same rules as
+  a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its cost counts even
+  when its result is refused. A result reaches the team and its reviewers only with an accepted final receipt. With `manual`,
+  nothing is metered and the shell is unrestricted, so a post without a task is told, not stopped.
 - **Limits.** The time limit, or a receipt that reaches the CPU budget, stops all work and closes model requests in flight. A
   provider then has 5 seconds to return its final receipt. After that the run ends without it and reports it as missing. The
   process then leaves, even if the provider still holds a program of its own. That program is the provider's to stop.
@@ -188,6 +200,7 @@ Known limits:
 
 - This package ships no numerical provider and does not record events in a Kit ledger.
 - `physical_cores` and `capacity` are passed on, not enforced.
+- A shell or a numerical program can still reach the network. Close it off outside this plugin when that matters.
 - Shell rules read the command text, including text handed to another shell. They are no sandbox: a script file, a program's
   own options or configuration, or text put together at run time can hide what runs.
 - The runtime does not report the provider's own time for a call, so `provider_us` is always null.

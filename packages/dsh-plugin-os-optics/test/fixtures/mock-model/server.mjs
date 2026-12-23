@@ -69,6 +69,17 @@ const HOST_LINE = /^(?:\d+\. d-[0-9a-f]{12} "|Requirement: d-[0-9a-f]{12} |OS Op
 const promptText = m => contentText(m?.content).replace(HOST_LINE, '')
 
 /**
+ * A script the test keeps outside the conversation (`startMockModel().script`), so that no prompt has to carry it:
+ * `reviewer` for an independent reviewer of a managed run, `lead` for any other conversation. Steps count from the start.
+ */
+function heldScript(messages, held) {
+  const at = messages.findIndex(m => m?.role === 'user')
+  if (held === undefined || at < 0) return undefined
+  const script = REVIEW_PROMPT.test(promptText(messages[at])) ? held.reviewer : held.lead
+  return script === undefined ? undefined : { ...script, at }
+}
+
+/**
  * The script of a conversation: that of its last user message carrying a marker (a later prompt of the same
  * conversation starts a new script), with the index of that message (`at`): steps are counted from there. The Host's
  * own lines are not read (`HOST_LINE`).
@@ -445,7 +456,7 @@ function contentText(c) {
  * Classify one parsed chat-completions body. Exported for unit tests.
  * @returns {{ classification: 'title'|'tool-call'|'final'|'unexpected', scenario: string|null, toolName?: string, text?: string, lastRole: string|null, toolResult: string|null }}
  */
-export function classify(body) {
+export function classify(body, held) {
   const messages = Array.isArray(body?.messages) ? body.messages : null
   if (!messages || messages.length === 0) {
     return { classification: 'unexpected', scenario: null, text: 'MOCK-UNEXPECTED: request had no messages.', lastRole: null, toolResult: null }
@@ -458,7 +469,7 @@ export function classify(body) {
   const scripted = classifyScript(messages, lastRole, toolResult)
   if (scripted !== undefined) return scripted
 
-  const script = scriptOf(messages)
+  const script = heldScript(messages, held) ?? scriptOf(messages)
   if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }
   if (script !== undefined) {
     const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
@@ -681,7 +692,7 @@ function redactAuthorization(value) {
 /**
  * Start the mock on 127.0.0.1 with an OS-assigned port.
  * @param {{ logFile?: string }} [options] - JSONL request log (one line per request); omitted = memory only.
- * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[] }>}
+ * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[], bodies(): object[], script(scripts: object): void }>}
  */
 export async function startMockModel({ logFile } = {}) {
   if (logFile) mkdirSync(dirname(logFile), { recursive: true })
@@ -693,6 +704,9 @@ export async function startMockModel({ logFile } = {}) {
   }
 
   let overflowed = false
+  let held
+  let failures = 0
+  const bodies = []
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', d => chunks.push(d))
@@ -724,7 +738,15 @@ export async function startMockModel({ logFile } = {}) {
         let body
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
-        const c = classify(body)
+        bodies.push(body)
+        const c = classify(body, held)
+        if (failures > 0 && REVIEW_PROMPT.test(contentText(body?.messages?.find(m => m?.role === 'user')?.content))) {
+          failures--
+          record({ ...base, classification: 'http-error', scenario: 'script', toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 500 })
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'os-optics mock: scripted failure', type: 'server_error' } }))
+          return
+        }
         const id = `chatcmpl-os-optics-${n}`
         if (c.overflow && !overflowed) {
           overflowed = true
@@ -787,6 +809,10 @@ export async function startMockModel({ logFile } = {}) {
     port,
     baseURL: `${origin}/v1`,
     requests: () => entries.slice(),
+    /** Every chat request body, as it arrived. */
+    bodies: () => bodies.slice(),
+    /** Scripts by conversation (`heldScript`). `reviewerFailures`: how many requests of reviewers fail first. */
+    script({ reviewerFailures = 0, ...scripts }) { held = scripts; failures = reviewerFailures },
     stop() {
       stopped ??= new Promise(resolve => {
         server.close(() => resolve())

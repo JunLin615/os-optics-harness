@@ -77,5 +77,5 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text 
     }
     return { ok, code, id, events, requests, trace, children, stdout, stderr, diagnostic }
   }
-  return { run, workspace, root, profile }
+  return { run, workspace, root, profile, mock }
 }

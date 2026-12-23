@@ -151,9 +151,18 @@ export interface DiagnosticArgs {
   'call-outcome': { call: string; outcome: string }
   /** A call that waited for an inference slot, reported when it got one. */
   'call-wait': { call: string; waited_us: number; reason: 'shared-limit' | 'post-busy' }
-  /** The material a review stage received, by digest. It holds nothing newer than `cut`; `review-late` names results that came after. */
-  'review-material': { review: string; stage: 'initial' | 'disclosure'; sha256: string; cut: string | null; source: 'runtime' | 'provider' }
+  /**
+   * The material of one review stage in a request the reviewer's model got. `sha256` is the digest of the packet found in
+   * that request, `request_sha256` of the whole request. With `delivered` false the call failed, so the stage is not
+   * delivered and no `packet` event exists for this attempt. `omits` names evidence the packet lacks. It holds nothing newer than
+   * `cut`; `review-late` names results that came after.
+   */
+  'review-material': { review: string; stage: 'initial' | 'disclosure'; call: string; delivered: boolean; sha256: string; request_sha256: string
+                       cut: string | null; source: 'runtime' | 'provider'; omits: readonly string[] }
+  /** `receipt` is the event that names the later result: its receipt, or the job when no usable receipt came. */
   'review-late': { review: string; receipt: string }
+  /** The whole text of a question whose `signal` had to be cut to {@link PUBLIC_TEXT_MAX} characters. */
+  'question-text': { logical_id: string; text: string }
   /** Runtime state at a quiet point. Null is unknown. Flag names match the Kit's `boundary`. */
   'run-state': { fatal: boolean | null; hard: boolean | null; pending: boolean | null; authority_ended: boolean | null
                  waiting: boolean | null; returned: boolean | null; reason: string }
@@ -162,7 +171,7 @@ export interface DiagnosticArgs {
 export type LedgerAction = keyof LedgerArgs
 export type DiagnosticAction = keyof DiagnosticArgs
 export const DIAGNOSTIC_ACTIONS: readonly DiagnosticAction[] = Object.freeze(['run-start', 'authorize', 'call-route', 'call-outcome', 'call-wait',
-  'review-material', 'review-late', 'run-state'])
+  'review-material', 'review-late', 'question-text', 'run-state'])
 
 type ArgsOf = LedgerArgs & DiagnosticArgs
 export type RunEvent = { readonly [A in keyof ArgsOf]: {
@@ -195,6 +204,10 @@ export interface Coverage {
   readonly observer: 'attached' | 'absent' | 'detached' | 'failed'
   readonly numerical: 'provider' | 'unmetered'
   readonly review_packets: 'runtime' | 'provider' | 'not-applicable'
+  /** Evidence the review packets leave out. A provider's packets are judged as they come, so its list can grow. */
+  readonly review_omits: readonly string[]
+  /** No agent has a web, MCP or desktop tool. A shell or a numerical program can still reach the network. */
+  readonly external_information: 'tools-disabled'
   /** Neither is enforced by this plugin; the host or the numerical provider must do it. */
   readonly physical_cores: 'not-enforced-here'
   readonly capacity: 'not-enforced-here'
@@ -253,9 +266,32 @@ export interface NumericalProvider {
   run(request: NumericalRequest, host: { signal: AbortSignal; onReceipt(receipt: Receipt): void }): Promise<NumericalResult>
 }
 
-/** Freezes the material of one review. The Kit's own packets can be supplied here; by default the runtime builds them. */
+/** One settled job in a review packet, under a neutral name. */
+export interface ReviewCase {
+  /** `case-0`, `case-1`, ... in an order that says nothing about the team's work or opinion. */
+  readonly case: string
+  readonly kind?: JobKind
+  readonly status?: 'succeeded' | 'failed' | 'cancelled' | 'transient' | 'unknown'
+  readonly verified?: boolean
+  /** Empty for a job without an accepted result. */
+  readonly readings: readonly Reading[]
+  /** The design that was computed, as neutral data without names or paths. */
+  readonly prescription?: object
+  /** How it was measured. */
+  readonly conditions?: object
+}
+/**
+ * Freezes the material of one review. The Kit's own packets can be supplied here; by default the runtime builds them.
+ *
+ * `initial` is `{ brief, constraints, raw: ReviewCase[], not_included? }`, for an optical review with `technical_history`.
+ * `disclosure`, for a mission review only, is `{ initial_sha256, rules, rank, explanations, spent_us }`, where `rank` lists case
+ * names. The runtime compares both with its own record of the cut and refuses the review when they differ or when a mission's
+ * first view names a member, a job, a path, a rule or a ranking. A packet that lacks failed jobs, prescriptions or
+ * conditions is used, but the run is then not qualified.
+ */
 export interface ReviewPacketProvider {
   readonly name: string
-  freeze(request: { review: string; kind: ReviewKind; instance: string; rules?: string; explanations?: string; rank?: readonly string[] },
+  /** `cut` is the last event whose results belong into the packet. */
+  freeze(request: { review: string; kind: ReviewKind; instance: string; cut: string; rules?: string; explanations?: string; rank?: readonly string[] },
          host: { signal: AbortSignal }): Promise<{ initial: unknown; disclosure?: unknown }>
 }

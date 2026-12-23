@@ -42,6 +42,7 @@ async function inputDigest(command: readonly string[], inputs: readonly string[]
 }
 
 export function teamTools(controller: RunController, folderOf: (agent: Agent, signal: AbortSignal) => Promise<string>): ToolDefinition[] {
+  const { moveTasks } = controller.rights
   return [
     defineTool({
       name: 'team_status', host: 'independent', isConcurrencySafe: () => true, output,
@@ -77,13 +78,14 @@ export function teamTools(controller: RunController, folderOf: (agent: Agent, si
     }),
     defineTool({
       name: 'team_reorganize', host: 'independent', output,
-      description: 'Change the team: add a post, dissolve one without unfinished tasks, or move an unfinished task to another post.',
+      description: `Change the team: add a post, ${moveTasks ? 'dissolve one without unfinished tasks, or move an unfinished task to another post'
+        : 'or dissolve one without unfinished tasks'}.`,
       parameters: {
-        action: { type: 'string', required: true, enum: ['add-post', 'dissolve-post', 'move-task'], description: 'The change.' },
-        post: { type: 'string', required: true, description: 'The post to add or dissolve, or the one that receives the task.' },
-        task_id: { type: 'string', description: 'For move-task: the task.' },
+        action: { type: 'string', required: true, enum: ['add-post', 'dissolve-post', ...(moveTasks ? ['move-task'] : [])], description: 'The change.' },
+        post: { type: 'string', required: true, description: `The post to add or dissolve${moveTasks ? ', or the one that receives the task' : ''}.` },
+        ...(moveTasks ? { task_id: { type: 'string', description: 'For move-task: the task.' } } : {}),
       },
-      execute: (args, exec) => controller.reorganize(caller(exec), args, exec.signal),
+      execute: (args, exec) => controller.reorganize(caller(exec), args as Parameters<RunController['reorganize']>[1], exec.signal),
     }),
     defineTool({
       name: 'team_finish_task', host: 'independent', output,
@@ -96,8 +98,8 @@ export function teamTools(controller: RunController, folderOf: (agent: Agent, si
     }),
     defineTool({
       name: 'team_review', host: 'independent', isConcurrencySafe: () => true, output,
-      description: 'Ask for an independent read-only review and wait for it. Optical: a fresh reviewer reads the readings and the technical '
-        + 'history. Mission: a fresh reviewer first judges the original brief and raw readings alone, then your rules, ranking and '
+      description: 'Ask for an independent read-only review and wait for it. Optical: a fresh reviewer reads the outcome and readings of every job and '
+        + 'the technical history. Mission: a fresh reviewer first judges the original brief with those outcomes and readings alone, then your rules, ranking and '
         + 'explanations. Reviews use the team\'s model calls. You decide what to do with the advice.',
       parameters: {
         kind: { type: 'string', required: true, enum: ['optical', 'mission'], description: 'The review.' },
@@ -126,7 +128,7 @@ export function teamTools(controller: RunController, folderOf: (agent: Agent, si
         kind: { type: 'string', required: true, enum: [...JOB_KINDS], description: 'What the program computes.' },
         command: { type: 'array', items: { type: 'string' }, required: true, description: 'The program and its arguments, one item each.' },
         inputs: { type: 'array', items: { type: 'string' }, description: 'Files in your working folder that the program reads.' },
-        task_id: { type: 'string', description: 'The task of your post this job serves.' },
+        task_id: { type: 'string', description: 'The unfinished task of your post this job serves. Needed when your post has several.' },
       },
       async execute(args, exec) {
         const actor = caller(exec)

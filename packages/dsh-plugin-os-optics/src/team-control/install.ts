@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
-import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
+import { createUserMessage, extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-subagent'
@@ -22,10 +22,11 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type { Trial } from '../farema.ts'
+import { canonicalDigest } from './canonical.ts'
 import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
 import { parseManifest, RUN_ENV, RunControlError, type NumericalProvider, type Observe, type ReviewPacketProvider, type RunManifest,
   type RunReport } from './contract.ts'
-import { NEUTRAL_REPLY, RunController, type Call } from './controller.ts'
+import { isReviewPrompt, NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type Outbound } from './controller.ts'
 import { portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
 import { teamTools, toolNames } from './tools.ts'
 
@@ -64,6 +65,8 @@ export function readManagedRun(env: NodeJS.ProcessEnv): ManagedRun | undefined {
 
 /** Tools that start agents or turns outside the team's control, or plan with a user who is not there. */
 const UNMANAGED_TOOLS = /^(?:subagent(?:_.*)?|list_subagent_models|workflow|ralph|(?:create|update|get)_goal|plan|schedule_.*|session_.*|team_task_.*|interrupt_agent|terminal_.*|plugin_.*|cordis_.*)$/
+/** Tools that bring in answers from outside the run: the web, connected servers and other programs on the desktop. */
+const EXTERNAL_TOOLS = /^(?:web_.*|mcp__.*|(?:list|read)_mcp_.*|cua(?:_.*)?)$/
 const MESSAGE_TOOLS: ReadonlySet<string> = new Set(['send_message', 'wait_agent', 'list_agents'])
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
 /** Texts the runtime adds on its own to push a model on. */
@@ -104,12 +107,32 @@ function organizationText(rights: Capabilities, metered: boolean, owner: boolean
   ].join('\n')
 }
 
-/** The question a tool call asks, as public text. */
-function questionText(args: unknown): string {
+/** The questions a tool call asks, each as the public text the user would have read. */
+function questionTexts(args: unknown): string[] {
   const questions = (args as { questions?: unknown } | null)?.questions
-  if (!Array.isArray(questions)) return ''
-  return questions.map((item: { question?: unknown; options?: unknown }) => [String(item?.question ?? ''),
-    ...(Array.isArray(item?.options) ? item.options.map((option: { label?: unknown }) => `- ${String(option?.label ?? '')}`) : [])].join('\n')).join('\n')
+  if (!Array.isArray(questions)) return []
+  const text = (value: unknown): string => typeof value === 'string' ? value : ''
+  return questions.map((item: { header?: unknown; question?: unknown; options?: unknown; multi_select?: unknown } | null) => [
+    ...(text(item?.header) === '' ? [] : [`[${text(item?.header)}]`]), text(item?.question),
+    ...(Array.isArray(item?.options) ? item.options.map((option: { label?: unknown; description?: unknown } | null) =>
+      `- ${text(option?.label)}${text(option?.description) === '' ? '' : `: ${text(option?.description)}`}`) : []),
+    ...(item?.multi_select === true ? ['(more than one may be chosen)'] : []),
+  ].join('\n'))
+}
+
+/** A request as the adapter gets it, reduced to what the model reads. */
+function outbound(options: GenerateOptions): Outbound {
+  const { system, messages, tools = [] } = options
+  // A block that is no text, such as an image, still has to show.
+  const read = (content: readonly { readonly type: string; readonly text?: string }[]): string =>
+    content.map(block => block.type === 'text' ? block.text ?? '' : `[${block.type}]`).join('')
+  const plain = messages.map(({ role, content }) => ({ role, content }))
+  const leading = messages.filter(message => message.role === 'system').map(message => read(message.content))
+  return {
+    system: [...(system === undefined ? [] : [system]), ...leading].join('\n'), tools: tools.map(tool => tool.name),
+    messages: messages.filter(message => message.role !== 'system').map(message => ({ role: message.role, text: read(message.content) })),
+    sha256: canonicalDigest({ system, messages: plain, tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })) }),
+  }
 }
 
 export interface RunControl {
@@ -131,12 +154,16 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   const folders = need<Context['workingDirectory']>('workingDirectory')
   let root: Agent | undefined
   let timer: NodeJS.Timeout | undefined
+  /** Ends the wait for a reviewer, by its session. */
+  const reviewed = new Map<string, () => void>()
 
   const live = (id: string): Agent | undefined => ctx.agents.get(id as SessionId)
   const controller: RunController = new RunController(manifest, rights, {
     now: () => Number(process.hrtime.bigint() / 1000n),
     newInstance: () => 'session-' + randomUUID(),
     async start({ instance, name, label, kind, prompt, signal }) {
+      // A reviewer has one turn. The runtime keeps a child whose inbox still holds something, so its result may never come.
+      const turn = kind === 'post' ? undefined : new Promise<void>((resolve) => { reviewed.set(instance, resolve) })
       const activation = await ctx.subagents.startActivation({
         provider: 'spawn', childId: instance as SessionId, name, label, prompt: [{ type: 'text', text: prompt }], parent: root!, signal,
         agentPreset: kind === 'review' ? REVIEWER_PRESET : 'standard',
@@ -144,7 +171,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
         delivery: kind === 'review' ? 'caller' : 'parent',
       })
       void activation.result.catch(() => undefined)
-      return { done: activation.result }
+      if (turn === undefined) return { done: activation.result }
+      return { done: Promise.race([activation.result, turn]).finally(() => {
+        reviewed.delete(instance)
+        void activation.dispose().catch(() => undefined)
+      }) }
     },
     async send(from, to, text, signal) {
       await ctx.subagents.sendMessage(live(from)!, to as SessionId, [{ type: 'text', text }], { signal })
@@ -173,7 +204,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   await ctx.agentPresets.register({
     id: REVIEWER_PRESET,
     plugins: [{ id: 'persona', name: '@deepseek-ai/dsh-persona', config: { complete: true, includeRuntimeContext: false,
-      prefix: 'You are an independent reviewer. You judge the material you are given and you change nothing.' } }],
+      prefix: REVIEWER_PERSONA } }],
   })
   prompts.section({
     name: 'os-optics:run', order: 101, interpolate: false,
@@ -199,8 +230,9 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     } else {
       registry.set(agent, controller.isOwner(agent.id) ? visible.owner : visible.member)
       const hidden = scoped.getAll(agent as never).map(tool => tool.name)
-        .filter(name => UNMANAGED_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name)))
-      if (hidden.length > 0) scoped.restrict({ deny: hidden })
+        .filter(name => UNMANAGED_TOOLS.test(name) || EXTERNAL_TOOLS.test(name) || (!rights.delegate && MESSAGE_TOOLS.has(name)))
+      // The web tools appear when a backend becomes ready, which may be later than now.
+      scoped.restrict({ deny: [...hidden, 'web_search', 'web_fetch'] })
     }
     return undefined
   })
@@ -211,7 +243,10 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   // ---- model calls
 
   ctx.on('llm/stream', (options, next) => gated(controller, options, next), { prepend: true })
-  ctx.on('session/event', (session, event) => { if (event.type === 'step/end') controller.settleCall(session.id) })
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'step/end') controller.settleCall(session.id)
+    if (event.type === 'turn/end') reviewed.get(session.id)?.()
+  })
   // A transient failure may be repeated once, if the provider's retry policy repeats it at all. A full context may be
   // compacted once. Nothing else is repeated, whatever that policy says.
   const repeated = new Map<string, Set<string>>()
@@ -225,10 +260,18 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     past.add(at)
     return next()
   }, { prepend: true })
-  ctx.on('agent/pre-step', async (_payload, next) => {
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
     const decision = await next()
-    if (decision.kind !== 'enter' || !decision.messages.some(message => NUDGES.has(message.source.kind))) return decision
-    return { ...decision, messages: decision.messages.filter(message => !NUDGES.has(message.source.kind)) }
+    if (decision.kind !== 'enter') return decision
+    // A reviewer reads its material and nothing the runtime adds, such as a changed working folder, whose path names the design.
+    if (controller.isReviewer(agent.id)) {
+      return { ...decision, messages: decision.messages.filter(message => isReviewPrompt(extractTextContent([...message.content]))) }
+    }
+    // A member learns of a task it no longer holds when it next thinks. That wakes nobody.
+    const notices = controller.takeNotices(agent.id).map(text => createUserMessage({
+      content: [{ type: 'text', text }], source: { kind: 'os-optics-run', form: 'notice', summary: 'Team change' } as never,
+    }))
+    return { ...decision, messages: [...decision.messages.filter(message => !NUDGES.has(message.source.kind)), ...notices] }
   }, { prepend: true })
 
   // ---- tool calls
@@ -239,6 +282,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       return name === 'review_submit' ? undefined : { code: 'REVIEWER_READ_ONLY', reason: 'A reviewer only judges the material it was given.' }
     }
     if (UNMANAGED_TOOLS.test(name)) return { code: 'TOOL_DISABLED', reason: `${name} is not available in this run.` }
+    if (EXTERNAL_TOOLS.test(name)) return { code: 'EXTERNAL_INFORMATION', reason: 'This run takes no answers from outside: no web, connected servers or desktop programs.' }
     if (!rights.delegate && MESSAGE_TOOLS.has(name)) return { code: 'CAPABILITY_ABSENT', reason: 'This run has a single designer.' }
     const args = exec.arguments as { command?: unknown } | null
     const owner = controller.isOwner(agent.id)
@@ -258,18 +302,18 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   const asked = new Set<string>()
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'approval/asked' || controller.roleOf(session.id) === undefined) return
-    controller.question(session.id, event.data.reason ?? `Approve ${event.data.toolName}?`)
+    controller.question(session.id, [event.data.reason ?? `Approve ${event.data.toolName}?`])
     if (event.data.callId !== undefined) asked.add(`${session.id}:${event.data.callId}`)
   })
   ctx.on('approval/request', async () => 'rejected', { prepend: true })
-  const ask = (exec: ToolExecution, agent: Agent, question: string) => {
+  const ask = (exec: ToolExecution, agent: Agent, questions: readonly string[]) => {
     unanswered.add(exec)
-    return { kind: 'deny' as const, reason: controller.question(agent.id, question), info: { name: INFO_NAME, code: 'USER_UNAVAILABLE' } }
+    return { kind: 'deny' as const, reason: controller.question(agent.id, questions), info: { name: INFO_NAME, code: 'USER_UNAVAILABLE' } }
   }
   ctx.on('tools/pre-execute', async (exec, next) => {
     const { agent } = exec
     if (agent === undefined) return next()
-    if (exec.name === 'ask_user_question') return ask(exec, agent, questionText(exec.arguments))
+    if (exec.name === 'ask_user_question') return ask(exec, agent, questionTexts(exec.arguments))
     try {
       controller.checkTool(agent.id, `tool:${exec.name}`, refusalOf(exec, agent))
       if (exec.name === 'send_message') {
@@ -281,7 +325,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       throw error
     }
     const decision = await next()
-    return decision.kind === 'ask' ? ask(exec, agent, decision.reason ?? `Approve ${exec.name}?`) : decision
+    return decision.kind === 'ask' ? ask(exec, agent, [decision.reason ?? `Approve ${exec.name}?`]) : decision
   }, { prepend: true })
   ctx.on('tools/post-execute', async (exec, _result, next) => {
     const decision = await next()
@@ -346,12 +390,14 @@ async function* gated(controller: RunController, options: GenerateOptions, next:
       && !Object.isFrozen(options)) {
     options.reasoningEffort = controller.effort as NonNullable<GenerateOptions['reasoningEffort']>
   }
-  let call: Call
+  let call: Call | undefined
   try {
     call = await controller.startCall(options.sessionId ?? 'unattributed', {
       provider: options.provider, model: options.model, effort: options.reasoningEffort ?? null, purpose: options.purpose ?? 'conversation',
     }, options.signal)
+    if (controller.isReviewer(call.instance)) call.sends(outbound(options))
   } catch (error) {
+    call?.end(error instanceof RunControlError ? error.code : 'refused')
     yield failed(error)
     return
   }

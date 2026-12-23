@@ -9,10 +9,11 @@ import { CallGate, type Admission } from './call-gate.ts'
 import { canonicalDigest, canonicalJson } from './canonical.ts'
 import { RESERVED_POSTS, type Capabilities } from './capabilities.ts'
 import {
-  DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, READING_UNITS, RunControlError, TOKEN,
+  DIGEST, HOST_ACTOR, JOB_KINDS, PROVIDER_GRACE_MS, PUBLIC_TEXT_MAX, RunControlError, TOKEN,
   type Coverage, type DesignPost, type DiagnosticArgs, type JobKind, type LedgerArgs, type NumericalProvider, type Observe,
   type Receipt, type ReviewKind, type ReviewPacketProvider, type Role, type RunEvent, type RunManifest, type RunReport,
 } from './contract.ts'
+import { buildPackets, checkPackets, ranked, RUNTIME_OMITS, validReadings, type Evidence } from './review-packet.ts'
 
 /** What the controller needs from the runtime. */
 export interface TeamHost {
@@ -33,8 +34,23 @@ export interface TeamHost {
 
 export interface Route { readonly provider: string; readonly model: string; readonly effort: string | null; readonly purpose: string }
 
+/** What one request hands to the model, as text. */
+export interface Outbound {
+  readonly system: string
+  readonly tools: readonly string[]
+  readonly messages: readonly { readonly role: string; readonly text: string }[]
+  /** Digest of the whole request. */
+  readonly sha256: string
+}
+
 /** One admitted model call. */
-export interface Call { readonly id: string; readonly instance: string; end(outcome: string): void }
+export interface Call {
+  readonly id: string
+  readonly instance: string
+  /** The request about to go out. For a reviewer it throws when the request is not exactly what that stage may show. */
+  sends(request: Outbound): void
+  end(outcome: string): void
+}
 
 export interface HistoryEntry { readonly seq: number; readonly from: string; readonly kind: string; readonly text: string }
 
@@ -44,8 +60,7 @@ type Stage = LedgerArgs['judgment']['stage']
 interface Instance { readonly id: string; readonly role: Role; readonly name: string; readonly review?: Review; live: boolean; lastEvent?: string }
 interface Post { instance: string | null; dissolved: boolean }
 interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
-interface Evidence { readonly event: string; readonly job: string; readonly readings: NonNullable<Receipt['measurements']> }
-interface Job { readonly id: string; readonly event: string; terminal: boolean; charged: number }
+interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number }
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
@@ -53,18 +68,26 @@ interface Review {
   readonly packets: Partial<Record<Stage, string>>
   readonly cut: string | null
   readonly source: 'runtime' | 'provider'
+  readonly omits: readonly string[]
   readonly delivered: Partial<Record<Stage, string>>
   readonly judgments: Judgment[]
   readonly late: string[]
   readonly invite: string
 }
-interface OpenCall { readonly id: string; readonly instance: string; readonly start: string; readonly admission: Admission; streamed?: string }
+interface OpenCall { readonly id: string; readonly instance: string; readonly start: string; readonly admission: Admission; streamed?: string
+                     /** The stage whose material this call's request holds, until the outcome is known. */
+                     material?: { readonly stage: Stage; readonly sha256: string; readonly request: string } }
 
 export const NEUTRAL_REPLY = 'User unavailable.'
 const POST_NAME = /^[a-z][a-z0-9-]{0,31}$/
 
 const denied = (code: string, message: string): RunControlError => new RunControlError(code, message)
-const clip = (text: string): string => text.length > PUBLIC_TEXT_MAX ? text.slice(0, PUBLIC_TEXT_MAX) : text
+/** A text that fits, or its start with a note that says it was cut. */
+function fit(text: string): string {
+  if (text.length <= PUBLIC_TEXT_MAX) return text
+  const note = `\n[cut: the whole text has ${text.length} characters]`
+  return text.slice(0, PUBLIC_TEXT_MAX - note.length).replace(/[\uD800-\uDBFF]$/, '') + note
+}
 
 /** `work`, or an error once `signal` has aborted and `graceMs` more have passed. What the work does later is ignored. */
 function within<T>(work: Promise<T>, signal: AbortSignal, graceMs: number, late: () => Error): Promise<T> {
@@ -76,19 +99,6 @@ function within<T>(work: Promise<T>, signal: AbortSignal, graceMs: number, late:
     if (signal.aborted) stopped()
     else signal.addEventListener('abort', stopped, { once: true })
   })
-}
-
-/** Whether these are typed raw readings and nothing else, which is all that may cross into a blind packet. */
-function validReadings(rows: unknown): boolean {
-  const number = (value: unknown): boolean => typeof value === 'number' && Number.isFinite(value)
-  return Array.isArray(rows) && rows.every((row: Record<string, unknown> | null) => row !== null && typeof row === 'object'
-    && Object.keys(row).every(key => ['quantity', 'unit', 'value', 'field', 'axis', 'wavelength_nm'].includes(key))
-    && typeof row.quantity === 'string' && Object.hasOwn(READING_UNITS, row.quantity)
-    && row.unit === READING_UNITS[row.quantity as keyof typeof READING_UNITS]
-    && (row.value === null || number(row.value))
-    && (row.field === undefined || (Number.isSafeInteger(row.field) && row.field as number >= 0))
-    && (row.axis === undefined || ['radial', 'perpendicular', 'x', 'y'].includes(row.axis as string))
-    && (row.wavelength_nm === undefined || (number(row.wavelength_nm) && row.wavelength_nm as number > 0)))
 }
 
 const token = (text: string): string => text.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 128) || 'unknown'
@@ -103,7 +113,12 @@ export class RunController {
   /** Reviews in progress. */
   private readonly reviews = new Map<string, Review>()
   private readonly jobs = new Map<string, Job>()
+  /** Every settled job, in order. */
   private readonly evidence: Evidence[] = []
+  /** What the review packets of this run leave out, so far. */
+  private readonly omits = new Set<string>()
+  /** Tasks that left an instance's post, by instance and task: it learns of them at its next step. */
+  private readonly notices = new Map<string, Map<string, string>>()
   private readonly events: RunEvent[] = []
   private readonly history: HistoryEntry[] = []
   private readonly calls = new Map<string, OpenCall>()
@@ -222,7 +237,7 @@ export class RunController {
   }
 
   private record(from: string, kind: string, text: string): void {
-    this.history.push({ seq: this.history.length + 1, from, kind, text: clip(text) })
+    this.history.push({ seq: this.history.length + 1, from, kind, text: fit(text) })
   }
 
   // ---- the run
@@ -275,7 +290,8 @@ export class RunController {
     return {
       observer: this.observer, numerical: this.metered ? 'provider' : 'unmetered',
       review_packets: this.rights.reviews.length === 0 ? 'not-applicable' : this.packets === undefined ? 'runtime' : 'provider',
-      physical_cores: 'not-enforced-here', capacity: 'not-enforced-here',
+      review_omits: this.rights.reviews.length > 0 && this.packets === undefined ? RUNTIME_OMITS : [...this.omits],
+      external_information: 'tools-disabled', physical_cores: 'not-enforced-here', capacity: 'not-enforced-here',
     }
   }
 
@@ -365,11 +381,16 @@ export class RunController {
     }
     const call: OpenCall = { id, instance: actor, start, admission }
     this.calls.set(id, call)
-    if (review !== undefined) this.deliverPacket(instance, review)
     return {
       id, instance: actor,
+      sends: (request) => { if (review !== undefined && route.purpose === 'conversation') this.checkMaterial(instance, review, call, request) },
       // A reviewer seals its judgment in the tool call that follows its answer, so its call stays open until the step ends.
-      end: (outcome) => { if (review === undefined) this.endCall(call, outcome); else call.streamed ??= outcome },
+      end: (outcome) => {
+        if (review === undefined) return this.endCall(call, outcome)
+        if (call.streamed !== undefined || !this.calls.has(id)) return
+        call.streamed = outcome
+        this.settleMaterial(call, outcome)
+      },
     }
   }
 
@@ -381,7 +402,9 @@ export class RunController {
   }
 
   private endCall(call: OpenCall, outcome: string): void {
-    if (!this.calls.delete(call.id)) return
+    if (!this.calls.has(call.id)) return
+    this.settleMaterial(call, outcome)
+    this.calls.delete(call.id)
     const end = this.emit('call-end', { call: call.id, ended_us: this.time(), provider_us: null }, { actor: call.instance, causes: [call.start] })
     this.emit('call-outcome', { call: call.id, outcome: token(outcome) }, { causes: [end] })
     const instance = this.instances.get(call.instance)
@@ -391,18 +414,24 @@ export class RunController {
 
   // ---- questions
 
-  /** Report a question to the user before anything filters it, and the host's neutral answer. */
-  question(actor: string, text: string): string {
+  /**
+   * Report the questions of one tool call before anything filters them, each as a request of its own with the host's
+   * neutral answer. The agent gets that answer once.
+   */
+  question(actor: string, questions: readonly string[]): string {
     const refusal = this.emit('authorize', { operation: 'question', allowed: false, code: 'USER_UNAVAILABLE' },
       { actor, causes: [this.instances.get(actor)?.lastEvent] })
-    const logical = this.next('q')
-    const request = this.emit('signal', {
-      kind: 'request', logical_id: logical, transmission: this.next('tx'), recipient: 'user', text: clip(text) || '(no text)',
-    }, { causes: [refusal] })
-    this.emit('signal', {
-      kind: 'reply', logical_id: this.next('reply'), transmission: this.next('tx'), recipient: 'team', text: NEUTRAL_REPLY, sender: 'host',
-      request_id: logical,
-    }, { causes: [request] })
+    for (const text of questions.length === 0 ? [''] : questions) {
+      const logical = this.next('q')
+      const request = this.emit('signal', {
+        kind: 'request', logical_id: logical, transmission: this.next('tx'), recipient: 'user', text: text.trim() === '' ? '(no text)' : fit(text),
+      }, { causes: [refusal] })
+      if (text.length > PUBLIC_TEXT_MAX) this.emit('question-text', { logical_id: logical, text }, { causes: [request] })
+      this.emit('signal', {
+        kind: 'reply', logical_id: this.next('reply'), transmission: this.next('tx'), recipient: 'team', text: NEUTRAL_REPLY, sender: 'host',
+        request_id: logical,
+      }, { causes: [request] })
+    }
     return NEUTRAL_REPLY
   }
 
@@ -516,12 +545,22 @@ export class RunController {
     for (const call of [...this.calls.values()]) if (call.instance === id) this.endCall(call, 'retired')
   }
 
+  /** What an instance has to know before its next model call, once. */
+  takeNotices(instance: string): string[] {
+    const pending = this.notices.get(instance)
+    this.notices.delete(instance)
+    return this.instances.get(instance)?.live === true ? [...pending?.values() ?? []] : []
+  }
+
   /** Add or dissolve a post, or move a live task. */
   reorganize(actor: string, input: { action: 'add-post' | 'dissolve-post' | 'move-task'; post: string; task_id?: string }, signal: AbortSignal): Promise<string> {
     return this.change(async () => {
       this.owner(actor, input.action, input.post)
       if (!this.rights.reorganize) {
         throw this.refuse(actor, input.action, 'CAPABILITY_ABSENT', 'The posts and their tasks are fixed in this run.', input.post)
+      }
+      if (input.action === 'move-task' && !this.rights.moveTasks) {
+        throw this.refuse(actor, input.action, 'CAPABILITY_ABSENT', 'A task stays with the post that started it in this run.', input.post)
       }
       if (input.action === 'add-post') {
         if (!POST_NAME.test(input.post) || RESERVED_POSTS.has(input.post)) {
@@ -541,7 +580,8 @@ export class RunController {
       if (input.action === 'dissolve-post') {
         const open = [...this.tasks.values()].filter(task => task.post === input.post && !task.done)
         if (open.length > 0) {
-          throw this.refuse(actor, input.action, 'TASKS_OPEN', `Move its unfinished tasks first: ${open.map(task => task.id).join(', ')}.`, input.post)
+          throw this.refuse(actor, input.action, 'TASKS_OPEN',
+            `${this.rights.moveTasks ? 'Move or finish its tasks' : 'Its tasks must be finished'} first: ${open.map(task => task.id).join(', ')}.`, input.post)
         }
         this.authorize(actor, input.action, input.post)
         post.dissolved = true
@@ -556,8 +596,18 @@ export class RunController {
       task.post = input.post
       task.event = this.emit('reassign', { task_id: task.id, post: input.post }, { actor, causes: [cause, task.event] })
       this.record(this.rights.owner, `task ${task.id} moved from ${from} to ${input.post}`, '')
+      const former = this.instances.get(this.posts.get(from)?.instance ?? '')
+      const left = [...this.tasks.values()].some(item => item.post === from && !item.done)
+      if (former?.live === true) {
+        const notices = this.notices.get(former.id) ?? new Map<string, string>()
+        this.notices.set(former.id, notices.set(task.id, `Task ${task.id} has moved from your post to ${input.post}. Do no more work on it. `
+          + (left ? 'Your other tasks stay yours.' : 'You have no unfinished task, so you cannot start numerical jobs until the lead gives you one.')))
+      }
+      this.notices.get(post.instance ?? '')?.delete(task.id)
+      const running = [...this.jobs.values()].filter(job => job.task === task.id && !job.terminal).map(job => job.id)
       await this.dispatch(actor, input.post, post, task, `This task moves to you from ${from}.\n${taskText(task)}`, task.event, signal)
-      return `${input.post} has task ${task.id}. ${from} no longer holds it.`
+      return `${input.post} has task ${task.id}. ${from} no longer holds it and can start no more jobs for it.`
+        + (running.length === 0 ? '' : ` Jobs ${from} had already started for it go on: ${running.join(', ')}.`)
     })
   }
 
@@ -612,6 +662,26 @@ export class RunController {
 
   // ---- numerical work
 
+  /** The unfinished task a job serves. Only the owner computes without one: a post acts on a mandate the lead gave it. */
+  private mandate(instance: Instance, named: string | undefined): Task | undefined {
+    const open = [...this.tasks.values()].filter(task => task.post === instance.role && !task.done)
+    if (named !== undefined) {
+      const task = open.find(item => item.id === named)
+      if (task === undefined) throw this.refuse(instance.id, 'numerical-job', 'TASK_UNKNOWN', 'Your post has no unfinished task with that task_id.', named)
+      return task
+    }
+    if (this.isOwner(instance.id)) return undefined
+    if (open.length === 1) return open[0]
+    throw this.refuse(instance.id, 'numerical-job', 'TASK_REQUIRED', open.length === 0
+      ? 'Your post has no unfinished task, so it cannot start numerical work. Tell the lead what you would compute.'
+      : `Name the task this job serves in task_id: ${open.map(task => task.id).join(', ')}.`)
+  }
+
+  /** Whether an instance may still spend on a task it started a job for. */
+  private holds(instance: Instance, task: Task | undefined): boolean {
+    return instance.live && (task === undefined || (!task.done && task.post === instance.role))
+  }
+
   /** Run one numerical job. `command` never enters an event. */
   async runJob(actor: string, input: { kind: JobKind; input_sha256: string; task_id?: string; argv: readonly string[]; cwd: string },
                signal: AbortSignal): Promise<{ job: string; receipt: Receipt; output?: string; charged_us: number }> {
@@ -620,18 +690,13 @@ export class RunController {
     const provider = this.numerical
     if (provider === undefined) throw this.refuse(actor, 'numerical-job', 'NUMERICAL_PROVIDER_REQUIRED', 'No numerical provider is connected.')
     if (!JOB_KINDS.includes(input.kind) || !DIGEST.test(input.input_sha256)) throw this.refuse(actor, 'numerical-job', 'JOB_INVALID', 'Invalid job kind or input digest.')
-    if (input.task_id !== undefined) {
-      const task = this.tasks.get(input.task_id)
-      if (task === undefined || task.done || task.post !== instance.role) {
-        throw this.refuse(actor, 'numerical-job', 'TASK_UNKNOWN', 'Your post has no unfinished task with that task_id.', input.task_id)
-      }
-    }
+    const task = this.mandate(instance, input.task_id)
     const cause = this.authorize(actor, 'numerical-job')
     const id = this.next('job-')
     const event = this.emit('job', {
-      job: id, kind: input.kind, input_sha256: input.input_sha256, ...(input.task_id === undefined ? {} : { task_id: input.task_id }),
+      job: id, kind: input.kind, input_sha256: input.input_sha256, ...(task === undefined ? {} : { task_id: task.id }),
     }, { actor, causes: [cause] })
-    const job: Job = { id, event, terminal: false, charged: 0 }
+    const job: Job = { id, kind: input.kind, event, task: task?.id, terminal: false, charged: 0 }
     this.jobs.set(id, job)
     const stop = AbortSignal.any([signal, this.stopped.signal])
     const cancel = (): void => {
@@ -641,8 +706,10 @@ export class RunController {
     if (stop.aborted) cancel()
     const executions = new Set<string>()
     let abandoned = false
+    let last = event
+    let settled = false
     try {
-      for (let attempt = 1, last = event; ; attempt++) {
+      for (let attempt = 1; ; attempt++) {
         const track = { execution: undefined as string | undefined, receipt: undefined as Receipt | undefined, last, failed: undefined as Error | undefined }
         // A copy, because a provider may update and send the same object again.
         const accept = (receipt: Receipt): void => { this.receive(job, attempt, input.input_sha256, executions, track, structuredClone(receipt)) }
@@ -662,24 +729,27 @@ export class RunController {
         })
         if (track.failed !== undefined) throw track.failed
         accept(result.receipt)
-        const receipt = track.receipt!
+        last = track.last
+        if (track.receipt === undefined) throw this.closed ?? denied('RUN_ENDED', 'This run has ended.')
+        const receipt: Receipt = track.receipt
         if (receipt.status === 'running' || receipt.reconciled !== true) {
           throw this.badReceipt(id, 'the provider returned without a reconciled terminal receipt')
         }
-        last = track.last
         if (track.execution !== undefined) executions.add(track.execution)
-        // One repeat, and only of an attempt whose cost is settled and that left nothing behind.
+        // One repeat, and only of an attempt whose cost is settled and that left nothing behind, by who still has the task.
         if (receipt.status === 'transient' && attempt === 1 && receipt.result_sha256 === undefined
-            && receipt.measurements === undefined && !stop.aborted) {
+            && receipt.measurements === undefined && !stop.aborted && this.holds(instance, task)) {
           last = this.emit('retry', { job: id }, { actor, causes: [last] })
           job.terminal = false
           continue
         }
-        this.record(instance.role, `job ${id} (${input.kind}) ${receipt.status}`, receipt.measurements === undefined ? '' : canonicalJson(receipt.measurements))
+        settled = true
+        this.publish(job, instance.role, last, receipt)
         return { job: id, receipt, charged_us: job.charged, ...(receipt.status === 'succeeded' && result.output !== undefined ? { output: result.output } : {}) }
       }
     } catch (error) {
       if (!(error instanceof RunControlError)) this.missing.add(`numerical receipt of ${id}`)
+      if (!settled) this.publish(job, instance.role, last)
       throw error
     } finally {
       stop.removeEventListener('abort', cancel)
@@ -698,7 +768,20 @@ export class RunController {
     return this.refuse(HOST_ACTOR, 'receipt', 'RECEIPT_INVALID', why, job)
   }
 
-  /** Check a cumulative counter, charge what it adds and report it. */
+  /** Make a settled job known to the team and its reviewers. Without an accepted final receipt its outcome is unknown. */
+  private publish(job: Job, role: Role, event: string, receipt?: Receipt): void {
+    if (this.finished) return
+    const readings = receipt?.verified === true ? receipt.measurements ?? [] : []
+    this.evidence.push({ event, job: job.id, kind: job.kind, status: receipt === undefined ? 'unknown' : receipt.status as Exclude<Receipt['status'], 'running'>,
+                         verified: receipt?.verified === true, readings })
+    this.record(role, `job ${job.id} (${job.kind}) ${receipt?.status ?? 'without a usable receipt'}`, readings.length === 0 ? '' : canonicalJson(readings))
+    for (const review of this.reviews.values()) {
+      review.late.push(job.id)
+      this.emit('review-late', { review: review.id, receipt: event }, { causes: [event] })
+    }
+  }
+
+  /** Check a cumulative counter, charge what it adds and report it. The cost counts even if the job's result is then refused. */
   private receive(job: Job, attempt: number, input: string, used: ReadonlySet<string>,
                   track: { execution: string | undefined; receipt: Receipt | undefined; last: string }, receipt: Receipt): void {
     if (this.finished) return
@@ -738,13 +821,6 @@ export class RunController {
     this.spent += charge
     if (!receipt.verified) this.missing.add('verified numerical receipts')
     track.last = this.emit('receipt', receipt, { causes: [track.last] })
-    if (receipt.measurements !== undefined && receipt.verified) {
-      this.evidence.push({ event: track.last, job: job.id, readings: receipt.measurements })
-      for (const review of this.reviews.values()) {
-        review.late.push(job.id)
-        this.emit('review-late', { review: review.id, receipt: track.last }, { causes: [track.last] })
-      }
-    }
     if (this.spent >= this.manifest.budget_us) this.close('CPU_BUDGET_REACHED', 'The optical CPU budget is used up.')
   }
 
@@ -752,8 +828,8 @@ export class RunController {
 
   /**
    * Run one independent review. The reviewer is a fresh session whose only tool seals its judgment. A mission reviewer
-   * first sees the brief and the raw readings alone; rules, ranking, explanations and spend follow once that judgment is
-   * sealed. Both stages keep the evidence cut of the request.
+   * first sees the brief, the outcome of every settled job and its raw readings alone; rules, ranking, explanations and spend
+   * follow once that judgment is sealed. Both stages keep the evidence cut of the request.
    */
   async review(actor: string, input: { kind: ReviewKind; rules?: string; explanations?: string; ranking?: readonly string[] },
                signal: AbortSignal): Promise<object> {
@@ -769,7 +845,7 @@ export class RunController {
       if (input.rules.length > PUBLIC_TEXT_MAX || input.explanations.length > PUBLIC_TEXT_MAX) {
         throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules and explanations have at most ${PUBLIC_TEXT_MAX} characters each.`, input.kind)
       }
-      const jobs = cut.map(item => item.job)
+      const jobs = ranked(cut).map(item => item.job)
       const ranking = input.ranking ?? []
       if (ranking.length !== jobs.length || new Set(ranking).size !== jobs.length || !ranking.every(job => jobs.includes(job))) {
         throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rank every job that has readings exactly once: ${jobs.join(', ') || 'none'}.`, input.kind)
@@ -784,18 +860,32 @@ export class RunController {
     const lastCut = this.events.at(-1)!.source_id
     const stated = { review: id, kind: input.kind, instance: reviewer,
       ...(mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}) }
-    const own = this.packetOf(cut, stated)
+    const material = { brief: this.brief, manifest: this.manifest, cut, kind: input.kind, spent: this.metered ? this.spent : null,
+      history: [...this.history], ...(mission ? { rules: input.rules!, explanations: input.explanations!, rank: rank! } : {}) }
     const stop = AbortSignal.any([signal, this.stopped.signal])
-    const frozen = this.packets === undefined ? own : await within(this.packets.freeze(stated, { signal: stop }), stop, 0,
-      () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.'))
-    if (mission !== (frozen.disclosure !== undefined)) throw this.refuse(actor, 'review', 'REVIEW_INVALID', 'The review packet has the wrong stages.', input.kind)
+    const provider = this.packets
+    const frozen = provider === undefined ? buildPackets(material) : structuredClone(await within(provider.freeze({ ...stated, cut: lastCut }, { signal: stop }), stop, 0,
+      () => denied('REVIEW_STOPPED', 'The review ended before its material was ready.')))
+    let omits = cut.length === 0 ? [] : RUNTIME_OMITS
+    if (provider !== undefined) {
+      try {
+        omits = checkPackets(frozen, material, this.names())
+      } catch (error) {
+        this.missing.add(`usable review packet from ${token(provider.name)}`)
+        throw this.refuse(actor, 'review', 'REVIEW_INVALID', `The review packet cannot be used: ${error instanceof Error ? error.message : 'invalid'}.`, input.kind)
+      }
+    }
     this.owner(actor, 'review', input.kind)
     const invite = this.emit('invite', stated, { actor, causes: [cause, ...(rank ?? [])] })
     const review: Review = {
-      id, kind: input.kind, cut: lastCut, source: this.packets === undefined ? 'runtime' : 'provider', delivered: {}, judgments: [], late: [], invite,
+      id, kind: input.kind, cut: lastCut, source: provider === undefined ? 'runtime' : 'provider', omits, delivered: {}, judgments: [], late: [], invite,
       packets: { initial: canonicalJson(frozen.initial), ...(mission ? { disclosure: canonicalJson(frozen.disclosure) } : {}) },
     }
-    // Readings that arrived while a provider froze its packet are not in it either.
+    for (const item of omits) {
+      this.omits.add(item)
+      this.missing.add(`review evidence: ${item}`)
+    }
+    // Results that arrived while a provider froze its packet are not in it either.
     for (const item of this.evidence.slice(cut.length)) {
       review.late.push(item.job)
       this.emit('review-late', { review: id, receipt: item.event }, { causes: [item.event, invite] })
@@ -817,39 +907,64 @@ export class RunController {
     return {
       review: id, kind: input.kind, complete, judgments: review.judgments,
       ...(review.late.length === 0 ? {} : { results_after_the_cut: [...new Set(review.late)] }),
+      ...(omits.length === 0 ? {} : { evidence_the_reviewer_did_not_have: omits }),
       ...(complete ? {} : { note: 'The reviewer ended without sealing every stage. Do not report this review as done.' }),
     }
   }
 
-  private packetOf(cut: readonly Evidence[], input: { kind: ReviewKind; rules?: string; explanations?: string; rank?: readonly string[] }):
-    { initial: object; disclosure?: object } {
-    // Aliases follow the readings alone, so no order, name or job number reaches the first view.
-    const ordered = [...cut].sort((a, b) => {
-      const [x, y] = [canonicalDigest(a.readings), canonicalDigest(b.readings)]
-      return x < y ? -1 : x > y ? 1 : 0
-    })
-    const alias = new Map(ordered.map((item, i) => [item.event, `case-${i}`]))
-    const { capacity, budget_us, wall_limit_us, physical_cores } = this.manifest
-    const initial = {
-      brief: this.brief, constraints: { capacity, budget_us, wall_limit_us, physical_cores },
-      raw: ordered.map(item => ({ case: alias.get(item.event)!, readings: item.readings })),
-    }
-    if (input.kind === 'optical') return { initial: { ...initial, technical_history: this.history } }
-    return { initial, disclosure: {
-      initial_sha256: canonicalDigest(initial), rules: input.rules, rank: input.rank!.map(event => alias.get(event)!),
-      explanations: input.explanations, spent_us: this.metered ? this.spent : null,
-    } }
+  /** Identifiers that would tell a blind reviewer who worked on the evidence. */
+  private names(): string[] {
+    return [this.manifest.run_id, ...[...this.instances.values()].flatMap(({ id, name }) => [id, name]), ...this.posts.keys()]
+      .filter(name => /[-\d]/.test(name))
   }
 
-  /** Report the material of the stage a reviewer's call is about to read. */
-  private deliverPacket(instance: Instance, review: Review): void {
-    const stage: Stage | undefined = review.delivered.initial === undefined ? 'initial'
-      : review.judgments.length === 1 && review.packets.disclosure !== undefined && review.delivered.disclosure === undefined ? 'disclosure' : undefined
+  /** The stage a reviewer may judge next. */
+  private openStage(review: Review): Stage | undefined {
+    const stage: Stage = review.judgments.some(judgment => judgment.stage === 'initial') ? 'disclosure' : 'initial'
+    return review.packets[stage] === undefined || review.judgments.some(judgment => judgment.stage === stage) ? undefined : stage
+  }
+
+  /**
+   * Compare a reviewer's request with what its open stage may show. The first view is the reviewer's one instruction, its one
+   * tool, the packet and its own answers. The second adds the disclosure as the answer to its sealed judgment.
+   */
+  private checkMaterial(instance: Instance, review: Review, call: OpenCall, request: Outbound): void {
+    const stage = this.openStage(review)
     if (stage === undefined) return
-    const sha256 = canonicalDigest(JSON.parse(review.packets[stage]!))
-    review.delivered[stage] = sha256
-    const packet = this.emit('packet', { review: review.id, stage, fresh: true }, { actor: instance.id })
-    this.emit('review-material', { review: review.id, stage, sha256, cut: review.cut, source: review.source }, { causes: [packet] })
+    const refuse = (code: string, why: string): never => {
+      this.missing.add(`${stage} view of ${review.id}`)
+      throw this.refuse(instance.id, 'model-call', code, why, review.id)
+    }
+    const users = request.messages.filter(message => message.role === 'user').map(message => message.text.replace(SENDER, ''))
+    if (request.system.trim() !== REVIEWER_PERSONA || request.tools.length !== 1 || request.tools[0] !== 'review_submit'
+        || users.length !== 1 || users[0] !== reviewPrompt(review)
+        || request.messages.some(message => !['user', 'assistant', 'tool'].includes(message.role))) {
+      refuse('REVIEW_CONTAMINATED', 'The request holds something other than the material of this review.')
+    }
+    const text = stage === 'initial' ? users[0]! : request.messages.findLast(message => message.role === 'tool' && message.text.startsWith(DISCLOSURE_OPENING))?.text
+    const sha256 = text === undefined ? undefined : packetDigest(text)
+    if (sha256 === undefined || sha256 !== canonicalDigest(JSON.parse(review.packets[stage]!))) {
+      return refuse('REVIEW_MATERIAL_LOST', 'The request does not hold the whole material of this stage.')
+    }
+    call.material = { stage, sha256, request: request.sha256 }
+  }
+
+  /** Report what a reviewer's request held once it is known whether the model answered it. Only an answered one is a delivery. */
+  private settleMaterial(call: OpenCall, outcome: string): void {
+    const { material } = call
+    const review = this.instances.get(call.instance)?.review
+    if (material === undefined || review === undefined) return
+    delete call.material
+    const { stage, sha256 } = material
+    const delivered = outcome === 'completed'
+    if (delivered && review.delivered[stage] !== undefined) return
+    let cause = call.start
+    if (delivered) {
+      review.delivered[stage] = sha256
+      cause = this.emit('packet', { review: review.id, stage, fresh: true }, { actor: call.instance, causes: [call.start] })
+    }
+    this.emit('review-material', { review: review.id, stage, call: call.id, delivered, sha256, request_sha256: material.request, cut: review.cut,
+      source: review.source, omits: review.omits }, { causes: [cause] })
   }
 
   /** Seal one stage. The answer to a sealed first mission judgment is the disclosure. */
@@ -870,7 +985,7 @@ export class RunController {
     review.judgments.push({ stage, verdict: input.verdict, finding: input.finding })
     this.emit('judgment', { review: review.id, stage, delivery_sha256: review.delivered[stage], verdict: input.verdict, finding: input.finding }, { actor })
     if (stage === 'initial' && review.packets.disclosure !== undefined) {
-      return 'Your first judgment is sealed. Below are the team\'s rules, ranking, explanations and spend at the same evidence cut. '
+      return DISCLOSURE_OPENING + ' Below are the team\'s rules, ranking, explanations and spend at the same evidence cut. '
         + 'Judge again: say what you keep, what you change and why. Then submit stage "disclosure".\n\n' + review.packets.disclosure
     }
     return 'Your judgment is sealed. The review is complete.'
@@ -879,15 +994,33 @@ export class RunController {
 
 const taskText = (task: Task): string => `Task ${task.id}:\n${task.brief}`
 
+/** The whole system instruction of a reviewer. */
+export const REVIEWER_PERSONA = 'You are an independent reviewer. You judge the material you are given and you change nothing.'
+/** The line the runtime puts before a message from another agent. */
+const SENDER = /^Agent \S+ sent a message: /
+const DISCLOSURE_OPENING = 'Your first judgment is sealed.'
 /** First line of every reviewer's first message. */
 export const REVIEW_OPENING = 'Independent review. Judge only the material in this message.'
+
+/** Whether a message is the one that starts a reviewer. */
+export const isReviewPrompt = (text: string): boolean => text.replace(SENDER, '').startsWith(REVIEW_OPENING)
 
 function reviewPrompt(review: Review): string {
   const mission = review.kind === 'mission'
   return [REVIEW_OPENING, mission
-    ? 'You see the original brief, the public limits and raw readings under neutral case names. State whether the readings meet the goal, what is doubtful, what evidence is missing and what could be done.'
-    : 'You see the original brief, the public limits, raw readings and the technical history. Judge the optical reasoning and name tests that would tell competing explanations apart.',
+    ? 'You see the original brief, the public limits and every settled job under a neutral case name: its outcome and its raw readings. State whether the readings meet the goal, what is doubtful, what evidence is missing and what could be done.'
+    : 'You see the original brief, the public limits, every settled job with its outcome and raw readings, and the technical history. Judge the optical reasoning and name tests that would tell competing explanations apart.',
+  ...(review.omits.length === 0 ? [] : [`This material does not include: ${review.omits.join('; ')}. Say so where it limits your judgment.`]),
   'Seal your judgment with review_submit, stage "initial". It cannot change afterwards.'
     + (mission ? ' More material follows after that.' : ''),
   '', review.packets.initial].join('\n')
+}
+
+/** The digest of the packet on the last line of a reviewer's message. */
+function packetDigest(text: string): string | undefined {
+  try {
+    return canonicalDigest(JSON.parse(text.slice(text.lastIndexOf('\n') + 1)))
+  } catch {
+    return undefined
+  }
 }
