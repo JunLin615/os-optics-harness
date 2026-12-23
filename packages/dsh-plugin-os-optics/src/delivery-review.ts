@@ -166,6 +166,9 @@ export interface KitReviewRow {
    *  absent on Kits that do not count it. The others changed only records (reports, ledger entries, diagnostics). */
   readonly project_changes_since_start?: unknown
   readonly mandate_changes_since_start?: unknown
+  /** `invalid`: a brief or judgement of this review no longer matches the hash the Kit recorded for it. Every other value
+   *  (`changed` compares the caller's input folder, not the design) says nothing against the review. Absent on older Kits. */
+  readonly input_state?: unknown
   /** What the review covers (the Kit's `team review start` record): the branch (the solution's name; null = the
    *  baseline of a binding made before solutions, the solution `main`), its head node at the start, and that node's
    *  Project hash. Absent or null on older records. */
@@ -221,7 +224,7 @@ function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): stri
  * covered only by a row whose `stage` is `final`, that the Kit judged `independent` (one fresh staff writer per review,
  * not the starter: a reviewer reused for both kinds or the lead's own review is not), that still covers the design, and
  * that was not already open at the conversation's last design work (`atWork`: uncommitted work such as an optimisation
- * run is not in the Kit's counts). The rule for "still covers the design" is the one the Kit documents for `team
+ * run is not in the Kit's counts), and whose brief and judgements are still the recorded ones (`input_state`). The rule for "still covers the design" is the one the Kit documents for `team
  * status` and the workspace script `outcome.py` applies to a delivery: `project_changes_since_start == 0` when that
  * field is a valid count, else `commits_since_start == 0`, and `mandate_changes_since_start == 0`. A commit that kept
  * the reviewed Project (a report, a ledger entry, a diagnostic variant's record) therefore does not stale a review; such
@@ -250,7 +253,7 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
   for (const kind of required) {
     const everyone = all.filter(row => row.kind === kind)
     const mine = everyone.filter(ours)
-    const good = mine.filter(row => row.stage === 'final' && row.independent === true
+    const good = mine.filter(row => row.stage === 'final' && row.independent === true && row.input_state !== 'invalid'
       && designChanges(row) !== undefined && count(row.mandate_changes_since_start) !== undefined)
     const scoped = scope === undefined ? good : good.filter(row => scopeGap(row, kind, scope) === undefined)
     const fresh = scoped.filter(row => designChanges(row) === 0 && count(row.mandate_changes_since_start) === 0
@@ -289,6 +292,7 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
       const problems = Array.isArray(row.problems) ? row.problems.filter(p => typeof p === 'string').join(', ') : ''
       if (row.stage !== 'final') gaps.push(`${kind} review ${id(row)} not finished (${String(row.stage)})`)
       else if (row.independent === false) gaps.push(`${kind} review ${id(row)} not independent (${problems})`)
+      else if (row.input_state === 'invalid') gaps.push(`${kind} review ${id(row)}: its brief or a judgement changed after it was recorded (os-optics-kit team review audit ${id(row)}); not counted`)
       else if (row.independent === true) gaps.push(`${kind} review ${id(row)}: the team record lacks the evidence that it covers this design and mandate`)
       else gaps.push(`${kind} review ${id(row)}: the record lacks the evidence of who wrote it (${problems || 'unattested'})`)
     }

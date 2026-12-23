@@ -1,7 +1,7 @@
 // Build the Host module (Node ESM: the project skill provider) and the browser bundle (a lazy-CJS factory
 // registered through window.__ModuleLoader__, the format DSH client modules use).
 import { build } from 'esbuild'
-import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
@@ -19,13 +19,15 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const EXAMPLES_DIR = join(root, '../../dsh/examples/providers')
 const localPresets = LOCAL_KINDS.map(kind => presetFromPatch(kind, parseYaml(readFileSync(join(EXAMPLES_DIR, `${kind}.patch.yml`), 'utf8'))))
 
-rmSync(join(root, 'lib'), { recursive: true, force: true })
-mkdirSync(join(root, 'lib'), { recursive: true })
+// Another process may be running from lib/ (the integration files run in parallel, and each builds the plugin): build
+// beside it, then replace its files one by one, so a reader always finds every file, whole.
+const staging = mkdtempSync(join(root, '.lib-'))
+process.on('exit', () => { rmSync(staging, { recursive: true, force: true }) })
 
 await build({
   absWorkingDir: root,
   entryPoints: ['src/index.ts'],
-  outfile: 'lib/index.js',
+  outfile: join(staging, 'index.js'),
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -40,7 +42,7 @@ await build({
 await build({
   absWorkingDir: root,
   entryPoints: ['src/headless.ts'],
-  outfile: 'lib/os-optics-headless.mjs',
+  outfile: join(staging, 'os-optics-headless.mjs'),
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -49,12 +51,12 @@ await build({
   alias: { '@deepseek-ai/dsh-headless/src/json-stream.ts': join(root, 'node_modules/@deepseek-ai/dsh-headless/src/json-stream.ts') },
   legalComments: 'none',
 })
-writeFileSync(join(root, 'lib/os-optics-headless.patch.yml'), headlessPatch(join(root, '../../dsh/composition')))
+writeFileSync(join(staging, 'os-optics-headless.patch.yml'), headlessPatch(join(root, '../../dsh/composition')))
 
 await build({
   absWorkingDir: root,
   entryPoints: ['src/client/index.tsx'],
-  outfile: 'lib/client.js',
+  outfile: join(staging, 'client.js'),
   bundle: true,
   format: 'cjs',
   platform: 'browser',
@@ -72,4 +74,9 @@ await build({
   footer: { js: 'return module.exports}});' },
   logLevel: 'warning',
 })
+const lib = join(root, 'lib')
+mkdirSync(lib, { recursive: true })
+const files = readdirSync(staging)
+for (const file of files) renameSync(join(staging, file), join(lib, file))
+for (const file of readdirSync(lib)) if (!files.includes(file)) rmSync(join(lib, file), { recursive: true, force: true })
 console.log(`built ${pkg.name}@${pkg.version}: lib/index.js, lib/client.js, headless module and overlay`)

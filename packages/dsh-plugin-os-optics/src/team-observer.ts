@@ -139,17 +139,20 @@ export interface ShellCall { readonly command: string; readonly ok: boolean; rea
 const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
 /** The solution a command names: `--branch B`, or the Kit's newer spelling `--solution B`. */
 const BRANCH = String.raw`[^;&|\n]*?--(?:branch|solution)(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
-const COMMIT_BRANCH = new RegExp(`${KIT}node\\s+commit\\b${BRANCH}`, 'g')
-const NODE_COMMIT = new RegExp(`${KIT}node\\s+commit\\b`)
+/** The Kit commands that commit to the solution they name: `node commit`, and a study that records its result. */
+const COMMIT_BRANCH = new RegExp(`${KIT}(?:node\\s+commit|architecture|optimize)\\b${BRANCH}`, 'g')
+/** A `node commit` that names no solution itself, whatever the other commands of its line name. */
+const NODE_COMMIT_BOUND = new RegExp(`${KIT}node\\s+commit\\b(?!${BRANCH})`)
 const EVALUATE_BRANCH = new RegExp(String.raw`\bevaluate\.py\b${BRANCH}`, 'g')
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
 const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
-const OPTIMISE_OR_STUDY = new RegExp(`${KIT}(optimize|study)\\b`)
+/** Work that sets an evaluation function; `study status` and `study budget` only read a study's records. */
+const OPTIMISE_OR_STUDY = new RegExp(`${KIT}(architecture|optimize|study(?!\\s+(?:status|budget)\\b))\\b`)
 const OPTIMISE_OR_SWEEP = new RegExp(`${KIT}(optimize|sweep)\\b`)
 const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF_MODEL)"|"(?:assessment|status)"\s*:\s*"UNMET"|"UNMET"/
 /** Manufacturing work. A catalog `candidates` query or an `os-optics-lens` search is a lookup (a quick catalog check is
- * made of them), so it is no signal (kit#216). */
-const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx|cad\\s+export)\\b`)
+ * made of them), so it is no signal (kit#216); neither are `dfx`'s rule, profile and metric lookups. */
+const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx(?!\\s+(?:rules|profile|metrics)\\b)|cad\\s+export)\\b`)
 /** A help request (`--help`, `-h`, or the Kit's `help` command) asks how a command works and runs nothing. */
 const HELP = new RegExp(String.raw`(?:^|\s)(?:--help|-h)(?=\s|$)|${KIT}help\b`)
 /** A command line's commands, split at the shell's separators (`;`, `&&`, `||`, `|`, newlines). */
@@ -204,7 +207,8 @@ function contentText(content: unknown): string {
     .join('\n')
 }
 
-/** The solutions a command names (`node commit --branch B` or `--solution B`, `evaluate.py --branch B`). */
+/** The solutions a command names (`node commit --branch B` or `--solution B`, `architecture` or `optimize` with
+ * `--branch B`, `evaluate.py --branch B`). */
 export function branchesOf(command: string): string[] {
   const out: string[] = []
   for (const pattern of [COMMIT_BRANCH, EVALUATE_BRANCH]) {
@@ -215,7 +219,7 @@ export function branchesOf(command: string): string[] {
 
 /** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
 export function commitsBoundSolution(command: string): boolean {
-  return NODE_COMMIT.test(command) && branchesOf(command).length === 0
+  return NODE_COMMIT_BOUND.test(command)
 }
 
 /**
@@ -679,6 +683,12 @@ export interface Binding {
 const TEAM_STORE = String.raw`\.os-optics\/(?:designs\/[a-z0-9][a-z0-9._-]{0,62}\/)?team`
 const BRIEF = new RegExp(`(${TEAM_STORE})\\/(briefs\\/(lead|optical-staff|tactical-commander|secretary)(?:-(.+?))?-\\d+\\.md|reviews\\/(R\\d+)\\/brief-initial\\.md)`)
 
+/**
+ * A review opened with `team review start --inputs DIR`: its brief lies in a frozen view that the host has to mount for
+ * the reviewer (the Kit's prompt names no path). This Host mounts none.
+ */
+const REVIEW_VIEW = new RegExp(`\\bbrief-initial\\.md in the supplied view\\b|${TEAM_STORE}\\/reviews\\/R\\d+\\/initial-[^/\\s]+\\/brief-initial\\.md`)
+
 /** The Kit mandate a prompt hands over, if it names a Kit brief (of the workspace's team or of a design's). */
 export function bindingOf(prompt: string): Binding | undefined {
   const found = BRIEF.exec(prompt)
@@ -870,7 +880,8 @@ export function recordedEnd(binding: Binding, helper: { id: string; name: string
 const TEAM_DIR = new RegExp(TEAM_STORE)
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'glob', 'read_image'])
 const TEAM_COMMAND = new RegExp(`${TEAM_STORE}\\b|${KIT}team\\s+(status|ledger|brief|route|task|review\\s+history)\\b`)
-const NODE_HISTORY = new RegExp(`${KIT}node\\s+(log|show)\\b`)
+/** `node` output that carries the team's wording. The Kit's mission brief leaves only `node show NODE --project`. */
+const NODE_HISTORY = new RegExp(`${KIT}node\\s+(?:log|lineage|status|diff|solution\\s+list|show\\b(?!(?:\\\\\\r?\\n|>&|[^;&|\\n])*--project\\b))\\b`)
 
 /**
  * Before a review helper's first judgement: whether a call would show it the team's records (anchoring). Returns the
@@ -894,7 +905,7 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   if (typeof command !== 'string') return undefined
   const cleaned = command.split(review.brief).join('')
   if (TEAM_COMMAND.test(cleaned)) return reason
-  if (review.kind === 'mission' && NODE_HISTORY.test(command) && !/--project\b/.test(command)) return reason
+  if (review.kind === 'mission' && NODE_HISTORY.test(command)) return reason
   return undefined
 }
 
@@ -1526,6 +1537,11 @@ export class TeamObserver {
   }
 
   private async guardDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string): Promise<GuardDecision> {
+    if (REVIEW_VIEW.test(prompt.replace(/\\/g, '/'))) {
+      return deny('REVIEW_VIEW_UNSUPPORTED', 'This review was opened with --inputs. Its brief is in a frozen view, which OS Optics '
+        + 'cannot give a reviewer. Open the review again without --inputs '
+        + '(`os-optics-kit team review start optical|mission`) and pass the prompt it returns.')
+    }
     const binding = bindingOf(prompt)
     if (binding === undefined) return { kind: 'allow' }
     const root = this.rootOf(agent)
