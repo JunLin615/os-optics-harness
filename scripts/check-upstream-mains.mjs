@@ -86,6 +86,7 @@ export function kitEnvironment(base, options, venv) {
     OS_OPTICS_KIT_VENV: venv, OS_OPTICS_KIT_BIN_DIR: bin, OS_OPTICS_KIT_PYTHON: join(bin, 'python'),
     OS_OPTICS_KIT_PROJECT: join(options.kit, 'cases', 'detector-measurements', 'project.json'),
     OS_OPTICS_KIT_SOURCE: join(options.kit, 'tools', 'os_optics_kit'),
+    OS_OPTICS_KIT_DELIVERY: 'os-optics-kit', // a command line split at spaces, so by its name on PATH
     ...options.agent === undefined ? {} : { OSO_AGENT_REPO: options.agent },
   })
 }
