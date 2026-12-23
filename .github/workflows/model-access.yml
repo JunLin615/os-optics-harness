@@ -19,6 +19,9 @@ on:
       - 'packages/dsh-plugin-os-optics/package.json'
       - 'packages/dsh-plugin-os-optics/package-lock.json'
       - 'packages/dsh-plugin-os-optics/runtime-history.json'
+      # The generated GUI layers and the composition tests read these two.
+      - 'packages/dsh-plugin-os-optics/src/policy.ts'
+      - 'packages/dsh-plugin-os-optics/cordis.patch.yml'
   push:
     branches: [main]
     paths:
@@ -29,6 +32,9 @@ on:
       - 'packages/dsh-plugin-os-optics/package.json'
       - 'packages/dsh-plugin-os-optics/package-lock.json'
       - 'packages/dsh-plugin-os-optics/runtime-history.json'
+      # The generated GUI layers and the composition tests read these two.
+      - 'packages/dsh-plugin-os-optics/src/policy.ts'
+      - 'packages/dsh-plugin-os-optics/cordis.patch.yml'
 
 permissions:
   contents: read

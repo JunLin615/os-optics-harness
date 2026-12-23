@@ -25,6 +25,9 @@ it, follow [Changing the pinned runtime](dsh/README.md#changing-the-pinned-runti
 [rebase the desktop patch series](desktop/README.md#re-pinning-and-rebasing-the-series).
 `node scripts/check-runtime-pins.mjs` and `node desktop/scripts/check-pin.mjs` check that everything agrees.
 
+What CI runs for a change, its budget and how to change it: [CI policy](docs/ci.md). Read it before you add or edit a
+workflow, a job or a browser spec.
+
 Before a coordinated release, `node scripts/check-upstream-mains.mjs` runs the plugin with the Engine, Kit and Lens library
 built from their `main` checkouts ([how](packages/dsh-plugin-os-optics/README.md#kit-integration-tests)).
 
