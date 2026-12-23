@@ -124,6 +124,8 @@ the Kit refuses ends the run before its first model call. The plugin needs no en
   that were in force. `cgroup` and `strict` need a delegated cgroup. `accept` is the host's own word that it trusts a
   boundary. Without it the receipts stay unverified and the run cannot settle. `strict` cannot hold a job that starts in the
   file sandbox of the agent's shell, so that pair is refused at the start.
+  `study imaging evaluate` and `os-optics project run` exit with 1, 2 or 3 as their verdict on a design. Such a job succeeds and keeps
+  its result. Any other nonzero exit is a failure.
 - **Readings.** A job whose output is a JSON object can put typed readings into `measurements` and plain numbers or words into
   `conditions`. A result with NaN or an infinity has no readings. `design` names the JSON file of the design that the readings
   belong to, in the job's folder. Without it that is the native Project among the inputs, as it was when the job started. No
@@ -138,6 +140,8 @@ the Kit refuses ends the run before its first model call. The plugin needs no en
 - **Report.** The run report with `numerical` and `delivery`. `delivery.state` is `settled` when the ledger has ended, has no open
   work and agrees with the recorded run, `different` with the facts in `membership.differences`, `open` with the reason,
   `interrupted` when the run did not reach its end, or `refused` when no delivery was issued.
+  `delivery.organization` has the ledger's `arm` and who enforces the rights of the team: the `ledger`, or for a team with an
+  assignment the `host`, because the Kit has no rights that narrow.
 
 After the run, or after its host was interrupted:
 

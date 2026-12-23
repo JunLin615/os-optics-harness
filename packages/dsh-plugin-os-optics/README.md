@@ -172,6 +172,8 @@ A manifest can instead put a team together choice by choice. `arm` then selects 
   starts with them. It executes nothing.
 
 Nobody has to use a review or the secretary, and the host never asks for it. `run-start` reports the assignment as requested and in force.
+The Kit's delivery ledger knows only the three arms, so a team with an assignment gets a ledger of arm `Full` with the same reviews. That
+ledger would allow the lead more, such as a job of its own. This runtime refuses it first, and the report's `delivery.organization` says so.
 
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
   A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
@@ -219,6 +221,9 @@ Nobody has to use a review or the secretary, and the host never asks for it. `ru
   `final`. A `job-source` names the tool call that asked for a job, what kind of command it started (words of the Kit's and the Engine's
   own commands, `python` or `other`) and the digests of the project files it was given, so a file that changed under the same name is
   another design. A `kit-command` is a shell call that used the Kit without a job, such as reading a report.
+  A `job-design` follows a receipt with readings and names the digest of the design they belong to, or null if that is not known.
+  These join a job to its caller, task, receipts and design. They say what was started, not why. A job is charged once, with its
+  child processes inside its total. Nothing divides that total between commands, and nothing counts tolerance samples.
 - **Delivery.** With a connected delivery provider the run starts with a requirement, named after `task` in the manifest, whose
   statement is the assignment. The provider issues the delivery before time zero, and a refusal stops the run. It keeps its ledger
   still while a shell command uses the Kit. Once the lead has closed the portfolio, further jobs, tasks, team changes and reviews are

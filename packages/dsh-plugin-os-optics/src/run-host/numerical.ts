@@ -3,6 +3,7 @@ import { copyFileSync, mkdirSync, readFileSync, realpathSync, statSync, writeFil
 import { join, resolve, sep } from 'node:path'
 import { sha256 } from '../team-control/canonical.ts'
 import type { NumericalProvider, NumericalRequest, NumericalResult, Reading, Receipt, RunManifest } from '../team-control/contract.ts'
+import { launched } from '../team-control/shell-rules.ts'
 import { TELLING, validReadings } from '../team-control/review-packet.ts'
 import { ObservationError } from '../run-observation/contract.ts'
 import { Bridge, BridgeError } from './bridge.ts'
@@ -23,7 +24,7 @@ export interface NumericalConfig {
 
 /** What a settled job computed, for a review. `files`: copies of the JSON files that may hold the design its readings belong to. */
 export interface JobRecord { readonly files: readonly string[]; readonly conditions?: object }
-interface Outcome { receipt: Receipt; reason: string | null; boundary: string; coverage: string; output?: string; result?: { measurements?: unknown; conditions?: unknown; design?: unknown } }
+interface Outcome { receipt: Receipt; reason: string | null; exit_code?: number | null; boundary: string; coverage: string; output?: string; result?: { measurements?: unknown; conditions?: unknown; design?: unknown } }
 
 /** Conditions reach a blind reviewer, so they are numbers and short words, never sentences. */
 function neutralConditions(value: unknown): object | undefined {
@@ -36,6 +37,8 @@ function neutralConditions(value: unknown): object | undefined {
 
 const READINGS_NOTE = '\n[The measurements in this result do not have the form that numerical_job describes, so they are not on record as readings.]'
 const DESIGN_NOTE = '\n[A reviewer will not see the design behind these readings. Name its file in "design".]'
+/** With these commands an exit code of 1 to 3 is a verdict on the design (missed, undecided, out of the model), and the result is whole. */
+const VERDICTS = ['os-optics-kit study imaging evaluate', 'os-optics project run']
 const DESIGN_MAX = 16 * 1024 * 1024
 /** One JSON input: where the program found it and the copy made before it ran. */
 interface Kept { readonly path: string; readonly copy: string }
@@ -84,19 +87,20 @@ export class KitMeter implements NumericalProvider {
   }
 
   async run(request: NumericalRequest, { signal, onReceipt }: { signal: AbortSignal; onReceipt(receipt: Receipt): void }): Promise<NumericalResult> {
-    const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, launch, cwd, environment, input_document } = request
+    const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv, launch, cwd, environment, input_document } = request
+    const started = launched(argv).join(' ')
     const document = join(this.config.state, 'inputs', sha256(input_document) + '.json')
     writeFileSync(document, input_document, { mode: 0o600 })
     const kept = this.keep(request.inputs)
     await this.open(request.origin_us)
     this.running.set(`${job}#${attempt}`, onReceipt)
     const { id, answer } = this.bridge!.request<Outcome>('run', { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv: launch, cwd,
-      env: environment, inputs: [document, ...request.inputs] })
+      env: environment, inputs: [document, ...request.inputs], ...VERDICTS.some(name => `${started} `.startsWith(`${name} `)) ? { result_exits: [1, 2, 3] } : {} })
     const cancel = (): void => { void this.bridge!.call('cancel', { job: id }).catch(() => {}) }
     if (signal.aborted) cancel()
     else signal.addEventListener('abort', cancel, { once: true })
     try {
-      const { receipt, reason, output, result, boundary, coverage } = await answer
+      const { receipt, reason, output, result, boundary, coverage, exit_code } = await answer
       this.boundaries.add(boundary)
       this.coverage.add(coverage)
       const conditions = neutralConditions(result?.conditions)
@@ -106,8 +110,9 @@ export class KitMeter implements NumericalProvider {
         return { receipt, output: [...(reason === null ? [] : [`reason: ${reason}`]), ...(output ? [output] : [])].join('\n') }
       }
       const typed = result?.measurements !== undefined && validReadings(result.measurements)
-      return { receipt: typed ? { ...receipt, measurements: result!.measurements as readonly Reading[] } : receipt,
-        output: (output ?? '') + (result?.measurements === undefined ? '' : !typed ? READINGS_NOTE : files.length === 0 ? DESIGN_NOTE : '') }
+      const verdict = exit_code ? `\n[The command ended with exit code ${exit_code}, which is its verdict on the design.]` : ''
+      return { ...files.length === 1 ? { design_sha256: sha256(readFileSync(files[0]!)) } : {}, receipt: typed ? { ...receipt, measurements: result!.measurements as readonly Reading[] } : receipt,
+        output: (output ?? '') + verdict + (result?.measurements === undefined ? '' : !typed ? READINGS_NOTE : files.length === 0 ? DESIGN_NOTE : '') }
     } catch (error) {
       if (!(error instanceof BridgeError) || error.admitted) throw error
       // The Kit started nothing, so the cost is known: none.

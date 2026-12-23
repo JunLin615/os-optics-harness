@@ -125,7 +125,8 @@ class Meter:
                 if last["status"] != "running" and (last["verified"] or cancelled.is_set() or time.monotonic() >= due):
                     break
                 time.sleep(0.05)
-            found = {"receipt": last, "reason": row.get("reason"), "boundary": row["boundary"], "coverage": row["coverage"]}
+            found = {"receipt": last, "reason": row.get("reason"), "exit_code": row.get("exit_code"),
+                     "boundary": row["boundary"], "coverage": row["coverage"]}
             if last["status"] == "succeeded":
                 path = Path(self.runner.result(execution))
                 size = path.stat().st_size
