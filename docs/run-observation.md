@@ -5,6 +5,9 @@ first stop, the optical CPU charged up to it, the interventions, and what nobody
 starts no work, calls no model, adds no prompt, tool, gate or permission, and holds no portfolio. It is off by default
 and nothing in the workbench or the headless launcher loads it.
 
+A managed run needs more than a sink: somebody has to run and measure its jobs and keep the Kit's ledger. The
+[run host](#the-host-of-a-managed-run) does both and uses this observer.
+
 ## Read a recorded run
 
 Node 24 runs the sources directly. No build and no runtime are needed.
@@ -84,6 +87,62 @@ A Session log proves what agents and tools did. It does not prove a scheduler st
 Alone it therefore gives no first stop, and later user-role input or an answered question is `unattributed`, never a human
 reply.
 
+## The host of a managed run
+
+`lib/os-optics-run-host.mjs` in the package is one file for the launcher of a managed run (see
+[Managed runs](../packages/dsh-plugin-os-optics/README.md#managed-runs)). It records the run, runs its numerical jobs with
+the OS Optics Kit's meter, keeps the Kit's delivery ledger and takes the review packets from it. Nothing loads it by
+default. The launcher writes a row into the run's private profile:
+
+```yaml
+- insert:
+    - id: os-optics-run-host
+      name: file:///absolute/path/to/os-optics-run-host.mjs
+      config:
+        observation:
+          stream: /private/run/stream.ndjson       # shared tier, new file
+          local: /private/run/local.ndjson         # optional: with message text, new file
+          report: /private/run/report.json         # new file, written when the process exits
+        numerical:
+          python: /path/to/python                  # has the Kit
+          state: /private/run/meter                # new folder
+          boundary: local                          # local, cgroup, strict or auto (default)
+          accept: [local]                          # boundaries this host attests as verified
+        delivery:                                  # optional, needs numerical
+          python: /path/to/python
+          seed: /private/run/project.json          # the native Project the delivery starts with
+          export: /private/run/export              # optional: measurement queue and analyst's records, new folder
+          constraints: Public text for reviewers.  # optional, default: the limits of the run
+```
+
+Every path is absolute and lies outside the team's workspace. A bad setting, a boundary that the machine lacks or a start
+the Kit refuses ends the run before its first model call. The plugin needs no environment variable.
+
+- **Jobs.** The Kit starts, measures and cancels them. A `local` job is measured, not contained: a program that detaches
+  itself escapes the count, and nobody enforces the core limit. The report's `numerical` names the boundaries and the coverage
+  that were in force. `cgroup` and `strict` need a delegated cgroup. `accept` is the host's own word that it trusts a
+  boundary. Without it the receipts stay unverified and the run cannot settle.
+- **Readings.** A job whose output is a JSON object can put typed readings into `measurements` and plain numbers or words into
+  `conditions`. Only these reach a reviewer, never a sentence.
+- **Ledger.** The plugin issues the delivery in the owner's requirement, and is its only host writer. It writes the events of the
+  team too, each under the instance that acted. The owner edits the set with `os-optics-kit node portfolio`; the ledger is up
+  to date before each such command, and `--spent-us` is not needed. After an event the Kit refuses, nothing more is written, and
+  the run does not qualify.
+- **Report.** The run report with `numerical` and `delivery`. `delivery.state` is `settled` when the ledger has ended, has no open
+  work and agrees with the recorded run, `different` with the facts in `membership.differences`, `open` with the reason,
+  `interrupted` when the run did not reach its end, or `refused` when no delivery was issued.
+
+After the run, or after its host was interrupted:
+
+```
+node os-optics-run-host.mjs report STREAM
+node os-optics-run-host.mjs reconcile LOCAL_STREAM NUMERICAL_STATE [--export FOLDER]
+```
+
+`report` gives the run report again from the stream alone. `reconcile` goes on with the ledger where the writer stopped, writes
+nothing twice and ends with 1 when the ledger stays open, for example because a job has no final receipt. It invents none.
+The commands of the reader above work with this file too.
+
 ## What a record contains
 
 The local stream keeps visible messages, tool inputs and tool outputs. Known credential formats, model reasoning
@@ -115,6 +174,9 @@ event of the run. Nothing overtakes a blocked event, because the ledger could ot
 that began after the stop is withheld and blocks nothing. A ledger that differs from the plan is refused. An event the Kit
 refused stays pending: report it, do not repeat it.
 
+The [run host](#the-host-of-a-managed-run) is the only writer of its ledger. It submits the team's events as well, so none of
+them is late, and the owner's start is the ledger's issue event.
+
 A host event cites the nearest of its causes that the ledger holds. It does not wait for other team events, such as a
 delegation or an invitation, so a post should write those at once: after the stop the ledger refuses them. The plan never
 offers them, nor an `assign` made by the host. With a host meter the ledger refuses a closure until a boundary says that
@@ -127,7 +189,7 @@ This needs a Kit with `node portfolio replay`. Without it the command answers `K
 
 ## Limits
 
-- The package build does not contain these files yet. Use them from a source checkout.
+- The package contains the run host, with the reader's commands. `plugin.ts` alone needs a source checkout.
 - A ledger `job` needs exactly one `decision` as its cause. A job reported without one is withheld with its receipts, and
   later host events wait, unless the ledger already holds the job.
 - Without receipts nobody has measured the run, so no settlement is proposed, and a reported one stays

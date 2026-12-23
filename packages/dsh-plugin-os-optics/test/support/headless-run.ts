@@ -18,7 +18,8 @@ type Options = { trial?: string; resume?: string; lan?: boolean; stdin?: boolean
   /** A run manifest file for `OS_OPTICS_RUN_MANIFEST`. */
   manifest?: string }
 
-export async function fixture(t: TestContext, { rows = '', patch = text => text }: {
+export async function fixture(t: TestContext, { rows = '', patch = text => text, kit }: {
+  /** A folder with a real `os-optics-kit` and its `python3`, in place of the shim. */ kit?: string
   /** Extra rows of the private profile. */ rows?: string
   /** Changes the rest of the private profile. */ patch?: (text: string) => string } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'oso-cli-'))
@@ -37,10 +38,10 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text 
     OS_OPTICS_DATA_DIR: join(root, 'data'), OS_OPTICS_MOCK_API_KEY: 'test-only',
     DSH_TELEMETRY_DISABLED: '1', DSH_TELEMETRY_MODE: 'DISABLED', TMPDIR: join(root, 'tmp'),
     TEMP: join(root, 'tmp'), TMP: join(root, 'tmp'), TERM: 'dumb', NO_COLOR: '1', LANG: 'C.UTF-8',
-    PATH: [shim, dirname(process.execPath), ...(windows ? [process.env.PATH] : ['/usr/local/bin', '/usr/bin', '/bin'])].join(delimiter),
+    PATH: [kit ?? shim, dirname(process.execPath), ...(windows ? [process.env.PATH] : ['/usr/local/bin', '/usr/bin', '/bin'])].join(delimiter),
     ...(windows ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
       LOCALAPPDATA: join(root, 'local'), APPDATA: join(root, 'appdata') }
-      : { OS_OPTICS_ROOT: packagedRoot(join(root, 'packaged'), 'posix') }),
+      : { OS_OPTICS_ROOT: kit === undefined ? packagedRoot(join(root, 'packaged'), 'posix') : dirname(kit) }),
   }
   async function run(task: string, { trial, resume, lan, stdin, plain, legacy, manifest }: Options = {}) {
     const before = mock.requests().length
@@ -77,5 +78,5 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text 
     }
     return { ok, code, id, events, requests, trace, children, stdout, stderr, diagnostic }
   }
-  return { run, workspace, root, profile, mock }
+  return { run, workspace, root, profile, mock, base }
 }

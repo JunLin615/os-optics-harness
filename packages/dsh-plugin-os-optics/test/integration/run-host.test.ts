@@ -1,0 +1,165 @@
+/**
+ * A managed run with the real OS Optics Kit: its meter runs and measures the jobs, and its delivery ledger records the run
+ * through the one host writer (src/run-host). The model is scripted. Needs `OS_OPTICS_KIT_BIN_DIR`, a folder that holds
+ * `os-optics-kit` and the `python3` it is installed in, of a Kit with numerical jobs and delivery portfolios.
+ */
+import { test, type TestContext } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { RunManifest } from '../../src/team-control/contract.ts'
+import type { HostReport } from '../../src/run-host/index.ts'
+import type { LedgerSummary } from '../../src/run-host/ledger.ts'
+import { fixture, type Row } from '../support/headless-run.ts'
+// @ts-expect-error -- plain ESM harness without declarations
+import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
+
+const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
+const usable = (): string | false => {
+  if (BIN === '') return 'set OS_OPTICS_KIT_BIN_DIR to a folder holding a real os-optics-kit and its python3'
+  const { status, stdout } = spawnSync(join(BIN, 'python3'), ['-I', '-m', 'os_optics_kit.numerical_jobs', 'probe'], { encoding: 'utf8' })
+  return status === 0 && JSON.parse(stdout).local?.available === true ? false : 'this Kit cannot measure jobs here'
+}
+const skip = usable()
+const HOST = join(PKG_DIR, 'lib/os-optics-run-host.mjs')
+const MANIFEST: RunManifest = { schema: 'os-optics.run.v1', run_id: 'demo-01', task: 'neutral', arm: 'B0', capacity: 2, budget_us: 60_000_000,
+  wall_limit_us: 100_000_000, physical_cores: 1, max_calls: 4, model_ref: 'local-fixture', meter: 'host' }
+const SEED = { components: [{ instance_id: 'SRC', custom_part: { custom_part_key: 'laser', description: 'Source' }, optical_role: 'source', selected_parameters: [], retained_dofs: [],
+  nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [0.5, 0.5, 0.5, 0.5] },
+  source_model: { model_kind: 'GAUSSIAN_BEAM', m2: 1, polarization: { kind: 'LINEAR', angle_deg: 0 }, power_w: 0.001, waist_position_mm: 0, waist_radius_mm: 1, wavelength_nm: 780 } }] }
+
+/** Burns `seconds` of CPU time and prints a reading of the design it was given. */
+const PROGRAM = `import json, sys, time
+design = json.load(open(sys.argv[1])); seconds = float(sys.argv[2])
+while time.process_time() < seconds: pass
+source = design["components"][0]["source_model"]
+print(json.dumps({"measurements": [{"quantity": "mtf", "unit": "1", "value": source["waist_radius_mm"] / 10, "field": 0}],
+                  "conditions": {"cutoff_lp_mm": 50}}))
+`
+const job = (seconds: number | string) => ({ tool: 'numerical_job', args: { kind: 'optics', command: ['python3', 'measure.py', 'project.json', String(seconds)] } })
+const sh = (command: string) => ({ tool: 'bash', args: { command, description: 'Use the Kit' } })
+const KIT = 'os-optics-kit node portfolio'
+const PREPARE = sh(`cat > measure.py <<'EOF'\n${PROGRAM}EOF\n`)
+
+async function managed(t: TestContext, change: Partial<RunManifest> = {}, settings: { numerical?: object; delivery?: object } = {}) {
+  const setup = await fixture(t, { kit: BIN, rows: `- insert:
+    - id: os-optics-run-host
+      name: ${JSON.stringify(HOST)}
+      config: !!js JSON.parse(process.getBuiltinModule('node:fs').readFileSync(process.env.HOME + '/host.json', 'utf8'))
+` })
+  const { root } = setup
+  const at = (name: string): string => join(root, name)
+  writeFileSync(at('seed.json'), JSON.stringify(SEED))
+  writeFileSync(at('host.json'), JSON.stringify({
+    observation: { stream: at('stream.ndjson'), local: at('local.ndjson'), report: at('report.json') },
+    numerical: { python: join(BIN, 'python3'), state: at('meter'), boundary: 'local', accept: ['local'], ...settings.numerical },
+    delivery: { python: join(BIN, 'python3'), seed: at('seed.json'), export: at('export'), ...settings.delivery },
+  }))
+  writeFileSync(at('run.json'), JSON.stringify({ ...MANIFEST, ...change }))
+  return {
+    ...setup, at,
+    async start(script: object) {
+      setup.mock.script(script)
+      const run = await setup.run('Design a lens.', { manifest: at('run.json') })
+      const report = existsSync(at('report.json')) ? JSON.parse(readFileSync(at('report.json'), 'utf8')) as HostReport : undefined
+      const delivery = report?.delivery as LedgerSummary | undefined
+      const stream: Row[] = existsSync(at('stream.ndjson')) ? readJsonl(at('stream.ndjson')) : []
+      const ledger: Row[] = delivery?.ledger === undefined ? [] : JSON.parse(readFileSync(delivery.ledger, 'utf8')).events
+      const control = JSON.parse(/OS Optics managed run: (\{.*\})/.exec(run.stderr)?.[1] ?? 'null') as Row | null
+      return { ...run, report, delivery, stream, ledger, control, why: `${run.diagnostic}\n${JSON.stringify(delivery, null, 1)}` }
+    },
+  }
+}
+const results = (trace: readonly Row[]): string[] => trace.filter(row => row.type === 'tool/result')
+  .map(row => row.data.message.content.map((block: { text?: string }) => block.text ?? '').join(''))
+const wrong = (ledger: readonly Row[]): Row[] => ledger.filter(event => !event.accepted)
+
+test('one designer: measured jobs, a second design and the owner\'s closure in one ledger', { skip }, async (t) => {
+  const { start, at, base } = await managed(t)
+  const second = JSON.stringify(SEED).replace('"waist_radius_mm":1', '"waist_radius_mm":2')
+  const run = await start({ lead: { steps: [
+    [PREPARE],
+    [job(0.3)],
+    [{ tool: 'ask_user_question', args: { questions: [{ id: 'q', header: 'Form', question: 'Which form?', options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }], multi_select: false }] } }, job(0.6)],
+    [sh(`printf '%s' '${second}' > project.json && os-optics-kit node commit project.json`)],
+    [sh(`${KIT} add s1 --expect 0`)],
+    [sh(`${KIT} snapshot`), sh(`${KIT} event boundary '{}'`)],
+    [sh(`${KIT} close --expect 1`)],
+  ], final: 'Two designs are delivered.' } })
+  run.ok()
+  assert.equal(run.report?.status, 'settled', run.why)
+  assert.deepEqual([run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['closed', 'closed', 'settled'], run.why)
+  assert.deepEqual(run.delivery?.membership.differences, [])
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
+  assert.deepEqual(wrong(run.ledger), [])
+  // The Kit's own numbers, no estimate: each program burnt the time it was told to.
+  const receipts = run.ledger.filter(event => event.action === 'receipt' && event.args.status === 'succeeded')
+  assert.equal(receipts.length, 2)
+  assert.ok(receipts[0]!.args.user_us + receipts[0]!.args.system_us >= 300_000 && receipts[1]!.args.user_us + receipts[1]!.args.system_us >= 600_000)
+  assert.equal(run.report?.spent_us, run.ledger.at(-1)!.spent_us)
+  assert.deepEqual(run.report?.numerical, { boundaries: ['local'], coverage: ['waited_descendants'] })
+  // The question changed nothing: a neutral answer from the host, work went on, and nobody counts as a person.
+  assert.ok(results(run.trace).includes('User unavailable.'))
+  assert.deepEqual([run.report?.interventions.requests, run.report?.interventions.human_replies, run.report?.interventions.automatic_continuations], [1, 0, 0])
+  assert.equal(run.delivery?.membership.cuts['100']?.members, 2)
+  assert.equal(run.delivery?.export?.projects, 2)
+  assert.ok(existsSync(join(at('export'), 'ledger.json')))
+  assert.ok(!readFileSync(at('stream.ndjson'), 'utf8').includes('waist_radius_mm'), 'the shared stream has no tool input')
+  // The recorded stream alone gives the same report.
+  const again = spawnSync(process.execPath, [HOST, 'report', at('stream.ndjson')], { encoding: 'utf8', env: base as NodeJS.ProcessEnv })
+  const { numerical: _numerical, delivery: _delivery, ...observed } = run.report!
+  assert.deepEqual(JSON.parse(again.stdout), observed)
+})
+
+test('a team with a mission review reads the ledger\'s own packets, the disclosure after its first judgement', { skip }, async (t) => {
+  const { start, mock } = await managed(t, { arm: 'Full' })
+  const submit = (stage: string, verdict: string, finding: string) => ({ tool: 'review_submit', args: { stage, verdict, finding } })
+  const run = await start({
+    lead: { steps: [
+      [PREPARE],
+      [job(0.2)],
+      [{ tool: 'team_review', args: { kind: 'mission', rules: 'RULE-TEXT', explanations: 'WHY-TEXT', ranking: ['job-1'] } }, job(0.4)],
+    ], final: 'Delivered.' },
+    reviewer: { steps: [[submit('initial', 'unknown', 'One reading only.')], [submit('disclosure', 'reject', 'The rule is no evidence.')]], final: 'Over.' },
+  })
+  run.ok()
+  assert.deepEqual([run.report?.status, run.delivery?.state, run.delivery?.stop], ['settled', 'settled', 'other_return'], run.why)
+  assert.deepEqual(wrong(run.ledger), [])
+  const order = run.ledger.filter(event => ['invite', 'packet', 'judgment'].includes(event.action)).map(event => event.args.stage === undefined ? event.action : `${event.action} ${event.args.stage}`)
+  assert.deepEqual(order, ['invite', 'packet initial', 'judgment initial', 'packet disclosure', 'judgment disclosure'])
+  const asked: any[] = mock.bodies().filter((body: any) => JSON.stringify(body.tools ?? []).includes('review_submit'))
+  const [first, later] = [JSON.stringify(asked[0].messages), JSON.stringify(asked.at(-1).messages)]
+  assert.ok(first.includes('waist_radius_mm') && first.includes('cutoff_lp_mm'), 'the first view has the prescription and the conditions')
+  for (const hidden of ['RULE-TEXT', 'WHY-TEXT', 'job-1', 'project.json']) assert.ok(!first.includes(hidden), hidden)
+  assert.ok(later.includes('RULE-TEXT') && later.includes('WHY-TEXT'))
+  assert.deepEqual(asked[0].tools.map((tool: any) => tool.function.name), ['review_submit'])
+})
+
+test('the CPU limit is the first stop, and what still ran is cancelled and charged after it', { skip }, async (t) => {
+  const { start } = await managed(t, { budget_us: 1_500_000, physical_cores: 2 })
+  const run = await start({ lead: { steps: [[PREPARE], [job(60), job(60)]], final: 'Never said.' } })
+  assert.equal(run.code, 1)
+  assert.deepEqual([run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['hard_boundary', 'hard_boundary', 'settled'], run.why)
+  assert.deepEqual(run.delivery?.membership.differences, [])
+  const ends = run.ledger.filter(event => event.action === 'receipt' && event.args.status !== 'running')
+  assert.deepEqual(ends.map(event => event.args.status), ['cancelled', 'cancelled'])
+  assert.equal(run.report?.stop_spent_us, 1_500_000)
+  assert.ok(run.report!.spent_us! >= 1_500_000 && run.report!.spent_us! < 6_000_000, String(run.report?.spent_us))
+})
+
+test('a run that could not be measured or delivered is refused before the first model call', { skip }, async (t) => {
+  await t.test('a boundary this machine lacks', async (part) => {
+    const { start } = await managed(part, {}, { numerical: { boundary: 'cgroup', cgroup: '/nonexistent' } })
+    const run = await start({ lead: { steps: [], final: 'Never said.' } })
+    assert.notEqual(run.code, 0)
+    assert.equal(run.requests.length, 0, run.why)
+    assert.match(run.stderr, /BOUNDARY_UNAVAILABLE/)
+  })
+  await t.test('a start that is no design', async (part) => {
+    const { start } = await managed(part, {}, { delivery: { seed: join(PKG_DIR, 'package.json') } })
+    const run = await start({ lead: { steps: [], final: 'Never said.' } })
+    assert.notEqual(run.code, 0)
+    assert.equal(run.requests.length, 0, run.why)
+  })
+})
