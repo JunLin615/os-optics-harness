@@ -18,7 +18,7 @@ import { test, expect, type Browser, type Page } from '@playwright/test'
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openWorkbench, startRuntime, submitBrief, viewerDocument, watchEndpointReads, type Runtime, type ViewerHandle } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, submitBrief, viewerDocument, watchEndpointReads, type Runtime, type ViewerHandle } from './support.ts'
 import { en as wbEn, zh as wbZh } from '../../src/client/locales.ts'
 import { EVENTS_PATH } from '../../src/client/layout-events.ts'
 import { LAYOUT_CAPABILITY, VIEWER_LAYOUT_STORAGE_KEY, workspaceKey } from '../../src/client/viewer-layout.ts'
@@ -172,6 +172,7 @@ async function openWorkspace(page: Page, ws: { workspaceId: string; name: string
   if (await row.getAttribute('aria-expanded') === 'false') await row.click()
   await row.hover()
   await page.locator(`button[aria-label="New session in ${ws.name}"]`).click()
+  await leaveSidebar(page)
   await expect(page.locator('[data-os-optics-context]')).toHaveAttribute('title', `${wbEn['header.workspace']}: ${ws.path}`)
 }
 

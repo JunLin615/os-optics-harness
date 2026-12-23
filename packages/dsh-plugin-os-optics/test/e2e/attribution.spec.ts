@@ -12,7 +12,7 @@
  */
 import { expect, test, type Browser, type Frame, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
-import { openWorkbench, startRuntime, submitBrief, type Runtime, type ViewerReport } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, submitBrief, type Runtime, type ViewerReport } from './support.ts'
 import { headerEn, headerZh } from '../../src/client/workbench-locales.ts'
 
 interface WorkspaceHandle {
@@ -58,6 +58,7 @@ async function expandWorkspace(page: Page, ws: WorkspaceHandle): Promise<void> {
 async function focusSession(page: Page, ws: WorkspaceHandle, sessionId: string): Promise<void> {
   await expandWorkspace(page, ws)
   await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+  await leaveSidebar(page)
   await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
 }
 
@@ -72,6 +73,7 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<string> {
   await expandWorkspace(page, ws)
   await page.locator(`[data-row-key="workspace:${ws.workspaceId}"]`).hover()
   await page.locator(`button[aria-label="New session in ${ws.name}"]`).click()
+  await leaveSidebar(page)
   const workbench = page.locator('[data-os-optics-workbench]')
   await expect(workbench).not.toHaveAttribute('data-session-id', before ?? '')
   await expect(workbench).not.toHaveAttribute('data-session-id', '')

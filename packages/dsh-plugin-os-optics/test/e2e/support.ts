@@ -247,6 +247,15 @@ export async function readInputSentinel(page: Page): Promise<{ type: string; tar
   return await page.evaluate(() => [...(window as unknown as { __osInput: { events: { type: string; target: string }[] } }).__osInput.events])
 }
 
+/**
+ * Move the pointer off the sidebar after a click there. The host opens a hover card over the composer when the pointer
+ * rests on a row, so a click that comes late (a busy machine) would find the composer covered, and a still pointer never
+ * closes the card.
+ */
+export async function leaveSidebar(page: Page): Promise<void> {
+  await page.mouse.move(0, 0)
+}
+
 /** Type a brief into the single composer and submit it with Enter (the one user action under test). */
 export async function submitBrief(page: Page, brief: string): Promise<void> {
   const composer = page.locator('[data-os-optics-chat] [data-composer-input]')
@@ -267,11 +276,9 @@ export interface UnattendedEvidence extends AuditEvidence {
  * touching the page's input.
  */
 export async function collectEvidence(page: Page, rt: Runtime, sessionId: string): Promise<UnattendedEvidence> {
-  const [state, wait, projections] = await Promise.all([
-    rt.api('session', 'state', { sessionId }),
-    rt.api('session', 'wait', { sessionId, timeoutMs: 1500 }).then((w: any) => ({ reason: w?.reason, state: w?.state })),
-    rt.api('session', 'projections', { sessionId }),
-  ])
+  // The wait first: a Session's last record is written a moment before it stops running.
+  const wait = await rt.api('session', 'wait', { sessionId, timeoutMs: 1500 }).then((w: any) => ({ reason: w?.reason, state: w?.state }))
+  const [state, projections] = await Promise.all([rt.api('session', 'state', { sessionId }), rt.api('session', 'projections', { sessionId })])
   const workbench = await workbenchProbe(page)
   return {
     sessionId,

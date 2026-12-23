@@ -1405,7 +1405,7 @@ export type KitCommandKind = 'read' | 'write'
  * its first write. A subcommand that is not here is a write. `test/unit/requirement-tree.test.ts` fails when the Kit's
  * `node_tool.py` or `requirement_tool.py` gains a subcommand this table does not know.
  *
- * - `node status`, `verify`, `log`, `show`, `diff`, `schema`, `solution list`, and `requirement list`: lookups.
+ * - `node status`, `verify`, `log`, `lineage`, `show`, `diff`, `schema`, `solution list`, and `requirement list`: lookups.
  * - `node reproduce`: runs the Engine on a private checkout of a node and compares; it never writes to the tree.
  * - `node commit`, `mark`, `unmark`, `ref`, `gc`, `solution start|status|title`: they change the tree.
  * - `node checkout`: writes a Project file into the working folder (and outside a host moves HEAD).
@@ -1414,8 +1414,8 @@ export type KitCommandKind = 'read' | 'write'
  */
 export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly<Record<string, KitCommandKind | Readonly<Record<string, KitCommandKind>>>>>> = Object.freeze({
   node: Object.freeze({
-    commit: 'write', status: 'read', mark: 'write', unmark: 'write', verify: 'read', log: 'read', show: 'read', diff: 'read',
-    checkout: 'write', ref: 'write', gc: 'write', layout: 'write', schema: 'read', reproduce: 'read',
+    commit: 'write', status: 'read', mark: 'write', unmark: 'write', verify: 'read', log: 'read', lineage: 'read', show: 'read',
+    diff: 'read', checkout: 'write', ref: 'write', gc: 'write', layout: 'write', schema: 'read', reproduce: 'read',
     solution: Object.freeze({ start: 'write', list: 'read', status: 'write', title: 'write' }),
   }),
   requirement: Object.freeze({ list: 'read', new: 'write', use: 'write', set: 'write' }),

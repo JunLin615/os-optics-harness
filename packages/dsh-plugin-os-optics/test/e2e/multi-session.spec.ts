@@ -19,7 +19,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createServer, type AddressInfo } from 'node:net'
-import { openWorkbench, startRuntime, submitBrief, workbenchProbe, type Runtime, type TraceRecord, type ViewerReport } from './support.ts'
+import { leaveSidebar, openWorkbench, startRuntime, submitBrief, workbenchProbe, type Runtime, type TraceRecord, type ViewerReport } from './support.ts'
 
 interface WorkspaceHandle {
   readonly name: string
@@ -92,6 +92,7 @@ async function expandWorkspace(page: Page, ws: WorkspaceHandle): Promise<void> {
 async function focusSession(page: Page, ws: WorkspaceHandle, sessionId: string): Promise<void> {
   await expandWorkspace(page, ws)
   await page.locator(`[data-row-key="session:${sessionId}"]`).click()
+  await leaveSidebar(page)
   await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', sessionId)
 }
 
@@ -102,6 +103,7 @@ async function newSessionIn(page: Page, ws: WorkspaceHandle): Promise<string> {
   const button = page.locator(`button[aria-label="New session in ${ws.name}"]`)
   await page.locator(`[data-row-key="workspace:${ws.workspaceId}"]`).hover()
   await button.click()
+  await leaveSidebar(page)
   const workbench = page.locator('[data-os-optics-workbench]')
   await expect(workbench).not.toHaveAttribute('data-session-id', before ?? '')
   await expect(workbench).not.toHaveAttribute('data-session-id', '')

@@ -32,6 +32,9 @@ test('the classifier maps design work to signal classes', () => {
     [ok('os-optics-kit team ledger add criterion "RMS spot < 5 um"'), none, 'criteria'],
     [ok('os-optics-kit optimize spec.json', '{"outcome":"PASS"}'), none, 'criteria'],
     [ok('os-optics-kit study run plan.json'), none, 'criteria'],
+    [ok('os-optics-kit architecture start.json --out start'), none, 'criteria'],
+    [ok('os-optics-kit architecture start.json --out start --branch retrofocus'), new Set(['s1']), 'routes'],
+    [ok('os-optics-kit optimize spec.json --out o --commit-best --branch b2'), new Set(['s1']), 'routes'],
     [ok('os-optics-kit optimize spec.json', '{"outcome":"FAIL","targets":[{"assessment":"UNMET"}]}'), none, 'unmet-after-optimisation'],
     [ok('os-optics-kit sweep spec.json', '{"requirement_outcome":"UNKNOWN"}'), none, 'unmet-after-optimisation'],
     [ok('os-optics-kit tolerance run.json'), none, 'manufacturing'],
@@ -41,6 +44,9 @@ test('the classifier maps design work to signal classes', () => {
     // kit#216: a catalog or lens lookup is how a quick check is made, not manufacturing work.
     [ok('os-optics-kit candidates --requirement r.json'), none, undefined],
     [ok('os-optics-lens query --focal 50'), none, undefined],
+    // The same for reading a study's records and the screening rules.
+    [ok('os-optics-kit study status st && os-optics-kit study budget st'), none, undefined],
+    [ok('os-optics-kit dfx rules list; os-optics-kit dfx profile show; os-optics-kit dfx metrics'), none, undefined],
     // kit#216: a help request runs nothing, alone or among other commands.
     [ok('os-optics-kit candidates --help; os-optics-kit optimize --help; node --help'), none, undefined],
     [ok('os-optics-kit study -h && os-optics-kit help tolerance'), none, undefined],
@@ -80,6 +86,10 @@ test('words-and-client-7: a second solution is the signal, however it is named: 
   // A commit that names no solution writes the bound one.
   assert.equal(commitsBoundSolution('os-optics-kit node commit project.json -m "first"'), true)
   assert.equal(commitsBoundSolution('os-optics-kit node commit project.json --solution b'), false)
+  for (const chained of ['os-optics-kit node commit p.json; os-optics-kit architecture petzval --branch b2', 'os-optics-kit optimize s.json --branch b2 && os-optics-kit node commit p.json']) {
+    assert.equal(commitsBoundSolution(chained), true, chained)
+    assert.deepEqual(branchesOf(chained), ['b2'], chained)
+  }
   assert.equal(commitsBoundSolution('os-optics-kit node log'), false)
   assert.equal(commitsBoundSolution('os-optics project run p.json --out-dir r'), false)
   assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), none, ['s1']), { branches: ['s1'] })
@@ -223,6 +233,21 @@ test('the team record shows an end: a task instance end or close, a final review
   assert.equal(journalFacts(undefined).exists, false)
 })
 
+test('a review opened with --inputs is not dispatched: this Host mounts no frozen view; other prompts pass', async () => {
+  const f = fakeRuntime()
+  const dispatch = (tool: string, prompt: string) => f.listeners.get('tools/pre-execute')!({ name: tool, agent: f.agents.get('S-lead'),
+    arguments: { name: 'reviewer', agent_preset: STAFF_PRESET, prompt } }, async () => ({ kind: 'allow' }))
+  for (const tool of ['subagent', 'subagent_fork']) {
+    for (const prompt of ['Read brief-initial.md in the supplied view.', 'Read .os-optics/designs/d-0a1b2c3d4e5f/team/reviews/R1/initial-tmpa_1/brief-initial.md and follow it.',
+      'Read C:\\w\\.os-optics\\team\\reviews\\R1\\initial-tmpa_1\\brief-initial.md and follow it.']) {
+      const decision = await dispatch(tool, prompt)
+      assert.deepEqual([decision.kind, decision.info?.code], ['deny', 'REVIEW_VIEW_UNSUPPORTED'], prompt)
+      assert.match(decision.reason, /without --inputs/)
+    }
+  }
+  assert.equal((await dispatch('subagent', 'Compare the initial view of the lens with brief-initial notes.')).kind, 'allow')
+})
+
 test('before its first judgement a review helper cannot open the team record, but may read its own brief', () => {
   const r = { id: 'R1', kind: 'mission', brief: '.os-optics/team/reviews/R1/brief-initial.md' }
   assert.ok(isolationDenial('read', { file_path: '/w/.os-optics/team/journal.jsonl' }, r)?.includes('not a sandbox'))
@@ -236,7 +261,14 @@ test('before its first judgement a review helper cannot open the team record, bu
   assert.equal(isolationDenial('bash', { command: 'os-optics-kit team review submit R1 --stage initial j.md' }, r), undefined)
   assert.equal(isolationDenial('bash', { command: 'cat .os-optics/team/reviews/R1/brief-initial.md' }, r), undefined)
   assert.ok(isolationDenial('bash', { command: 'os-optics-kit node log' }, r))
-  assert.equal(isolationDenial('bash', { command: 'os-optics-kit node log --project lens.json' }, r), undefined)
+  // The Kit's mission brief leaves one `node` lookup for the first stage, a node's Project alone; it exempts no other command.
+  for (const read of ['lineage', 'status --solution s1', 'diff a b --metrics-only', 'solution list', 'show s1', 'show s1 --project && os-optics-kit node lineage']) {
+    assert.ok(isolationDenial('bash', { command: `os-optics-kit node ${read}` }, r), read)
+    assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${read}` }, { ...r, kind: 'optical' }), undefined, read)
+  }
+  for (const own of ['show s1 --project > lens.json', 'show s1 2>&1 --project', 'show s1 \\\n  --project']) {
+    assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${own}` }, r), undefined, own)
+  }
   assert.equal(isolationDenial('bash', { command: 'os-optics-kit node log' }, { ...r, kind: 'optical' }), undefined)
 })
 
@@ -1416,6 +1448,16 @@ test('review coverage (pure): the rule outcome.py applies, root only', () => {
   // A stale review beside a newer pending one: both are named.
   const both = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 2 }), kitRow('R3', 'optical', { stage: 'pending' })], 'S-lead')
   assert.deepEqual(both.gaps.filter(g => g.startsWith('2 ') || g.includes('R3')), ['2 design commit(s) after optical review R1', 'optical review R3 not finished (pending)'])
+})
+
+test('review coverage (pure): a review whose recorded brief or judgement was altered covers nothing and says why', () => {
+  const altered = reviewCoverage([kitRow('R1', 'optical', { input_state: 'invalid' }), kitRow('R2', 'mission', { input_state: 'briefs-only' })], 'S-lead')
+  assert.deepEqual([...altered.covered], ['mission'])
+  assert.deepEqual(altered.gaps, ['optical review R1: its brief or a judgement changed after it was recorded (os-optics-kit team review audit R1); not counted'])
+  // `changed` is about the folder the inputs were copied from: the design counts decide whether the review still covers.
+  assert.deepEqual([...reviewCoverage([kitRow('R1', 'optical', { input_state: 'changed' }), kitRow('R2', 'mission', { input_state: 'unchanged' })], 'S-lead').covered], ['optical', 'mission'])
+  // An intact review of the same kind still covers.
+  assert.deepEqual(reviewCoverage([kitRow('R1', 'optical', { input_state: 'invalid' }), kitRow('R3', 'optical'), kitRow('R2', 'mission')], 'S-lead').gaps, [])
 })
 
 test('review coverage (pure): with the Kit\'s Project-change count, commits that kept the reviewed Project do not stale a review', () => {
