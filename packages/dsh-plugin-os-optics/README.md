@@ -139,6 +139,9 @@ host names a run manifest. Ordinary sessions, the FAREMA settings above and the 
 OS_OPTICS_RUN_MANIFEST=/absolute/path/run.json launch.sh --headless "TASK"
 ```
 
+Metered jobs and the delivery ledger come from the Kit: the [run host](../../docs/run-observation.md#the-host-of-a-managed-run) in
+this package needs OS Optics Kit 0.10.0 or later.
+
 Keep the file outside the team's workspace. The [contract](src/team-control/contract.ts) defines the manifest
 (`os-optics.run.v1`), the events and the provider interfaces, and imports nothing. The runner reads the file once and removes
 the variable before any shell starts.

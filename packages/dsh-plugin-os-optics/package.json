@@ -1,6 +1,6 @@
 {
   "name": "@os-optics/dsh-plugin-os-optics",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "OS Optics workbench: the Viewer beside the real conversation, with docked, floating and minimized chat.",
   "private": true,
   "license": "MIT",
