@@ -49,8 +49,13 @@ export class Bridge {
       this.child.on('close', (code) => { fail(`ended with ${code}`); resolve() })
     })
     createInterface({ input: this.child.stdout! }).on('line', (line) => {
-      const { id = 0, receipt, value, error } = JSON.parse(line) as { id?: number; receipt?: Receipt; value?: unknown
-        error?: { code: string; message: string; admitted?: boolean } }
+      let message: { id?: number; receipt?: Receipt; value?: unknown; error?: { code: string; message: string; admitted?: boolean } }
+      try { message = JSON.parse(line) as typeof message } catch {
+        fail('sent a line that is no JSON')
+        this.child.kill()
+        return
+      }
+      const { id = 0, receipt, value, error } = message
       if (receipt !== undefined) return this.onReceipt(receipt)
       const item = this.waiting.get(id)
       this.waiting.delete(id)

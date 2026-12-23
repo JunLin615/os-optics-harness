@@ -83,7 +83,7 @@ export function checkConfig(config: unknown): Config {
   return config as unknown as Config
 }
 
-export function apply(ctx: ObservationHost, value: unknown): void {
+export function apply(ctx: ObservationHost & { get?(service: string): unknown }, value: unknown): void {
   const warn = (error: unknown): void => { process.stderr.write(`[${name}] ${describe(error)}\n`) }
   const connect = (use: (control: Control) => void): void => { ctx.inject([CONTROL], scope => { use(scope[CONTROL] as unknown as Control) }) }
   let config: Config
@@ -109,7 +109,8 @@ export function apply(ctx: ObservationHost, value: unknown): void {
     const { numerical, delivery } = config
     if (numerical === undefined) return
     if (found.manifest.meter !== 'host') return found.refuse(new ObservationError('CONFIG_INVALID', `numerical needs a run with meter "host", and this one has "${found.manifest.meter}"`))
-    meter = new KitMeter(numerical, found.manifest)
+    meter = new KitMeter(numerical, found.manifest, () => ctx.get?.('sandbox') !== undefined
+      && !['danger-full-access', undefined].includes((ctx.get('sandboxPolicy') as { defaultMode?: string } | undefined)?.defaultMode))
     found.provideNumerical(meter)
     if (delivery === undefined) return
     const stream = (): ReadStream => {
@@ -132,7 +133,7 @@ export function apply(ctx: ObservationHost, value: unknown): void {
         else records.push(record)
         files.local?.write(record)
         files.shared.write(shareRecord(record))
-        ledger?.notify()
+        ledger?.notify(record)
       },
       close(report) {
         files.local?.close()

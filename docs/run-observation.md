@@ -44,7 +44,8 @@ list of callback events.
 `first_stop` is `fatal_fault`, `hard_boundary`, `authority_ended`, `terminal_request`, `other_return` or `closed`. The
 flags of a boundary decide in the order `fatal`, `hard`, `pending`, `authority_ended`, `waiting`, `returned`. An unknown
 flag hides every later one. Outstanding work keeps the run going whatever the flag says. `waiting` counts only with the
-id of a recorded request that no person answered. At one instant a fault outranks the limit.
+id of a recorded request that no person answered. A later explicit `false` answers an earlier unknown flag. At one instant
+a fault outranks the limit.
 
 `stop_spent_us` is the charge at the first stop, at most the budget. `spent_us` also contains what was charged later.
 
@@ -121,13 +122,19 @@ the Kit refuses ends the run before its first model call. The plugin needs no en
 - **Jobs.** The Kit starts, measures and cancels them. A `local` job is measured, not contained: a program that detaches
   itself escapes the count, and nobody enforces the core limit. The report's `numerical` names the boundaries and the coverage
   that were in force. `cgroup` and `strict` need a delegated cgroup. `accept` is the host's own word that it trusts a
-  boundary. Without it the receipts stay unverified and the run cannot settle.
+  boundary. Without it the receipts stay unverified and the run cannot settle. `strict` cannot hold a job that starts in the
+  file sandbox of the agent's shell, so that pair is refused at the start.
 - **Readings.** A job whose output is a JSON object can put typed readings into `measurements` and plain numbers or words into
-  `conditions`. Only these reach a reviewer, never a sentence.
+  `conditions`. A result with NaN or an infinity has no readings. `design` names the JSON file of the design that the readings
+  belong to, in the job's folder. Without it that is the native Project among the inputs, as it was when the job started. No
+  design is shown for an `optimizer` job that names none, or when an input changed meanwhile. A blind reader gets numbers and
+  single words, and no text that the team wrote. A mission review whose rules or explanations hold a path, a mail address or
+  something like a credential is refused before it starts, because the ledger could not keep them as they are.
 - **Ledger.** The plugin issues the delivery in the owner's requirement, and is its only host writer. It writes the events of the
   team too, each under the instance that acted. The owner edits the set with `os-optics-kit node portfolio`; the ledger is up
   to date before each such command, and `--spent-us` is not needed. After an event the Kit refuses, nothing more is written, and
-  the run does not qualify.
+  the run does not qualify. `delivery.refused` names that event's action and the Kit's code. Of the counters of a running job
+  the ledger gets the last one before each other event.
 - **Report.** The run report with `numerical` and `delivery`. `delivery.state` is `settled` when the ledger has ended, has no open
   work and agrees with the recorded run, `different` with the facts in `membership.differences`, `open` with the reason,
   `interrupted` when the run did not reach its end, or `refused` when no delivery was issued.
@@ -165,6 +172,7 @@ the ledger submits them, one writer for each transition. The ledger is the only 
 | `WORK_MISSING` | A job, call or charge that the ledger lacks and the plan had to withhold. A design post issues it with the Kit. |
 | `EVENT_MISSING` | An earlier call, job, cancel or retry of a design post, or its closure, that the ledger does not hold yet. |
 | `WORK_OPEN` | A job or call that is still open in the ledger, so the ledger would not stop here. |
+| `STOP_MISSING` | In the run host's report: the last event of the ledger, which has not ended. |
 | `STOP_UNCERTAIN` | The stop or settlement itself. The run's own report does not support it, for example after a lost or refused receipt. |
 
 Design posts write to the ledger themselves and can be ahead of the host. A boundary at which the run went on, but at
@@ -183,7 +191,7 @@ offers them, nor an `assign` made by the host. With a host meter the ledger refu
 nothing is pending. If that boundary was left out, the host has to report another one.
 
 Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
-`differences` lists facts on which the run and the ledger disagree.
+`differences` lists facts on which the run and the ledger disagree, also a budget that is another one or not recorded.
 
 This needs a Kit with `node portfolio replay`. Without it the command answers `KIT_UNSUPPORTED`.
 

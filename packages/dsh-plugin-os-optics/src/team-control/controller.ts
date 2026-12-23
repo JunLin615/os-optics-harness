@@ -1106,6 +1106,8 @@ export class RunController {
       if (input.rules.length > PUBLIC_TEXT_MAX || input.explanations.length > PUBLIC_TEXT_MAX) {
         throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules and explanations have at most ${PUBLIC_TEXT_MAX} characters each.`, input.kind)
       }
+      const unusable = this.packets?.unusable?.({ rules: input.rules, explanations: input.explanations })
+      if (unusable !== undefined) throw this.refuse(actor, 'review', 'REVIEW_TEXT', unusable, input.kind)
       const jobs = ranked(cut).map(item => item.job)
       const ranking = input.ranking ?? []
       if (ranking.length !== jobs.length || new Set(ranking).size !== jobs.length || !ranking.every(job => jobs.includes(job))) {

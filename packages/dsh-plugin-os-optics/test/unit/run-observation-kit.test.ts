@@ -62,7 +62,7 @@ test('a ledger that says something else is refused', () => {
 
 test('membership comes from the Kit replay by reference', () => {
   const view = load('replay.json')
-  const reference = membershipReference(view, report(foldStream(run())))
+  const reference = membershipReference(view, report(foldStream(run())), run().header.budget_us)
   assert.deepEqual(reference.differences, [])
   assert.equal(reference.head, ledger().head)
   for (const [cut, item] of Object.entries(reference.cuts)) {
@@ -71,8 +71,10 @@ test('membership comes from the Kit replay by reference', () => {
   // The edit at 60 % of the budget is not in force at 50 %.
   assert.deepEqual([reference.cuts['50']!.members, reference.cuts['60']!.members, reference.cuts['100']!.members], [1, 2, 2])
   assert.ok(!JSON.stringify(reference).includes(view.keys[0]), 'no member is copied')
-  assert.deepEqual(membershipReference({ ...view, stop: 'fatal_fault', spent_us: 1 }, report(foldStream(run()))).differences, ['stop', 'spent_us'])
-  assert.throws(() => membershipReference({ status: 'FAILED' }, report(foldStream(run()))), { code: 'REPLAY_INVALID' })
+  assert.deepEqual(membershipReference({ ...view, stop: 'fatal_fault', spent_us: 1 }, report(foldStream(run())), run().header.budget_us).differences, ['stop', 'spent_us'])
+  // The cuts are shares of the ledger's budget, so a run with another one is no agreed run.
+  for (const budget of [80_000, null]) assert.deepEqual(membershipReference(view, report(foldStream(run())), budget).differences, ['budget_us'])
+  assert.throws(() => membershipReference({ status: 'FAILED' }, report(foldStream(run())), run().header.budget_us), { code: 'REPLAY_INVALID' })
 })
 
 test('denials and diagnostics never become ledger events, and causes pass through them', () => {
@@ -95,6 +97,25 @@ test('after the stop only late accounting and one settlement remain', () => {
   ], { meter: 'host' })
   assert.deepEqual(sent, ['receipt:limit', 'receipt:final', 'settle:b2'])
   assert.deepEqual(held, ['AFTER_STOP:b1', 'AFTER_STOP:b3', 'ALREADY_RECONCILED:s2'])
+})
+
+test('of the live counters of a job the ledger needs the last one before another event', () => {
+  const live = (cpu: number, id: string, job = 'job-1') => receipt('running', cpu, { job, execution: `exec-${job}` }, at(id))
+  const needed = (events: readonly unknown[], held: string[] = []) => {
+    const plan = planSubmissions(runOf(events), { ledgerJobs: ['job-1', 'job-2'] })
+    const ledger: LedgerDocument = { head: '', events: [{ id: 'i0', action: 'init', args: { config: { run_id: 'ledger-run' } } }, ...plan.submissions.filter(item => held.includes(item.source_id))
+      .map(item => ({ id: item.source_id, action: 'receipt', args: { ...item.data, run_id: 'ledger-run' } }))].map(item => ({ instance: 'host-1', accepted: true, causes: [], ...item })) }
+    const { pending, committed } = reconcile(plan, ledger)
+    assert.equal(committed.size, held.length)
+    return pending.map(item => item.source_id)
+  }
+  const events = [live(10, 'a1'), live(10, 'b1', 'job-2'), live(20, 'a2'), live(20, 'b2', 'job-2'), signal('request', 'q1', {}, at('ask')), live(30, 'a3'), live(40, 'a4')]
+  assert.deepEqual(needed(events), ['a2', 'b2', 'ask', 'a4'])
+  // A writer that already sent one of them goes on from there.
+  assert.deepEqual(needed(events, ['a1']), ['a2', 'b2', 'ask', 'a4'])
+  assert.deepEqual(needed(events, ['a1', 'b1', 'a2']), ['b2', 'ask', 'a4'])
+  // The counter that reaches the limit is the stop, with the charge of the other job as it was then.
+  assert.deepEqual(needed([live(100, 'a1'), live(300, 'b1', 'job-2'), live(950, 'a2'), live(400, 'b2', 'job-2'), live(990, 'a3')]), ['b1', 'a2', 'b2', 'a3'])
 })
 
 test('a fault at the instant of the limit reaches the ledger first', () => {
@@ -331,7 +352,7 @@ const kit = process.env.OS_OPTICS_KIT_DELIVERY?.split(' ').filter(Boolean)
 test('a real Kit replays the recorded ledger to the same reference', { skip: !kit && 'set OS_OPTICS_KIT_DELIVERY to a Kit with delivery portfolios' }, () => {
   const done = cli('membership', path('run.json'), '--ledger', path('ledger.json'), '--head', ledger().head, '--cuts', '50,60,100', '--kit', ...kit!)
   assert.equal(done.status, 0, done.stderr)
-  assert.deepEqual(JSON.parse(done.stdout), membershipReference(load('replay.json'), report(foldStream(run()))))
+  assert.deepEqual(JSON.parse(done.stdout), membershipReference(load('replay.json'), report(foldStream(run())), run().header.budget_us))
   const other = cli('membership', path('run.json'), '--ledger', path('ledger.json'), '--head', '0'.repeat(64), '--kit', ...kit!)
   assert.equal(JSON.parse(other.stderr).error.code, 'LEDGER_REFUSED')
 })

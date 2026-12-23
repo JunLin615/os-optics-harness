@@ -49,6 +49,8 @@ export interface Submission {
   readonly waits_for?: string
   /** The run's own report does not support the stop or the settlement that this event would commit. */
   readonly uncertain?: true
+  /** A live counter that a later one of the same job contains, with no other event between them. The ledger does not need it. */
+  readonly superseded?: true
   /** The start of the owner. The ledger holds it in its issue event. */
   readonly root?: true
 }
@@ -108,6 +110,8 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
   /** First job, call or charge that counts in the run and is missing in the ledger. */
   let lacking: string | undefined
   let chargesLost = false
+  /** The last live counter of each job since the last other event. */
+  const live = new Map<string, string>()
   for (const record of ordered(run)) {
     const { source_id, args: open } = record
     causesOf.set(source_id, [...new Set(record.causes.flatMap(id => (submissions.has(id) ? [id] : causesOf.get(id) ?? [])))])
@@ -173,6 +177,13 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     // A reviewer cites nothing but its own packets.
     if (record.role === 'mission' || record.role === 'optical') causes = []
     if (action === 'receipt') lastReceipt.set(String(data.job), source_id)
+    // The charge has to be right at every event that acts on it, and at the counter that reaches the limit.
+    if (action === 'receipt') {
+      const earlier = live.get(String(data.job))
+      if (earlier !== undefined) submissions.set(earlier, { ...submissions.get(earlier)!, superseded: true })
+      live.set(String(data.job), source_id)
+    }
+    if (action !== 'receipt' || data.status !== 'running' || (!stopped && state.stop !== null)) live.clear()
     const authority = host || (action === 'call-end' && record.role === 'host') ? 'host' : 'actor'
     const root: boolean = action === 'assign' && record.role === 'host' && data.previous === null && !rooted
     rooted ||= root
@@ -305,7 +316,7 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   const hostEvents = accepted.filter(event => (HOST_ACTIONS as readonly string[]).includes(event.action))
   let next = 0
   /** The ledger can end or settle without these, so the host may have left one out. */
-  const optional = ({ action, boundary }: Submission): boolean => action === 'settle' || (action === 'boundary' && !stops(boundary))
+  const optional = ({ action, boundary, superseded }: Submission): boolean => superseded === true || action === 'settle' || (action === 'boundary' && !stops(boundary))
   /** A settlement can answer to no single event, and later events can change the report. The ledger has checked it. */
   const passSettle = (): void => { while (hostEvents[next]?.action === 'settle') next++ }
   /** Submissions up to the last committed host event. An optional one among them that is missing was left out. */
@@ -339,7 +350,7 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
   }
   passSettle()
   if (next < hostEvents.length) throw new ObservationError('LEDGER_DIVERGED', 'the ledger holds host events this run did not observe')
-  const left = (submission: Submission, index: number): boolean => index < passed && optional(submission)
+  const left = (submission: Submission, index: number): boolean => submission.superseded === true || (index < passed && optional(submission))
   return { ledgerRunId: runId, committed, pending: plan.submissions.filter((submission, index) => !committed.has(submission.source_id) && !left(submission, index)),
     causesOf, waits_for: plan.waits_for, settled: plan.settled, ledger: workOf(accepted) }
 }
@@ -413,8 +424,11 @@ export interface MembershipReference {
   readonly differences: readonly string[]
 }
 
-/** `view` is the output of the Kit's `node portfolio replay LEDGER --head HEAD --cuts …`, which verified the ledger. */
-export function membershipReference(view: unknown, observed: RunReport): MembershipReference {
+/**
+ * `view` is the output of the Kit's `node portfolio replay LEDGER --head HEAD --cuts …`, which verified the ledger.
+ * @param budget_us - the budget of the recorded run. The cuts are shares of the ledger's budget.
+ */
+export function membershipReference(view: unknown, observed: RunReport, budget_us: number | null): MembershipReference {
   if (!isObject(view) || typeof view.event_id !== 'string' || typeof view.run_id !== 'string' || !isObject(view.snapshots) || typeof view.budget_us !== 'number') {
     throw new ObservationError('REPLAY_INVALID', 'expected the output of the Kit portfolio replay')
   }
@@ -426,7 +440,7 @@ export function membershipReference(view: unknown, observed: RunReport): Members
         cpu: at ? { state: at.state, from_seq: at.from_seq, to_seq: at.to_seq } : null }]
     }))
   const pairs: [string, unknown, unknown][] = [['stop', observed.first_stop, view.stop], ['stop_spent_us', observed.stop_spent_us, view.stop_spent],
-    ['spent_us', observed.spent_us, view.spent_us]]
+    ['spent_us', observed.spent_us, view.spent_us], ['budget_us', budget_us, view.budget_us]]
   return { run_id: observed.run_id, ledger_run_id: view.run_id, head: view.event_id, budget_us: view.budget_us, revision: Number(view.revision), cuts,
     differences: pairs.filter(([, left, right]) => left !== (right ?? null)).map(([name]) => name) }
 }

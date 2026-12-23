@@ -12,6 +12,8 @@ import { join } from 'node:path'
 import type { RunManifest } from '../../src/team-control/contract.ts'
 import { Bridge } from '../../src/run-host/bridge.ts'
 import type { HostReport } from '../../src/run-host/index.ts'
+import { KitMeter } from '../../src/run-host/numerical.ts'
+import { sha256 } from '../../src/team-control/canonical.ts'
 import type { LedgerSummary } from '../../src/run-host/ledger.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
@@ -132,12 +134,16 @@ test('a team with a mission review reads the ledger\'s own packets, the disclosu
     lead: { steps: [
       [PREPARE],
       [job(0.2)],
+      // A text that no record keeps whole costs nothing but another request.
+      [{ tool: 'team_review', args: { kind: 'mission', rules: 'See /srv/rules.md', explanations: 'WHY-TEXT', ranking: ['job-1'] } }],
       [{ tool: 'team_review', args: { kind: 'mission', rules: 'RULE-TEXT', explanations: 'WHY-TEXT', ranking: ['job-1'] } }, job(0.4)],
     ], final: 'Delivered.' },
     reviewer: { steps: [[submit('initial', 'unknown', 'One reading only.')], [submit('disclosure', 'reject', 'The rule is no evidence.')]], final: 'Over.' },
   })
   run.ok()
   assert.deepEqual([run.report?.status, run.delivery?.state, run.delivery?.stop], ['settled', 'settled', 'other_return'], run.why)
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
+  assert.ok(results(run.trace).some(text => /The rules hold something.*srv\/rules/.test(text)))
   assert.deepEqual(wrong(run.ledger), [])
   const order = run.ledger.filter(event => ['invite', 'packet', 'judgment'].includes(event.action)).map(event => event.args.stage === undefined ? event.action : `${event.action} ${event.args.stage}`)
   assert.deepEqual(order, ['invite', 'packet initial', 'judgment initial', 'packet disclosure', 'judgment disclosure'])
@@ -232,6 +238,26 @@ test('a host that is killed leaves an interrupted run, which is never reported a
   assert.equal(again.first_stop, null)
 })
 
+test('a job that prints NaN has no readings and harms nothing else', { skip }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'oso-nan-'))
+  t.after(() => { rmSync(root, { recursive: true, force: true }) })
+  const meter = new KitMeter({ python: join(BIN, 'python3'), state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
+  t.after(() => meter.close())
+  await meter.prepare()
+  const origin_us = Number(process.hrtime.bigint() / 1000n)
+  const input_document = '{}'
+  const run = (job: string, value: string) => meter.run({ run_id: MANIFEST.run_id, job, attempt: 1, kind: 'optics', input_sha256: sha256(input_document), remaining_us: 60_000_000,
+    deadline_us: 100_000_000, now_us: 1, origin_us, physical_cores: 1, argv: [], cwd: root, input_document, inputs: [], environment: {},
+    launch: [join(BIN, 'python3'), '-c', `print('{"measurements": [{"quantity": "mtf", "unit": "1", "value": ${value}}], "conditions": {"cutoff": 50}}')`] },
+  { signal: new AbortController().signal, onReceipt: () => {} })
+  for (const [job, value] of [['j1', 'NaN'], ['j2', '1e999']] as const) {
+    const { receipt, output } = await run(job, value)
+    assert.deepEqual([receipt.status, receipt.measurements, receipt.reconciled], ['succeeded', undefined, true])
+    assert.match(output!, /not on record as readings/)
+  }
+  assert.deepEqual((await run('j3', '0.4')).receipt.measurements, [{ quantity: 'mtf', unit: '1', value: 0.4 }])
+})
+
 test('text that the team wrote into a design does not reach a blind reader', { skip }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-neutral-'))
   t.after(() => { rmSync(root, { recursive: true, force: true }) })
@@ -268,6 +294,13 @@ test('a run that could not be measured or delivered is refused before the first 
     assert.notEqual(run.code, 0)
     assert.equal(run.requests.length, 0, run.why)
     assert.match(run.stderr, /cannot measure jobs in boundary cgroup/)
+  })
+  await t.test('the strict boundary around the sandbox of the agent\'s shell', async (part) => {
+    const { start } = await managed(part, {}, { numerical: { boundary: 'strict' } })
+    const run = await start({ lead: { steps: [], final: 'Never said.' } })
+    assert.notEqual(run.code, 0)
+    assert.equal(run.requests.length, 0, run.why)
+    assert.match(run.stderr, /strict cannot hold a job that starts in the file sandbox/)
   })
   await t.test('a start that is no design', async (part) => {
     const { start } = await managed(part, {}, { delivery: { seed: join(PKG_DIR, 'package.json') } })

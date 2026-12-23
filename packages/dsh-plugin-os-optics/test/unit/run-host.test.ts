@@ -90,6 +90,10 @@ test('a job is reported as the meter measured it, and what never started costs n
   assert.deepEqual([refused.receipt.status, refused.receipt.user_us, refused.receipt.system_us, refused.receipt.verified], ['failed', 0, 0, true])
   await assert.rejects(run('j4', 'lost'), { code: 'STATE_CORRUPT' }, 'an unknown charge is never reported as none')
 
+  const attempts: number[] = []
+  await meter.run(request('j6', 'late', { attempt: 2 }), { signal: new AbortController().signal, onReceipt: (receipt) => { attempts.push(receipt.attempt) } })
+  assert.deepEqual(attempts, [2], 'a late counter of the first attempt is none of the second')
+
   const stop = new AbortController()
   const cancelled = await run('j5', 'wait', {}, stop.signal, () => { stop.abort() })
   assert.equal(cancelled.receipt.status, 'cancelled')
@@ -113,6 +117,16 @@ test('a boundary that this machine lacks refuses the run instead of a weaker one
   const meter = new KitMeter({ python, state: join(folder(t), 'state'), boundary: 'strict' }, manifest)
   t.after(() => meter.close())
   await assert.rejects(meter.prepare(), { code: 'BOUNDARY_UNAVAILABLE' })
+  // Its jobs would all fail, because they start in a sandbox of their own.
+  const nested = new KitMeter({ python: '/nowhere', state: join(folder(t), 'state'), boundary: 'strict' }, manifest, () => true)
+  await assert.rejects(nested.prepare(), /file sandbox/)
+})
+
+test('an answer that is no JSON fails the job, not the host', { skip }, async (t) => {
+  const meter = new KitMeter({ python, state: join(folder(t), 'state') }, manifest)
+  t.after(() => meter.close())
+  await meter.prepare()
+  await assert.rejects(meter.run(request('j1', 'garbage'), { signal: new AbortController().signal, onReceipt: () => {} }), { code: 'KIT_UNAVAILABLE' })
 })
 
 /** One run, reported by hand. */
@@ -126,12 +140,13 @@ async function delivery(t: TestContext, environment: Record<string, string> = {}
   const observer = createObserver({ runId: 'r1', manifest: manifest as never, startedUtc: '2026-01-01T00:00:00.000Z', sources: [CONTROL_SOURCE], now: () => 0, record: (record) => {
     if (record.type === 'run') header = record
     else seen.push(record)
-    ledger?.notify()
+    ledger?.notify(record)
   } })
   const file = join(root, 'design.json')
   writeFileSync(file, '{"glass":1}')
   ledger = new KitLedger({ python, seed: file }, manifest, () => ({ header: header!, records: seen }), new Map([['j1', { files: [file], conditions: { cutoff: 50 } }]]),
     (place) => { writeFileSync(join(root, PLACE_FILE), JSON.stringify(place)) })
+  t.after(() => ledger!.finish().catch(() => {}))
   await ledger.issue({ instance: 'owner', brief: 'Design a lens.', folder: work, environment })
   let next = 0
   const say = (at_us: number, actor: string, role: string, action: string, args: object, causes: string[] = []): string => {
@@ -190,6 +205,38 @@ test('after a refusal the writer stops, and the run does not count as recorded',
   await assert.rejects(ledger.finish(), { code: 'DELIVERY_DENIED' })
   assert.deepEqual(written().map(({ action }) => action), ['init', 'decision'], 'no later event takes the place of the refused one')
   assert.equal(ledger.result?.state, 'open')
+  assert.deepEqual(ledger.result?.refused, { action: 'job', code: 'DELIVERY_DENIED' })
+})
+
+test('live counters reach the ledger with the next other event, and only the last of each job', { skip }, async (t) => {
+  const { ledger, say, written } = await delivery(t)
+  const jobs = [1, 2, 3].map((n) => say(1, 'owner', 'designer', 'job', { job: `j${n}`, kind: 'optics', input_sha256: digest },
+    [say(1, 'owner', 'designer', 'decision', { decision: `d${n}` }, ['s0'])]))
+  await ledger.enter()
+  await ledger.leave()
+  await new Promise(resolve => setTimeout(resolve, 60))
+  const issued = written().length
+  const count = (status: string, at_us: number, n: number): string => say(at_us, 'host-1', 'host', 'receipt', { run_id: 'r1', job: `j${n + 1}`, attempt: 1, execution: `x${n}`, input_sha256: digest,
+    status, verified: true, started_us: 1, user_us: at_us, system_us: 0, wall_us: at_us, ...status === 'running' ? {} : { reconciled: true } }, [jobs[n]!])
+  for (let at = 2; at < 60; at++) for (const n of [0, 1, 2]) count('running', at, n)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(written().length, issued, 'nothing else happened')
+  await ledger.enter()
+  assert.equal(written().length, issued + 3, 'an agent that uses the Kit reads the charge as it is')
+  await ledger.leave()
+  await new Promise(resolve => setTimeout(resolve, 60))
+  for (let at = 60; at < 90; at++) for (const n of [0, 1, 2]) count('running', at, n)
+  for (const n of [0, 1, 2]) count('failed', 90, n)
+  say(95, 'host-1', 'host', 'run-state', { ...FLAGS, returned: true })
+  await ledger.finish()
+  assert.deepEqual([ledger.result?.state, ledger.result?.membership.differences, written().length], ['settled', [], issued + 3 + 2 + 3 + 1])
+})
+
+test('a review text that the record would change is refused with the part to reword', () => {
+  const ledger = new KitLedger({ python, seed: '' }, manifest, () => { throw new Error('unexpected') }, new Map(), () => {})
+  assert.equal(ledger.unusable({ rules: 'The MTF at 50 lp/mm is at least 0.3.', explanations: 'The third form is best.' }), undefined)
+  assert.match(ledger.unusable({ rules: 'First.\nSee /srv/project/criteria.md', explanations: 'x' })!, /^The rules .*path.*criteria/)
+  assert.match(ledger.unusable({ rules: 'x', explanations: 'Password: none' })!, /^The explanations .*credential/)
 })
 
 test('an interrupted writer goes on from its private stream and repeats nothing', { skip }, async (t) => {
