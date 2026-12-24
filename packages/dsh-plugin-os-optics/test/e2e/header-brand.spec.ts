@@ -3,7 +3,9 @@
  *
  * - the header keeps every word whole and every control usable (named, at least 24px, inside the window, not
  *   overlapping) at desktop and laptop widths, at device scale factors 1.5 and 2, in English and Chinese, light and
- *   dark, with the sidebar as the runtime lays it out;
+ *   dark, with the sidebar as the runtime lays it out; the current view is named in the switch at every size, and Chat
+ *   Only shows no control that lays out the chat card (its presentations, Reset layout, the agent's reason, Follow
+ *   agent) and no gap in their place;
  * - the view switch: Command Center (the Viewer's `presentation` layout, contract C4) by default, Engineering View
  *   (`workspace`) by choice, kept per workspace across a reload; the layout is sent only to a Viewer that announced
  *   `layout`;
@@ -147,6 +149,31 @@ async function textCut(page: Page, selector: string): Promise<boolean> {
   })
 }
 
+/**
+ * The view switch names the current view on screen (the others may show their icon only), and every view keeps its name
+ * for a screen reader and its tooltip.
+ */
+async function expectViewNamed(page: Page, view: 'presentation' | 'workspace' | 'chat', words: typeof wbEn, tag: string): Promise<void> {
+  for (const v of ['presentation', 'workspace', 'chat'] as const) {
+    const button = page.getByRole('group', { name: words['view.group'], exact: true }).getByRole('button', { name: words[`view.${v}`], exact: true })
+    await expect(button, `${tag} ${v}`).toHaveAttribute('aria-pressed', String(v === view))
+    await expect(button, `${tag} ${v}`).toHaveAttribute('title', words[`view.${v}Hint`])
+    if (v === view) await expect(button.locator('.osw-btn-text'), `${tag}: the current view is named`).toBeVisible()
+  }
+}
+
+/** Chat Only, in the header: nothing that lays out a chat card, and the view switch right beside About. */
+async function expectChatOnlyHeader(page: Page, words: typeof wbEn, tag: string): Promise<void> {
+  await expectViewNamed(page, 'chat', words, tag)
+  for (const gone of ['modes', 'reset-layout', 'layout-reason', 'layout-reason-panel', 'follow-agent', 'viewer-badge']) {
+    await expect(page.locator(`[data-os-optics-${gone}]`), `${tag} ${gone}`).toHaveCount(0)
+  }
+  const [views, about] = await Promise.all([page.locator('[data-os-optics-views]').boundingBox(), page.locator('[data-os-optics-about]').boundingBox()])
+  expect(about!.x - (views!.x + views!.width), `${tag}: no gap before About`).toBeLessThanOrEqual(12)
+  expect(await headerProblems(page), tag).toEqual([])
+  expect(await headerRows(page), tag).toBe(1)
+}
+
 async function headerRows(page: Page): Promise<number> {
   return await page.evaluate(() => {
     // Groups whose vertical centres lie within half a control of each other share a row.
@@ -226,6 +253,7 @@ test.describe('header and Viewer layout', () => {
         const tag = `header-${locale}-${colorScheme}-${size.width}x${size.height}@${size.scale}x`
         await page.screenshot({ path: shotPath(tag, info.outputDir), fullPage: false })
         expect(await headerProblems(page), tag).toEqual([])
+        await expectViewNamed(page, 'presentation', words, tag)
         // At a desktop window with the sidebar open the header is one toolbar row, as the runtime's own.
         if (size.width >= 1280) expect(await headerRows(page), tag).toBe(1)
 
@@ -248,6 +276,17 @@ test.describe('header and Viewer layout', () => {
         await reasonButton.press('Escape')
         await expect(panel).toHaveCount(0)
 
+        // Chat Only with the reason open: the reason goes with the chat card it is about, and stays closed on the return.
+        const view = (v: string) => page.locator(`[data-os-optics-view-button="${v}"]`)
+        await reasonButton.click()
+        await expect(panel).toBeVisible()
+        await view('chat').click()
+        await expectChatOnlyHeader(page, words, `${tag} chat after a reason`)
+        await view('presentation').click()
+        await expect(reasonButton).toBeVisible()
+        await expect(panel).toHaveCount(0)
+        await expect(page.locator('[data-os-optics-mode-button]')).toHaveCount(3)
+
         // The user chose the presentation: the agent is paused and "Follow agent" takes the reason's place.
         await page.locator('[data-os-optics-mode-button="docked"]').click()
         await expect(page.locator('[data-os-optics-follow-agent]')).toBeVisible()
@@ -256,6 +295,16 @@ test.describe('header and Viewer layout', () => {
         expect(await headerProblems(page), `${tag} follow`).toEqual([])
         if (size.width >= 1280) expect(await headerRows(page), `${tag} follow`).toBe(1)
         await page.screenshot({ path: shotPath(`${tag}-follow`, info.outputDir), fullPage: false })
+
+        // Chat Only after a manual chat position: Follow agent has nothing to lay out either, and is back with the card.
+        await view('chat').click()
+        await expectChatOnlyHeader(page, words, `${tag} chat after a manual position`)
+        await page.screenshot({ path: shotPath(`${tag}-chat`, info.outputDir), fullPage: false })
+        await view('workspace').click()
+        await expectViewNamed(page, 'workspace', words, `${tag} engineering`)
+        await expect(page.locator('[data-os-optics-follow-agent]')).toBeVisible()
+        expect(await headerProblems(page), `${tag} engineering`).toEqual([])
+        if (size.width >= 1280) expect(await headerRows(page), `${tag} engineering`).toBe(1)
         await page.context().close()
       }
     })
