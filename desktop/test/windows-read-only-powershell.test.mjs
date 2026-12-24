@@ -48,9 +48,10 @@ test('a read-only PowerShell keeps its full language and UTF-8 output, and may s
   for (const folder of [workspace, temp]) mkdirSync(folder)
   writeFileSync(join(workspace, '说明.txt'), 'x')
   const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  // Without `PSModulePath`: under PowerShell 7 (the workflow's shell) it names 7's modules, which 5.1 cannot load.
   const run = (argv, mode = 'read-only', entry = runner) => {
     const done = spawnSync(process.execPath, [entry, '--workspace', workspace, '--temp', temp, '--mode', mode, '--', ...argv],
-      { cwd: workspace, encoding: 'utf8', timeout: 60_000, env: { ...process.env, TEMP: temp, TMP: temp } })
+      { cwd: workspace, encoding: 'utf8', timeout: 60_000, env: { ...process.env, TEMP: temp, TMP: temp, PSModulePath: undefined } })
     t.diagnostic(JSON.stringify({ argv: argv.at(-1).replace(PREAMBLE, ''), status: done.status, stdout: done.stdout, stderr: done.stderr }))
     return done
   }
