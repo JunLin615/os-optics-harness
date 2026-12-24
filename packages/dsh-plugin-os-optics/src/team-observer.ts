@@ -222,12 +222,12 @@ function contentText(content: unknown): string {
 
 /**
  * The commands a shell text runs, as words, without its help requests: quoted text is one word, a line that goes on is one
- * command, and the text that `bash -c` runs counts too. The tool is not known here, so PowerShell's folders (`.\bin\x.exe`)
- * and its line continuation are put into the POSIX form first.
+ * command, and the text that `bash -c` runs counts too. `pwsh`: PowerShell reads it. Where the tool is not known, PowerShell's
+ * folders (`.\bin\x.exe`) and its line continuation are put into the POSIX form first.
  */
-function commandsIn(text: string): (readonly string[])[] {
+function commandsIn(text: string, pwsh = false): (readonly string[])[] {
   const posix = text.replace(/\r\n/g, '\n').replace(/(\s)`\n/g, '$1').replace(/\\(?=[\w.-])/g, '/')
-  return [...textLines(posix)].filter((words) => {
+  return [...pwsh ? textLines(text, true) : textLines(posix)].filter((words) => {
     const kit = kitArguments(words)
     return kit?.[0] !== 'help' && !asksForHelp(kit ?? words)
   })
@@ -980,7 +980,7 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   const command = record?.command
   if (typeof command !== 'string') return undefined
   if (TEAM_DIR.test(command.replace(/\\/g, '/').split(review.brief).join(''))) return reason
-  return commandsIn(command).some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
+  return commandsIn(command, tool === 'pwsh').some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
 }
 
 // ------------------------------------------------------------------------------------------------ runtime

@@ -118,8 +118,11 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
 
   // PowerShell's paths also stand in values (`'../a' | Get-Content`) and redirections.
   const read = pwsh ? readPowerShell(command, mount.inbox, { home: homedir() }) : []
-  const lines = pwsh ? [...textLines(command, true), ...read.flatMap(({ words, targets }) => [words, ['>', ...targets]])]
-    .map(words => words.flatMap(word => word.replaceAll(UNKNOWN, '$').split(','))) : [...textLines(command)]
+  // A lone slash in a value or a search pattern is a division, a separator or an escape (`-split '\.'`, `.Replace('\', '/')`), no folder.
+  const paths = (words: readonly string[], value: boolean): string[] => words.flatMap(word => word.replaceAll(UNKNOWN, '$').split(','))
+    .filter(word => !((value || /^(?:select-string|sls)$/.test(cmdletOf(words))) && /^\/[/.]*$/.test(word)))
+  const lines = pwsh ? [...[...textLines(command, true)].map(words => paths(words, false)),
+    ...read.flatMap(({ words, targets, expression }) => [paths(words, expression), paths(['>', ...targets], false)])] : [...textLines(command)]
   const bases = [mount.inbox]
   const open = (path: string): boolean => bases.some(base => !live(path, base))
   const expand = (word: string): string => word.replace(/^~(?=\/|$)|\$HOME\b|\$\{HOME\}/g, () => homedir()).replace(/\$PWD\b|\$\{PWD\}/g, () => mount.inbox)

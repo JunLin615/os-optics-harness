@@ -338,10 +338,11 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   const back = (path: string) => path.replace(/\//g, '\\')
   for (const command of [`Get-Content ${back(view)}\\inputs\\p.json -Raw | ConvertFrom-Json`, 'Get-ChildItem; $PWD', `Set-Location "${view}/inputs"; Get-ChildItem ..`, 'gci ..\\initial-tmpR1\\inputs',
     "Get-Content initial.md, a.txt | Where-Object { $_ -match 'a/b' }", '$n = 1..3; Get-Content "$PWD\\initial.md"', '$o = os-optics-kit team role show; $o | Select-Object -First 5',
+    "('a.b' -split '\\.')[0]", "$s.Replace('\\', '/'); $x / 2", "Select-String -Path initial.md -Pattern '\\.'",
     `os-optics project run (Join-Path '${view}' 'inputs\\p.json') --out-dir run`, `@'\nThe limits ... leave ../margins and "a / b" open.\n'@ | Set-Content initial.md\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
     assert.equal(await pwsh(command), 'allow', command)
   }
-  for (const command of [`Get-Content ${back(live)}\\p.json`, `gc '${live}/p.json' | Select-Object -First 3`, 'Get-Content ..\\..\\..\\journal.jsonl', 'dir ..', 'Set-Location ..; ls', `cd ${view}/inputs; ls ..\\..\\..`, 'Get-Content initial.md,..\\..\\x.md',
+  for (const command of [`Get-Content ${back(live)}\\p.json`, `gc '${live}/p.json' | Select-Object -First 3`, 'Get-Content ..\\..\\..\\journal.jsonl', 'dir ..', 'dir \\', 'Set-Location ..; ls', `cd ${view}/inputs; ls ..\\..\\..`, 'Get-Content initial.md,..\\..\\x.md',
     `foreach ($f in Get-ChildItem ${live}) { Get-Content $f }`, `Get-ChildItem ${view} | ForEach-Object { Get-Content '../../../journal.jsonl' }`, `$p = '${back(live)}'; Get-Content "$p\\p.json"`, "$up = '..'; ls $up", 'Get-Content (Join-Path .. journal.jsonl)',
     'Get-Content "$PWD\\..\\x.md"', "'x' > ..\\x.md", `python -c "open('../../../journal.jsonl')"`, `powershell -Command "Get-Content ${live}/p.json"`, 'Get-Content $env:DSH_OSO_DESIGN_DIR\\p.json', 'Git.exe log', '& { git show HEAD }', '$r = os-optics-kit node log',
     'iex "os-optics-kit node show HEAD"', '& "C:\\x y\\OS-Optics-Kit.exe" requirement list', 'os-optics-kit team status | Out-String']) {
@@ -408,7 +409,7 @@ test('before its first judgement a review helper cannot open the team record, bu
     'show s1 --workspace "a;b" --project', 'verify --help']) {
     assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${own}` }, r), undefined, own)
   }
-  for (const command of ['os-optics-kit.exe team status', 'python -m os_optics_kit node log', 'type .os-optics\\team\\ledger.md']) assert.ok(isolationDenial('pwsh', { command }, r), command)
+  for (const command of ['os-optics-kit.exe team status', 'python -m os_optics_kit node log', 'type .os-optics\\team\\ledger.md', "@'\nit's\n'@ | Set-Content a.md\nos-optics-kit team status"]) assert.ok(isolationDenial('pwsh', { command }, r), command)
   assert.equal(isolationDenial('pwsh', { command: 'type .os-optics\\team\\reviews\\R1\\brief-initial.md' }, r), undefined)
   assert.equal(isolationDenial('bash', { command: 'os-optics-kit node log' }, { ...r, kind: 'optical' }), undefined)
 })
