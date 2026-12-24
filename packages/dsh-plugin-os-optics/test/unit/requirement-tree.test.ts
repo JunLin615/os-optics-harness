@@ -2501,7 +2501,7 @@ test('read-only (T1): a CJK workspace on a zh-CN console names its paths garbled
 /** A pathless refusal of Windows PowerShell 5.1 (`Move-Item`, `Rename-Item`), with the record's shortened target. */
 const moveDenied = (target: string, cmdlet = 'Move-Item', message = 'Access to the path is denied.'): string => `${cmdlet} : ${message}\r\nAt line:1 char:129\r\n`
   + `+ ... Text.UTF8Encoding]::new($false); ${cmdlet} a b; 'after'\r\n+                                     ~~~~~~~~~~~~~\r\n`
-  + `    + CategoryInfo          : WriteError: (${target}:FileInfo) [${cmdlet}], UnauthorizedAccessExcep \r\n   tion\r\n`
+  + `    + CategoryInfo          : PermissionDenied: (${target}:FileInfo) [${cmdlet}], Unauthorized \r\n   AccessException\r\n`
   + '    + FullyQualifiedErrorId : MoveFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.MoveItemCommand\r\n \r\n'
 const shortened = (path: string): string => (path.length <= 40 ? path : `${path.slice(0, 15)}...${path.slice(-15)}`)
 const heldResult = (stderr: string, exitCode: number): unknown => ({ exitCode, stderr: { text: `${PREAMBLE_EN}${stderr}`, truncated: false }, sandbox: { mode: 'read-only', denied: false } })

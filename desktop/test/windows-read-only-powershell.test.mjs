@@ -6,8 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { readDesktopFile, readSeries } from '../scripts/lib/apply.mjs'
@@ -34,9 +33,8 @@ function patchedRunner(t) {
     env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(tree) },
   })
   assert.equal(applied.status, 0, applied.stderr)
-  const link = join(folder, 'node_modules')
-  symlinkSync(MODULES, link, 'junction')
-  t.after(() => rmdirSync(link))
+  // The temporary folder's removal takes the link away, not what it points to.
+  symlinkSync(MODULES, join(folder, 'node_modules'), 'junction')
   return join(folder, 'src', 'runner.ts')
 }
 
@@ -56,7 +54,7 @@ test('a read-only PowerShell keeps its full language and UTF-8 output, and may s
     t.diagnostic(JSON.stringify({ argv: argv.at(-1).replace(PREAMBLE, ''), status: done.status, stdout: done.stdout, stderr: done.stderr }))
     return done
   }
-  const shell = (command, mode, entry) => run([powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', PREAMBLE + command], mode, entry)
+  const shell = (command, mode, entry, program = powershell) => run([program, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', PREAMBLE + command], mode, entry)
 
   const before = shell('$ExecutionContext.SessionState.LanguageMode', 'read-only', join(PUBLISHED, 'lib', 'runner.js'))
   assert.equal(before.stdout.trim(), 'ConstrainedLanguage', 'the published runner: when this changes, the patch can go')
@@ -68,6 +66,14 @@ test('a read-only PowerShell keeps its full language and UTF-8 output, and may s
   assert.deepEqual([language, name, tmp, extension], ['FullLanguage', '说明.txt', own, '.b'])
   assert.ok(own.startsWith(join(temp, 'dsh-ps-')), own)
   assert.deepEqual(readdirSync(temp).filter(entry => entry.startsWith('dsh-ps-')), [], 'the folder goes with the command')
+
+  const seven = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe')
+  if (existsSync(seven)) {
+    const command = '$ExecutionContext.SessionState.LanguageMode; (Get-ChildItem -Name)'
+    assert.match(shell(command, 'read-only', join(PUBLISHED, 'lib', 'runner.js'), seven).stdout, /^ConstrainedLanguage/)
+    const done = shell(command, 'read-only', runner, seven)
+    assert.deepEqual([done.stdout.trim().split(/\r?\n/), done.stderr], [['FullLanguage', '说明.txt'], ''])
+  }
 
   // What stays refused: the workspace, the temp root, folders in its own temp.
   const writes = shell([
