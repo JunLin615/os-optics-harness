@@ -3214,7 +3214,7 @@ export const CHOICE_ROWS = 12
 export const READ_ONLY_RULE = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
 /** What else read-only changes on Windows: PowerShell starts in ConstrainedLanguage there (it cannot write its policy
  *  probe to temp), so the runtime's UTF-8 setting fails and cmdlets print in the console's code page. The desktop app's
- *  patched runtime gives the probe a folder (desktop patch 27); the published runtime does not. */
+ *  patched runtime gives the probe a folder (desktop/patches, "Read-only PowerShell"); the published runtime does not. */
 export const WINDOWS_READ_ONLY_NOTE = 'On Windows, PowerShell may then run in constrained language: cmdlets work, .NET method calls do not, '
   + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
 /** `READ_ONLY_RULE`, with `WINDOWS_READ_ONLY_NOTE` on Windows. */

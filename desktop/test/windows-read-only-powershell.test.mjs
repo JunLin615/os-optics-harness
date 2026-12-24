@@ -1,5 +1,5 @@
 /**
- * Read-only PowerShell on Windows (series patch 27). PowerShell writes its script-policy probe to temp at startup; the
+ * Read-only PowerShell on Windows (series patch "Read-only PowerShell"). PowerShell writes its script-policy probe to temp at startup; the
  * read-only sandbox refused that, so it started in ConstrainedLanguage: the executor's UTF-8 preamble failed, and
  * cmdlets printed in the console's code page. The test takes the pinned runtime's sandbox sources from the workbench
  * plugin's node_modules, applies the patch and runs the real ACL runner on Windows (Node runs the TypeScript).
@@ -27,7 +27,7 @@ function patchedRunner(t) {
   mkdirSync(folder, { recursive: true })
   cpSync(join(PUBLISHED, 'src'), join(folder, 'src'), { recursive: true })
   cpSync(join(PUBLISHED, 'package.json'), join(folder, 'package.json'))
-  const patch = readSeries(desktopDirectory()).find(name => name.startsWith('0027-'))
+  const patch = readSeries(desktopDirectory()).find(name => name.includes('Read-only-PowerShell'))
   const applied = spawnGit(['apply', '-'], {
     cwd: tree, encoding: 'utf8', input: readDesktopFile(join(patchesDirectory(desktopDirectory()), patch)),
     env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(tree) },

@@ -117,6 +117,31 @@ test.describe('default model unusable while another route works', () => {
   test.beforeAll(async () => { rt = await startRuntime('onboarding-default', { modelRoute: false, probes: ['ok'] }) })
   test.afterAll(async () => { await rt?.stop() })
 
+  test('Add provider under Advanced shows both of its tabs whole at the app\'s usual window size', async ({ browser }, testInfo) => {
+    for (const [locale, add] of [['en-US', 'Add model provider'], ['zh-CN', '添加模型提供商']] as const) {
+      const page = await startPage(browser, rt, { locale })
+      await page.setViewportSize({ width: 1280, height: 792 })
+      await page.locator('[data-os-optics-model-setup-toggle]').click()
+      await page.locator('[data-os-optics-models-advanced] > summary').click()
+      const embed = page.locator('[data-os-optics-models-embed]')
+      await embed.getByRole('button', { name: add, exact: true }).click()
+      const tabs = embed.getByRole('tab')
+      await expect(tabs).toHaveCount(2)
+      const cut = await tabs.evaluateAll(all => all.flatMap((tab) => {
+        const box = tab.getBoundingClientRect()
+        const card = tab.closest('[role="tablist"]')!.parentElement!.getBoundingClientRect()
+        const whole = tab.scrollWidth <= tab.clientWidth && tab.scrollHeight <= tab.clientHeight && box.left >= card.left - 0.5 && box.right <= card.right + 0.5
+        return whole ? [] : [{ text: tab.textContent, left: box.left, right: box.right, card: [card.left, card.right] }]
+      }))
+      expect(cut).toEqual([])
+      await tabs.last().click()
+      await expect(tabs.last()).toHaveAttribute('aria-selected', 'true')
+      await tabs.last().scrollIntoViewIfNeeded()
+      await page.screenshot({ path: shotPath(`add-provider-tabs-${locale}`, testInfo.outputDir) })
+      await page.context().close()
+    }
+  })
+
   test('the Start view asks for a model for new chats (the default nobody chose cannot run), in zh dark', async ({ browser }, testInfo) => {
     const page = await startPage(browser, rt, { locale: 'zh-CN', colorScheme: 'dark' })
     const start = page.locator('[data-os-optics-start]')
