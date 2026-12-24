@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 24 Dec 2026 18:16:48 +0300
+Subject: [PATCH] Read-only PowerShell on Windows keeps its full language and
+ UTF-8 output
+
+PowerShell asks the script policy with two files it writes to temp at startup. A read-only command cannot write there,
+so PowerShell started in ConstrainedLanguage: the executor's UTF-8 preamble failed (two error records before every
+command), cmdlets printed in the console's code page, which is read as UTF-8, and .NET calls were refused. The ACL
+runner now gives a read-only PowerShell command its own empty folder as TMP and TEMP, in which it may only create files,
+and removes the folder after the command. Nothing else becomes writable. When the folder cannot be prepared, the command
+runs as before.
+---
+ .../sandbox/sandbox-windows-acl/src/acl.ts    | 23 ++++++++++
+ .../sandbox-windows-acl/src/oso-probe-dir.ts  | 44 +++++++++++++++++++
+ .../sandbox/sandbox-windows-acl/src/runner.ts |  9 +++-
+ .../sandbox-windows-acl/src/win32-abi.ts      |  2 +
+ 4 files changed, 77 insertions(+), 1 deletion(-)
+ create mode 100644 packages/sandbox/sandbox-windows-acl/src/oso-probe-dir.ts
+
+diff --git a/packages/sandbox/sandbox-windows-acl/src/acl.ts b/packages/sandbox/sandbox-windows-acl/src/acl.ts
+index 82f7030b6779df4c5d20f921df510def3e5f1f46..af67f4ec9c02127a7a821d70baa49687776b3775 100644
+--- a/packages/sandbox/sandbox-windows-acl/src/acl.ts
++++ b/packages/sandbox/sandbox-windows-acl/src/acl.ts
+@@ -413,6 +413,29 @@ export function grantWrite(
+   })
+ }
+ 
++/**
++ * OS Optics (oso-probe-dir.ts): let `sidPtr` create files in the new, private directory `path`, and nothing more: no
++ * inheritance, no subfolders, no deletes through the directory. The Low label lets the Low-integrity child use it.
++ * @param api - the binding table.
++ * @param path - a directory this process has just created (nobody else edits its DACL, so no lock).
++ * @param sidPtr - the restricting SID that may create files.
++ * @param lowLabelSidPtr - the Low integrity SID the mandatory label names.
++ */
++export function grantFileCreation(api: Win32Bindings, path: string, sidPtr: NativePtr, lowLabelSidPtr: NativePtr): void {
++  const label = buildLowLabelAcl(api, lowLabelSidPtr)
++  let current: ReturnType<typeof readCurrentSecurity>
++  try {
++    current = readCurrentSecurity(api, path)
++  } catch (error) {
++    api.localFree(label)
++    throw error
++  }
++  mergeAndApply(
++    api, path, buildExplicitAccess(sidPtr, abi.GRANT_ACCESS, abi.FILE_ADD_FILE, 0),
++    current.oldAcl, { kind: 'apply', acl: label }, current.descriptor, 'grantFileCreation',
++  )
++}
++
+ /**
+  * Remove every ACE for the capability SID from the directory DACL (REVOKE_ACCESS
+  * merge — other entries are preserved). The shared Low label is cleared only
+diff --git a/packages/sandbox/sandbox-windows-acl/src/oso-probe-dir.ts b/packages/sandbox/sandbox-windows-acl/src/oso-probe-dir.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfb9d655f448d52401b25c7c03f51f4998b8a220
+--- /dev/null
++++ b/packages/sandbox/sandbox-windows-acl/src/oso-probe-dir.ts
+@@ -0,0 +1,44 @@
++/**
++ * OS Optics: the temporary folder of a read-only PowerShell command. PowerShell asks the system's script policy with
++ * two files it writes to temp at startup. A read-only child cannot write there, so it fell back to
++ * ConstrainedLanguage: the executor's UTF-8 preamble failed (two error records before every command), cmdlets printed
++ * in the console's code page, and .NET calls were refused. The runner gives such a command its own empty folder, where
++ * the child may create files and nothing else, and removes it after the command.
++ */
++
++import { mkdtempSync, rmSync } from 'node:fs'
++import { join, win32 as windowsPath } from 'node:path'
++
++import { grantFileCreation } from './acl.ts'
++import type { NativePtr, Win32Bindings } from './ffi.ts'
++import { findLogonSid, makeWellKnownSid, openCurrentProcessToken } from './token.ts'
++import * as abi from './win32-abi.ts'
++
++/** Whether a wrapped argv's program is Windows PowerShell or PowerShell 7. */
++export function isPowerShell(command: string): boolean {
++  return /^(?:powershell|pwsh)(?:\.exe)?$/i.test(windowsPath.basename(command))
++}
++
++/**
++ * Create the folder under `root`. A failure leaves nothing behind and is no runner failure: the command then runs with
++ * the ambient temp, as it does upstream.
++ * @param api - the binding table.
++ * @param root - the temp root the runner was given.
++ * @returns the new folder, or undefined when it could not be prepared.
++ */
++export function createProbeDir(api: Win32Bindings, root: string): string | undefined {
++  let directory: string | undefined
++  let token: NativePtr | undefined
++  try {
++    directory = mkdtempSync(join(root, 'dsh-ps-'))
++    token = openCurrentProcessToken(api)
++    // The two small SID copies live as long as the runner: one command.
++    grantFileCreation(api, directory, findLogonSid(api, token), makeWellKnownSid(api, abi.WinLowLabelSid))
++    return directory
++  } catch {
++    if (directory !== undefined) rmSync(directory, { recursive: true, force: true })
++    return undefined
++  } finally {
++    if (token !== undefined) api.closeHandle(token)
++  }
++}
+diff --git a/packages/sandbox/sandbox-windows-acl/src/runner.ts b/packages/sandbox/sandbox-windows-acl/src/runner.ts
+index 8c673780a22b12ea46b364728ff5f51b289f90ff..e95505267e22b1355d649f575ea8bde7399308e5 100644
+--- a/packages/sandbox/sandbox-windows-acl/src/runner.ts
++++ b/packages/sandbox/sandbox-windows-acl/src/runner.ts
+@@ -35,7 +35,9 @@
+  * directory before spawning; the child inherits that block (`lpEnvironment`
+  * NULL; an explicit block through koffi trips ERROR_INVALID_PARAMETER in
+  * CreateProcessAsUserW, verified empirically). Read-only leaves the ambient
+- * temp entries untouched (writes there are denied anyway).
++ * temp entries untouched (writes there are denied anyway), except for a
++ * PowerShell command: it gets a private folder for its startup policy probe
++ * (oso-probe-dir.ts).
+  *
+  * Failure contract: every runner-side failure (bad args, missing
+  * directories, token/grant/spawn errors) prints `windows-acl-run: <detail>`
+@@ -50,6 +52,7 @@ import { join } from 'node:path'
+ 
+ import { win32 } from './ffi.ts'
+ import { AclSandbox, assertTempRootOutsideWorkspace } from './index.ts'
++import { createProbeDir, isPowerShell } from './oso-probe-dir.ts'
+ import { tempWriteSid, workspaceWriteSid } from './workspace-sid.ts'
+ 
+ const RUNNER_SIGNATURE = 'windows-acl-run'
+@@ -170,6 +173,10 @@ async function main(): Promise<number> {
+     await sandbox.init()
+     initialized = true
+ 
++    if (parsed.mode === 'read-only' && isPowerShell(parsed.command)) {
++      ownedTempDir = createProbeDir(api, parsed.temp)
++      privateTempDir = ownedTempDir ?? null
++    }
+     if (privateTempDir !== null) {
+       if (api.setEnvironmentVariableW('TMP', privateTempDir) === 0) {
+         fail(`SetEnvironmentVariableW TMP failed (Win32 ${api.getLastError()})`)
+diff --git a/packages/sandbox/sandbox-windows-acl/src/win32-abi.ts b/packages/sandbox/sandbox-windows-acl/src/win32-abi.ts
+index 2968ff5b1b09c074e407918ce42adb8ec79c5fb9..890a0dfdbf3d0ad8622569a5eba0fc384f919bfd 100644
+--- a/packages/sandbox/sandbox-windows-acl/src/win32-abi.ts
++++ b/packages/sandbox/sandbox-windows-acl/src/win32-abi.ts
+@@ -18,6 +18,8 @@ export const STANDARD_RIGHTS_WRITE = 0x00020000
+ export const FILE_GENERIC_WRITE = 0x00120116
+ /** Delete or rename an object. */
+ export const DELETE = 0x00010000
++/** Create a file in a directory. */
++export const FILE_ADD_FILE = 0x0002
+ /** Delete or rename a directory child. */
+ export const FILE_DELETE_CHILD = 0x0040
+ /**
