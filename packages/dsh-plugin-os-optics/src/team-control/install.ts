@@ -132,7 +132,8 @@ function organizationText(rights: Capabilities, metered: boolean, part: { owner:
     ...(metered && part.executes ? [ORGANIZATION.numerical] : []),
     // The same for the owner in every arm.
     ...(owner && capacity !== undefined ? [`The delivery is the set of designs in your portfolio, at most ${capacity}. It starts with the given design. Commit a design `
-      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work.'] : []),
+      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work. '
+      + 'The Kit refuses it while a job still runs.'] : []),
   ].join('\n')
 }
 

@@ -181,6 +181,8 @@ export class RunController {
   private delivered = false
   /** Set while a call that closes the delivery runs. */
   private closing: Promise<void> | undefined
+  /** Resolve at the next end of a model call. */
+  private waiting: (() => void)[] = []
   /** Why a connected plugin does not let this run start. */
   private refusal: Error | undefined
   private route: Pick<Route, 'provider' | 'model' | 'effort'> | undefined
@@ -404,14 +406,16 @@ export class RunController {
   async enterDelivery(actor: string, closes: boolean, signal: AbortSignal): Promise<() => Promise<void>> {
     const provider = this.delivery
     if (provider === undefined) return async () => {}
+    const stop = AbortSignal.any([signal, this.stopped.signal])
     let closed = (): void => {}
     if (closes) {
       const closing = new Promise<void>((resolve) => { closed = resolve }).then(() => { if (this.closing === closing) this.closing = undefined })
       this.closing = closing
+      // The Kit closes nothing while a call is open. Those in flight end by themselves, and no other one starts now.
+      await within(this.callsOfOthers(actor), stop, 0, () => denied('RUN_ENDED', 'This run has ended.')).catch(() => {})
       this.emit('run-state', { fatal: false, hard: false, pending: this.busy, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' },
         { causes: [this.instances.get(actor)?.lastEvent] })
     }
-    const stop = AbortSignal.any([signal, this.stopped.signal])
     const wait = <T>(work: () => Promise<T>): Promise<T | undefined> => within(Promise.resolve().then(work), stop, PROVIDER_GRACE_MS,
       () => denied('PROVIDER_UNRESPONSIVE', 'the delivery provider did not answer in time')).catch(() => { this.missing.add(LEDGER); return undefined })
     let gone = false
@@ -435,6 +439,10 @@ export class RunController {
         this.emit('close', {}, { actor: owner, causes: [this.instances.get(owner)?.lastEvent] })
       } finally { closed() }
     }
+  }
+
+  private async callsOfOthers(actor: string): Promise<void> {
+    while ([...this.calls.values()].some(call => call.instance !== actor)) await new Promise<void>((resolve) => { this.waiting.push(resolve) })
   }
 
   private coverage(): Coverage {
@@ -580,6 +588,7 @@ export class RunController {
     const instance = this.instances.get(call.instance)
     if (instance !== undefined) instance.lastEvent = end
     call.admission.release()
+    for (const resolve of this.waiting.splice(0)) resolve()
   }
 
   // ---- questions

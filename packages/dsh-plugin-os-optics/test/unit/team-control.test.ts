@@ -1466,6 +1466,27 @@ describe('the delivery ledger', () => {
     assert.ok(controller.report().qualified)
   })
 
+  test('is closed once the model calls in flight have ended, which are no reason to refuse it', async () => {
+    const { provider, log } = ledger()
+    const { controller, of } = setup()
+    controller.provideDelivery(provider)
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    const call = await controller.startCall('s1', ROUTE)
+    const entering = controller.enterDelivery('root', true, never)
+    await settle()
+    assert.deepEqual([log, of('run-state')], [[], []])
+    call.end('completed')
+    await (await entering)()
+    assert.deepEqual([log, of('run-state').map(state => state.pending)], [['enter', 'leave'], [false]])
+    // A call that does not end holds nobody longer than the one who asked.
+    await controller.startCall('s1', ROUTE)
+    const abort = new AbortController()
+    const stuck = controller.enterDelivery('root', true, abort.signal)
+    abort.abort()
+    await (await stuck)()
+    assert.deepEqual(of('run-state').map(state => state.pending), [false, true])
+  })
+
   test('that fails does not stop the call, but the run is not qualified', async (t) => {
     const broken = async (): Promise<never> => { throw new Error('locked') }
     for (const change of [{ enter: broken }, { leave: broken }, { finish: broken }]) {
