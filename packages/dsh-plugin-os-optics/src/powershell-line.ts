@@ -19,6 +19,8 @@ const MAX_ROUNDS = 1024
 /** Commands that the rounds of one loop may give. */
 const MAX_REPEATED = 20_000
 const MAX_DEPTH = 16
+/** Longest value that a variable is followed with (`$a = "$a$a"` doubles it). */
+export const MAX_VALUE_CHARS = 4096
 /** Texts with a `$(...)` in each other (`"$("$(...)")"`) whose end is looked for. */
 const MAX_QUOTED = 100
 
@@ -487,7 +489,7 @@ export function powershellCommands(line: string, state: PowerShellState,
         const joined = node.adds ? undefined : joinedPath(node.words)
         const only = joined !== undefined ? value({ parts: [joined], literal: true, start: 0, end: 0 })
           : !node.adds && node.words.length === 1 && node.words[0]!.literal ? value(node.words[0]!) : undefined
-        state.variables.set(node.assign, only ?? UNKNOWN)
+        state.variables.set(node.assign, only === undefined || only.length > MAX_VALUE_CHARS ? UNKNOWN : only)
         if ((only !== undefined || node.words.length === 0) && node.targets.length === 0) continue
       }
       forget(unfollowed(node))

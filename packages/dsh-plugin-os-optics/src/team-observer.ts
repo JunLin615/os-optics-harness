@@ -87,6 +87,7 @@ import {
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
 import { REVIEW_VIEW_KIND, mountOf, viewDenial, viewOf, viewText, type RecordedReview, type ReviewMount } from './review-view.ts'
+import { commandText } from './command-line.ts'
 import { cutShort, verdictOf } from './verdict-exit.ts'
 import { BINDING_ENV, DESIGNS_DIR, DESIGN_ID_PATTERN, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
@@ -475,19 +476,24 @@ const SEARCH_MET = /"feasible_count"\s*:\s*[1-9]|"outcome"\s*:\s*"PASS"/
 const EVALUATION = new RegExp(`${KIT}summary\\b|\\bevaluate\\.py\\b`)
 const MET = /"(?:outcome|requirement_outcome)"\s*:\s*"PASS"|"(?:assessment|status)"\s*:\s*"MET"/
 
+/** A loop in either shell. Its evaluations may outnumber those the line shows (`for s in *.json`). */
+const LOOP = /(?:^|[\n;&|({]|\bdo)\s*(?:for|foreach|while|until)\b|\|\s*(?:foreach-object|foreach|%|xargs)\s/i
+
 /**
  * What a shell call says about the design's own targets, or undefined when it evaluates no design or reports no verdict.
  * A run that misses its targets also exits non-zero, so the exit code does not matter here, only the reported outcome.
- * Of several evaluations on the line the last one counts, by the last document that reports an outcome.
+ * Of several evaluations in one call the last one counts, as it would in calls of their own: written out or in a loop,
+ * by the last document that reports an outcome.
  */
 export function targetsVerdict(call: ShellCall): 'met' | 'unmet' | undefined {
   const evaluations = plainCommands(call.command, call.tool).filter(command => [OPTIMISE_OR_SWEEP, EVALUATION, ENGINE_RUN].some(kind => kind.test(command)))
   const last = evaluations.at(-1)
   if (last === undefined) return undefined
-  const output = evaluations.length === 1 ? call.output
+  const several = evaluations.length > 1 || LOOP.test(commandText(call.command, call.tool === 'pwsh'))
+  const output = !several ? call.output
     : call.output.split(/^(?=\{)/m).findLast(document => [NOT_MET, MET, SEARCH_MET].some(outcome => outcome.test(document))) ?? ''
   // (what the last evaluation says may be no document, and the one found that of a search before it)
-  if (OPTIMISE_OR_SWEEP.test(last) || (evaluations.length > 1 && /"feasible_count"\s*:/.test(output))) {
+  if (OPTIMISE_OR_SWEEP.test(last) || (several && /"feasible_count"\s*:/.test(output))) {
     if (SEARCH_MET.test(output)) return 'met'
     return NOT_MET.test(output) || /"NO_FEASIBLE"/.test(output) ? 'unmet' : undefined
   }

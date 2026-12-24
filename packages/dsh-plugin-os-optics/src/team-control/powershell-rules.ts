@@ -126,6 +126,26 @@ export function powershellLines(text: string, posix: Posix, seen = new Set<strin
 }
 
 /**
+ * The command lines that a PowerShell text starts beside itself and does not wait for: `... &`, `Start-Job { ... }` and
+ * `Start-Process` without `-Wait`.
+ */
+export function unwaited(text: string, posix: Posix): (readonly string[])[] {
+  const commands = readPowerShell(text)
+  return commands.flatMap((command, i) => {
+    const { background, words, starts, ends } = command
+    const later = commands.slice(i + 1)
+    const name = names(command) ? cmdletOf(words) : ''
+    if (/^(?:start-process|saps|start)$/.test(name)) {
+      if (words.some(word => /^-wa/i.test(word)) || later.some(each => each.methods.includes('waitforexit') || /^(?:wait-process|wjb)$/.test(cmdletOf(each.words)))) return []
+      return [words, ...powershellLines(givenText(words), posix)]
+    }
+    const job = /^(?:start-job|sajb|start-threadjob)$/.test(name)
+    if ((!background && !job) || later.some(each => /^(?:wait-job|wjb|receive-job|rcjb)$/.test(cmdletOf(each.words)))) return []
+    return [words, ...job ? commands.filter(each => each.starts[0]! > starts[0]! && each.starts[0]! < ends.at(-1)!).map(each => each.words) : []]
+  })
+}
+
+/**
  * The first part of a PowerShell text that is no file command, as the text has it. `known` decides about the programs that
  * are the same in every shell (`git`, `rg`, the Kit) and gets their words.
  */

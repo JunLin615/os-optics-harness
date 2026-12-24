@@ -242,6 +242,9 @@ describe('shell rules', () => {
       assert.equal(metered(command), 'NUMERICAL_ROUTE_REQUIRED', command)
     }
     assert.equal(shellRefusal('python3 run.py', { owner: true, metered: false }), undefined)
+    assert.equal(metered('P=ls; $P x'), undefined)
+    for (const command of ['P=python3; $P x', 'P=ls; while true; do $P x; P=python3; done', 'P=ls; for f in *; do $P $f; P=python3; done']) assert.equal(metered(command), 'NUMERICAL_ROUTE_REQUIRED', command)
+    assert.match(shellRefusal('"$PY" x.py', { owner: true, metered: true })!.reason, /"\$PY x\.py" is not one/)
   })
 
   test('only the owner changes the portfolio and nobody writes its events', () => {
@@ -266,7 +269,30 @@ describe('shell rules', () => {
     assert.equal(rule("cat > note.md <<'EOF'\nThe lead runs: os-optics-kit node portfolio close\nEOF", false), undefined)
     assert.equal(rule(`${'sh '.repeat(400)}x`, false), undefined)
     assert.equal(portfolioRefusal(['bash', '-c', 'os-optics-kit node portfolio close'], false)?.code, 'OWNER_ONLY')
+    // A verb in a variable that the line sets is read.
+    for (const command of ['v=close; os-optics-kit node portfolio $v', 'export v=close && os-optics-kit node portfolio "${v}"', 'K="python3 -m os_optics_kit"; $K node portfolio close',
+      'for v in list close; do os-optics-kit node portfolio "$v"; done', 'v=close; bash -c "os-optics-kit node portfolio $v"', '(v=close; os-optics-kit node portfolio $v)']) {
+      assert.deepEqual([rule(command, false), rule(command, true)], ['OWNER_ONLY', undefined], command)
+    }
+    // Any other could be the lead's or the host's.
+    for (const command of ['os-optics-kit node portfolio $v', 'os-optics-kit node portfolio "${1:-list}"', 'os-optics-kit node portfolio $(cat verb)', "bash -c 'os-optics-kit node portfolio $V'",
+      'if [ -f x ]; then v=close; else v=list; fi; os-optics-kit node portfolio $v', 'v=list; (v=close); read v < verb; os-optics-kit node portfolio $v', 'case $x in a) v=close;; *) v=list;; esac; os-optics-kit node portfolio $v']) {
+      assert.deepEqual([rule(command, false), rule(command, true)], ['COMMAND_UNCLEAR', 'COMMAND_UNCLEAR'], command)
+    }
+    for (const command of ['os-optics-kit node --requirement "$r" portfolio list', 'os-optics-kit node portfolio snapshot $n', "echo 'os-optics-kit node portfolio $v'", 'v=list; (v=close); os-optics-kit node portfolio $v']) assert.equal(rule(command, false), undefined, command)
     assert.equal(portfolioRefusal(['/opt/bin/os-optics-kit', 'node', 'portfolio', 'add', 'x'], false)?.code, 'OWNER_ONLY')
+  })
+
+  test('deep nesting, long loops and values that double are read in a moment', () => {
+    const started = performance.now()
+    for (const command of ['"$('.repeat(8000), '$('.repeat(8000), `${'$('.repeat(3000)}x${')'.repeat(3000)}`, '$(('.repeat(8000), 'bash '.repeat(8000), "eval '".repeat(4000),
+      `a=xxxxxxxx; ${'a=$a$a; '.repeat(400)}ls $a`, `for a in {1..60}; do for b in {1..60}; do ${'ls $a $b; '.repeat(1000)}done; done`, 'for a in 1 2 3; do '.repeat(300)]) {
+      assert.equal(shellRefusal(command, { owner: false, metered: false }), undefined, command.slice(0, 40))
+    }
+    assert.equal(shellRefusal(`a=xxxxxxxx; ${'$a = "$a$a"; '.repeat(400)}`, { owner: false, metered: false, pwsh: true }), undefined)
+    // What stands too deep to be read is no file command.
+    assert.equal(shellRefusal(`${'echo $('.repeat(3000)}python3 x${')'.repeat(3000)}`, { owner: true, metered: true })?.code, 'NUMERICAL_ROUTE_REQUIRED')
+    assert.ok(performance.now() - started < 10_000)
   })
 
   test('tells a command that uses the Kit, and one that closes the delivery', () => {

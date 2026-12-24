@@ -3,9 +3,10 @@
  * boundary. They read the command text and are no sandbox: a program can still do what its name does not say.
  */
 import { ENGINE_COMMANDS, KIT_COMMANDS, type CommandTable } from '../command-tables.ts'
+import { listValues } from '../bash-line.ts'
 import { readOnlyCommand } from '../design-binding.ts'
-import { UNKNOWN } from '../powershell-line.ts'
-import { cmdletOf, givenLines, notFileCommand, onlyReads, powershellLines, readPowerShell } from './powershell-rules.ts'
+import { MAX_VALUE_CHARS, UNKNOWN } from '../powershell-line.ts'
+import { cmdletOf, givenLines, notFileCommand, onlyReads, powershellLines, readPowerShell, unwaited } from './powershell-rules.ts'
 
 /** Programs that only move, show or compare files. A metered run lets the shell run these and nothing else. */
 const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cmp', 'comm', 'cp', 'cut', 'date', 'diff', 'dirname',
@@ -129,8 +130,12 @@ function ansiString(source: string, from: number): { end: number; text: string }
 const inCase = (text: string): boolean => (text.match(/(?:^|[;&|\n(]|\b(?:do|then|else))\s*case\s/g)?.length ?? 0)
   > (text.match(/(?:^|[;\s])esac\b/g)?.length ?? 0)
 
+/** Substitutions, and texts given to a shell, that are read within each other. */
+const MAX_DEPTH = 32
+
 /** The index of the parenthesis that closes one opened just before `from`. Quoted text and here-documents do not count. */
-function closingParen(source: string, from: number): number {
+function closingParen(source: string, from: number, inside = 0): number {
+  if (inside > MAX_DEPTH) return source.length
   let depth = 1
   let quote = ''
   let docs: Heredoc[] = []
@@ -139,7 +144,7 @@ function closingParen(source: string, from: number): number {
     if (c === '\\' && quote !== "'") { i++; continue }
     if (quote !== '') {
       if (c === quote) quote = ''
-      else if (quote === '"' && c === '$' && source[i + 1] === '(') i = closingParen(source, i + 2)
+      else if (quote === '"' && c === '$' && source[i + 1] === '(') i = closingParen(source, i + 2, inside + 1)
       continue
     }
     if (c === '$' && source[i + 1] === "'") { i = ansiString(source, i + 2).end; continue }
@@ -160,19 +165,20 @@ function closingParen(source: string, from: number): number {
   return source.length
 }
 
+/** The commands' words hold {@link UNKNOWN} where the text does not show the value: it stands for the `$`, before the variable's name. */
 interface Parsed { readonly commands: string[][]; /** Here-document bodies, as text. */ readonly bodies: string[]
   /** The commands that `&` sends to the background and no later `wait` waits for. */
   readonly background: string[][] }
 
 /** The substitution at `at` (a backtick or `$(`): its commands, and the index of its last character. */
-function substitution(source: string, at: number, out: Parsed): number {
+function substitution(source: string, at: number, out: Parsed, depth: number): number {
   const tick = source[at] === '`'
   const from = at + (tick ? 1 : 2)
   const end = tick ? closingBacktick(source, from) : closingParen(source, from)
   // `$((...))` is arithmetic, in which only substitutions run. `$((a); (b))` is not.
   const arithmetic = !tick && source[from] === '(' && closingParen(source, from + 1) === end - 1
   const inner = source.slice(from, end)
-  const nested = arithmetic ? substitutions(inner) : parse(tick ? inner.replace(/\\([\\`$])/g, '$1') : inner)
+  const nested = arithmetic ? substitutions(inner, depth + 1) : parse(tick ? inner.replace(/\\([\\`$])/g, '$1') : inner, depth + 1)
   out.commands.push(...nested.commands)
   out.bodies.push(...nested.bodies)
   out.background.push(...nested.background)
@@ -180,17 +186,22 @@ function substitution(source: string, at: number, out: Parsed): number {
 }
 
 /** The commands that run inside text that is no command itself: a here-document body or arithmetic. */
-function substitutions(text: string): Parsed {
+function substitutions(text: string, depth: number): Parsed {
   const out: Parsed = { commands: [], bodies: [], background: [] }
+  if (depth > MAX_DEPTH) return { ...out, commands: [[UNKNOWN]] }
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\\') i++
-    else if (text[i] === '`' || (text[i] === '$' && text[i + 1] === '(')) i = substitution(text, i, out)
+    else if (text[i] === '`' || (text[i] === '$' && text[i + 1] === '(')) i = substitution(text, i, out, depth)
   }
   return out
 }
 
-export function parse(source: string): Parsed {
+/** What stands among the commands of {@link parse} for a subshell and for the branches of a `case`. */
+const MARKS = { open: `${UNKNOWN}(`, close: `${UNKNOWN})`, case: `${UNKNOWN}case`, branch: `${UNKNOWN};;` } as const
+
+export function parse(source: string, depth = 0): Parsed {
   const out: Parsed = { commands: [], bodies: [], background: [] }
+  if (depth > MAX_DEPTH) return { ...out, commands: [[UNKNOWN]] }
   /** Where the statement at hand starts among the commands, one for each open subshell. */
   const statements = [0]
   /** The same for each open `{`, `if` and loop. */
@@ -208,12 +219,15 @@ export function parse(source: string): Parsed {
   let pattern = false
   const endWord = (): void => {
     const plain = !quoted
+    // Unquoted, a variable may stand for several words.
+    if (plain && VARIABLE_ALONE.test(word)) word = UNKNOWN + word
     if (word !== '' || quoted) words.push(word)
     if (plain && word === '[[' && words.slice(0, -1).every(before => KEYWORDS.has(before))) test = true
     if (plain && word === ']]') test = false
     if (plain && word === 'in' && words.at(-3) === 'case' && words.slice(0, -3).every(before => KEYWORDS.has(before))) {
       pattern = true
       words = []
+      out.commands.push([MARKS.case])
     }
     word = ''
     quoted = false
@@ -251,10 +265,11 @@ export function parse(source: string): Parsed {
       continue
     }
     if (c === '`' || (c === '$' && source[i + 1] === '(')) {
-      i = substitution(source, i, out)
-      word += '$'
+      i = substitution(source, i, out, depth)
+      word += UNKNOWN
       continue
     }
+    if (c === '$' && /[\w{@*#?!$-]/.test(source[i + 1] ?? '')) { word += UNKNOWN; continue }
     if (quote === '"') {
       if (c === '"') quote = ''
       else word += c
@@ -268,7 +283,7 @@ export function parse(source: string): Parsed {
     if (c === '(' && source[i + 1] === '(' && word === '' && (words.length === 0 || words[0] === 'for')) {
       const end = closingParen(source, i + 2)
       if (source[end + 1] === ')') {
-        out.commands.push(...substitutions(source.slice(i + 2, end)).commands)
+        out.commands.push(...substitutions(source.slice(i + 2, end), depth + 1).commands)
         i = end + 1
         continue
       }
@@ -276,7 +291,8 @@ export function parse(source: string): Parsed {
     if (c === '(' && /^\w+\+?=$/.test(word)) {
       // An array: only substitutions in its elements run.
       const end = closingParen(source, i + 1)
-      out.commands.push(...substitutions(source.slice(i + 1, end)).commands)
+      out.commands.push(...substitutions(source.slice(i + 1, end), depth + 1).commands)
+      word += UNKNOWN
       i = end
       continue
     }
@@ -302,6 +318,7 @@ export function parse(source: string): Parsed {
     }
     if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && !/[<>]/.test(source[i - 1] ?? '') && source[i + 1] !== '>')) {
       endCommand()
+      if (c === '(' || c === ')') out.commands.push([c === '(' ? MARKS.open : MARKS.close])
       const count = out.commands.length
       // `|&` pipes the error output as well.
       if (c === '|' && source[i + 1] === '&') i++
@@ -315,13 +332,14 @@ export function parse(source: string): Parsed {
         // `;;`, `;&` and `;;&` end a branch of a `case`.
         while (/[;&]/.test(source[i + 1] ?? '')) i++
         pattern = true
+        out.commands.push([MARKS.branch])
       }
       if (c === '\n' && docs.length > 0) {
         const read = heredocBodies(source, i + 1, docs)
         if (read !== undefined) {
           read.bodies.forEach((body, at) => {
             out.bodies.push(body)
-            if (docs[at]!.expands) out.commands.push(...substitutions(body).commands)
+            if (docs[at]!.expands) out.commands.push(...substitutions(body, depth + 1).commands)
           })
           i = read.end - 1
         }
@@ -334,12 +352,128 @@ export function parse(source: string): Parsed {
   }
   endCommand()
   const waits = out.commands.findLastIndex(words => stripPrefix(words)[0] === 'wait')
-  return { commands: out.commands.map(stripPrefix).filter(command => command.length > 0), bodies: out.bodies,
-           background: [...out.background, ...sent.filter(({ before }) => waits < before).map(({ words }) => stripPrefix(words))] }
+  const background = new Set([...out.background, ...sent.filter(({ before }) => waits < before).map(({ words }) => words)])
+  const followed = follow(out.commands)
+  return { commands: followed.map(({ words }) => words), bodies: out.bodies,
+           background: followed.filter(({ from }) => background.has(from)).map(({ words }) => words) }
+}
+
+const VARIABLE_ALONE = new RegExp(`^${UNKNOWN}(?:[A-Za-z_]\\w*|\\{\\w+\\})$`)
+const VARIABLE = new RegExp(`${UNKNOWN}+(?:([A-Za-z_]\\w*)|\\{(\\w+)\\})`, 'g')
+/** Commands that give variables a value the text does not show, or none. */
+const SETS_UNSEEN: ReadonlySet<string> = new Set(['read', 'mapfile', 'readarray', 'unset', 'getopts'])
+const DECLARES: ReadonlySet<string> = new Set(['export', 'declare', 'local', 'readonly', 'typeset'])
+/** Commands that the rounds of all loops may give. */
+const MAX_REPEATED = 4096
+
+/**
+ * The commands of {@link parse} with the variables that the text itself sets, and those of a `for` loop once for each
+ * value the text shows. A variable set only in a branch or a loop is unknown after it. `from`: the command as it was read.
+ */
+function follow(read: readonly string[][]): { from: string[]; words: string[] }[] {
+  const out: { from: string[]; words: string[] }[] = []
+  let variables = new Map<string, string>()
+  /** The open subshells, branches and loops: what was set before each, and the names set in it. */
+  const open: { readonly before: ReadonlyMap<string, string>; readonly names: Set<string>; readonly shell: boolean }[] = []
+  const enter = (shell = false): void => { open.push({ before: new Map(variables), names: new Set(), shell }) }
+  const leave = (): void => {
+    if (open.at(-1)?.shell === false) for (const name of open.pop()!.names) variables.delete(name)
+  }
+  const set = (name: string, held: string): void => {
+    for (const block of open) block.names.add(name)
+    if (held.includes(UNKNOWN) || held.length > MAX_VALUE_CHARS) variables.delete(name)
+    else variables.set(name, held)
+  }
+  const value = (word: string): string => word.replace(VARIABLE, (text, name: string | undefined, braced: string | undefined) =>
+    variables.get(name ?? braced!) ?? text.replace(/^\0+/, UNKNOWN))
+  const values = (word: string): string[] => {
+    const text = value(word)
+    return word.startsWith(UNKNOWN + UNKNOWN) && !text.startsWith(UNKNOWN) ? text.split(/\s+/).filter(part => part !== '') : [text]
+  }
+  /** Where each loop ends, once it was looked for. */
+  const ends = new Map<number, number>()
+  const endOf = (at: number, end: number): number => {
+    const known = ends.get(at) ?? loopEnd(read, at, end)
+    ends.set(at, known)
+    return known
+  }
+  /** An earlier round of a loop may have changed what it reads first. */
+  const forget = (from: number, to: number): void => {
+    for (const words of read.slice(from, to)) for (const word of words) variables.delete(/^([A-Za-z_]\w*)\+?=/.exec(word)?.[1] ?? '')
+  }
+  let left = MAX_REPEATED
+  const walk = (start: number, end: number): void => {
+    for (let i = start; i < end; i++) {
+      const from = read[i]!
+      const first = from[0]
+      if (first === MARKS.open) { enter(true); continue }
+      if (first === MARKS.close) {
+        while (open.at(-1)?.shell === false) leave()
+        variables = new Map(open.pop()?.before ?? variables)
+        continue
+      }
+      if (first === MARKS.case) { enter(); continue }
+      let at = 0
+      for (; at < from.length && (KEYWORDS.has(from[at]!) || from[at] === MARKS.branch); at++) {
+        const word = from[at]!
+        if (word === 'if') enter()
+        else if (word === 'while' || word === 'until') { enter(); forget(i, endOf(i, end)) }
+        else if (word === 'fi' || word === 'done' || word === 'esac') leave()
+        else if (word === 'else' || word === 'elif' || word === MARKS.branch) {
+          const block = open.at(-1)
+          for (const name of block?.names ?? []) {
+            const held = block!.before.get(name)
+            if (held === undefined) variables.delete(name)
+            else variables.set(name, held)
+          }
+        }
+      }
+      if (from[at] === 'for') {
+        enter()
+        const done = endOf(i, end)
+        if (from[at + 2] !== 'in') { forget(i, done); continue }
+        const name = from[at + 1]!
+        const listed = from.slice(at + 3).flatMap(values).flatMap(listValues)
+        // Past the bound the commands still count, once.
+        const rounds = listed.length > 0 && listed.length * (done - i) <= left ? listed : [UNKNOWN]
+        left -= rounds.length * (done - i)
+        if (rounds.some(each => each.includes(UNKNOWN))) forget(i, done)
+        for (const each of rounds) { set(name, each); walk(i + 1, done) }
+        leave()
+        i = done
+        continue
+      }
+      const words = stripPrefix(from)
+      if (first === MARKS.branch) continue
+      if (words.length > 0) out.push({ from, words: words.flatMap(values) })
+      if (words.length === 0 || DECLARES.has(words[0]!)) {
+        for (const word of from.slice(at)) {
+          const given = /^([A-Za-z_]\w*)=([^]*)$/.exec(word)
+          if (given !== null) set(given[1]!, value(given[2]!))
+        }
+      } else if (SETS_UNSEEN.has(words[0]!)) for (const word of words.slice(1)) set(word, UNKNOWN)
+      else if (/^[A-Za-z_]\w*\+=/.test(words[0]!)) set(words[0]!.slice(0, words[0]!.indexOf('+')), UNKNOWN)
+    }
+  }
+  walk(0, read.length)
+  return out.filter(({ words }) => words.length > 0)
+}
+
+/** The index of the `done` that ends the loop at `from`, or `end`. */
+function loopEnd(read: readonly string[][], from: number, end: number): number {
+  let depth = 0
+  for (let i = from; i < end; i++) {
+    for (const word of read[i]!) {
+      if (word === 'done') { if (--depth === 0) return i }
+      else if (word === 'for' || word === 'while' || word === 'until') depth++
+      if (!KEYWORDS.has(word)) break
+    }
+  }
+  return end
 }
 
 /** The simple commands in a shell text, as words. Commands that a substitution runs count as commands of their own. */
-export function shellCommands(text: string): string[][] { return parse(text).commands }
+export function shellCommands(text: string): string[][] { return parse(text).commands.map(words => words.map(word => word.replaceAll(UNKNOWN, '$'))) }
 
 /** Without leading keywords, assignments and redirections, and without the header of a `for` loop. */
 function stripPrefix(words: string[]): string[] {
@@ -373,24 +507,25 @@ export interface Refusal { readonly code: string; readonly reason: string }
 const runsText = (words: readonly string[]): boolean => words.some(word => SHELLS.has(programOf(word)))
 
 /** A job command line, and every one that a shell in it receives as text (`bash -c "..."`). */
-function* commandLines(words: readonly string[]): Generator<readonly string[]> {
+function* commandLines(words: readonly string[], depth = 0): Generator<readonly string[]> {
   yield words
   const shell = words.findIndex(word => SHELLS.has(programOf(word)))
-  if (shell >= 0) yield* textLines(words.slice(shell + 1).join(' '))
+  if (shell >= 0) yield* textLines(words.slice(shell + 1).join(' '), false, depth + 1)
 }
 
 /** The same for the arguments of a job, which on Windows may start PowerShell. */
-const jobLines = (words: readonly string[]): (readonly string[])[] => [...commandLines(words), ...givenLines(words, commandLines)]
+const jobLines = (words: readonly string[]): (readonly string[])[] => [...commandLines(words), ...givenLines(words, given => commandLines(given))]
 
 /** The same for a shell text. `pwsh`: PowerShell reads it. */
-export function* textLines(text: string, pwsh = false): Generator<readonly string[]> {
-  if (pwsh) { yield* powershellLines(text, commandLines); return }
+export function* textLines(text: string, pwsh = false, depth = 0): Generator<readonly string[]> {
+  if (pwsh) { yield* powershellLines(text, words => commandLines(words)); return }
+  if (depth > MAX_DEPTH) return
   const { commands, bodies } = parse(text.replaceAll('<<<', ' '))
-  for (const words of commands) yield* commandLines(words)
+  for (const words of commands) yield* commandLines(words, depth)
   // Text that is piped or fed to a shell runs as well.
   if (!commands.some(runsText)) return
   for (const fed of [...bodies, ...commands.filter(words => words.length > 1 && !runsText(words)).map(words => words.slice(1).join(' ').replace(/\\[nt]/g, '\n'))]) {
-    yield* textLines(fed)
+    yield* textLines(fed, false, depth + 1)
   }
 }
 
@@ -464,12 +599,20 @@ const numericalRoute = (what: string, pwsh = false): Refusal => ({
 /** `set` is no file command in PowerShell: it gives a variable a value that the text does not show. */
 const meteredProgram = (words: readonly string[]): boolean => cmdletOf(words) !== 'set' && meteredCommand([cmdletOf(words), ...words.slice(1)])
 
-/** Whether a Kit command goes on in the background after the shell line has ended, which stops it. */
-function kitInBackground(text: string, pwsh = false): boolean {
-  if (!pwsh) return parse(text).background.some(words => [...commandLines(words)].some(line => kitArguments(line) !== undefined))
-  const commands = readPowerShell(text)
-  const at = commands.findLastIndex(({ background, words }) => background && kitArguments(words) !== undefined)
-  return at >= 0 && !commands.slice(at + 1).some(({ words }) => /^(?:wait-job|wjb|receive-job|rcjb)$/.test(cmdletOf(words)))
+const POSIX_SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh'])
+
+/** Whether a Kit command goes on in the background after the shell line has ended, or after that of a shell which the line starts. */
+function kitInBackground(text: string, pwsh = false, depth = 0): boolean {
+  const usesKit = (lines: Iterable<readonly string[]>): boolean => [...lines].some(line => kitArguments(line) !== undefined)
+  if (pwsh) return usesKit(unwaited(text, words => commandLines(words)))
+  if (depth > MAX_DEPTH) return false
+  const { background, bodies, commands } = parse(text)
+  return background.some(words => usesKit(commandLines(words))) || commands.some((words) => {
+    const shell = words.findIndex(word => POSIX_SHELLS.has(programOf(word)))
+    if (shell < 0) return false
+    const option = words.findIndex((word, at) => at > shell && /^-[a-z]*c$/.test(word))
+    return (option < 0 ? bodies : words.slice(option + 1, option + 2)).some(given => kitInBackground(given, false, depth + 1))
+  })
 }
 
 /** The first rule a shell command breaks. */
@@ -481,7 +624,8 @@ export function shellRefusal(command: string, options: { owner: boolean; metered
     if (other !== undefined) return numericalRoute(other, options.pwsh)
   }
   return !kitInBackground(command, options.pwsh) ? undefined : { code: 'KIT_IN_BACKGROUND',
-    reason: 'A Kit command that `&` sends to the background is stopped when its shell ends, and nobody gets its result. Run it without the `&` and wait for the call to return.' }
+    reason: `A Kit command that ${options.pwsh === true ? '`&`, Start-Job or Start-Process sends' : '`&` sends'} to the background is not waited for: it may be stopped when its shell ends, and nobody gets its result. `
+      + `Run it without the \`&\`${options.pwsh === true ? ', by its name' : ''} and wait for the call to return.` }
 }
 
 /** Kit commands that select or publish a design as it is. */

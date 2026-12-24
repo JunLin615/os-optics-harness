@@ -70,7 +70,9 @@ describe('PowerShell in a managed run', () => {
       `pwsh -c "iex '${close}'"`, `powershell -EncodedCommand ${Buffer.from(close, 'utf16le').toString('base64')}`, `bash -c "${close}"`, `wsl ${close}`, "Start-Process os-optics-kit -ArgumentList 'node','portfolio','close'", "saps -FilePath os-optics-kit.exe -ArgumentList 'node portfolio close' -Wait",
       `Invoke-Command { ${close} }`, `powershell -NoProfile -ExecutionPolicy Bypass "${close}"`, "Start-Process -Wait os-optics-kit 'node portfolio close'", "Start-Process os-optics-kit -ArgumentList @('node','portfolio','close')",
       "$a = 'node','portfolio','close'; Start-Process os-optics-kit -ArgumentList $a", `[scriptblock]::Create('${close}').Invoke()`, `$ExecutionContext.InvokeCommand.InvokeScript('${close}')`, 'python -m os_optics_kit node portfolio close', "$v = 'close'; os-optics-kit node portfolio $v", 'os-optics-kit node `\n  portfolio close']) {
-      assert.deepEqual([rule(command, false), rule(command, true)], ['OWNER_ONLY', undefined], command)
+      // What the lead may do still has to wait for its end.
+      const unseen = /Start-Process|^saps/.test(command) && !command.includes('-Wait')
+      assert.deepEqual([rule(command, false), rule(command, true)], ['OWNER_ONLY', unseen ? 'KIT_IN_BACKGROUND' : undefined], command)
       assert.deepEqual(kitUse(command, true), { closes: true }, command)
     }
     assert.equal(rule('os-optics-kit node portfolio event receipt', true), 'HOST_ONLY')
@@ -94,16 +96,22 @@ describe('PowerShell in a managed run', () => {
 
   test('a Kit command that `&` sends to the background is refused with the way out', () => {
     const rule = (command: string, pwsh: boolean, metered = false) => shellRefusal(command, { owner: true, metered, pwsh })
-    for (const command of ['os-optics-kit node log &', '& "C:\\OS Optics\\os-optics-kit.cmd" optimize s.json &', 'os-optics-kit optimize s.json | Out-File log.txt &\nls', 'if ($?) { os-optics-kit node log & }', 'cd w && & os-optics-kit node log &']) {
+    for (const command of ['os-optics-kit node log &', '& "C:\\OS Optics\\os-optics-kit.cmd" optimize s.json &', 'os-optics-kit optimize s.json | Out-File log.txt &\nls', 'if ($?) { os-optics-kit node log & }', 'cd w && & os-optics-kit node log &',
+      'Start-Job { os-optics-kit optimize s.json }', '$j = Start-Job -ScriptBlock { cd w; & "C:\\kit\\os-optics-kit.cmd" optimize s.json }; $j.Id', "Start-Process os-optics-kit -ArgumentList 'optimize','s.json' -NoNewWindow",
+      "$kit = 'C:\\kit\\os-optics-kit.exe'; $p = Start-Process -FilePath $kit -ArgumentList 'optimize s.json' -PassThru; $p.Id", "Start-Process python -ArgumentList '-m','os_optics_kit','optimize','s.json'"]) {
       assert.equal(rule(command, true)?.code, 'KIT_IN_BACKGROUND', command)
     }
-    for (const command of ['cd w; & os-optics-kit node log', 'cd w && & os-optics-kit node log', 'ls & os-optics-kit node log', '$j = os-optics-kit optimize s.json &; $j | Receive-Job -Wait', 'os-optics-kit node log > a 2>&1', 'ls &']) assert.equal(rule(command, true), undefined, command)
+    for (const command of ['cd w; & os-optics-kit node log', 'cd w && & os-optics-kit node log', 'ls & os-optics-kit node log', '$j = os-optics-kit optimize s.json &; $j | Receive-Job -Wait', 'os-optics-kit node log > a 2>&1', 'ls &',
+      'Start-Job { os-optics-kit optimize s.json } | Wait-Job | Receive-Job', '$j = Start-Job { os-optics-kit optimize s.json }; Receive-Job $j -Wait', 'Start-Job { ls }; os-optics-kit node log', "Start-Process os-optics-kit -ArgumentList 'node','log' -Wait",
+      "$p = Start-Process os-optics-kit 'node log' -PassThru; $p.WaitForExit()", "Start-Process os-optics-kit 'node log' -PassThru | Wait-Process", 'Start-Process notepad notes.md; os-optics-kit node log']) assert.equal(rule(command, true), undefined, command)
     for (const command of ['os-optics-kit node log &', 'cd w && nohup os-optics-kit optimize s.json > log 2>&1 &', 'os-optics-kit optimize s.json | tee log & echo started', '(cd w; os-optics-kit optimize s.json) &', 'bash -c "os-optics-kit optimize s.json" &', 'wait; os-optics-kit node log &',
-      '{ cd w; os-optics-kit optimize s.json; } &', 'for s in a b; do\n  if [ -f $s ]; then os-optics-kit optimize $s; fi\ndone > log 2>&1 &']) {
+      '{ cd w; os-optics-kit optimize s.json; } &', 'for s in a b; do\n  if [ -f $s ]; then os-optics-kit optimize $s; fi\ndone > log 2>&1 &',
+      'bash -c "os-optics-kit optimize s.json &"', "nohup bash -lc 'cd w; os-optics-kit optimize s.json > log &' > /dev/null", "bash <<'EOF'\nos-optics-kit optimize s.json &\nEOF", 'K=os-optics-kit; $K optimize s.json &']) {
       assert.equal(rule(command, false)?.code, 'KIT_IN_BACKGROUND', command)
     }
     for (const command of ['os-optics-kit optimize a.json & os-optics-kit optimize b.json & wait', 'os-optics-kit node log 2>&1 && ls', 'sleep 1 & os-optics-kit node log', 'os-optics-kit node log; ls &', 'os-optics-kit node log &> log', 'os-optics-kit node log |& tee log', 'os-optics-kit node log <&-',
-      'os-optics-kit node log; for s in a b; do sleep 1; done &', 'for s in a b; do os-optics-kit optimize $s & done; wait', "os-optics-kit node commit p.json -m 'a & b'"]) assert.equal(rule(command, false), undefined, command)
+      'os-optics-kit node log; for s in a b; do sleep 1; done &', 'for s in a b; do os-optics-kit optimize $s & done; wait', "os-optics-kit node commit p.json -m 'a & b'",
+      'bash -c "os-optics-kit optimize a.json & os-optics-kit optimize b.json & wait"', "env X=1 os-optics-kit node commit p.json -m 'a & b'", "bash run.sh 'os-optics-kit & co'"]) assert.equal(rule(command, false), undefined, command)
     assert.match(rule('os-optics-kit node log &', false, true)!.reason, /without the `&`/)
     assert.equal(rule('os-optics-kit optimize s.json &', false, true)!.code, 'NUMERICAL_ROUTE_REQUIRED')
   })

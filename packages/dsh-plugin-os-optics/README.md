@@ -245,8 +245,9 @@ ledger would allow the lead more, such as a job of its own. This runtime refuses
   does not stop the work, but the run is not `qualified`. A job asked for while the lead closes the portfolio waits for the outcome.
 - **Shell calls that use the Kit**, in a run with a delivery, return when their command has ended, also when it takes longer than the
   runtime's limit of one minute or the agent asked for the background. A command that the shell line itself sends to the background
-  (`... &`) is stopped with its shell. For a Kit command that is refused with `KIT_IN_BACKGROUND`, in every managed run, unless the
-  line also waits for it.
+  (`... &`, also within `bash -c`; in PowerShell also `Start-Job` and `Start-Process` without `-Wait`) is not waited for and may be
+  stopped with its shell. For a Kit command that is refused with `KIT_IN_BACKGROUND`, in every managed run, unless the line also waits
+  for it.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
 `provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. A plugin that cannot do
