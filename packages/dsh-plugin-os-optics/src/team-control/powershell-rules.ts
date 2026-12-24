@@ -2,7 +2,7 @@
  * What the rules of a managed run (shell-rules.ts) know about PowerShell: its commands, which of them only handle files,
  * and which only read. `../powershell-line.ts` reads the text.
  */
-import { UNKNOWN, powershellCommands, type PowerShellCommand } from '../powershell-line.ts'
+import { BLOCK, UNKNOWN, powershellCommands, type PowerShellCommand } from '../powershell-line.ts'
 import { base, changedDirectory } from '../command-line.ts'
 
 const list = (names: string): ReadonlySet<string> => new Set(names.trim().split(/\s+/))
@@ -129,6 +129,8 @@ export function notFileCommand(text: string, known: (words: readonly string[]) =
     const { words } = command
     const type = command.types.find(name => !typeKnown(name))
     if (type !== undefined) return `[${type}]`
+    // `$function:ls = ...` gives a name of a command another meaning.
+    if (/\$\{?(?:function|alias):/i.test(command.sets ?? '')) return command.sets
     if (command.expression) continue
     const cmdlet = FILE_CMDLETS.has(cmdletOf(words)) && !/[\\/]/.test(words[0]!)
     if (!(cmdlet || known(words)) || !keepsNames(words, command.targets)) {
@@ -159,8 +161,8 @@ export function onlyReads(text: string, lookup: (command: string) => boolean): b
     if (sets !== undefined && !OWN_VALUE.test(sets)) return false
     if (command.expression || command.keyword) return true
     const name = cmdletOf(words)
-    // `ForEach-Object Delete` calls that method. Its blocks are commands of their own here.
-    if (/^(?:foreach-object|foreach|%)$/.test(name)) return words.slice(1).every(word => /^-(?:begin|process|end)$/i.test(word))
+    // `ForEach-Object Delete` calls that method.
+    if (/^(?:foreach-object|foreach|%)$/.test(name)) return words.slice(1).every(word => word === BLOCK || /^-(?:begin|process|end)$/i.test(word))
     // Outside Windows `sort` is the program, which can write a file.
     if (READING.has(name) && words[0]!.toLowerCase() === name) return name !== 'sort' || !words.some(word => /^-[-o]/.test(word))
     // A word that the text does not show stands there as a variable.

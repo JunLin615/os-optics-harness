@@ -13,7 +13,7 @@ export const UNKNOWN = '\u0000'
 /** Values of one `foreach` that are followed, those of nested ones together, and nested groups that are read. */
 const MAX_VALUES = 64
 const MAX_ROUNDS = 1024
-const MAX_DEPTH = 8
+const MAX_DEPTH = 16
 
 type Part = string | { readonly variable: string } | { readonly join: readonly Word[] }
 /** `literal`: a quoted string, a number or a `Join-Path`: what an assignment may take as a value. */
@@ -107,6 +107,10 @@ const EXPRESSION = /[$'"([@!,+-]|\.?\d[\d.]*(?:e[+-]?\d+)?(?:[kmgtp]b|u?l|d)?(?!
 /** Words before a statement or a block of their own. The second kind counts only before a parenthesis. */
 const KEYWORD = /^(?:return|exit|throw|else|do|try|finally|begin|process|end)$/i
 const PAREN_KEYWORD = /^(?:if|elseif|while|until|for|foreach|param)$/i
+/** Commands whose block ends them: a statement may follow it on the same line. */
+const BLOCK_KEYWORD = /^(?:catch|switch|default|trap|function|filter)$/i
+/** Stands among the words of a command for a script block it is given. Its commands are read as well. */
+export const BLOCK = '{}'
 /** What a backtick makes of the character after it. */
 const ESCAPES: Readonly<Record<string, string>> = { n: '\n', r: '\r', t: '\t', 0: '' }
 const REDIRECT = /[\d*]?>>?(?:&\d)?|</y
@@ -150,6 +154,11 @@ function parse(text: string, offset: number, depth: number, table = false): Node
     const name = String(word.parts[0])
     return KEYWORD.test(name) || (PAREN_KEYWORD.test(name) && matchAt(/\s*\(/y, text, at) !== null)
   }
+  /** Whether the block at `at` is an argument of the command before it. */
+  const takesBlock = (at: number): boolean => {
+    flushWord(at)
+    return words.length > 0 && !shape.expression && !BLOCK_KEYWORD.test(String(words[0]!.parts[0]))
+  }
   const flushWord = (at: number): void => {
     if (word === undefined) return
     const keyword = isKeyword(at)
@@ -162,7 +171,8 @@ function parse(text: string, offset: number, depth: number, table = false): Node
   }
   const flush = (at: number): void => {
     flushWord(at)
-    if (words.length > 0 || assign !== undefined) out.push({ kind: 'command', words, targets, shape, ...(assign === undefined ? {} : { assign }) })
+    if (words.length === 0) shape.expression = true
+    if (words.length > 0 || targets.length > 0 || assign !== undefined) out.push({ kind: 'command', words, targets, shape, ...(assign === undefined ? {} : { assign }) })
     words = []; targets = []; shape = newShape(); assign = undefined; dropNext = false
   }
   const current = (at: number): Word => {
@@ -276,6 +286,11 @@ function parse(text: string, offset: number, depth: number, table = false): Node
       while (i + 1 < text.length && text[i + 1] !== '\n') i++
     } else if (c === ' ' || c === '\t' || c === '\r') {
       flushWord(i)
+    } else if (c === '{' && takesBlock(i)) {
+      const end = closing(text, i)
+      words.push({ parts: [BLOCK], literal: false, start: offset + i, end: offset + end + 1 })
+      out.push(...nested(i + 1, end))
+      i = end
     } else if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '{' || c === '}' || c === ')') {
       flush(i)
       shape.called = c === '&' && text[i + 1] !== '&' && text[i - 1] !== '&'
@@ -342,8 +357,10 @@ export function powershellCommands(line: string, state: PowerShellState,
         const only = joined !== undefined ? value({ parts: [joined], literal: true, start: 0, end: 0 })
           : node.words.length === 1 && node.words[0]!.literal ? value(node.words[0]!) : undefined
         state.variables.set(node.assign, only ?? UNKNOWN)
-        if (only !== undefined || node.words.length === 0) continue
+        if ((only !== undefined || node.words.length === 0) && node.targets.length === 0) continue
       }
+      // `[string]$p = ...`, `$p, $q = ...`: the value is not followed.
+      for (const [, name] of node.shape.sets?.matchAll(/\$\{?(?:\w+:)?(\w+)/g) ?? []) state.variables.set(name!.toLowerCase(), UNKNOWN)
       visit({ ...node.shape, words: node.words.map(value), starts: node.words.map(word => word.start), ends: node.words.map(word => word.end),
               targets: node.targets.map(value) })
     }

@@ -27,10 +27,13 @@ const PROGRAMS = [
   'ForEach-Object { python x.py }', 'Get-ChildItem *.json | % { python x.py $_.Name }', 'ls | Where-Object { (python x.py) -gt 1 }', "$r = python x.py", '$r = (python x.py).Trim()', '$env:X = python x.py', '$a.b = python x.py', '[string]$s = python x.py',
   '$a, $b = python x.py', '"value $(python x.py)"', '@"\n$(python x.py)\n"@ | Set-Content a', 'Write-Output (python x.py)', '$x[(python x.py)]', "$s.Replace((python x.py), 'b')", "$s.Replace('a b','c'); python x.py", '@{ a = python x.py }', "Select-Object @{n='x'; e={ python x.py }}",
   'if (python x.py) { ls }', 'if ($a) { ls } else { python x.py }', 'return python x.py', 'foreach ($l in python x.py) { $l }', "foreach ($p in 'ls','python') { & $p x.py }", 'try { python x.py } catch { }', '& { python x.py }', '{ python x.py }.Invoke()', 'ls && python x.py', 'ls &\npython x.py',
-  '<# x #> python x.py', '(ls)# it\'s\npython x.py # it\'s', "Write-Output 'a\u2019; python x.py", "@'\nx\n'@; python x.py", 'ls `\n; python x.py', '('.repeat(12) + 'python x.py' + ')'.repeat(12),
+  '<# x #> python x.py', '(ls)# it\'s\npython x.py # it\'s', "Write-Output 'a\u2019; python x.py", "@'\nx\n'@; python x.py", 'ls `\n; python x.py', '('.repeat(30) + 'python x.py' + ')'.repeat(30),
   "Start-Process python 'x.py'", "Invoke-Expression 'python x.py'", "iex 'ls'", 'cmd /c ls', 'powershell -Command ls', 'pwsh -File x.ps1', 'bash -c ls', 'Start-Job { ls }', "Invoke-Command -ScriptBlock { ls }", "'python x.py' | iex",
   '[Math]::Sin(1)', "[Diagnostics.Process]::Start('python', 'x.py')", "([wmiclass]'Win32_Process').Create('python')", "[scriptblock]::Create('python x.py')", "New-Object Diagnostics.Process", 'New-Object -ComObject WScript.Shell', 'Add-Type -TypeDefinition $c',
   "$ExecutionContext.InvokeCommand.InvokeScript('python x.py')", 'Set-Alias ls python; ls x.py', 'New-Item -Path Alias:ls -Value python', "Set-Content function:ls 'python x.py'", 'function ls { python x.py }', 'set p python',
+  "$function:ls = 'python x.py'; ls", "${alias:ls} = 'python'; ls x.py", "$p = 'ls'; [string]$p = 'python'; & $p x.py", "& ('pyt' + 'hon') x.py", '&python x.py', '.{ python x.py }', 'ls > $(python x.py)', '> out.txt python x.py', 'while (python x.py) { }',
+  'do { ls } until (python x.py)', 'switch (python x.py) { default { ls } }', '-not (python x.py)', '$x = @(python x.py)', '1 + (python x.py)', '"$($a[$(python x.py)])"', 'param($a = (python x.py))', 'throw (python x.py)', 'ls | & python x.py', 'PYTHON.EXE x.py',
+  'if ($a) { ls } python x.py', 'try { ls } catch { ls } python x.py', 'switch ($a) { default { ls } } python x.py', 'rg {} --pre python x', 'ls {} | % { ls } -End { python x.py }', 'sort {} --compress-program=python',
   "git -c alias.x='!python x' x", 'rg --pre python x', 'os-optics-kit node reproduce HEAD', 'os-optics-kit $command', 'python -m os_optics_kit optimize x',
 ]
 
@@ -80,7 +83,8 @@ describe('PowerShell in a managed run', () => {
     for (const command of ['os-optics-kit node commit project.json --message x', "$m = 'pick'; os-optics-kit node commit project.json -m $m", 'os-optics-kit node mark HEAD chosen; os-optics-kit node log']) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, 'EXECUTION_RESERVED'], command)
     assert.equal(rule('os-optics-kit node portfolio close', false), 'OWNER_ONLY')
     for (const command of [...PROGRAMS, "Set-Content project.json '{}'", "'{}' > project.json", "'{}' | Out-File project.json", 'ls >> a.txt', 'Copy-Item a b', 'cp a b', 'rm a', 'New-Item x', 'ni x', 'md x', 'Tee-Object a', 'ls | % { Remove-Item $_ }', 'ls | % Delete', '(Get-Item a).Delete()', '(Get-Item a).IsReadOnly = $true',
-      '$env:DSH_OSO_DESIGN_ID = "x"; ls', "[IO.File]::WriteAllText('a', 'b')", 'Export-Csv a.csv', 'os-optics-kit edit project.json', 'os-optics-kit node commit (python x)', 'os-optics-kit node commit $file', 'git checkout -- .', 'git diff --output=a', '$x = Copy-Item a b', '"$(Copy-Item a b)"', 'Compress-Archive a b', 'sort -o a b']) {
+      '$env:DSH_OSO_DESIGN_ID = "x"; ls', "[IO.File]::WriteAllText('a', 'b')", 'Export-Csv a.csv', 'os-optics-kit edit project.json', 'os-optics-kit node commit (python x)', 'os-optics-kit node commit $file', 'git checkout -- .', 'git diff --output=a', '$x = Copy-Item a b', '"$(Copy-Item a b)"', 'Compress-Archive a b', 'sort -o a b',
+      'echo {} > project.json', "$x = '{}' > project.json", 'git diff {} --output=a', 'ls | % { ls } > a', 'ls | % { ls } -End { rm a }']) {
       for (const owner of [true, false]) assert.equal(rule(command, owner), 'EXECUTION_RESERVED', command)
     }
   })
@@ -96,10 +100,12 @@ describe('PowerShell in a managed run', () => {
     assert.equal(run.status, 0, run.stderr)
     const answers: { errors: number; names: string[] }[] = JSON.parse(run.stdout)
     assert.equal(answers.length, texts.length)
-    for (const [i, { errors, names }] of answers.entries()) {
-      const ours = readPowerShell(texts[i]!).filter(command => !command.expression && !command.keyword).map(command => cmdletOf(command.words))
-      assert.equal(errors, 0, `PowerShell cannot read: ${texts[i]}`)
-      for (const name of names) assert.ok(ours.includes(cmdletOf([name])) || texts[i]!.startsWith('((('), `${name} in ${texts[i]}: ${ours.join(' ')}`)
-    }
+    const wrong = answers.flatMap(({ errors, names }, i) => {
+      // Behind `.` stands the program itself. Below a depth the reader says "unknown".
+      const ours = readPowerShell(texts[i]!).filter(command => !command.expression && !command.keyword).map(({ words }) => cmdletOf(words[0] === '.' ? words.slice(1) : words))
+      const missed = names.filter(name => !ours.includes(cmdletOf([name])) && !texts[i]!.startsWith('((('))
+      return errors > 0 || missed.length > 0 ? [{ text: texts[i], errors, missed, ours }] : []
+    })
+    assert.deepEqual(wrong, [])
   })
 })

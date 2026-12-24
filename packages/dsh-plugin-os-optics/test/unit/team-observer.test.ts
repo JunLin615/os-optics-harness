@@ -312,7 +312,7 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   const messages = await f.first('S-r', BARE)
   assert.equal(messages.length, 2)
   assert.equal(messages[1].source.kind, 'os-optics-review-view')
-  assert.ok(messages[1].content[0].text.includes(`read ${view}/brief-initial.md`))
+  assert.ok(messages[1].content[0].text.includes(`read ${view.replaceAll('\\', '/')}/brief-initial.md`))
   assert.equal((await f.first('S-r', BARE)).length, 1, 'told once')
   assert.equal(await f.folder('S-r'), inbox)
   assert.ok(existsSync(inbox))
