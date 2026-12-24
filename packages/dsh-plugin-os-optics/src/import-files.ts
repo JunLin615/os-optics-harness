@@ -13,7 +13,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import {
-  CONTINUED_FILE, IMPORT_ID, IMPORTS_REL, JOURNAL_FILE, REJECTED_REL, REQUEST_REL, REQUEST_SCHEMA, ROLLBACK_STATUS_FILE,
+  CONTINUED_FILE, IMPORT_ID, IMPORTS_REL, JOURNAL_FILE, NOT_ORDINARY, REJECTED_REL, REQUEST_REL, REQUEST_SCHEMA, ROLLBACK_STATUS_FILE,
   SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, isRollbackRefusal, parseRollbackRefusal, parseStatus, parseUndoModels,
   reportWorkspace, summarizeReport,
   type ContinuationState, type ImportLang, type ImportRequestFile, type ImportStatusFile, type ImportStatusView,
@@ -571,6 +571,12 @@ export function canUndo(status: ImportStatusFile, id: string, undoable: string |
   return status.state === 'failed' && !isRollbackRefusal(status.error?.code)
 }
 
+/** The conversations the workspace list of this data folder names now (the runtime may have added some since an import). */
+function listedConversations(dataDir: string): Set<unknown> {
+  const doc = readJson(join(dataDir, WORKSPACE_LIST_REL)) as { tables?: { workspaces?: Record<string, { sessionIds?: unknown } | null> } } | undefined
+  return new Set(Object.values(doc?.tables?.workspaces ?? {}).flatMap(w => Array.isArray(w?.sessionIds) ? w.sessionIds : []))
+}
+
 /**
  * The status the client shows.
  * @param env - data folder and shell.
@@ -587,12 +593,19 @@ export function statusView(env: ImportEnv, canContinue: boolean, startedAt: numb
   let latest: LatestImport | undefined
   if (record !== undefined && record.status !== undefined) {
     const dir = record.dir
-    const report = record.report === undefined ? undefined : summarizeReport(record.report, record.request, rel => join(dir, ...rel.split('/')))
     const continued = readContinued(dir)
     const journal = readJournal(dir)
+    const summary = record.report === undefined ? undefined : summarizeReport(record.report, record.request, rel => join(dir, ...rel.split('/')))
+    // A helper's or a side conversation is part of the conversation that started it: no row of its own.
+    const ordinary = (s: { readonly id: string }): boolean => journal.failed[s.id] !== NOT_ORDINARY
+    const listed = (summary?.elsewhere.length ?? 0) > 0 ? listedConversations(env.dataDir) : new Set()
+    const report = summary === undefined
+      ? undefined
+      : { ...summary, sessions: summary.sessions.filter(ordinary), elsewhere: summary.elsewhere.filter(s => ordinary(s) && (continued[s.id] !== undefined || !listed.has(s.id))) }
     const carry = carriesConversations(record)
     const continuation: Record<string, ContinuationState> = {}
-    for (const s of report?.sessions ?? []) {
+    const onRequest = new Set(report?.elsewhere.map(s => s.id))
+    for (const s of [...report?.sessions ?? [], ...report?.elsewhere ?? []]) {
       const child = continued[s.id]
       continuation[s.id] = child !== undefined
         ? { state: 'continued', child, archived: journal.archived.includes(s.id) }
@@ -600,7 +613,7 @@ export function statusView(env: ImportEnv, canContinue: boolean, startedAt: numb
           ? { state: 'empty' }
           : journal.failed[s.id] !== undefined
             ? { state: 'failed', code: journal.failed[s.id]! }
-            : carry ? { state: 'pending' } : { state: 'not-requested' }
+            : carry && !onRequest.has(s.id) ? { state: 'pending' } : { state: 'not-requested' }
     }
     const refusal = parseRollbackRefusal(readJson(join(dir, ROLLBACK_STATUS_FILE)))
     const tidy = readJson(join(dir, TIDY_FILE)) as { removed?: unknown } | undefined
