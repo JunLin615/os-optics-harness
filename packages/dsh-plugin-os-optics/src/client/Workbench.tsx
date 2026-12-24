@@ -47,6 +47,8 @@ import { HIDDEN as DESIGN_STOP_HIDDEN, type DesignActivity, type DesignStopContr
 import { boundDesignOf, HIDDEN as DESIGN_BINDING_HIDDEN, teamActivityText, viewerScopeOf, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingControl.tsx'
 import { DesignStopBar } from './DesignStopBar.tsx'
+import { MemoryNotice } from './MemoryNotice.tsx'
+import type { MemoryNoticeControls } from './memory-notice.ts'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
 import { PROJECT_SLOW_MS, projectViewerPane } from './project-viewer-pane.ts'
 import { conversationRunStatus, sessionRunStatus, type RunStatus } from './run-status.ts'
@@ -112,6 +114,8 @@ export interface WorkbenchControls {
   readonly designStop?: DesignStopControls
   /** The focused conversation's requirement in the header (`design-binding.ts`, `DesignBindingControl.tsx`). */
   readonly designBinding?: DesignBindingControls
+  /** The low-memory notice (`memory-notice.ts`, `MemoryNotice.tsx`). */
+  readonly memory?: MemoryNoticeControls
 }
 
 /** Owner props the panel passes to its session child. */
@@ -315,6 +319,13 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     observer.observe(el)
     return () => { observer.disconnect() }
   }, [])
+  // What the Start view covers takes no keyboard focus: Tab goes on to the Start view, and nothing typed lands (or is
+  // sent) in a chat box out of sight. Set on the elements, which stay mounted.
+  useLayoutEffect(() => {
+    for (const el of stageRef.current?.children ?? []) {
+      if (!el.hasAttribute('data-os-optics-start')) el.toggleAttribute('inert', showStart)
+    }
+  }, [showStart, pool])
   const dockWidth = clampDockWidth(layout.dockWidth, stage?.width)
   const float = clampFloat(layout.float, stage)
   const floatMax = floatMaxWidth(stage)
@@ -714,6 +725,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
           )
           : null}
       </header>
+      {controls.memory === undefined ? null : <MemoryNotice controls={controls.memory} t={t} />}
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
         <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={cardMode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
           <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={cardMode === 'floating' ? t('mode.move') : undefined}>

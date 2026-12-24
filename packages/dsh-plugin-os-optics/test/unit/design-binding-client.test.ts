@@ -439,6 +439,49 @@ test('words-and-client-6: a requirement the runtime started because nobody chose
   assert.deepEqual([boundDesignOf(first.view.getSnapshot()), first.ready().switched], [D2, undefined])
 })
 
+test('a click that comes after the choice was settled: the line says what the conversation works on now, without a refusal', async () => {
+  let settled: { design: string; origin: string; title: string } | undefined
+  let code = 'CHOICE_SETTLED'
+  const designs = [summary(D1, '780 nm 2x beam expander'), summary(D2, 'Relay for the bench')]
+  const state = (): Record<string, unknown> => (settled === undefined ? {} : { binding: { ...bindingOf(settled.design, 's1'), origin: settled.origin }, design: summary(settled.design, settled.title) })
+  let next: typeof settled
+  const host = route((request) => {
+    if (request.action === 'status' || request.action === 'list') {
+      return { body: answer(request.action, request.rootSessionId, { ...state(), ...(request.action === 'list' ? { designs } : {}), ...(settled === undefined ? { choice: { refusals: 3, limit: 3 } } : {}) }) }
+    }
+    settled = next
+    return { status: 409, body: { ...refusal(code), ...state() } }
+  })
+  const click = async (session: string, then: typeof settled, act: (b: ReturnType<typeof bench>) => Promise<void>) => {
+    settled = undefined
+    next = then
+    const b = bench(host.fetcher, session)
+    await settle()
+    assert.deepEqual(b.ready().choice, { refusals: 3, limit: 3 })
+    await act(b)
+    const shown = b.ready()
+    await settle()
+    assert.deepEqual(b.ready().switched, shown.switched, 'reading the state again keeps the line')
+    return shown
+  }
+  const auto = { design: 'd-00000000c0de', origin: 'auto', title: 'Continue the relay' }
+  // The runtime's last resort came first, also when the Host only knows a conversation at work.
+  for (const answered of ['CHOICE_SETTLED', 'DESIGN_BUSY']) {
+    code = answered
+    const lost = await click(`S-${answered}`, auto, b => b.bound.continueWith(D2))
+    assert.deepEqual([lost.error, lost.choice, lost.busy, lost.binding?.design, lost.switched],
+      [undefined, undefined, false, auto.design, { kind: 'unanswered', name: 'Continue the relay', solution: 's1' }], answered)
+    assert.deepEqual(otherDesigns(lost.designs, lost.binding?.design).map(d => d.id), [D1, D2], 'the others are still offered')
+  }
+  code = 'CHOICE_SETTLED'
+  assert.equal((await click('S-new', auto, b => b.bound.startNew())).switched?.kind, 'unanswered')
+  // The assistant's own choice came first: said when it is another requirement than the one clicked.
+  const other = await click('S-other', { design: D1, origin: 'agent', title: '780 nm 2x beam expander' }, b => b.bound.continueWith(D2))
+  assert.deepEqual([other.error, other.switched], [undefined, { kind: 'requirement', name: '780 nm 2x beam expander', solution: 's1' }])
+  const same = await click('S-same', { design: D2, origin: 'agent', title: 'Relay for the bench' }, b => b.bound.continueWith(D2))
+  assert.deepEqual([same.error, same.binding?.design, same.switched], [undefined, D2, undefined])
+})
+
 test('words-and-client-4 and -5: the solution tag never gives way to the name, and the switch line is not in the minimized chat', () => {
   // The tag is not a flex item that shrinks: only the requirement's name is cut, the solution stays readable.
   const tag = /\.osw-binding-tag \{([^}]*)\}/.exec(DESIGN_BINDING_CSS)?.[1] ?? ''

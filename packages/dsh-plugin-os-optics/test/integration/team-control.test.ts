@@ -8,6 +8,7 @@ import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } fr
 import { join, relative, sep } from 'node:path'
 import { canonicalDigest } from '../../src/team-control/canonical.ts'
 import type { RunEvent, RunManifest, RunReport } from '../../src/team-control/contract.ts'
+import { sh, SHELL } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -112,7 +113,7 @@ test('B0 works alone: denied delegation, parallel jobs under serial calls, a neu
     [{ tool: 'subagent', args: { name: 'x', description: 'x', prompt: 'x' } }, { tool: 'team_delegate', args: { post: 'lens-designer', task_id: 't', brief: 'x' } },
       { tool: 'send_message', args: { agent: 'x', message: 'x' } }],
     [job('ok', 700), job('ok', 700)],
-    [question, { tool: 'bash', args: { command: 'python3 -c "print(1)"', description: 'compute' } },
+    [question, sh('python3 -c "print(1)"'),
       { tool: 'numerical_job', args: { kind: 'optics', command: ['synthetic'], inputs: ['../run.json'] } }],
   ], 'The design is delivered.'))
   run.ok()
@@ -120,11 +121,11 @@ test('B0 works alone: denied delegation, parallel jobs under serial calls, a neu
   assert.equal(run.children.length, 0)
   assert.equal(run.events.at(-1)?.text, 'The design is delivered.')
   assert.deepEqual(run.denied(), ['tool:subagent TOOL_DISABLED', 'tool:team_delegate CAPABILITY_ABSENT', 'tool:send_message CAPABILITY_ABSENT',
-    'question USER_UNAVAILABLE', 'tool:bash NUMERICAL_ROUTE_REQUIRED', 'numerical-job JOB_INVALID'])
+    'question USER_UNAVAILABLE', `tool:${SHELL} NUMERICAL_ROUTE_REQUIRED`, 'numerical-job JOB_INVALID'])
   for (const name of ['subagent', 'subagent_fork', 'workflow', 'create_goal', 'send_message', 'wait_agent', 'team_delegate', 'team_review', 'review_submit']) {
     assert.ok(!run.requests[0]?.toolNames.includes(name), name)
   }
-  assert.ok(['numerical_job', 'team_status', 'bash', 'write', 'read'].every(name => run.requests[0]?.toolNames.includes(name)))
+  assert.ok(['numerical_job', 'team_status', SHELL, 'write', 'read'].every(name => run.requests[0]?.toolNames.includes(name)))
   assert.deepEqual(run.of('run-start')[0].args.max_calls, { requested: 4, effective: 1 })
   assert.deepEqual(overlap(run.log), { total: 1, role: 1 })
   const costs = toolResults(run.trace).filter(text => text.startsWith('{"job"')).map(text => JSON.parse(text).charged_us)
@@ -150,7 +151,7 @@ const B1 = script([
   [delegate('lens-designer', 'form', script([
     [job('ok', 3000)],
     [{ tool: 'team_delegate', args: { post: 'imaging-optimizer', task_id: 'mine', brief: 'x' } },
-      { tool: 'bash', args: { command: 'os-optics-kit node portfolio replace a b', description: 'Change the delivery' } },
+      sh('os-optics-kit node portfolio replace a b'),
       { tool: 'team_history', args: {} }],
     [{ tool: 'team_finish_task', args: { task_id: 'form', result: 'Form found.' } }],
   ], 'Form report.')),
@@ -172,7 +173,7 @@ test('B1 delegates repeatedly to fixed posts, calls overlap, and a question leav
   assert.deepEqual(run.of('assign').map(event => [event.args.post, event.args.previous]), [['lead', null], ['lens-designer', null], ['imaging-optimizer', null]])
   assert.deepEqual(run.of('delegate').map(event => event.args), [{ task_id: 'form', post: 'lens-designer' }, { task_id: 'focus', post: 'imaging-optimizer' }])
   assert.deepEqual(run.of('finish-task').map(event => [event.role, event.args.task_id]), [['lens-designer', 'form'], ['imaging-optimizer', 'focus']])
-  assert.deepEqual(run.denied().sort(), ['question USER_UNAVAILABLE', 'tool:bash OWNER_ONLY',
+  assert.deepEqual(run.denied().sort(), ['question USER_UNAVAILABLE', `tool:${SHELL} OWNER_ONLY`,
     'tool:team_delegate OWNER_ONLY', 'tool:team_reorganize CAPABILITY_ABSENT', 'tool:team_review CAPABILITY_ABSENT'])
   const calls = overlap(run.log)
   assert.ok(calls.total >= 2 && calls.total <= 4, `calls overlap: ${calls.total}`)
@@ -227,7 +228,7 @@ test('Full: a mission reviewer judges raw evidence first, in a session that can 
     [{ tool: 'team_review', args: { kind: 'mission', rules: 'RULE-TEXT', explanations: 'WHY-TEXT', ranking: ['job-3', 'job-1', 'job-2'] } }, job('ok')],
     [{ tool: 'team_review', args: { kind: 'optical' } }],
   ], 'Reviewed and delivered.', { steps: [
-    [submit('disclosure', 'accept', 'too early'), { tool: 'write', args: { file_path: 'x.txt', content: 'x' } }, { tool: 'bash', args: { command: 'ls', description: 'look' } }, job('ok'),
+    [submit('disclosure', 'accept', 'too early'), { tool: 'write', args: { file_path: 'x.txt', content: 'x' } }, sh('ls'), job('ok'),
       { tool: 'team_history', args: {} }],
     [submit('initial', 'unknown', 'Evidence is thin.')],
     [submit('disclosure', 'reject', 'The ranking rests on one field.')],
@@ -253,7 +254,7 @@ test('Full: a mission reviewer judges raw evidence first, in a session that can 
   assert.ok(reviewer.length > 0 && reviewer.every(row => row.toolNames.length === 1))
   const own = run.log.filter(event => event.actor === child.header.id)
   assert.deepEqual(own.flatMap(event => event.action === 'authorize' ? [event.args.operation + ' ' + event.args.code] : []),
-    ['judgment DISCLOSURE_DENIED', 'tool:write REVIEWER_READ_ONLY', 'tool:bash REVIEWER_READ_ONLY', 'tool:numerical_job REVIEWER_READ_ONLY', 'tool:team_history REVIEWER_READ_ONLY'])
+    ['judgment DISCLOSURE_DENIED', 'tool:write REVIEWER_READ_ONLY', `tool:${SHELL} REVIEWER_READ_ONLY`, 'tool:numerical_job REVIEWER_READ_ONLY', 'tool:team_history REVIEWER_READ_ONLY'])
   assert.deepEqual(own.flatMap(event => event.action === 'packet' || event.action === 'judgment' ? [`${event.action} ${event.args.stage}`] : []),
     ['packet initial', 'judgment initial', 'packet disclosure', 'judgment disclosure'])
   const answers = toolResults(run.trace).filter(text => text.includes('"complete"')).map(text => JSON.parse(text))
@@ -408,7 +409,7 @@ test('a job without a mandate is refused before a design is registered for it', 
 
 test('Full can finish without any review, and the host starts none', async t => {
   const { start } = await managed(t, { arm: 'Full', meter: 'manual' })
-  const run = await start(script([[{ tool: 'bash', args: { command: 'python3 -c "print(6*7)" || true', description: 'compute' } }]], 'Delivered without review.'))
+  const run = await start(script([[sh('python3 -c "print(6*7)" || true')]], 'Delivered without review.'))
   run.ok()
   assert.equal(run.of('invite').length, 0)
   assert.equal(run.children.length, 0)
@@ -473,8 +474,7 @@ test('the time limit ends the run although a provider ignores it, and the report
 
 test('an approval asked inside a tool is a question to the user as well', async t => {
   const { start } = await managed(t, { arm: 'B0' }, { rejects: 'signal' })
-  const run = await start(script([[{ tool: 'bash', args: { command: 'touch x.txt', description: 'write',
-    sandbox_permissions: 'danger-full-access', justification: 'May I write outside the workspace?' } }]], 'Done.'))
+  const run = await start(script([[sh('touch x.txt', { sandbox_permissions: 'danger-full-access', justification: 'May I write outside the workspace?' })]], 'Done.'))
   run.ok()
   assert.deepEqual(run.denied(), ['question USER_UNAVAILABLE'])
   assert.match(run.of('signal')[0].args.text, /May I write outside the workspace\?/)
@@ -500,9 +500,9 @@ test('a run whose required controls are missing or conflict is refused before an
 
 test('the delivery has a requirement before the first call, is held for Kit calls only, and its closing ends the work', async t => {
   const { start, workspace, root } = await managed(t, { arm: 'B0' }, { delivery: true })
-  const kit = (command: string) => ({ tool: 'bash', args: { command: `os-optics-kit ${command}`, description: 'Use the Kit' } })
+  const kit = (command: string) => sh(`os-optics-kit ${command}`)
   const task = 'Improve the lens. ' + script([
-    [job('ok'), { tool: 'bash', args: { command: 'ls', description: 'look' } }],
+    [job('ok'), sh('ls')],
     [kit('node log')],
     [{ tool: 'numerical_job', args: { kind: 'optics', command: ['os-optics-kit', 'optimize'] } }],
     [kit('node portfolio close')],
@@ -536,8 +536,9 @@ test('the delivery has a requirement before the first call, is held for Kit call
 for (const [how, more] of [['outlasts its time limit', { timeoutMs: 300 }], ['is sent to the background', { run_in_background: true }]] as const) {
   test(`a closing that ${how} is known before its call returns`, async t => {
     const { start, root } = await managed(t, { arm: 'B0' }, { delivery: true })
+    const close = sh('sleep 2; os-optics-kit node portfolio close')
     const run = await start('Improve the lens. ' + script([
-      [{ tool: 'bash', args: { command: 'sleep 2; os-optics-kit node portfolio close', description: 'Close', ...more } }],
+      [{ ...close, args: { ...close.args, ...more } }],
       [job('ok')],
     ], 'The set is closed.'))
     run.ok()
@@ -549,6 +550,24 @@ for (const [how, more] of [['outlasts its time limit', { timeoutMs: 300 }], ['is
     assert.deepEqual([run.report?.qualified, run.report?.missing], [true, []])
   })
 }
+
+test('closing the delivery ends the work of the others, and the closing answer is the last one', async t => {
+  const { start } = await managed(t, {}, { delivery: true })
+  const run = await start(script([
+    [delegate('lens-designer', 'form', script([[job('ok', 40_000)]], 'Report.')),
+      delegate('imaging-optimizer', 'focus', script([[sh('sleep 40')]], 'Report.'))],
+    [{ ...sh('os-optics-kit node portfolio close'), delayMs: 2500 }],
+  ], 'The set is closed.'))
+  run.ok()
+  consistent(run.log)
+  assert.ok(run.log.at(-1)!.at_us < 20_000_000, 'the run does not wait for a job that cannot count')
+  assert.deepEqual(run.of('receipt').map(event => event.args.status), ['running', 'cancelled'])
+  assert.equal(run.of('close').length, 1)
+  const lead = run.trace.filter(row => ['turn/start', 'user/message'].includes(row.type))
+  assert.equal(lead.filter(row => row.type === 'turn/start').length, 1, 'nothing wakes the lead after its closing answer')
+  assert.equal(lead.filter(row => JSON.stringify(row).includes('was stopped before it finished')).length, 2)
+  assert.deepEqual([run.report?.qualified, run.report?.missing], [true, []])
+})
 
 test('a delivery that cannot be issued refuses the run before any model call', async t => {
   const { start } = await managed(t, { arm: 'B0' }, { delivery: true, refuses: '"the start cannot be delivered"' })

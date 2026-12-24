@@ -90,11 +90,12 @@ test('a command may read the binding variables but never set, export or clear th
   for (const command of [
     'DSH_OSO_DESIGN_ID=d-000000000001 os-optics-kit node commit p.json', 'export DSH_OSO_DESIGN_VARIANT=x',
     'unset DSH_OSO_DESIGN_ID; os-optics-kit node log', 'env -u DSH_OSO_DESIGN_WORKSPACE os-optics-kit team status',
-    '$env:DSH_OSO_DESIGN_ID = "d-1"', 'Remove-Item Env:DSH_OSO_DESIGN_ID', 'declare -x DSH_OSO_DESIGN_BASE',
+    '$env:DSH_OSO_DESIGN_ID = "d-1"', '$env:DSH_OSO_DESIGN_ID += "x"', '${env:DSH_OSO_DESIGN_ID}="d-1"', 'Remove-Item Env:DSH_OSO_DESIGN_ID', 'Set-Item env:\\DSH_OSO_DESIGN_ID d-1', 'declare -x DSH_OSO_DESIGN_BASE',
   ]) assert.equal(overridesBindingEnv(command), true, command)
   for (const command of [
     'echo "$DSH_OSO_DESIGN_ID"', 'test "$DSH_OSO_DESIGN_VARIANT" = wide', '[ $DSH_OSO_DESIGN_ID = d-1 ]',
     'echo ${DSH_OSO_DESIGN_WORKSPACE}', 'printenv DSH_OSO_DESIGN_ID', 'export PATH=$PATH:/x; echo $DSH_OSO_DESIGN_ID',
+    '$env:DSH_OSO_DESIGN_DIR', 'cd $env:DSH_OSO_DESIGN_DIR; ls', 'echo "${env:DSH_OSO_DESIGN_ID}: ok"', 'if ($env:DSH_OSO_DESIGN_ID -eq "d-1") { ls }',
   ]) assert.equal(overridesBindingEnv(command), false, command)
 })
 
@@ -309,11 +310,26 @@ test('a binding that appears while another is prepared is never overwritten: the
     store.bind('S-5', auto)
     return done
   }) as typeof store.prepare
-  const late = refused(await runAction(d, lead('S-5', ws), { action: 'continue', requirement: a.design }, 'user', true), 'DESIGN_BUSY')
+  const late = refused(await runAction(d, lead('S-5', ws), { action: 'continue', requirement: a.design }, 'user', true), 'CHOICE_SETTLED')
   assert.equal(late.error.message, `while this call ran, the runtime bound this conversation to requirement ${b.design}, solution s1; this call changed nothing. `
     + 'Work there, or call again to move the conversation')
   assert.deepEqual(store.bindingFor('S-5'), auto)
+  // A `new` or a `derive` that loses leaves neither a requirement nor a folder behind.
+  for (const [i, request] of [{ action: 'new', name: 'Telescope', statement: '200 mm F/8' }, { action: 'derive', source: a.design, name: 'Faster' }].entries()) {
+    store.prepare = (async (binding, options) => {
+      const done = await prepare(binding, options)
+      store.bind(`S-late-${i}`, auto)
+      return done
+    }) as typeof store.prepare
+    refused(await runAction(d, lead(`S-late-${i}`, ws), request as ActionRequest, 'user', true), 'CHOICE_SETTLED')
+  }
+  assert.deepEqual([listDesigns(ws).map(r => r.id).sort(), folders()], [[a.design, b.design].sort(), made])
+  // Nor does a `new` whose folder cannot be made; the same call works once it can.
+  store.prepare = (async () => { throw new Error('simulated: the disk is full') }) as typeof store.prepare
+  refused(await run(d, lead('S-6', ws), { action: 'new', name: 'Telescope', statement: '200 mm F/8' }), 'UNAVAILABLE')
+  assert.deepEqual([listDesigns(ws).length, store.bindingFor('S-6')], [2, undefined])
   store.prepare = prepare
+  assert.equal(ok(await run(d, lead('S-6', ws), { action: 'new', name: 'Telescope', statement: '200 mm F/8' })).reused, undefined)
 })
 
 test('variant (the earlier name of solution): a new solution of the bound requirement from the newest node of the current one', async () => {

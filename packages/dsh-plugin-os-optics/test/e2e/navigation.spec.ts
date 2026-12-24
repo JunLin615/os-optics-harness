@@ -278,9 +278,14 @@ test('New session reusing the blank keeps the workbench; another workspace opens
 
 test('an older Session opened from the sidebar search shows in the workbench', async ({ browser }) => {
   // Setup through the API: a finished Session in gamma (focus only ever changes through the UI).
-  const { sessionId: older } = await rt.api('session', 'create', { workspaceId: gamma.workspaceId })
-  await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: older, mode: 'queue', content: [{ type: 'text', text: 'Survey the bench. [os-optics-mock-tag:nav-history]' }] })
-  await rt.waitForTrace(older, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  const finishedSession = async (tag: string): Promise<string> => {
+    const { sessionId } = await rt.api('session', 'create', { workspaceId: gamma.workspaceId })
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: `Survey the bench. [os-optics-mock-tag:${tag}]` }] })
+    await rt.waitForTrace(sessionId, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+    return sessionId
+  }
+  const older = await finishedSession('nav-history')
+  const another = await finishedSession('nav-history-2')
 
   const page = await newPage(browser)
   const current = await openWorkbench(page, rt, { viewer: 'any' })
@@ -299,6 +304,16 @@ test('an older Session opened from the sidebar search shows in the workbench', a
   await page.keyboard.type('lens study')
   await page.locator('[role="treeitem"]', { hasText: 'Archived lens study' }).first().click()
   await expectWorkbench(page, older)
+
+  // Under the Start view: a picked conversation is shown, another one and the current one alike.
+  const start = page.locator('[data-os-optics-start]')
+  for (const picked of [another, another]) {
+    await page.locator('[data-os-optics-start-toggle]').click()
+    await expect(start).toBeVisible()
+    await sessionRow(page, picked).click()
+    await expect(start).toHaveCount(0)
+    await expectWorkbench(page, picked)
+  }
   await page.context().close()
 })
 

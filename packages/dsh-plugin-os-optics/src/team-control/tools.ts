@@ -92,9 +92,13 @@ export function teamTools(controller: RunController, host: ToolHost): ToolDefini
     }),
     defineTool({
       name: 'team_history', host: 'independent', isConcurrencySafe: () => true, output,
-      description: 'Read the team\'s shared history: tasks, messages, reports, job readings and reviews, in order.',
+      description: 'Read the team\'s shared history: tasks, messages, reports, job readings and reviews, in order. A long one comes in parts.',
       parameters: { after: { type: 'integer', description: 'Only entries after this seq.' } },
-      execute: async (args, exec) => say(controller.readHistory(caller(exec), args.after)),
+      async execute(args, exec) {
+        const page = controller.readHistory(caller(exec), args.after)
+        const [last, end] = [page.at(-1)?.seq, controller.historyLength]
+        return JSON.stringify(page) + (last === undefined || last === end ? '' : `\n[The history goes on to seq ${end}. Read on with after: ${last}.]`)
+      },
     }),
     defineTool({
       name: 'team_delegate', host: 'independent', output,

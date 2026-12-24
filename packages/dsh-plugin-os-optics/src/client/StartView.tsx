@@ -23,7 +23,7 @@ import type { Observable } from './observable.ts'
 import type { ViewerExample } from './viewer-protocol.ts'
 import { fill, type StartDict } from './start-locales.ts'
 import { OpticsPreview } from './OpticsPreview.tsx'
-import { ImportSection } from './ImportView.tsx'
+import { ImportSection, enterPressed } from './ImportView.tsx'
 import { TestResultView } from './TestResult.tsx'
 
 export { TestResultView }
@@ -41,7 +41,8 @@ function routeLabel(names: Readonly<Record<string, string>>, provider: string | 
 }
 
 function CopyValue({ value, t, field }: { value: string; t: StartT; field: string }): ReactNode {
-  const [copied, setCopied] = useState(false)
+  // The value that was copied: another server's value in the same place is not on the clipboard.
+  const [copied, setCopied] = useState<string | undefined>(undefined)
   return (
     <span className="osw-copy">
       <code data-os-optics-preset-value={field}>{value}</code>
@@ -49,10 +50,10 @@ function CopyValue({ value, t, field }: { value: string; t: StartT; field: strin
         type="button"
         className="osw-reset"
         onClick={() => {
-          void globalThis.navigator?.clipboard?.writeText(value).then(() => { setCopied(true) }, () => undefined)
+          void globalThis.navigator?.clipboard?.writeText(value).then(() => { setCopied(value) }, () => undefined)
         }}
       >
-        {copied ? t('copied') : t('copy')}
+        {copied === value ? t('copied') : t('copy')}
       </button>
     </span>
   )
@@ -320,10 +321,12 @@ function ProjectsPanel({ controls }: { controls: OnboardingControls }): ReactNod
   const [path, setPath] = useState('')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [noChooser, setNoChooser] = useState(false)
   const inputId = useId()
   const open = async (run: () => Promise<boolean>): Promise<void> => {
     setBusy(true)
     setFailed(false)
+    setNoChooser(false)
     try {
       if (!await run()) setFailed(true)
     } finally {
@@ -335,6 +338,8 @@ function ProjectsPanel({ controls }: { controls: OnboardingControls }): ReactNod
     if (typeof picked === 'string' && picked !== 'unavailable') {
       setPath(picked)
       await open(() => controls.openFolder(picked))
+    } else {
+      setNoChooser(picked === 'unavailable')
     }
   }
   return (
@@ -370,12 +375,14 @@ function ProjectsPanel({ controls }: { controls: OnboardingControls }): ReactNod
             placeholder={t('projects.pathPlaceholder')}
             data-os-optics-project-path=""
             onChange={(e) => { setPath(e.currentTarget.value); setFailed(false) }}
+            onKeyDown={(e) => { if (enterPressed(e) && !busy && path.trim() !== '') void open(() => controls.openFolder(path.trim())) }}
           />
         </label>
         <button type="button" className="osw-reset" disabled={busy || path.trim() === ''} data-os-optics-project-add="" onClick={() => { void open(() => controls.openFolder(path.trim())) }}>
           {busy ? t('projects.busy') : t('projects.add')}
         </button>
       </div>
+      {noChooser ? <p className="oss-warn" role="alert" data-os-optics-no-chooser="">{t('projects.noChooser')}</p> : null}
       {failed ? <p className="oss-warn" role="alert" data-os-optics-project-failed="">{t('projects.failed')}</p> : null}
     </div>
   )

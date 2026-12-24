@@ -30,14 +30,15 @@
  */
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
-import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { either, envVar, PWD, PYTHON, sh, SHELL, writeText } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
+import { workspaceKit } from '../support/workspace-kit.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { WORKSPACE_MARKER, scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { DESIGN_BINDING_PATH, REGISTERED_ID_PATTERN } from '../../src/design-binding-contract.ts'
@@ -63,24 +64,11 @@ function tarball(): string {
   return pluginTarball()
 }
 
-const sh = (command: string, workdir?: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command,
-  ...(workdir === undefined ? {} : { workdir }) } })
 const requirement = (args: Record<string, string>) => ({ tool: 'requirement', args })
 /** The tool under its earlier name (a working alias). */
 const design = (args: Record<string, string>) => ({ tool: 'design', args })
 const ended = (trace: Rec[]) => trace.filter(r => r.type === 'turn/start').length > 0
   && trace.filter(r => r.type === 'turn/start').length === trace.filter(r => r.type === 'turn/end').length
-
-/** A stand-in Kit in the workspace: records the binding it was given, the folder it ran in and its argv. */
-function kitShim(ws: Workspace): string {
-  const bin = join(ws.path, 'bin')
-  mkdirSync(bin, { recursive: true })
-  const file = join(bin, 'os-optics-kit')
-  writeFileSync(file, '#!/bin/sh\nprintf \'%s|%s|%s|%s|%s\\n\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_VARIANT" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*" >> "$(dirname "$0")/kit-calls.log"\n'
-    + 'echo \'{"status":"COMPLETED"}\'\n')
-  chmodSync(file, 0o755)
-  return join(bin, 'kit-calls.log')
-}
 
 function designsOf(ws: Workspace): any[] {
   const dir = join(ws.path, '.os-optics', 'designs')
@@ -131,7 +119,7 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
 
   test('answer-only creates nothing; the first write registers a new requirement with its first solution\'s folder and runs there once; helpers inherit; a helper\'s solution binds that helper', async () => {
     const ws = await rt.addWorkspace({ name: 'binding-a' })
-    const kitLog = kitShim(ws)
+    const kit = workspaceKit(ws.path)
 
     // ---- answer-only ----
     const question = await converse(ws, `什么是球差？ ${scriptMarker({ steps: [[sh('echo "spherical aberration: rays at different heights focus apart"')]], final: 'ANSWERED.' })}`)
@@ -145,12 +133,12 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     // The helper uses the tool's earlier name and the earlier action name: both still work.
     const helper = scriptMarker({
       steps: [[requirement({ action: 'current' })], [design({ action: 'variant', name: 'wide' })],
-              [sh('echo "HELPER2:$DSH_OSO_DESIGN_VARIANT:$PWD:"')]],
+              [sh(`echo "HELPER2:${envVar('DSH_OSO_DESIGN_VARIANT')}:${PWD}:"`)]],
       final: 'HELPER DONE.',
     })
     const lead = await converse(ws, `Design a 50 mm F/1.4 portrait lens for a full-frame camera. ${scriptMarker({
       steps: [
-        [sh(`"${join(ws.path, 'bin', 'os-optics-kit')}" node commit project.json -m first`)],
+        [sh(`${kit.run} node commit project.json -m first`)],
         [requirement({ action: 'current' })],
         [{ tool: 'subagent', args: { description: 'Team helper wide', name: 'wide', agent_preset: 'os-optics-commander', prompt: `Try a wide route. ${helper}` } }],
         [requirement({ action: 'current' })],
@@ -172,9 +160,8 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const mainDir = join(ws.path, ...registered.workdir.split('/'), 's1')
     assert.ok(existsSync(mainDir), 'the working folder of the first solution is made at registration')
     // The Kit command that triggered the registration ran once, in the new folder, with the new binding (its solution too).
-    assert.deepEqual(readFileSync(kitLog, 'utf8').trim().split('\n'),
-      [`${registered.id}|s1|${ws.path}|${mainDir}|node commit project.json -m first`])
-    const ran = results(trace, 'bash')
+    assert.deepEqual(kit.calls(), [{ id: registered.id, solution: 's1', workspace: ws.path, cwd: mainDir, args: 'node commit project.json -m first' }])
+    const ran = results(trace, SHELL)
     assert.equal(ran.length, 1, JSON.stringify(ran))
     assert.ok(!/DESIGN_SCOPE|DESIGN_UNAVAILABLE/.test(ran[0]!), ran[0])
     const answers = answersOf(trace)
@@ -191,7 +178,7 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
       'the helper\'s solution binds the helper')
     assert.ok(existsSync(wideDir))
     // The helper's shell call (no workdir) ran once in its solution's folder.
-    const helperRan = results(child.trace, 'bash')
+    const helperRan = results(child.trace, SHELL)
     assert.equal(helperRan.length, 1, JSON.stringify(helperRan))
     assert.ok(helperRan[0]!.includes(`HELPER2:wide:${wideDir}:`), helperRan[0])
     // The conversation's status: its requirement and solution, unchanged by the helper's own solution.
@@ -218,8 +205,8 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
       steps: [
         [requirement({ action: 'new', name: '50 mm portrait', statement: 'f=50 mm, F/1.4' })],
         [design({ action: 'new', title: '50 mm portrait', spec: 'f=50 mm, F/1.4' })],
-        [sh('DSH_OSO_DESIGN_ID=d-000000000000 echo "OVERRIDE"', firstDir)],
-        [sh('echo "FIRST:$DSH_OSO_DESIGN_ID:$DSH_OSO_DESIGN_DIR:"', firstDir)],
+        [sh(either('DSH_OSO_DESIGN_ID=d-000000000000 echo "OVERRIDE"', '$env:DSH_OSO_DESIGN_ID = "d-000000000000"; echo "OVERRIDE"'), { workdir: firstDir })],
+        [sh(`echo "FIRST:${envVar('DSH_OSO_DESIGN_ID')}:${envVar('DSH_OSO_DESIGN_DIR')}:"`, { workdir: firstDir })],
       ],
       final: 'FIRST DONE.',
     })}` }] })
@@ -235,10 +222,10 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     assert.equal(answers[1].reused, true)
     assert.equal(answers[1].binding.working_folder, firstDir)
     assert.deepEqual([answers[1].requirement.name, answers[1].requirement.statement], ['50 mm portrait', 'f=50 mm, F/1.4'])
-    assert.ok(JSON.stringify(firstTrace).includes(`FIRST:${firstId}:${firstDir}:`), 'a bound call in its folder runs and carries the folder')
-    const denied = results(firstTrace, 'bash').find(r => r.includes('DSH_OSO_DESIGN') && !r.includes('FIRST:'))
+    assert.ok(results(firstTrace, SHELL).some(r => r.includes(`FIRST:${firstId}:${firstDir}:`)), 'a bound call in its folder runs and carries the folder')
+    const denied = results(firstTrace, SHELL).find(r => r.includes('DSH_OSO_DESIGN') && !r.includes('FIRST:'))
     assert.ok(denied !== undefined && /DESIGN_ENV_RESERVED|sets DSH_OSO_DESIGN|may not set/.test(denied), denied)
-    assert.ok(!JSON.stringify(firstTrace).includes('"OVERRIDE\\n'), 'the overriding command did not run')
+    assert.ok(!results(firstTrace, SHELL).some(r => r.startsWith('OVERRIDE')), 'the overriding command did not run')
 
     // Another conversation, same statement: its own requirement.
     const second = await converse(ws, `Another one. ${scriptMarker({
@@ -251,7 +238,7 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const before = designsOf(ws).map(d => JSON.stringify(d)).sort()
     const third = await converse(ws, `Continue the 50 mm one. ${scriptMarker({
       steps: [[requirement({ action: 'continue', query: '50 mm portrait' })], [requirement({ action: 'current' })],
-              [requirement({ action: 'continue', requirement: firstId })], [sh('echo "THIRD:$DSH_OSO_DESIGN_ID:"', firstDir)]], final: 'THIRD DONE.' })}`)
+              [requirement({ action: 'continue', requirement: firstId })], [sh(`echo "THIRD:${envVar('DSH_OSO_DESIGN_ID')}:"`, { workdir: firstDir })]], final: 'THIRD DONE.' })}`)
     const thirdTrace = await finished(third, 'THIRD DONE.')
     const [ambiguous, unboundNow, picked] = answersOf(thirdTrace)
     assert.equal(ambiguous.ok, false, JSON.stringify(ambiguous))
@@ -293,15 +280,15 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const custom = await rt.addWorkspace({ name: 'first-write-custom' })
     const before = rootFiles(custom)
     const one = await scripted(custom, 'Design a 2x beam expander.', [
-      [sh('printf \'{"v":1}\\n\' > project.json && echo "CUSTOM:$PWD:"')],
+      [sh(writeText('project.json', '{"v":1}\n', `CUSTOM:${PWD}:`))],
       [{ tool: 'write', args: { file_path: 'notes.md', content: 'two lenses\n' } }],
     ], 'CUSTOM DONE.')
     const [record] = designsOf(custom)
     assert.equal(designsOf(custom).length, 1)
     const dir = folderOf(custom, record)
     assert.deepEqual(scopeDenials(one.trace), [])
-    assert.equal(results(one.trace, 'bash').length, 1)
-    assert.ok(results(one.trace, 'bash')[0]!.includes(`CUSTOM:${dir}:`), results(one.trace, 'bash')[0])
+    assert.equal(results(one.trace, SHELL).length, 1)
+    assert.ok(results(one.trace, SHELL)[0]!.includes(`CUSTOM:${dir}:`), results(one.trace, SHELL)[0])
     assert.equal(readFileSync(join(dir, 'project.json'), 'utf8'), '{"v":1}\n')
     assert.equal(readFileSync(join(dir, 'notes.md'), 'utf8'), 'two lenses\n')
     assert.deepEqual(rootFiles(custom), before, 'nothing written into the workspace root')
@@ -313,12 +300,12 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     writeFileSync(join(managed.path, 'scripts', 'evaluate.py'), 'import json, os, sys\nos.makedirs("results", exist_ok=True)\n'
       + 'json.dump({"project": sys.argv[1]}, open(os.path.join("results", "evaluation.json"), "w"))\nprint("EVAL:" + os.getcwd() + ":")\n')
     const managedBefore = rootFiles(managed)
-    const two = await scripted(managed, 'Evaluate a doublet.', [[sh('python3 scripts/evaluate.py project.json')]], 'MANAGED DONE.')
+    const two = await scripted(managed, 'Evaluate a doublet.', [[sh(`${PYTHON} scripts/evaluate.py project.json`)]], 'MANAGED DONE.')
     const [managedRecord] = designsOf(managed)
     const managedDir = folderOf(managed, managedRecord)
     assert.deepEqual(scopeDenials(two.trace), [])
-    assert.equal(results(two.trace, 'bash').length, 1)
-    assert.ok(results(two.trace, 'bash')[0]!.includes(`EVAL:${managedDir}:`), results(two.trace, 'bash')[0])
+    assert.equal(results(two.trace, SHELL).length, 1)
+    assert.ok(results(two.trace, SHELL)[0]!.includes(`EVAL:${managedDir}:`), results(two.trace, SHELL)[0])
     assert.deepEqual(JSON.parse(readFileSync(join(managedDir, 'results', 'evaluation.json'), 'utf8')), { project: 'project.json' })
     assert.deepEqual(rootFiles(managed), managedBefore, 'nothing written into the workspace root')
     assert.equal(existsSync(join(managed.path, 'results')), false)
@@ -326,7 +313,7 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
 
   test('another requirement writing project.json relatively leaves the first one\'s file byte-identical; an explicit outside workdir is denied', async () => {
     const ws = await rt.addWorkspace({ name: 'two-designs' })
-    await scripted(ws, 'Design lens A.', [[sh('printf \'{"lens":"A"}\\n\' > project.json')]], 'A DONE.')
+    await scripted(ws, 'Design lens A.', [[sh(writeText('project.json', '{"lens":"A"}\n'))]], 'A DONE.')
     const [a] = designsOf(ws)
     const fileA = join(folderOf(ws, a), 'project.json')
     const bytesA = readFileSync(fileA)
@@ -334,7 +321,7 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const second = await scripted(ws, 'Design lens B.', [
       [requirement({ action: 'new', name: 'Lens B', statement: 'A second lens, apart from lens A.' })],
       [{ tool: 'write', args: { file_path: 'project.json', content: '{"lens":"B"}\n' } }],
-      [sh('echo "OUTSIDE:$PWD:"', ws.path)]], 'B DONE.')
+      [sh(`echo "OUTSIDE:${PWD}:"`, { workdir: ws.path })]], 'B DONE.')
     const b = designsOf(ws).find(d => d.id !== a.id)
     assert.ok(b !== undefined)
     assert.deepEqual([b.name, b.requirement], ['Lens B', 'A second lens, apart from lens A.'])
@@ -342,7 +329,7 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     assert.equal(readFileSync(join(folderOf(ws, b), 'project.json'), 'utf8'), '{"lens":"B"}\n')
     assert.equal(existsSync(join(ws.path, 'project.json')), false)
     // The explicit workdir in the workspace root: denied, naming B's folder; it did not run.
-    const outside = results(second.trace, 'bash')[0] ?? ''
+    const outside = results(second.trace, SHELL)[0] ?? ''
     assert.ok(outside.includes(folderOf(ws, b)) && !outside.includes('OUTSIDE:'), outside)
   })
 
@@ -350,8 +337,8 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const ws = await rt.addWorkspace({ name: 'designs-file' })
     const bytes = Buffer.from('my list of designs\n')
     writeFileSync(join(ws.path, 'designs'), bytes)
-    const { id, trace } = await scripted(ws, 'Design a relay.', [[sh('printf \'{}\' > project.json')]], 'REFUSED DONE.')
-    const answer = results(trace, 'bash')
+    const { id, trace } = await scripted(ws, 'Design a relay.', [[sh(writeText('project.json', '{}'))]], 'REFUSED DONE.')
+    const answer = results(trace, SHELL)
     assert.equal(answer.length, 1)
     assert.ok(answer[0]!.includes(`Move or rename the file ${join(ws.path, 'designs')}`) && answer[0]!.includes('nothing ran'), answer[0])
     assert.deepEqual(readFileSync(join(ws.path, 'designs')), bytes)
@@ -372,9 +359,9 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     const started = await route({ action: 'new', rootSessionId: sessionId, name: 'Instructions check', statement: '' })
     assert.equal(started.status, 200, JSON.stringify(started.body))
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: `Check. ${scriptMarker({
-      steps: [[sh('echo "INSTR:$PWD:"')]], final: 'INSTR BOUND DONE.' })}` }] })
+      steps: [[sh(`echo "INSTR:${PWD}:"`)]], final: 'INSTR BOUND DONE.' })}` }] })
     const trace = await finished(sessionId, 'INSTR BOUND DONE.')
-    assert.ok(results(trace, 'bash')[0]!.includes(`INSTR:${started.body.binding.dir}:`), results(trace, 'bash')[0])
+    assert.ok(results(trace, SHELL)[0]!.includes(`INSTR:${started.body.binding.dir}:`), results(trace, SHELL)[0])
     const requests = (rt as any).mock.requests() as { text?: string; toolCall?: string; workspaceInstructions?: number; toolResult?: string | null }[]
     const after = requests.filter(r => r.text === 'INSTR BOUND DONE.' || (typeof r.toolResult === 'string' && r.toolResult.includes('INSTR:')))
     assert.ok(after.length > 0)

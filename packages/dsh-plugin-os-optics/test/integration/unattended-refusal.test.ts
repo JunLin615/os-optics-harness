@@ -4,21 +4,22 @@ import assert from 'node:assert/strict'
 import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { NOBODY_ASKED, NO_WIDER_ACCESS } from '../../src/unattended-refusal.ts'
+import { sh, writeText } from '../support/agent-shell.ts'
 import { fixture } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR } from '../harness/runtime.mjs'
 // @ts-expect-error -- plain ESM mock
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 
-test('nobody is said to have refused, and the run goes on', { skip: process.platform === 'win32' && 'the script is for bash' }, async (t) => {
+test('nobody is said to have refused, and the run goes on', async (t) => {
   const { run } = await fixture(t)
   // Not below the temporary folder: the sandbox lets commands write there.
   const outside = join(PKG_DIR, `unattended-refusal-${process.pid}.txt`)
   t.after(() => { rmSync(outside, { force: true }) })
-  const command = `printf x > '${outside}'`
+  const command = writeText(outside, 'x')
   const done = await run(scriptMarker({ steps: [
-    [{ tool: 'bash', args: { command, description: 'write outside' } }],
-    [{ tool: 'bash', args: { command, description: 'write outside', sandbox_permissions: 'danger-full-access', justification: 'The file belongs there.' } }],
+    [sh(command)],
+    [sh(command, { sandbox_permissions: 'danger-full-access', justification: 'The file belongs there.' })],
   ], final: 'Went on without it.' }))
   done.ok()
   const results = done.trace.filter(row => row.type === 'tool/result').map(row => JSON.stringify(row.data))

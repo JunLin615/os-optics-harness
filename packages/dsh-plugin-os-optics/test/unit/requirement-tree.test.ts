@@ -809,6 +809,68 @@ test('gate-intent: the count of refusals is per design mode: after User-Directed
   assert.notEqual(h.store.bindingFor('S-lead')?.design, id)
 })
 
+test('a pending choice survives a restart: the workbench still offers it, the count goes on, and it is gone from the file once settled', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const file = join(data, ...BINDINGS_FILE)
+  const kept = (): any => JSON.parse(readFileSync(file, 'utf8')).choices
+  const first = host({ data })
+  const id: string = (await first.tool(first.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  assert.equal(kept(), undefined)
+  for (const session of ['S-lead', 'S-other']) {
+    const lead = first.addAgent(session, ws)
+    for (let refusal = 1; refusal <= 2; refusal++) {
+      await first.step(lead)
+      denied(await first.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+    }
+  }
+  // One whose helper only was refused: pending, and its lead has used none of its refusals.
+  first.addAgent('S-asked', ws)
+  await first.run(first.addAgent('S-helper', ws, 'S-asked'), 'bash', WRITE, { writes: true })
+  assert.deepEqual(kept(), { 'S-asked': { refusals: 0 }, 'S-lead': { refusals: 2, mode: 'autonomous' }, 'S-other': { refusals: 2, mode: 'autonomous' } })
+
+  // The app restarts. Step numbers start again there, so the next refused step is a new one whatever its number.
+  const again = host({ data })
+  const lead = again.addAgent('S-lead', ws, undefined, 'idle', 'read-only')
+  const other = again.addAgent('S-other', ws, undefined, 'idle', 'read-only')
+  const pending = async (session: string): Promise<unknown> => (await again.post({ action: 'status', rootSessionId: session })).body.choice
+  const asked = again.addAgent('S-asked', ws)
+  again.addAgent('S-first', ws)
+  assert.deepEqual([await pending('S-lead'), await pending('S-other'), await pending('S-asked'), await pending('S-first')],
+    [{ refusals: 2, limit: 3 }, { refusals: 2, limit: 3 }, { refusals: 0, limit: 3 }, undefined])
+  assert.equal((await again.tool(asked, { action: 'continue', requirement: id })).value.ok, true)
+  await again.step(lead)
+  denied(await again.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+  assert.deepEqual(kept()['S-lead'], { refusals: 3, mode: 'autonomous' })
+  await again.step(lead)
+  allowed(await again.call(lead, 'write', WRITE_FILE))
+  assert.equal(again.store.bindingFor('S-lead')?.origin, 'auto', 'the last resort, not three refusals later')
+  assert.deepEqual(kept(), { 'S-other': { refusals: 2, mode: 'autonomous' } })
+  // The person's answer in the line works before the conversation did anything in this process; the lead is told.
+  const started = await again.post({ action: 'new', rootSessionId: 'S-other', locale: 'en' })
+  assert.deepEqual([started.status, started.body.binding?.origin], [200, 'user'], JSON.stringify(started.body))
+  assert.equal(kept(), undefined)
+  assert.equal((await again.step(other)).length, 1)
+
+  // What cannot be read is left out, an entry of a bound conversation too; nothing else of the file is lost.
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  writeFileSync(file, JSON.stringify({ ...doc, choices: { 'S-1': { refusals: 1, mode: 'later' }, 'S-2': { refusals: '1' }, 'S-3': null, 'S-4': { refusals: -1 }, 'S-lead': { refusals: 1 } } }))
+  const tolerant = new DesignBindings().configure({ dataDir: data })
+  assert.deepEqual(['S-1', 'S-2', 'S-3', 'S-4', 'S-lead'].map(root => tolerant.choiceOf(root)), [{ refusals: 1 }, undefined, undefined, undefined, undefined])
+  writeFileSync(file, JSON.stringify({ ...doc, choices: ['S-1'] }))
+  assert.equal(new DesignBindings().configure({ dataDir: data }).bindingFor('S-first')?.design, id)
+
+  // A data folder that cannot be written: the choice works in memory, and the Host says what it could not write.
+  const blocked = join(tmp(), 'file')
+  writeFileSync(blocked, '')
+  const memory = host({ data: blocked })
+  const solo = memory.addAgent('S-solo', ws)
+  await memory.step(solo)
+  denied(await memory.call(solo, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+  assert.deepEqual((await memory.post({ action: 'status', rootSessionId: 'S-solo' })).body.choice, { refusals: 1, limit: 3 })
+  assert.match(memory.warnings.join('\n'), /could not write/)
+})
+
 /** Lets the macrotask queue run once: every promise chain started before has run up to its next real wait. */
 const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
@@ -833,11 +895,18 @@ test('gate-intent race: the person\'s click while the last resort registers wait
   release()
   allowed(await write)
   const answer = await click
-  // The registration came first: the click is answered against it (the conversation is working now), and it is not
-  // overwritten by the click either. One new requirement, one binding, one notice.
-  assert.deepEqual([answer.status, answer.body.error?.code], [409, 'DESIGN_BUSY'], JSON.stringify(answer.body))
+  // The registration came first: the click is told so, with the binding there is now, and it is not overwritten by the
+  // click either. One new requirement, one binding, one notice.
+  assert.deepEqual([answer.status, answer.body.error?.code], [409, 'CHOICE_SETTLED'], JSON.stringify(answer.body))
   const bound = h.store.bindingFor('S-lead')!
   assert.equal(bound.origin, 'auto')
+  assert.deepEqual([answer.body.binding, answer.body.design.title], [bound, nameOf(readDesign(ws, bound.design)!)])
+  // A page that has not seen the binding yet: its "Start a new requirement" is told the same, and its "Continue" gets
+  // the binding with the refusal of a conversation at work.
+  const second = await h.post({ action: 'new', rootSessionId: 'S-lead', locale: 'en' })
+  assert.deepEqual([second.status, second.body.error?.code, second.body.binding], [409, 'CHOICE_SETTLED', bound])
+  const third = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
+  assert.deepEqual([third.status, third.body.error?.code, third.body.binding], [409, 'DESIGN_BUSY', bound])
   assert.notEqual(bound.design, id)
   assert.equal(listDesigns(ws).length, 2)
   assert.equal(h.modeOf(lead), 'workspace-write')
@@ -1378,6 +1447,77 @@ test('P3.2: a Kit without `node solution start` (the installed one) falls back t
   assert.equal(kitSolutionAnswer(usage), undefined)
   assert.equal(kitSolutionAnswer({ exit: 4, stdout: '', stderr: '{"error":{"code":"ValueError","message":"unrecognized arguments: --from requirement"}}' }), undefined)
   assert.deepEqual(kitSolutionAnswer(answer), { refused: { code: 'NODE_NOT_FOUND', message: 'no node fedcba98 in this tree' } })
+})
+
+test('a solution folder the Kit does not know keeps its name: a new solution of that name gets another one, whatever the Kit answers', async () => {
+  const ws = tmp()
+  const data = tmp()
+  let kitKnows = false
+  let root = ''
+  let onRecorded: (() => void) | undefined
+  // A Kit that sees its own records and branches only, as the real one does; first one without the command.
+  const kit = ({ args }: KitCall) => {
+    if (!kitKnows) return { exit: 'KIT_NOT_FOUND', stdout: '', stderr: '' }
+    mkdirSync(join(root, 'solutions'), { recursive: true })
+    if (args[3] === 'late') {
+      mkdirSync(join(root, 'refs', 'heads'), { recursive: true })
+      writeFileSync(join(root, 'refs', 'heads', 'late'), 'abcdef12\n')
+    }
+    let name = String(args[3])
+    for (let n = 2; existsSync(join(root, 'solutions', `${name}.json`)) || existsSync(join(root, 'refs', 'heads', name)); n++) name = `${String(args[3])}-${n}`
+    writeFileSync(join(root, 'solutions', `${name}.json`), '{"from":null}')
+    onRecorded?.()
+    return kitOk(name, String(args[3]))
+  }
+  const h = host({ kit, data })
+  const a = h.addAgent('S-a', ws)
+  const id: string = (await h.tool(a, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  root = designDir(ws, id)
+  const wide = (await h.tool(a, { action: 'solution', solution: 'wide' })).value
+  assert.deepEqual([wide.binding.variant, wide.solution.via], ['wide', 'host'])
+  writeFileSync(join(wide.binding.dir, 'project.json'), '{"a":1}\n')
+  kitKnows = true
+  // The app restarts with a newer Kit, and other conversations start solutions under names only the Host knows: the
+  // one above and the first solution of the requirement (its first commit would register it).
+  const again = host({ kit, data })
+  again.addAgent('S-a', ws)
+  const started = async (session: string, solution: string, from = 'requirement'): Promise<any> => {
+    const agent = again.agents.get(session) ?? again.addAgent(session, ws)
+    if (again.store.bindingFor(session) === undefined) await again.tool(agent, { action: 'continue', requirement: id, solution: 's1' })
+    const value = (await again.tool(agent, { action: 'solution', solution, from })).value
+    assert.equal(value.ok, true, JSON.stringify(value))
+    return value
+  }
+  const second = await started('S-b', 'wide')
+  assert.deepEqual([second.binding.variant, second.solution], ['wide-2', { name: 'wide-2', started: true, via: 'kit', requested: 'wide' }])
+  assert.match(second.note, /the name wide was taken, so this solution is wide-2; wide is untouched/)
+  assert.equal(again.store.bindingFor('S-a')?.variant, 'wide')
+  assert.equal(readFileSync(join(wide.binding.dir, 'project.json'), 'utf8'), '{"a":1}\n')
+  assert.deepEqual(readdirSync(second.binding.dir), [])
+  assert.equal((await started('S-c', 's1')).binding.variant, 's1-2')
+  // A solution whose folder is gone is still the one a conversation is bound to.
+  rmSync(wide.binding.dir, { recursive: true })
+  assert.equal((await started('S-d', 'wide')).binding.variant, 'wide-3')
+  // The longest name there is still gets its suffix.
+  const long = 'w'.repeat(63)
+  assert.equal((await started('S-b', long)).binding.variant, long)
+  assert.equal((await started('S-c', long)).binding.variant, `${'w'.repeat(61)}-2`)
+  // Two conversations that ask for one name at the same moment.
+  const both = await Promise.all([started('S-b', 'twin'), started('S-c', 'twin')])
+  assert.deepEqual(both.map(value => value.binding.variant).sort(), ['twin', 'twin-2'])
+  // The same when the Kit has recorded the name for the first one, whose folder is not made yet: not a solution to
+  // return to.
+  const beside = again.agents.get('S-c')!
+  let during: Promise<any> | undefined
+  onRecorded = () => { onRecorded = undefined; during = again.tool(beside, { action: 'solution', solution: 'early' }) }
+  assert.equal((await started('S-b', 'early')).binding.variant, 'early')
+  const besides = (await during)!.value
+  assert.deepEqual([besides.binding?.variant, besides.solution], ['early-2', { name: 'early-2', started: true, via: 'kit', requested: 'early' }], JSON.stringify(besides))
+  // Another writer takes the name in the tree after the Host looked, and the Kit's suffix meets a folder it does not
+  // know: asked again.
+  mkdirSync(join(second.binding.dir, '..', 'late-2'))
+  assert.equal((await started('S-d', 'late')).binding.variant, 'late-3')
+  assert.deepEqual(again.kitCalls.slice(-2).map(call => call.args[3]), ['late', 'late-3'])
 })
 
 test('P3.6: folders made before solutions keep working: main is the solution main, variants/<name> the solution <name>; no file is moved', async () => {

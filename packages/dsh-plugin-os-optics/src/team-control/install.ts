@@ -169,7 +169,8 @@ function organizationText(rights: Capabilities, metered: boolean, part: { owner:
     ...(metered && part.executes ? [ORGANIZATION.numerical] : []),
     // The same for the owner in every arm.
     ...(owner && capacity !== undefined ? [`The delivery is the set of designs in your portfolio, at most ${capacity}. It starts with the given design. Commit a design `
-      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work.'] : []),
+      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work. '
+      + 'The Kit refuses it while a job still runs.'] : []),
   ].join('\n')
 }
 
@@ -254,6 +255,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       if (agent === undefined) return
       agent.cancel({ kind: 'parent' })
       await agent.whenIdle()
+    },
+    async dismiss(instances) {
+      for (const instance of instances) live(instance)?.cancel({ kind: 'parent' })
+      // The notice of an end is with the lead before its instance is gone. The lead's closing answer then comes after all of them.
+      await ctx.subagents.waitForTreeWork(root!)
     },
     stopAll(reason) {
       // Let the operation that hit the limit report first.
