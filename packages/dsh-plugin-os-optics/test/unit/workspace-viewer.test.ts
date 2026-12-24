@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { ProjectLeases, leaseRequest } from '../../src/workspace-viewer.ts'
+import { ProjectLeases, SWEEP_MS, installWorkspaceViewer, leaseRequest, type WorkspaceViewerHostContext } from '../../src/workspace-viewer.ts'
 import {
   LEASE_TTL_MS, VIEWER_REQUEST_MAX, VIEWER_REQUESTS_REL, VIEWER_REQUESTS_SCHEMA, VIEWER_STATUS_REL, VIEWER_STATUS_SCHEMA, samePlace,
 } from '../../src/workspace-viewer-contract.ts'
@@ -209,4 +209,29 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
     assert.equal(response.status, 200)
     assert.equal(f.requests(), undefined)
   } finally { f.done() }
+})
+
+test('a sweep that cannot write the list is reported and ends neither the Host nor the sweeps', (t) => {
+  const f = fixture()
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+  const warnings: string[] = []
+  const stops: Array<() => void> = []
+  const ctx: WorkspaceViewerHostContext = { inject: () => undefined, effect: (execute) => { stops.push(execute()) }, logger: { warn: (m) => { warnings.push(m) } } }
+  try {
+    const leases = installWorkspaceViewer(ctx, { OS_OPTICS_DATA_DIR: f.dataDir })
+    leases.want('w1', resolve('/p/one'), 'holderAAAA')
+    // Something took the folder's place: the next write fails.
+    const folder = join(f.dataDir, 'oso')
+    rmSync(folder, { recursive: true })
+    writeFileSync(folder, '')
+    t.mock.timers.tick(SWEEP_MS)
+    assert.equal(warnings.length, 1)
+    rmSync(folder)
+    t.mock.timers.tick(SWEEP_MS)
+    assert.equal(warnings.length, 1)
+    assert.ok(existsSync(join(f.dataDir, VIEWER_REQUESTS_REL)), 'the list is back')
+  } finally {
+    for (const stop of stops) stop()
+    f.done()
+  }
 })

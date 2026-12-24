@@ -6,7 +6,7 @@
  *
  * - A lease names the focused Session's workspace folder; the Host resolves it in the runtime's own workspace list
  *   and lists that record's folder (and id), so only a folder the user opened as a workspace is ever listed.
- * - A lease ends when its window gives it back (Chat Only, the window's Viewer pool goes away), when nobody renewed
+ * - A lease ends when its window gives it back (Chat Only), when nobody renewed
  *   it for LEASE_TTL_MS (the window closed or shows another project), or when its workspace leaves the list. A
  *   project is listed while any lease on it lasts; at most VIEWER_REQUEST_MAX, the most recently renewed first.
  * - The launcher takes a project it gave up on (`failed`, `off`, `refused`) up again only after it saw it off the list.
@@ -265,6 +265,7 @@ interface Child {
 export interface WorkspaceViewerHostContext {
   inject(names: string[], callback: (ctx: Child) => void): unknown
   effect(execute: () => () => void): unknown
+  readonly logger?: { warn(message: string): void }
 }
 
 const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
@@ -314,7 +315,12 @@ export function installWorkspaceViewer(ctx: WorkspaceViewerHostContext, env: Rea
   })
   leases.adopt()
   ctx.effect(() => {
-    const timer = setInterval(() => { leases.sweep() }, SWEEP_MS)
+    const timer = setInterval(() => {
+      // An error here would end the whole Host. The list is written again with the next sweep or lease.
+      try { leases.sweep() } catch (error) {
+        ctx.logger?.warn(`os-optics project Viewers: the list could not be written: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }, SWEEP_MS)
     timer.unref?.()
     return () => { clearInterval(timer) }
   })
