@@ -2,8 +2,9 @@
  * Per-window Viewer pool. It follows the focused Session, reads that
  * Session's `.os-optics/run/viewer.json` through an injected reader, and
  * keeps up to `capacity` Viewer iframes keyed by validated URL so a cached
- * Viewer is shown again without a remount. Only the visible entry is probed,
- * receives outbound messages, and may report a selection.
+ * Viewer is shown again without a remount. Only the visible entry receives
+ * outbound messages and may report a selection. Hidden entries whose Viewer has
+ * stopped are removed (`releaseStopped`).
  *
  * React is only a view over the snapshot, so the logic runs under `node --test`.
  *
@@ -313,6 +314,8 @@ export const PROOF_TTL_MS = 10_000
  * lost; an entry that is not connected is marked lost at the first one.
  */
 export const REFUSALS_BEFORE_DISCONNECT = 2
+/** How often hidden Viewers are asked whether they still run (`releaseStopped`). */
+export const HIDDEN_PROBE_MS = 30_000
 /** Timed-out probes in a row before the Viewer may count as lost... */
 export const SLOW_MISSES_BEFORE_DISCONNECT = 3
 /** ...and only once its last answered probe is at least this old. */
@@ -389,6 +392,9 @@ export class ViewerPool {
   private readonly probeFailures = new Map<string, number>()
   /** Consecutive timed-out probes per URL; each doubles the next probe's timeout (PROBE_TIMEOUT_MAX_MS). */
   private readonly probeTimeouts = new Map<string, number>()
+  /** Refused connections in a row per hidden entry (see `releaseStopped`), and when the hidden entries were last asked. */
+  private readonly hiddenRefusals = new Map<string, number>()
+  private lastRelease = 0
   /** When a probe of the URL last answered (or the entry was created or restarted after one did). */
   private readonly lastAnswered = new Map<string, number>()
   /** Recovery challenges per URL that ended without a valid proof in time, since the entry was lost (RECOVERY_RECHALLENGES). */
@@ -673,6 +679,31 @@ export class ViewerPool {
   /** Force one poll now. */
   async pollNow(): Promise<void> {
     await this.tick()
+  }
+
+  /**
+   * Remove the hidden iframes whose Viewer has stopped: each holds its page, its 3D scene and graphics memory in this
+   * window, and a Viewer that starts again gets a new document anyway. The OS Optics launcher stops a project's
+   * Viewer about two minutes after the last window left the project. A Viewer counts as stopped when it refused the
+   * connection REFUSALS_BEFORE_DISCONNECT times in a row; one that is only slow stays. The visible entry, and the one
+   * the focused Session's descriptor names, are left to the poll.
+   */
+  async releaseStopped(): Promise<void> {
+    const kept = (url: string): boolean => url === this.cell.getSnapshot().visibleUrl || url === this.focusEndpoint?.url
+    await Promise.all(this.cell.getSnapshot().entries.filter(e => !kept(e.url)).map(async ({ url, frameKey }) => {
+      const probed = await this.probe(url, this.abort.signal)
+      if (this.abort.signal.aborted) return
+      const refusals = probed === 'dead' ? (this.hiddenRefusals.get(url) ?? 0) + 1 : 0
+      this.hiddenRefusals.set(url, refusals)
+      const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
+      if (refusals < REFUSALS_BEFORE_DISCONNECT || entry?.frameKey !== frameKey || kept(url)) return
+      this.forget(url)
+      this.cell.update(s => ({
+        ...s,
+        entries: s.entries.filter(e => e.url !== url),
+        evictions: [...s.evictions, { url, at: this.now() }].slice(-EVICTION_LIMIT),
+      }))
+    }))
   }
 
   // ---- internals ----
@@ -1077,6 +1108,20 @@ export class ViewerPool {
     this.setState('connecting')
   }
 
+  /** Drop what is kept about an entry that leaves the pool. */
+  private forget(url: string): void {
+    this.frames.delete(url)
+    this.connectingSince.delete(url)
+    this.readyTimeouts.delete(url)
+    this.probeFailures.delete(url)
+    this.probeTimeouts.delete(url)
+    this.lastAnswered.delete(url)
+    this.recoveryTimeouts.delete(url)
+    this.hiddenRefusals.delete(url)
+    this.invalidate(url)
+    this.epochs.delete(url)
+  }
+
   /** Add an entry for a live descriptor and show it, evicting the least recently used hidden entries at capacity. */
   private addEntry(endpoint: ViewerEndpoint): void {
     const s = this.cell.getSnapshot()
@@ -1087,15 +1132,7 @@ export class ViewerPool {
       const victim = entries.filter(e => e.url !== s.visibleUrl).sort((a, b) => a.lastUsed - b.lastUsed)[0]
         ?? [...entries].sort((a, b) => a.lastUsed - b.lastUsed)[0]!
       entries = entries.filter(e => e !== victim)
-      this.frames.delete(victim.url)
-      this.connectingSince.delete(victim.url)
-      this.readyTimeouts.delete(victim.url)
-      this.probeFailures.delete(victim.url)
-      this.probeTimeouts.delete(victim.url)
-      this.lastAnswered.delete(victim.url)
-      this.recoveryTimeouts.delete(victim.url)
-      this.invalidate(victim.url)
-      this.epochs.delete(victim.url)
+      this.forget(victim.url)
       evictions.push({ url: victim.url, at: now })
     }
     const entry: PoolEntry = {
@@ -1163,6 +1200,10 @@ export class ViewerPool {
     if (this.abort.signal.aborted) return
     await this.tick()
     if (this.abort.signal.aborted) return
+    if (this.now() - this.lastRelease >= HIDDEN_PROBE_MS) {
+      this.lastRelease = this.now()
+      void this.releaseStopped()
+    }
     this.timer = setTimeout(() => { void this.loop() }, this.pollMs)
   }
 
