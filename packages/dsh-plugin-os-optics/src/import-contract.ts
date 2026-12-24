@@ -249,7 +249,7 @@ export interface UndoModelRepair {
   readonly child: string
   /** The model it used. */
   readonly from: ModelRef
-  /** `set`: it now uses `to`, the model for new chats; `choose`: no usable model for new chats, the user picks one. */
+  /** `choose`: the user gives it a model; `set`: an earlier version of the plugin set it to `to`, the model for new chats. */
   readonly state: 'set' | 'choose'
   readonly to?: ModelRef
 }
