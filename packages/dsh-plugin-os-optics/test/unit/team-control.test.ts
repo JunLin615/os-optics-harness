@@ -307,6 +307,7 @@ function setup(change: Partial<RunManifest> = {}, provider: Partial<NumericalPro
     },
     async send(_from, to, text) { log.push(`send ${to} ${text.split('\n')[0]}`) },
     async retire(instance) { log.push(`retire ${instance}`) },
+    async dismiss(instances) { log.push(`dismiss ${instances.join(' ')}`) },
     stopAll(reason) { log.push(`stop ${reason}`) },
   }
   const controller = new RunController(manifest, capabilitiesOf(manifest,
@@ -1434,7 +1435,7 @@ describe('the delivery ledger', () => {
 
   test('is held for one call at a time and learns what is open before the delivery closes', async () => {
     const { provider, log, close } = ledger()
-    const { controller, of, events, starts } = setup({ arm: 'Full' })
+    const { controller, of, events, starts, log: host } = setup({ arm: 'Full' })
     controller.provideDelivery(provider)
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
     await (await controller.enterDelivery('s1', false, never))()
@@ -1445,6 +1446,7 @@ describe('the delivery ledger', () => {
     await leave()
     const closing = events.findLast(event => event.action === 'close')!
     assert.deepEqual([closing.actor, closing.causes, of('close')], ['root', [events.find(event => event.action === 'assign')!.source_id], [{}]])
+    assert.deepEqual(host, ['dismiss s1'], 'nobody goes on with work that cannot count')
     // What could still change the delivery is refused, for everybody.
     const refused = code('DELIVERY_CLOSED')
     assert.throws(() => controller.checkJob('root', undefined), refused)

@@ -244,16 +244,19 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   assert.deepEqual(run.stream.filter(row => row.action === 'record').map(row => row.args.kind), ['brief', 'decisions'])
 })
 
-test('a post that is at work while the lead closes the delivery does not spoil the ledger', { skip }, async (t) => {
+test('the lead closes the delivery while one post waits for a command and another one thinks, and both stop', { skip }, async (t) => {
   const { start } = await managed(t, { arm: 'B1' })
   const run = await start(scriptMarker({ steps: [
-    [delegate('lens-designer', 't1', [[PREPARE], [job(0.2)], [sh('sleep 3')], [finish('t1')]])],
-    // By now the post sleeps in a shell call, and wakes while this command runs.
-    [sh(`sleep 3; os-optics-kit node log > /dev/null; sleep 2; ${KIT} close --expect 0; sleep 2`)],
+    [delegate('lens-designer', 't1', [[PREPARE], [job(0.2)], [sh('sleep 40')], [finish('t1')]]),
+      delegate('imaging-optimizer', 't2', [[{ ...finish('t2'), delayMs: 9000 }]])],
+    [{ ...sh(`os-optics-kit node log > /dev/null; ${KIT} close --expect 0`), delayMs: 6000 }],
   ], final: 'Handed over.' }))
+  run.ok()
   assert.equal(run.delivery?.refused, undefined, run.why)
-  assert.deepEqual([run.report?.first_stop, run.delivery?.state, wrong(run.ledger).filter(event => event.action !== 'close')], ['closed', 'settled', []], run.why)
+  assert.deepEqual([run.report?.first_stop, run.delivery?.state, wrong(run.ledger)], ['closed', 'settled', []], run.why)
   assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
+  assert.equal(run.trace.filter(row => row.type === 'turn/start').length, 1, 'nothing wakes the lead after its closing answer')
+  assert.ok(run.stream.findLast(row => row.action === 'run-state')!.at_us < 35_000_000, 'the run does not wait for the command')
 })
 
 test('a flexible team without reviews adds a post and moves a task in the ledger', { skip }, async (t) => {

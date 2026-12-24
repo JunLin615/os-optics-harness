@@ -219,6 +219,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       agent.cancel({ kind: 'parent' })
       await agent.whenIdle()
     },
+    async dismiss(instances) {
+      for (const instance of instances) live(instance)?.cancel({ kind: 'parent' })
+      // The notice of an end is with the lead before its instance is gone. The lead's closing answer then comes after all of them.
+      await ctx.subagents.waitForTreeWork(root!)
+    },
     stopAll(reason) {
       // Let the operation that hit the limit report first.
       setImmediate(() => { for (const agent of ctx.agents.list()) agent.cancel({ kind: 'hook', reason }) })

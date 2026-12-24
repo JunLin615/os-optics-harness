@@ -28,6 +28,8 @@ export interface TeamHost {
   send(from: string, to: string, text: string, signal: AbortSignal): Promise<void>
   /** Stop an instance for good and wait until it does nothing any more. */
   retire(instance: string): Promise<void>
+  /** Stop these instances. It resolves once each has ended and the lead has the notice of it. */
+  dismiss(instances: readonly string[]): Promise<void>
   /** Stop every agent of the run. */
   stopAll(reason: string): void
 }
@@ -438,11 +440,24 @@ export class RunController {
         const owner = this.posts.get(this.rights.owner)!.instance!
         this.emit('close', {}, { actor: owner, causes: [this.instances.get(owner)?.lastEvent] })
       } finally { closed() }
+      await this.dismiss(stop)
     }
   }
 
   private async callsOfOthers(actor: string): Promise<void> {
     while ([...this.calls.values()].some(call => call.instance !== actor)) await new Promise<void>((resolve) => { this.waiting.push(resolve) })
+  }
+
+  /**
+   * After the closing nothing that the others do counts. Left alone, a long command would hold up the end of the run, and the
+   * failure of its post would wake the lead after its closing answer, for one more answer in its place.
+   */
+  private async dismiss(signal: AbortSignal): Promise<void> {
+    // A change of the team that is under way comes first. Every later one is refused.
+    await within(this.change(async () => {
+      const others = [...this.instances.values()].filter(({ id, live }) => live && !this.isOwner(id)).map(({ id }) => id)
+      if (others.length > 0) await this.host.dismiss(others)
+    }), signal, 0, () => denied('RUN_ENDED', 'This run has ended.')).catch(() => {})
   }
 
   private coverage(): Coverage {
@@ -947,7 +962,7 @@ export class RunController {
     const withdrawn = job.withdrawn.signal
     const stop = AbortSignal.any([signal, this.stopped.signal, withdrawn])
     const cancel = (): void => {
-      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined && !withdrawn.aborted ? actor : HOST_ACTOR, causes: [event] })
+      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined && !this.delivered && !withdrawn.aborted ? actor : HOST_ACTOR, causes: [event] })
     }
     stop.addEventListener('abort', cancel, { once: true })
     if (stop.aborted) cancel()
