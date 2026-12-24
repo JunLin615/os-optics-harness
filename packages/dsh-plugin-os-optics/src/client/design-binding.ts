@@ -131,7 +131,14 @@ export type BindingReply =
     readonly designs: readonly DesignSummary[] | undefined
     readonly choice: RequirementChoice | undefined
   }
-  | { readonly kind: 'error'; readonly code: string; readonly candidates: readonly DesignSummary[] }
+  | {
+    readonly kind: 'error'
+    readonly code: string
+    readonly candidates: readonly DesignSummary[]
+    /** What the conversation is bound to now, when the refusal says so (`CHOICE_SETTLED`, `DESIGN_BUSY`). */
+    readonly binding?: DesignBinding | undefined
+    readonly design?: DesignSummary | undefined
+  }
   /** The route does not exist here (an earlier Host). */
   | { readonly kind: 'absent' }
   /** Nothing usable came back (network, malformed). */
@@ -148,7 +155,8 @@ export function parseBindingReply(body: unknown): Extract<BindingReply, { kind: 
     const code = text(body.error.code, 64)
     if (code === undefined || code === '') return undefined
     const candidates = Array.isArray(body.candidates) ? body.candidates.map(parseSummary).filter((d): d is DesignSummary => d !== undefined) : []
-    return { kind: 'error', code, candidates }
+    const binding = parseBinding(body.binding)
+    return { kind: 'error', code, candidates, ...(binding === undefined ? {} : { binding, design: parseSummary(body.design) }) }
   }
   if (!DESIGN_BINDING_ACTIONS.includes(body.kind as DesignBindingAction) || typeof body.rootSessionId !== 'string') return undefined
   const binding = body.binding === undefined || body.binding === null ? undefined : parseBinding(body.binding)
@@ -245,7 +253,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
     try { locale = deps.locale?.() } catch { locale = undefined }
     return call(deps.fetcher, typeof locale === 'string' && locale !== '' ? { ...request, locale } : request)
   }
-  const apply = (reply: Extract<BindingReply, { kind: 'answer' }>): void => {
+  const apply = (reply: Omit<Extract<BindingReply, { kind: 'answer' }>, 'kind' | 'action'>): void => {
     const was = current?.binding
     const before = was?.design
     const sameDesign = before === reply.binding?.design
@@ -292,6 +300,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
     const asked = root
     if (disposed || asked === undefined || absent || current === undefined || current.busy) return
     const mine = ++generation
+    const unbound = current.binding === undefined
     current = { ...current, busy: true, error: undefined }
     publish()
     const reply = await ask({ ...request, rootSessionId: asked })
@@ -301,6 +310,16 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       // `list` answers the requirements only (it names no binding); a superseded answer is read again below.
       if (mine === generation && reply.action !== 'list') apply(reply)
       else current = { ...current, designs: reply.designs ?? current.designs }
+    } else if (reply.kind === 'error' && reply.binding !== undefined && unbound) {
+      // The person chose for a conversation without a requirement, which got one before the click arrived: the line
+      // says which (the runtime's last resort, with "This belongs to ... instead"; or the assistant's own choice, unless
+      // it is what the person picked). No refusal to read, and nothing to try again.
+      if (current.binding === undefined) {
+        apply({ rootSessionId: asked, binding: reply.binding, design: reply.design, designs: undefined, choice: undefined })
+        if (current.switched === undefined && reply.design !== undefined && reply.binding.design !== request.design) {
+          current = { ...current, switched: { kind: 'requirement', name: reply.design.title, solution: solutionOf(reply.binding) } }
+        }
+      }
     } else if (reply.kind === 'error') {
       current = { ...current, error: reply.code, ...(reply.candidates.length > 0 ? { designs: reply.candidates } : {}) }
     } else {
@@ -308,7 +327,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
     }
     publish()
     // A change of binding: read the whole state again (the requirement's summary, its status).
-    if (reply.kind === 'answer' && reply.action !== 'list') void refresh()
+    if (reply.kind === 'answer' ? reply.action !== 'list' : reply.kind === 'error' && reply.binding !== undefined && unbound) void refresh()
   }
   const offRoot = deps.root.subscribe(() => {
     const next = deps.root.getSnapshot()
