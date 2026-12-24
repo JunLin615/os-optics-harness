@@ -490,13 +490,13 @@ test('read-only lookups: the conservative allowlist (Codex cases A-E are writes)
     'ls -la', 'cat project.json', 'head -n 5 a | wc -l', 'pwd', 'echo 什么是球差', 'cd designs && ls', 'grep -rn focal . 2>/dev/null',
     'rg focal', 'find . -name "*.json" -type f', 'sort a.txt', 'diff a b', 'sha256sum p.json', 'which python3', 'git status',
     'git log --oneline -5', 'git branch -a', 'git branch', 'git rev-parse HEAD', 'python --version', 'python3 -V', 'os-optics --help',
-    'rm --help', 'os-optics-kit node log', 'os-optics-kit team status', 'python -m os_optics_kit doctor', 'os-optics catalog status',
+    'rm --help', 'os-optics-kit node log', 'os-optics-kit team status', 'python -m os_optics_kit summary run', 'os-optics catalog status',
     'python scripts/outcome.py check', 'cat a >/dev/null 2>&1', 'tree', 'true', 'date; uname -a', 'echo hi\nls',
   ]) assert.equal(readOnlyCommand(command), true, command)
   for (const command of ['Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1 } | Sort-Object Length', 'gc project.json',
     'GET-CONTENT project.json | ConvertFrom-Json', 'get-childitem', 'Select-String -Path *.json -Pattern focal', 'Test-Path p.json',
     'Get-Content p.json >$null', 'dir > NUL', 'Format-Table', 'LS', 'Get-FileHash p.json',
-    "$ErrorActionPreference='Continue'; os-optics doctor; os-optics-kit doctor", "$base = 'C:\\Work Space'; Get-ChildItem $base -Recurse",
+    "$ErrorActionPreference='Continue'; os-optics doctor; os-optics-kit cases list", "$base = 'C:\\Work Space'; Get-ChildItem $base -Recurse",
     'Get-ChildItem | ForEach-Object { $_.FullName }', 'os-optics doctor 2>&1 | Out-String', '$n = 5; gc p.json | Select-Object -First $n',
     'os-optics-lens info', "os-optics-lens.cmd search --where 'performance.efl > 10' | Out-String"]) {
     assert.equal(readOnlyCommand(command, { pwsh: true }), true, command)

@@ -42,13 +42,16 @@ function neutralConditions(value: unknown): { kept?: object; left: boolean } {
 
 /**
  * The exit codes other than 0 with which a command still leaves its whole result, because they are its verdict on the design. Only
- * for the command itself: in a shell line or a script the code can come from anything.
+ * for the command itself: in a shell line or a script the code can come from anything. And only under the usual contract: another
+ * one, which the job may inherit from this process, gives the codes other meanings.
  */
-function verdictExits(argv: readonly string[]): readonly number[] {
+function verdictExits(argv: readonly string[], environment: Readonly<Record<string, string>>): readonly number[] {
+  const contract = (environment.OS_OPTICS_STATUS_CONTRACT ?? process.env.OS_OPTICS_STATUS_CONTRACT ?? '').trim().toLowerCase()
+  if (contract !== '' && contract !== 'requirements') return []
   const module = /^python[\d.]*$/.test(argv[0] ?? '') && argv[1] === '-m'
   const [program, ...args] = module ? argv.slice(2) : argv
   if (program === (module ? 'os_optics_kit' : 'os-optics-kit')) return args.slice(0, 3).join(' ') === 'study imaging evaluate' ? [1, 2, 3] : []
-  // Code 3 says that the calculation did not complete, and another contract gives the codes other meanings.
+  // Code 3 says that the calculation did not complete.
   const run = program === (module ? 'os_optics' : 'os-optics') && args.slice(0, 2).join(' ') === 'project run'
   return run && !args.some(arg => arg.startsWith('--st')) ? [1, 2] : []
 }
@@ -105,7 +108,7 @@ export class KitMeter implements NumericalProvider {
 
   async run(request: NumericalRequest, { signal, onReceipt }: { signal: AbortSignal; onReceipt(receipt: Receipt): void }): Promise<NumericalResult> {
     const { run_id, job, kind, attempt, input_sha256, remaining_us, deadline_us, argv, launch, cwd, environment, input_document } = request
-    const result_exits = verdictExits(argv)
+    const result_exits = verdictExits(argv, environment)
     const document = join(this.config.state, 'inputs', sha256(input_document) + '.json')
     writeFileSync(document, input_document, { mode: 0o600 })
     const kept = this.keep(request.inputs)

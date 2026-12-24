@@ -36,7 +36,7 @@
  *     steps and writes again gets a new requirement started by the runtime (fallback fields), which never changes an
  *     existing one, and the lead and the person are told. The count is kept in memory: a restart starts it again.
  *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
- *   `KIT_TREE_COMMANDS`), never creates a requirement. A registration or working folder
+ *   `KIT_COMMANDS`), never creates a requirement. A registration or working folder
  *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
  * - **Working folders**: every solution has its own user-visible folder, `<workspace>/designs/<folder>/<solution>`
  *   (`DesignRecord.workdir` fixed at registration, `-2`, `-3`, ... when the folder is the user's own). Folders made
@@ -82,6 +82,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
+import { asksForHelp, engineWrites, kitWrites } from './command-tables.ts'
 import { writeJsonAtomic } from './import-files.ts'
 import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
 import { currentMode, type DesignMode } from './policy.ts'
@@ -1398,100 +1399,6 @@ export class DesignBindings {
 /** The one store of this Host process (the team observer, the run publisher and identity-env read it). */
 export const designBindings = new DesignBindings()
 
-// ------------------------------------------------------------------------------------------------ design writes
-
-const SEP = String.raw`(?:^|[\s;&|(\x60'"/\\=])`
-const KIT_CALL = new RegExp(String.raw`${SEP}(?:os-optics-kit(?:\.exe|\.cmd|\.bat|\.ps1)?|os_optics_kit(?:\.[\w.]+)?)(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
-const ENGINE_CALL = new RegExp(String.raw`${SEP}(?:os-optics(?:\.exe|\.cmd|\.bat|\.ps1)?|-m\s+os_optics)(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
-const SCRIPT_CALL = new RegExp(String.raw`${SEP}(evaluate|merit|outcome|post|sweep)\.py(?=[\s;&|)'"]|$)([^;&|\n]*)`, 'g')
-const HELP = /(?:^|\s)(?:-h|--help|--version|help)(?=\s|$)/
-
-/** Kit commands that change nothing of a design (any other command, or an unknown one, is a design write). */
-const KIT_READ_ONLY: ReadonlySet<string> = new Set(['', 'doctor', 'skills', 'summary', 'compare', 'view', 'contrib',
-  'mode', 'dfx', 'schema', 'version'])
-const KIT_READ_ONLY_SUB: Readonly<Record<string, ReadonlySet<string>>> = {
-  team: new Set(['status']),
-  cases: new Set(['list', 'show', 'verify']),
-  live: new Set(['demo']),
-}
-
-/** `read`: the command changes nothing of a requirement; `write`: it does, or it needs one to work in. */
-export type KitCommandKind = 'read' | 'write'
-/**
- * Every subcommand of the Kit's tree commands (`os-optics-kit node ...`, `os-optics-kit requirement ...`), classified on
- * purpose: a `read` runs in a conversation that has no requirement yet without creating or asking for one; a `write` is
- * its first write. A subcommand that is not here is a write. `test/unit/requirement-tree.test.ts` fails when the Kit's
- * `node_tool.py`, `requirement_tool.py` or `delivery/` gains a subcommand this table does not know.
- *
- * - `node status`, `verify`, `log`, `lineage`, `show`, `diff`, `schema`, `solution list`, and `requirement list`: lookups.
- * - `node reproduce`: runs the Engine on a private checkout of a node and compares; it never writes to the tree.
- * - `node commit`, `mark`, `unmark`, `ref`, `gc`, `solution start|status|title`: they change the tree.
- * - `node checkout`: writes a Project file into the working folder (and outside a host moves HEAD).
- * - `node layout`: journals a hint in the tree's event log.
- * - `node portfolio list|snapshot|replay`: lookups; `init`, `add`, `remove`, `replace`, `restore`, `close` and `event` change
- *   the delivery ledger, `export` writes files.
- * - `requirement new|use|set`: they change the workspace's requirements (refused by the Kit inside a host).
- */
-export const KIT_TREE_COMMANDS: Readonly<Record<'node' | 'requirement', Readonly<Record<string, KitCommandKind | Readonly<Record<string, KitCommandKind>>>>>> = Object.freeze({
-  node: Object.freeze({
-    commit: 'write', status: 'read', mark: 'write', unmark: 'write', verify: 'read', log: 'read', lineage: 'read', show: 'read',
-    diff: 'read', checkout: 'write', ref: 'write', gc: 'write', layout: 'write', schema: 'read', reproduce: 'read',
-    solution: Object.freeze({ start: 'write', list: 'read', status: 'write', title: 'write' }),
-    portfolio: Object.freeze({
-      init: 'write', add: 'write', remove: 'write', replace: 'write', restore: 'write', close: 'write', event: 'write', export: 'write',
-      list: 'read', snapshot: 'read', replay: 'read',
-    }),
-  }),
-  requirement: Object.freeze({ list: 'read', new: 'write', use: 'write', set: 'write' }),
-})
-/** Engine command groups whose commands change a design (others read or concern the device, catalog or account). */
-const ENGINE_WRITES: ReadonlySet<string> = new Set(['project', 'workspace', 'assembly'])
-const ENGINE_READ_ONLY_SUB: ReadonlySet<string> = new Set(['status', 'history', 'select', 'show', 'describe', 'schema',
-  'validate', 'check', 'paraxial', 'pupil', 'cavity', 'solids'])
-
-function words(args: string): string[] {
-  return args.trim().split(/\s+/).map(w => w.replace(/^['"]|['"]$/g, '')).filter(w => w !== '' && !w.startsWith('-'))
-}
-
-/** Whether one Kit invocation (the text after `os-optics-kit`) changes a design. */
-function kitWrites(args: string): boolean {
-  if (HELP.test(args)) return false
-  const [command = '', sub = '', third = ''] = words(args)
-  if (command.startsWith('.')) return true // `python -m os_optics_kit.<module>`: an internal entry point
-  if (KIT_READ_ONLY.has(command)) return false
-  if (Object.hasOwn(KIT_TREE_COMMANDS, command)) {
-    const commands = KIT_TREE_COMMANDS[command as keyof typeof KIT_TREE_COMMANDS]
-    const kind = Object.hasOwn(commands, sub) ? commands[sub] : undefined
-    const leaf = typeof kind === 'object' ? (Object.hasOwn(kind, third) ? kind[third] : undefined) : kind
-    return leaf !== 'read'
-  }
-  const readOnly = KIT_READ_ONLY_SUB[command]
-  if (readOnly !== undefined && readOnly.has(sub)) return false
-  if (command === 'team' && (third === 'list' || third === 'show')) return false
-  if (command === 'live' && sub === 'case' && (third === 'list' || third === 'show')) return false
-  return true
-}
-
-/** Whether one Engine invocation (the text after `os-optics`) changes a design. */
-function engineWrites(args: string): boolean {
-  if (HELP.test(args)) return false
-  const [group = '', sub = ''] = words(args)
-  return ENGINE_WRITES.has(group) && !ENGINE_READ_ONLY_SUB.has(sub)
-}
-
-/** Whether a shell command invokes the Kit, the Engine or a workspace script to change a design. */
-export function designCommand(command: string): boolean {
-  for (const match of command.matchAll(KIT_CALL)) if (kitWrites(match[1] ?? '')) return true
-  for (const match of command.matchAll(ENGINE_CALL)) if (engineWrites(match[1] ?? '')) return true
-  for (const match of command.matchAll(SCRIPT_CALL)) {
-    const args = match[2] ?? ''
-    if (HELP.test(args)) continue
-    if (match[1] === 'outcome' && words(args)[0] !== 'write') continue
-    return true
-  }
-  return false
-}
-
 // ------------------------------------------------------------------------------------------------ read-only lookups
 
 /**
@@ -1827,10 +1734,10 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean, alsoKit?: (
   else if (plain === 'os-optics') engine = rest
   else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics_kit') kit = rest.slice(2)
   else if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'os_optics') engine = rest.slice(2)
-  if (kit !== undefined) return !kitWrites(kit.join(' ')) || alsoKit?.(kit) === true
-  if (engine !== undefined) return !engineWrites(engine.join(' '))
+  if (kit !== undefined) return !kitWrites(kit) || alsoKit?.(kit) === true
+  if (engine !== undefined) return !engineWrites(engine)
   if (PYTHON.test(plain) && rest[0] !== undefined && /(?:^|[\\/])outcome\.py$/.test(rest[0])) {
-    return HELP.test(rest.slice(1).join(' ')) || words(rest.slice(1).join(' '))[0] !== 'write'
+    return asksForHelp(rest.slice(1)) || rest.slice(1).find(word => !word.startsWith('-')) !== 'write'
   }
   if (plain === 'os-optics-lens') return LENS_LOOKUPS.has(rest[0] ?? '')
   if (!bare) return false
