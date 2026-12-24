@@ -3,7 +3,9 @@
  * Git runs with neutral line-ending settings (lib/git.mjs), so the export is the tag's LF bytes on every host.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, unlinkSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { spawnGit } from './git.mjs'
@@ -41,6 +43,28 @@ export function tarCommand(platform, env) {
 }
 
 /**
+ * Make every symlink to a folder under `root` a directory link. Windows has two kinds, and tar makes file links only,
+ * through which a folder cannot be read.
+ * @param {string} root - the extracted tree.
+ * @param {typeof symlinkSync} link - creates a link (tests pass their own).
+ * @returns {string[]} the links made again.
+ */
+export function relinkDirectories(root, link = symlinkSync) {
+  const made = []
+  for (const entry of readdirSync(root, { withFileTypes: true, recursive: true })) {
+    if (!entry.isSymbolicLink()) continue
+    const path = join(entry.parentPath, entry.name)
+    const target = readlinkSync(path)
+    const folder = resolve(entry.parentPath, target)
+    if (!existsSync(folder) || !lstatSync(folder).isDirectory()) continue
+    unlinkSync(path)
+    link(target, path, 'dir')
+    made.push(path)
+  }
+  return made
+}
+
+/**
  * Export `pin.tag` into an empty directory.
  * @param pin - desktop/upstream.json.
  * @param into - empty or missing directory receiving the files.
@@ -69,6 +93,7 @@ export function exportUpstream(pin, into, source = pin.repository) {
     const tar = spawnSync(tarExecutable, ['-x', '-f', '-'], { input: archive, cwd: into })
     if (tar.error !== undefined) throw tar.error
     if (tar.status !== 0) throw new Error(`${tarExecutable} failed: ${String(tar.stderr)}`)
+    if (process.platform === 'win32') relinkDirectories(into)
     return { commit }
   } finally {
     rmSync(scratch, { recursive: true, force: true })

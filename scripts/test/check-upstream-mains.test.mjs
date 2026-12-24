@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { cleanCommit, kitEnvironment, parse, rangeConflict, Refused, resolveInputs, unexpectedBrowserSkips, unexpectedSkips } from '../check-upstream-mains.mjs'
+import { cleanCommit, failedTodos, insideCheckout, kitEnvironment, parse, rangeConflict, Refused, resolveInputs, unexpectedBrowserSkips, unexpectedSkips } from '../check-upstream-mains.mjs'
 import { describeCheckout, materialise, selectSource, sha256 } from '../source-set.mjs'
 
 /** A repository with one commit of `file.py`; `git` runs in it. */
@@ -138,6 +138,23 @@ test('a skipped Kit test fails the check, a nested one too; another platform\'s 
   ].join('\n')
   assert.deepEqual(unexpectedSkips(tap, {}).map(skip => skip.name), ['run publication', 'scoped review', 'classified'])
   assert.deepEqual(unexpectedSkips(tap, { agent: '/a' }).map(skip => skip.name), ['run publication', 'scoped review', 'project Viewers', 'classified'])
+})
+
+test('a failing test marked todo is named; a passing one and a plain failure are not', () => {
+  const tap = ['ok 1 - passes', 'ok 2 - later # TODO', 'not ok 3 - broken', '    not ok 1 - nested # TODO with a reason', 'not ok 4 - known # TODO'].join('\n')
+  assert.deepEqual(failedTodos(tap), ['nested', 'known'])
+})
+
+test('an output folder inside the checkout is recognised before it exists and through a link', (t) => {
+  const { folder } = repo(t)
+  assert.equal(insideCheckout(folder, folder), true)
+  assert.equal(insideCheckout(folder, join(folder, 'new', 'out')), true)
+  assert.equal(insideCheckout(folder, `${folder}-out`), false)
+  assert.equal(insideCheckout(folder, join(folder, '..', '..out')), false)
+  const link = `${folder}-link`
+  symlinkSync(folder, link)
+  t.after(() => { rmSync(link) })
+  assert.equal(insideCheckout(folder, join(link, 'out')), true)
 })
 
 test('a browser test that did not run fails the check and is named; without an agent the project Viewers may skip', () => {

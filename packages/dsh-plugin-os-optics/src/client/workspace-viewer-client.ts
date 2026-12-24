@@ -7,6 +7,7 @@
  *   LEASE_RENEW_MS (and asked again every LEASE_POLL_MS while its Viewer is still coming). Moving to another
  *   workspace stops renewing the old lease, which ends by itself after LEASE_TTL_MS (a quick return finds the Viewer
  *   still running).
+ * - `retry()`: the launcher gave up on this project's Viewer and the user asks for another try.
  * - `dispose()`: the pool goes away (Chat Only, the panel unmounts): the lease is given back at once, so this
  *   window's project Viewer stops unless another window still shows the project.
  *
@@ -79,6 +80,14 @@ export class WorkspaceViewerLease {
     if (next !== undefined) void this.ask(next, this.generation)
   }
 
+  /** Ask the launcher to try the focused project's Viewer again. */
+  retry(): void {
+    const path = this.workspacePath
+    if (this.disposed || path === undefined) return
+    this.stopTimer()
+    void this.ask(path, ++this.generation, true)
+  }
+
   /** Give the lease back and stop. */
   dispose(): void {
     if (this.disposed) return
@@ -95,8 +104,8 @@ export class WorkspaceViewerLease {
     this.timer = undefined
   }
 
-  private async ask(workspacePath: string, generation: number): Promise<void> {
-    const answer = await this.call(workspacePath, true)
+  private async ask(workspacePath: string, generation: number, retry = false): Promise<void> {
+    const answer = await this.call(workspacePath, true, retry)
     if (this.disposed || generation !== this.generation) return
     if (answer !== undefined) {
       const now = this.cell.getSnapshot()
@@ -112,12 +121,12 @@ export class WorkspaceViewerLease {
     }, wait)
   }
 
-  private async call(workspacePath: string, want: boolean): Promise<ProjectViewerAnswer | undefined> {
+  private async call(workspacePath: string, want: boolean, retry = false): Promise<ProjectViewerAnswer | undefined> {
     try {
       const response = await this.deps.fetcher(route(WORKSPACE_VIEWER_PATH), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ workspace_path: workspacePath, holder: this.holder, want }),
+        body: JSON.stringify({ workspace_path: workspacePath, holder: this.holder, want, ...(retry ? { retry } : {}) }),
         credentials: 'same-origin',
         cache: 'no-store',
         ...(want ? {} : { keepalive: true }),

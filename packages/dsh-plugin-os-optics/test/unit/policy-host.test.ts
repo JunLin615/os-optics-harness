@@ -57,7 +57,10 @@ function runtime(options: { selected?: string; designMode?: string; policyPreset
   }
   const agents = new Map<string, Agent>()
   const services = {
-    settings, agentPresets, agentTeams, agents: { get: (id: string) => agents.get(id) },
+    settings, agentPresets, agentTeams, agents: {
+      get: (id: string) => agents.get(id),
+      turnBoundaryOf: (session: Agent['session']) => ({ openTurnStartSeq: null, lastTurn: sessions.get(session.id)!.events.filter(e => e.type === 'turn/start').length }),
+    },
     subagents: { rootOf: (agent: Agent) => agent },
     connection: { fetch: { register: () => async () => undefined } },
   }
@@ -220,7 +223,7 @@ test('a new root Session on the lead in Autonomous starts with Agent Teams on; o
     const standard = rt.newSession('standard', 'standard')
     await rt.emit('agent/created', { agent: standard, source: 'startup' })
     assert.equal(rt.teamMode('standard'), undefined)
-    const resumed = rt.newSession('resumed', LEAD_PRESET)
+    const resumed = rt.newSession('resumed', LEAD_PRESET, {}, [{ type: 'turn/start', seq: 0 }])
     await rt.emit('agent/created', { agent: resumed, source: 'resume' })
     assert.equal(rt.teamMode('resumed'), undefined, 'a resumed Session is never changed')
     const helper = rt.newSession('helper', LEAD_PRESET, { origin: 'subagent' })
@@ -233,6 +236,25 @@ test('a new root Session on the lead in Autonomous starts with Agent Teams on; o
     const directed = rt.newSession('directed', LEAD_PRESET)
     await rt.emit('agent/created', { agent: directed, source: 'startup' })
     assert.equal(rt.teamMode('directed'), undefined, 'User-Directed starts no team')
+  } finally { rt.close() }
+})
+
+test('a stored Session that never ran is as new as one just made when it is resumed', async () => {
+  const rt = runtime()
+  try {
+    const reused = rt.newSession('reused', LEAD_PRESET)
+    await rt.emit('agent/created', { agent: reused, source: 'resume' })
+    assert.equal(rt.teamMode('reused'), true)
+    const off = rt.newSession('off', LEAD_PRESET, {}, [{ type: 'team/mode', seq: 0, data: { enabled: false } }])
+    await rt.emit('agent/created', { agent: off, source: 'resume' })
+    assert.equal(rt.teamMode('off'), false, 'the user\'s off stays off')
+    // Its preset can still change before the first turn, as in a new one.
+    const later = rt.newSession('later', 'standard')
+    await rt.emit('agent/created', { agent: later, source: 'resume' })
+    assert.equal(rt.teamMode('later'), undefined)
+    await rt.emit('agent-preset/selected', 'later', LEAD_PRESET)
+    await settle(); await settle()
+    assert.equal(rt.teamMode('later'), true)
   } finally { rt.close() }
 })
 

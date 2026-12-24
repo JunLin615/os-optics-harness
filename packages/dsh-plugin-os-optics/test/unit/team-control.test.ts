@@ -12,8 +12,7 @@ import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type Delive
 import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
-import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellRefusal } from '../../src/team-control/shell-rules.ts'
-import { shellCommands } from '../../src/team-control/shell-parse.ts'
+import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
 import { jobInputs, teamTools } from '../../src/team-control/tools.ts'
 
 const MANIFEST: RunManifest = {
@@ -112,9 +111,10 @@ describe('assignment', () => {
     // What it wrote as a note is no design and no evidence, and a word in a message is no request for help.
     for (const command of ['commit plan.md', 'commit ./plan.MD -m x', 'commit project.json --metrics plan.md', 'commit project.json --metrics=plan.md', 'commit project.json --artifact report=plan.md',
       'commit --branch s1.json plan.md', 'commit /dev/stdin', 'commit plan*', 'commit {plan.md,a.json}', 'commit project.json --metr plan.md', 'checkout HEAD --out help', 'solution start alt --title "help the edge"',
-      'commit plan.md -m "may help here"']) assert.equal(rule(`os-optics-kit node ${command}`, true), 'EXECUTION_RESERVED', command)
+      'commit plan.md -m "may help here"', 'commit plan.md -m"x"']) assert.equal(rule(`os-optics-kit node ${command}`, true), 'EXECUTION_RESERVED', command)
     for (const command of ['os-optics-kit node commit a.json -m "may help"', 'sort plan.md --outp=project.json', 'git diff --outpu=project.json']) assert.equal(rule(command, false), 'EXECUTION_RESERVED', command)
-    for (const command of ['commit out/project.json --metrics out/m.json --solution s2 -m "Better than plan.md" --no-mark', 'commit --help', 'log --help']) assert.equal(rule(`os-optics-kit node ${command}`, true), undefined, command)
+    for (const command of ['commit out/project.json --metrics out/m.json --solution s2 -m "Better than plan.md" --no-mark', 'commit --help', 'log --help',
+      'commit project.json -m "may help here"', 'commit project.json -m"Smaller edge"', 'mark HEAD chosen -m "help"', 'mark HEAD chosen -m"may help"']) assert.equal(rule(`os-optics-kit node ${command}`, true), undefined, command)
   })
 
   test('what a command starts is reported in words of the tools alone', () => {

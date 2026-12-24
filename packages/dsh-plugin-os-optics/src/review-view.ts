@@ -11,7 +11,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { insideFolder, realExisting } from './design-binding.ts'
 import { DESIGN_TOOL, REQUIREMENT_TOOL } from './design-binding-contract.ts'
-import { kitArguments, parse, programOf, textLines } from './team-control/shell-parse.ts'
+import { kitArguments, parse, programOf, textLines } from './team-control/shell-rules.ts'
 
 /** The source kind of the notice that tells a reviewer where its view is. */
 export const REVIEW_VIEW_KIND = 'os-optics-review-view'

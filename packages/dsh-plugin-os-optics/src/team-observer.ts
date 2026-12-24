@@ -33,8 +33,9 @@
  * 4. **One host-started review when the checkpoint is ignored.** In Autonomous mode, when the root lead got the
  *    checkpoint, made no decision (no helper, no Kit task or review, no in-flight dispatch, no
  *    `team ledger add strategy`) and then does further costly work (another non-terminal signal once
- *    `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, so the lead has time to organise; or,
- *    without waiting, it is about to write the outcome), the host starts ONE independent optical review itself,
+ *    `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, so the lead has time to organise, and
+ *    not while the design's last evaluation missed its own targets, `targetsVerdict`; or, without waiting, it is
+ *    about to write the outcome), the host starts ONE independent optical review itself,
  *    through the same paths a lead would use: the
  *    Kit (`os-optics-kit team init --text <the user's first message, verbatim>` when there is no team record, then
  *    `team review start optical`, run in the conversation's workspace with the lead's attested identity; in the
@@ -74,8 +75,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, mkdir, readFile, readdir, stat } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
+import { asksForHelp } from './command-tables.ts'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { DEFAULT_POLICY, FAREMA_ENV, SHELL_TRIAL, earlyHistory, readTrial, reviewEnabled, type Policy, type Trial } from './farema.ts'
+import { kitArguments, programOf, textLines } from './team-control/shell-rules.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
@@ -141,13 +144,6 @@ const article = (word: string): string => (/^[aeiou]/i.test(word) ? `an ${word}`
 export interface ShellCall { readonly command: string; readonly ok: boolean; readonly output: string }
 
 const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
-/** The solution a command names: `--branch B`, or the Kit's newer spelling `--solution B`. */
-const BRANCH = String.raw`[^;&|\n]*?--(?:branch|solution)(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
-/** The Kit commands that commit to the solution they name: `node commit`, and a study that records its result. */
-const COMMIT_BRANCH = new RegExp(`${KIT}(?:node\\s+commit|architecture|optimize)\\b${BRANCH}`, 'g')
-/** A `node commit` that names no solution itself, whatever the other commands of its line name. */
-const NODE_COMMIT_BOUND = new RegExp(`${KIT}node\\s+commit\\b(?!${BRANCH})`)
-const EVALUATE_BRANCH = new RegExp(String.raw`\bevaluate\.py\b${BRANCH}`, 'g')
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
 const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
 /** Work that sets an evaluation function; `study status` and `study budget` only read a study's records. */
@@ -157,10 +153,6 @@ const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF
 /** Manufacturing work. A catalog `candidates` query or an `os-optics-lens` search is a lookup (a quick catalog check is
  * made of them), so it is no signal (kit#216); neither are `dfx`'s rule, profile and metric lookups. */
 const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx(?!\\s+(?:rules|profile|metrics)\\b)|cad\\s+export)\\b`)
-/** A help request (`--help`, `-h`, or the Kit's `help` command) asks how a command works and runs nothing. */
-const HELP = new RegExp(String.raw`(?:^|\s)(?:--help|-h)(?=\s|$)|${KIT}help\b`)
-/** A command line's commands, split at the shell's separators (`;`, `&&`, `||`, `|`, newlines). */
-const SEPARATORS = /;|&&|\|\||\||\n/
 const OUTCOME_WRITE = /\boutcome\.py\s+write\b/
 /** The Engine itself on a Project: `os-optics project run|evaluate` or `python -m os_optics project run|evaluate`. */
 const ENGINE_RUN = /(?:(?:^|[\s;&|(/\\'"])os-optics(?:\.exe)?|\s-m\s+os_optics)\s+project\s+(run|evaluate)\b/
@@ -211,19 +203,45 @@ function contentText(content: unknown): string {
     .join('\n')
 }
 
+/**
+ * The commands a shell text runs, as words, without its help requests: quoted text is one word, a line that goes on is one
+ * command, and the text that `bash -c` runs counts too. The tool is not known here, so PowerShell's folders (`.\bin\x.exe`)
+ * and its line continuation are put into the POSIX form first.
+ */
+function commandsIn(text: string): (readonly string[])[] {
+  const posix = text.replace(/\r\n/g, '\n').replace(/(\s)`\n/g, '$1').replace(/\\(?=[\w.-])/g, '/')
+  return [...textLines(posix)].filter((words) => {
+    const kit = kitArguments(words)
+    return kit?.[0] !== 'help' && !asksForHelp(kit ?? words)
+  })
+}
+
+/** The solution a command writes to by name: `--branch B`, or the Kit's newer spelling `--solution B`. */
+function namedSolution(words: readonly string[]): string | undefined {
+  const at = words.findIndex(word => /^--(?:branch|solution)(?:=|$)/.test(word))
+  return at < 0 ? undefined : words[at]!.split('=', 2)[1] ?? words[at + 1]
+}
+
+/** Whether the Kit command `kit` is `node commit`. */
+const nodeCommit = (kit: readonly string[] | undefined): kit is readonly string[] => kit?.[0] === 'node' && kit[1] === 'commit'
+
 /** The solutions a command names (`node commit --branch B` or `--solution B`, `architecture` or `optimize` with
  * `--branch B`, `evaluate.py --branch B`). */
 export function branchesOf(command: string): string[] {
-  const out: string[] = []
-  for (const pattern of [COMMIT_BRANCH, EVALUATE_BRANCH]) {
-    for (const match of command.matchAll(pattern)) if (match[2] !== undefined) out.push(match[2])
-  }
-  return out
+  return [...new Set(commandsIn(command).flatMap((words) => {
+    const kit = kitArguments(words)
+    const commits = nodeCommit(kit) || kit?.[0] === 'architecture' || kit?.[0] === 'optimize'
+    const name = commits || words.some(word => programOf(word) === 'evaluate.py') ? namedSolution(words) : undefined
+    return name === undefined || name === '' ? [] : [name]
+  }))]
 }
 
 /** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
 export function commitsBoundSolution(command: string): boolean {
-  return NODE_COMMIT_BOUND.test(command)
+  return commandsIn(command).some((words) => {
+    const kit = kitArguments(words)
+    return nodeCommit(kit) && namedSolution(kit) === undefined
+  })
 }
 
 /**
@@ -239,9 +257,14 @@ export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bou
 }
 
 /** A command line without its help requests: `os-optics-kit optimize --help; os-optics-kit candidates --help` is
- * reading, not an optimisation or a catalog query (kit#216: help calls set off the checkpoint). */
+ * reading, not an optimisation or a catalog query (kit#216: help calls set off the checkpoint). Every command has one
+ * spelling: the Kit is `os-optics-kit` however it was started, and a word holds no blank or separator. */
 export function withoutHelp(command: string): string {
-  return command.split(SEPARATORS).filter(part => !HELP.test(part)).join(' ; ')
+  const plain = (word: string): string => programOf(word) === 'os-optics' ? 'os-optics' : word.replace(/[\s;&|'"]+/g, '_')
+  return commandsIn(command).map((words) => {
+    const kit = kitArguments(words)
+    return (kit === undefined ? words : ['os-optics-kit', ...kit]).map(plain).join(' ')
+  }).join(' ; ')
 }
 
 function classifyCommand(call: ShellCall, branches: readonly string[], seen: ReadonlySet<string>): Signal | undefined {
@@ -384,7 +407,7 @@ export const FIRST_MESSAGE_SOURCE = "the user's first message (recorded by the O
 
 /** Whether a successful command records the lead's own organisation decision (its explicit opt-out). */
 export function isStrategyDecision(call: ShellCall): boolean {
-  return call.ok && STRATEGY.test(call.command)
+  return call.ok && STRATEGY.test(withoutHelp(call.command))
 }
 
 /** What the corrective decision depends on; every fact is read before the call. */
@@ -406,6 +429,8 @@ export interface CorrectiveFacts {
   readonly kitHelp: number
   /** Lead steps completed after the step that delivered the checkpoint (the step in progress not counted). */
   readonly steps: number
+  /** The lead's last evaluation of the design missed the design's own targets (`targetsVerdict`). */
+  readonly targetsUnmet: boolean
 }
 
 /**
@@ -415,16 +440,39 @@ export interface CorrectiveFacts {
  */
 export const CORRECTIVE_GRACE_STEPS = 3
 
+/** A search (`OPTIMISE_OR_SWEEP`) reports many candidates: one that meets the targets is enough. */
+const SEARCH_MET = /"feasible_count"\s*:\s*[1-9]|"outcome"\s*:\s*"PASS"/
+/** One evaluated design: the Kit's run summary or the workspace script (the Engine itself: `ENGINE_RUN`). */
+const EVALUATION = new RegExp(`${KIT}summary\\b|\\bevaluate\\.py\\b`)
+const MET = /"(?:outcome|requirement_outcome)"\s*:\s*"PASS"|"(?:assessment|status)"\s*:\s*"MET"/
+
+/**
+ * What a shell call says about the design's own targets, or undefined when it evaluates no design or reports no verdict.
+ * A run that misses its targets also exits non-zero, so the exit code does not matter here, only the reported outcome.
+ */
+export function targetsVerdict(call: ShellCall): 'met' | 'unmet' | undefined {
+  const command = withoutHelp(call.command)
+  if (OPTIMISE_OR_SWEEP.test(command)) {
+    if (SEARCH_MET.test(call.output)) return 'met'
+    return NOT_MET.test(call.output) || /"NO_FEASIBLE"/.test(call.output) ? 'unmet' : undefined
+  }
+  if (!EVALUATION.test(command) && !ENGINE_RUN.test(command)) return undefined
+  if (NOT_MET.test(call.output)) return 'unmet'
+  return MET.test(call.output) ? 'met' : undefined
+}
+
 export type CorrectiveVerdict =
   | { act: true }
   | { act: false; why: 'mode' | 'preset' | 'not-root' | 'no-signal' | 'no-checkpoint' | 'not-delivered' | 'attempted'
-      | 'decided' | 'help-exists' | 'grace' }
+      | 'decided' | 'help-exists' | 'grace' | 'targets-unmet' }
 
 /**
  * Whether the host starts the one corrective review now. Only for the root lead in Autonomous mode, after a delivered
  * checkpoint and a further costly signal, once, and only when the lead neither organised help nor recorded a decision.
- * A costly signal waits until `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step; the outcome
- * about to be written (`terminal`) never waits.
+ * A costly signal waits until `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, and while the
+ * design misses its own targets: such a design is about to change, so a review would judge a state nobody delivers.
+ * The outcome about to be written (`terminal`) never waits, and a design answered without an outcome gets the delivery
+ * check, so waiting never leaves a delivered design without its review.
  */
 export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.mode !== 'autonomous') return { act: false, why: 'mode' }
@@ -438,6 +486,7 @@ export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.decided) return { act: false, why: 'decided' }
   if (f.helpers > 0 || f.kitHelp > 0) return { act: false, why: 'help-exists' }
   if (f.signal.kind !== 'terminal' && f.steps < CORRECTIVE_GRACE_STEPS) return { act: false, why: 'grace' }
+  if (f.signal.kind !== 'terminal' && f.targetsUnmet) return { act: false, why: 'targets-unmet' }
   return { act: true }
 }
 
@@ -882,9 +931,12 @@ export function recordedEnd(binding: Binding, helper: { id: string; name: string
 
 const TEAM_DIR = new RegExp(TEAM_STORE)
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'glob', 'read_image'])
-const TEAM_COMMAND = new RegExp(`${TEAM_STORE}\\b|${KIT}team\\s+(status|ledger|brief|route|task|review\\s+history)\\b`)
-/** `node` output that carries the team's wording. The Kit's mission brief leaves only `node show NODE --project`. */
-const NODE_HISTORY = new RegExp(`${KIT}node\\s+(?:log|lineage|status|diff|solution\\s+list|show\\b(?!(?:\\\\\\r?\\n|>&|[^;&|\\n])*--project\\b))\\b`)
+/** Whether a Kit command shows the team's records: a `team` lookup, or for a mission review any `node` command but the one the
+ * Kit's brief leaves it, `node show NODE --project`. */
+function showsTeam([group, name, ...rest]: readonly string[], kind: string): boolean {
+  if (group === 'team') return /^(?:status|ledger|brief|route|task)$/.test(name ?? '') || (name === 'review' && rest[0] === 'history')
+  return group === 'node' && kind === 'mission' && !(name === 'show' && rest.includes('--project'))
+}
 
 /**
  * Before a review helper's first judgement: whether a call would show it the team's records (anchoring). Returns the
@@ -906,10 +958,8 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   }
   const command = record?.command
   if (typeof command !== 'string') return undefined
-  const cleaned = command.split(review.brief).join('')
-  if (TEAM_COMMAND.test(cleaned)) return reason
-  if (review.kind === 'mission' && NODE_HISTORY.test(command)) return reason
-  return undefined
+  if (TEAM_DIR.test(command.replace(/\\/g, '/').split(review.brief).join(''))) return reason
+  return commandsIn(command).some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
 }
 
 // ------------------------------------------------------------------------------------------------ runtime
@@ -945,7 +995,8 @@ export interface ObserverContext {
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<PreDecision>) => Promise<PreDecision>): unknown
   on(event: 'tools/post-execute', listener: (exec: ExecutionLike, result: ResultLike, next: () => Promise<unknown>) => Promise<unknown>): unknown
-  on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal; turn?: number; step?: number },
+  on(event: 'session/event', listener: (session: { readonly header: HeaderLike }, event: SessionEventLike) => void): unknown
+  on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal },
                                         next: () => Promise<StepDecision>) => Promise<StepDecision>,
      options?: { prepend?: boolean }): unknown
   on(event: 'working-directory/access', listener: (request: { agent: LiveAgent; path: string | null }, next: () => Promise<string>) => Promise<string>,
@@ -1210,6 +1261,8 @@ interface RootState {
   corrective: 'none' | 'running' | 'done'
   /** The lead recorded `team ledger add strategy` after its checkpoint. */
   decided: boolean
+  /** The lead's last evaluation of the design missed the design's own targets (`targetsVerdict`). */
+  targetsUnmet: boolean
   /** Consequential design signals so far (the lead's and non-reviewer helpers'), and the last one's step, named
    *  neutrally (`Signal.step`). */
   work: number
@@ -1261,8 +1314,8 @@ export class TeamObserver {
   private readonly workCount = new Map<string, number>()
   private readonly checkpointWork = new Map<string, number>()
   /**
-   * Steps the root lead began after the step that delivered its checkpoint (promise 4's grace), per root; set when the
-   * checkpoint is delivered, rebuilt from the stored `step/start` events after a restart.
+   * Steps the root lead began after the step that delivered its checkpoint (promise 4's grace), per root: counted from
+   * the Session's `step/start` events as they are recorded (`recorded`), after a restart from the stored ones (`seed`).
    */
   private readonly leadSteps = new Map<string, number>()
 
@@ -1346,7 +1399,7 @@ export class TeamObserver {
   private async seed(root: string): Promise<RootState> {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
-      work: 0, workStep: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
+      targetsUnmet: false, work: 0, workStep: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
       deliveryMarks: new Set(), boundSolutions: new Set(),
     }
     const own = await this.ownEvents(root)
@@ -1385,6 +1438,8 @@ export class TeamObserver {
     for (const id of sessions) {
       const reviewer = id !== root && (await this.binding(id))?.review !== undefined
       for (const call of storedShellCalls(await this.ownEvents(id))) {
+        const verdict = id === root ? targetsVerdict(call) : undefined
+        if (verdict !== undefined) state.targetsUnmet = verdict === 'unmet'
         const { signal, branches } = classify(call, state.branches)
         for (const branch of branches) state.branches.add(branch)
         if (signal === undefined) continue
@@ -1676,6 +1731,8 @@ export class TeamObserver {
         }
       } catch { bound = [] }
     }
+    const verdict = isSubagent(agent.session.header) ? undefined : targetsVerdict(call)
+    if (verdict !== undefined) state.targetsUnmet = verdict === 'unmet'
     const { signal, branches } = classify(call, state.branches, bound)
     for (const branch of branches) state.branches.add(branch)
     // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
@@ -1763,6 +1820,7 @@ export class TeamObserver {
         kitHelp: ownKitHelp(journal, root),
         // the step in progress (this signal's) has not completed
         steps: Math.max(0, (this.leadSteps.get(root) ?? 0) - 1),
+        targetsUnmet: state.targetsUnmet,
       })
       act = verdict.act
       if (!act) return
@@ -2161,29 +2219,35 @@ export class TeamObserver {
 
   // ---- agent/pre-step
 
-  /**
-   * Hand the notices queued for `agentId` to its step; a stopped tree (`root`) gets none, and they are dropped. Counts
-   * the root lead's steps after its checkpoint step (`position.step`: the step's number in its turn, when known).
-   */
-  deliver(agentId: string, decision: StepDecision, root: string = agentId, position: { step?: number } = {}): StepDecision {
+  /** Hand the notices queued for `agentId` to its step; a stopped tree (`root`) gets none, and they are dropped. */
+  deliver(agentId: string, decision: StepDecision, root: string = agentId): StepDecision {
     if (decision.kind !== 'enter') return decision
     const queued = this.pending.get(agentId) ?? []
     if (queued.length > 0) this.pending.delete(agentId)
     const notices = queued.length > 0 && this.stopped(root) ? [] : queued
-    const checkpoint = notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)
-    if (checkpoint) {
+    if (notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)) {
       this.delivered.add(agentId)
       if (!this.checkpointWork.has(agentId)) this.checkpointWork.set(agentId, this.workCount.get(agentId) ?? 0)
-      if (!this.leadSteps.has(agentId)) this.leadSteps.set(agentId, 0)
-    } else if (agentId === root) {
-      // A wake whose messages were all removed spends no step.
-      const steps = this.leadSteps.get(root)
-      if (steps !== undefined && !(position.step === 1 && decision.messages.length + notices.length === 0)) {
-        this.leadSteps.set(root, steps + 1)
-      }
     }
     if (notices.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...notices] }
+  }
+
+  // ---- session/event
+
+  /**
+   * Count the root lead's steps after its checkpoint step from the events the runtime records, by the rule `seed` uses on
+   * the stored ones. A pre-step alone does not say whether a step follows: with no message left the runtime either
+   * continues after tool results or ends the turn, and only a step it really starts is recorded.
+   */
+  recorded(sessionId: string, event: SessionEventLike): void {
+    if (event.type === 'step/start') {
+      const steps = this.leadSteps.get(sessionId)
+      if (steps !== undefined) this.leadSteps.set(sessionId, steps + 1)
+    } else if (event.type === 'user/message' && !this.leadSteps.has(sessionId)
+      && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind === CHECKPOINT_KIND) {
+      this.leadSteps.set(sessionId, 0)
+    }
   }
 
   // ---- agent/turn-stopping (promise 5)
@@ -2315,7 +2379,7 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     try { decision = await observer.giveView(payload.agent, decision) } catch (error) { warn('review view', error) }
     let root = payload.agent.id
     try { root = rootSessionId(payload.agent.session.header, id => observer.header(id)) } catch { /* the agent's own id */ }
-    return observer.deliver(payload.agent.id, decision, root, { step: payload.step })
+    return observer.deliver(payload.agent.id, decision, root)
   }, { prepend: true })
   // Outside the design binding's listener, whose folder is the live project. A failure fails the access: the reviewer
   // never works in the live project instead.
@@ -2323,6 +2387,7 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     const folder = await next()
     return request.path === null ? await observer.reviewFolder(request.agent) ?? folder : folder
   }, { prepend: true })
+  ctx.on('session/event', (session, event) => { observer.recorded(session.header.id, event) })
   // Before the root lead's answer stands: one delivery check per scope of unreviewed work (promise 5). A notice is
   // steered into the turn, so the lead reads it before the turn closes.
   ctx.on('agent/turn-stopping', async (payload) => {

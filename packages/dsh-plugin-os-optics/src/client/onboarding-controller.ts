@@ -10,11 +10,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ConnectionTestRequest } from '../connection-check.ts'
 import { cell, type Observable } from './observable.ts'
 import {
-  EXAMPLES_CAPABILITY, INITIAL_START, draftText, modelGroupsOf, requestConnectionTest, routeViewOf, startVisible, withRoute,
+  EXAMPLES_CAPABILITY, INITIAL_START, draftText, modelGroupsOf, requestConnectionTest, routeViewOf, startVisible,
+  usableSelection, withRoute,
   type DraftKind, type ModelGroup, type StartState, type TestOutcome,
 } from './onboarding.ts'
 import { createImportControls, importLang, readDefaultModelChosen, requestDefaultModel, type ImportControls } from './import-client.ts'
@@ -75,6 +77,10 @@ export interface OnboardingControls {
   readonly focusedPath: Observable<string | undefined>
   /** Open a conversation (a continued older one) in the workbench. */
   openConversation(sessionId: string): boolean
+  /** The model a conversation uses next, when that model can serve now (undefined: it cannot, or it is not known). */
+  usableModelOf(sessionId: string): Promise<{ readonly provider: string; readonly model: string } | undefined>
+  /** Set one conversation to the model for new chats, as its own chat box's model menu does. Sends nothing. */
+  useDefaultIn(sessionId: string): Promise<boolean>
   /** Open a known project (Workspace) in the workbench. */
   openProject(workspaceId: string): Promise<boolean>
   /** Register a folder as a project and open it. */
@@ -199,6 +205,24 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
     child.effect(() => child.workspaces.list.subscribe(read), 'os-optics: workspace choices')
   })
 
+  // ---- One conversation's own model (after an undo took its route away) ----
+  let sessionModel: Pick<OnboardingControls, 'usableModelOf' | 'useDefaultIn'> | undefined
+  ctx.inject(['remote.models', 'remote.session'], (child) => {
+    sessionModel = {
+      usableModelOf: async (sessionId) => {
+        const response = await child.remote.session.projections({ sessionId: sessionId as SessionId })
+        return response.ok ? usableSelection(response.value?.values.modelSelection, groups.getSnapshot()) : undefined
+      },
+      useDefaultIn: async (sessionId) => {
+        const catalog = await child.remote.models.catalog()
+        if (!catalog.ok || routeViewOf(catalog.value).state !== 'ready') return false
+        // The whole default selection (its reasoning effort too): the runtime saves the choice as the default again.
+        return (await child.remote.session.selectModel({ sessionId: sessionId as SessionId, ...catalog.value.default })).ok
+      },
+    }
+    child.effect(() => () => { sessionModel = undefined }, 'os-optics: conversation models')
+  })
+
   let createWorkspace: ((input: { path: string }) => Promise<{ workspaceId: string }>) | undefined
   ctx.inject(['workspaces'], (child) => {
     createWorkspace = input => child.workspaces.create(input) as Promise<{ workspaceId: string }>
@@ -267,6 +291,12 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
       navigation.openSession(sessionId as Parameters<UiWorkspace['openSession']>[0])
       start.update(s => ({ ...s, open: false }))
       return true
+    },
+    usableModelOf: async (sessionId) => {
+      try { return await sessionModel?.usableModelOf(sessionId) } catch { return undefined }
+    },
+    useDefaultIn: async (sessionId) => {
+      try { return await sessionModel?.useDefaultIn(sessionId) ?? false } catch { return false }
     },
     openProject,
     openFolder: async (path) => {

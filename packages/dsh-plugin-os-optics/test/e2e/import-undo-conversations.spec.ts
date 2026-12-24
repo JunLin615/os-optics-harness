@@ -124,6 +124,9 @@ test.describe('undo result: the conversations and files it kept', () => {
     await expect(block).toContainText(BROUGHT)
     await expect(block.locator(`[data-os-optics-undo-conv-model="${child}"]`)).toContainText('Beam expander')
     await expect(block).not.toContainText('NO_ADAPTER')
+    // The model for new chats works here: one click sets this conversation to it, and nothing does so by itself.
+    const use = block.locator(`[data-os-optics-undo-conv-use="${child}"]`)
+    await expect(use).toContainText(MODEL)
     await block.scrollIntoViewIfNeeded()
     await page.screenshot({ path: shotPath('undo-conversation-model-choose-en-light', testInfo.outputDir) })
     // The Host recorded it once, and left the conversation's own model alone.
@@ -133,6 +136,29 @@ test.describe('undo result: the conversations and files it kept', () => {
     // Open it from the panel.
     await block.locator(`[data-os-optics-undo-conv-open="${child}"]`).click()
     await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', child, { timeout: 30_000 })
+    await page.context().close()
+  })
+
+  test('the user sets a kept conversation to the model for new chats from the result, and the next message goes to that model', async ({ browser }, testInfo) => {
+    const page = await startPage(browser, rt, { locale: 'zh-CN', colorScheme: 'dark' })
+    // The page before left the Start view for the conversation; the default works, so it is opened from the header.
+    const start = page.locator('[data-os-optics-start]')
+    if (!await start.isVisible()) await page.locator('[data-os-optics-start-toggle]').click()
+    const block = start.locator('[data-os-optics-undo-conv-models="choose"]')
+    await block.locator(`[data-os-optics-undo-conv-use="${child}"]`).click()
+    const row = block.locator(`[data-os-optics-undo-conv-model="${child}"]`)
+    await expect(row.locator('[data-os-optics-undo-conv-now]')).toContainText(MODEL)
+    await expect(block).toContainText(startZh['res.undoConvModelDone'].split('{routes}')[1]!)
+    await expect(row.locator('[data-os-optics-undo-conv-use]')).toHaveCount(0)
+    await block.scrollIntoViewIfNeeded()
+    await page.screenshot({ path: shotPath('undo-conversation-model-set-zh-dark', testInfo.outputDir) })
+    expect(await nextModel(rt, child)).toEqual(expect.objectContaining({ provider: HERE, model: MODEL }))
+    // Setting it sent nothing: the conversation still has its one turn. The next message goes to the new model.
+    expect((await rt.sessionTrace(child)).filter((x: any) => x.type === 'turn/start')).toHaveLength(1)
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: child, mode: 'queue', content: [{ type: 'text', text: 'And now?' }] })
+    await rt.waitForTrace(child, r => r.some((x: any) => x.type === 'assistant/message' && x.data?.message?.source?.provider === HERE), { timeoutMs: 60_000 })
+    // This mock route answers every request with a tool call: stop the turn.
+    await rt.api('session', 'cancel', { sessionId: child })
     await page.context().close()
   })
 

@@ -341,13 +341,15 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const design = seed(root, 'achromatic-imaging')
   const [first] = design.model_materials
-  Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass' })
+  Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass',
+    copied_from: { catalog_version: '2026-12-03.1', material_id: 'THE_BEST_GLASS', source_edition: 'datasheet' } })
   design.observations[0].medium = 'the-second-one-is-better'
   writeFileSync(join(root, 'design.json'), JSON.stringify(design))
   const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
   t.after(() => bridge.close())
   const shown = await bridge.call<Row>('neutral', { files: [join(root, 'design.json')] })
-  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one/)
+  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one|THE_BEST_GLASS/)
+  assert.deepEqual(shown.model_materials[0].copied_from, { catalog_version: '2026-12-03.1' })
   assert.deepEqual(shown.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
   assert.deepEqual(shown.model_materials[0].dispersion, first.dispersion)
   const media: string[] = shown.optical_models.flatMap((model: Row) => model.model.media ?? [])

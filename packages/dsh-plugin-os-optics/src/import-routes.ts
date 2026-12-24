@@ -12,8 +12,8 @@
  *
  * After a finished import that carries conversations, the continuation runs once by itself when the session runtime
  * is up (the launcher imports before the Host starts); after an undo, the older folder's workspace entries that have no
- * conversation left are taken off the list once, and kept continued conversations whose model the undo removed are set
- * to the model for new chats (or recorded for the user to choose) once.
+ * conversation left are taken off the list once, and kept continued conversations whose model the undo removed are
+ * recorded once for the user to choose a model in.
  */
 import {
   IMPORT_CONTINUE_PATH, IMPORT_REQUEST_PATH, IMPORT_ROLLBACK_PATH, IMPORT_STATUS_PATH, IMPORT_ID, SESSION_ID,

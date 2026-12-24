@@ -126,8 +126,12 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
 
   async function prompt(sessionId: string, text: string, steps: unknown[][], final: string): Promise<Rec[]> {
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text: `${text} ${scriptMarker({ steps, final })}` }] })
-    return rt.waitForTrace(sessionId, t => ended(t) && JSON.stringify(t).includes(final)
-      && rt.childTraces(sessionId).every(c => ended(c.trace)), { timeoutMs: 120_000 })
+    // A helper runs beside its lead, so the lead can finish before the helper's conversation is on disk.
+    const helpers = steps.flat().filter(call => (call as { tool?: string }).tool === 'subagent').length
+    return rt.waitForTrace(sessionId, t => {
+      const children = rt.childTraces(sessionId)
+      return ended(t) && JSON.stringify(t).includes(final) && children.length >= helpers && children.every(c => ended(c.trace))
+    }, { timeoutMs: 120_000 })
   }
   /** A new conversation of one scripted lead; its trace once the final text is there. */
   async function converse(ws: Workspace, text: string, steps: unknown[][], final: string): Promise<{ id: string; trace: Rec[] }> {

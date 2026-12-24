@@ -15,10 +15,9 @@
  */
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
 import { pluginTarball } from '../support/plugin-tarball.ts'
@@ -211,7 +210,9 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth, 'Reset gives the product default back')
   })
 
-  test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', async (t) => {
+  test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', {
+    skip: process.platform === 'win32' && 'its commands are written for bash',
+  }, async (t) => {
     const fetches = 12
     const delay = 1500
     // Whole nanoseconds, cut to milliseconds here: `date +%3N` of uutils coreutils drops leading zeros (57 ms is "570").
@@ -288,8 +289,8 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
   })
 })
 
-describe('a resumed Session is never changed', { timeout: TIMEOUT }, () => {
-  test('a Session made in User-Directed and resumed after a restart in Autonomous keeps Agent Teams off', async () => {
+describe('a Session resumed after a restart', { timeout: TIMEOUT }, () => {
+  test('made in User-Directed and resumed in Autonomous: a used one keeps Agent Teams off, a blank one that New session reuses gets it', async () => {
     const clean = process.env.OS_OPTICS_WB_CLEAN
     delete process.env.OS_OPTICS_WB_CLEAN // the second runtime reopens the first one's data
     let first: Runtime | undefined
@@ -300,6 +301,11 @@ describe('a resumed Session is never changed', { timeout: TIMEOUT }, () => {
       await prompt(first, old, 'Design a relay lens pair. [os-optics-mock:harmless-tool]')
       await turnEnded(first, old)
       assert.equal(teamMode(first.sessionTrace(old)), undefined)
+      const blank = await create(first, LEAD_PRESET)
+      const off = await create(first, LEAD_PRESET)
+      await first.api('agentTeams', 'setEnabled', undefined, { args: { agentId: off, enabled: true } })
+      await first.api('agentTeams', 'setEnabled', undefined, { args: { agentId: off, enabled: false } })
+      assert.equal(teamMode(first.sessionTrace(blank)), undefined)
       await first.stop()
 
       // The same data, restarted; this Host's design mode is the default, Autonomous.
@@ -314,6 +320,13 @@ describe('a resumed Session is never changed', { timeout: TIMEOUT }, () => {
       const resumed = await first.waitForTrace(old, r => r.length > before && r.some(x => x.seq >= before && x.type === 'session/title'),
                                                { timeoutMs: 30_000 })
       assert.equal(teamMode(resumed), undefined, 'the resumed Session is unchanged')
+      // New session names the workspace's blank Session; the runtime resumes it instead of making another.
+      const workspaceId = first.registration.workspace.workspaceId
+      for (const [stored, wanted] of [[blank, true], [off, false]] as const) {
+        const again = await second.api('session', 'create', { workspaceId, sessionId: stored, agentPreset: LEAD_PRESET })
+        assert.equal(again.sessionId, stored, 'reused, not replaced')
+        assert.equal(teamMode(first.sessionTrace(stored)), wanted)
+      }
     } finally {
       await second?.stop()
       await first?.stop()
@@ -327,8 +340,9 @@ describe('a resumed Session is never changed', { timeout: TIMEOUT }, () => {
 
 /** The trace file of a Session under a DSH home (the second runtime writes into the first one's home). */
 function findTrace(dshHome: string, sessionId: string): string {
-  const out = execFileSync('find', [join(dshHome, 'sessions'), '-path', `*/${sessionId}/session.v*.jsonl`], { encoding: 'utf8' })
-  const file = out.trim().split('\n').filter(Boolean).sort().at(-1)
+  const sessions = join(dshHome, 'sessions')
+  const file = readdirSync(sessions, { recursive: true, encoding: 'utf8' })
+    .filter(path => basename(dirname(path)) === sessionId && /^session\.v\d+\.jsonl$/.test(basename(path))).sort().map(path => join(sessions, path)).at(-1)
   if (file === undefined) throw new Error(`no trace for ${sessionId}`)
   return file
 }

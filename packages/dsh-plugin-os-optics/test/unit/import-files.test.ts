@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   RENAME_RETRIES, RENAME_RETRY_MS, cancelPending, importEnv, preflight, readPending, sameOrNested, statusView, writeImportRequest, writeJsonAtomic,
   writeRollbackRequest, writeContinued, writeJournal,
@@ -56,7 +56,7 @@ function bundleFolder(root: string, version: string, sessions: number): string {
 test('the Host environment: an absolute data folder makes the import available; the shell decides restart wording', () => {
   assert.equal(importEnv({}).dataDir, undefined)
   assert.equal(importEnv({ OS_OPTICS_DATA_DIR: 'relative/data' }).dataDir, undefined)
-  assert.equal(importEnv({ OS_OPTICS_DATA_DIR: '/x/data' }).dataDir, '/x/data')
+  assert.equal(importEnv({ OS_OPTICS_DATA_DIR: resolve('/x/data') }).dataDir, resolve('/x/data'))
   assert.equal(importEnv({ OS_OPTICS_SHELL: 'desktop' }).shell, 'desktop')
   assert.equal(importEnv({ OS_OPTICS_SHELL: 'anything' }).shell, 'portable')
 })

@@ -83,6 +83,7 @@ const RULES = [
     match: src('autonomy-guard\\.ts|team-observer\\.ts|delivery-review\\.ts|farema\\.ts|progress-updates\\.ts') },
   { area: 'design binding', specs: [...DESIGN, 'attribution'], match: src('design-binding(?:-contract)?\\.ts') },
   { area: 'stop', specs: ['design-stop'], match: src('design-stop(?:-contract)?\\.ts') },
+  { area: 'run status', specs: ['run-status', 'design-stop'], match: src('run-outcome\\.ts|client/run-status\\.ts') },
   { area: 'policy', specs: ['design-mode', 'progress-updates', 'negative-control'], match: src('policy(?:-contract|-host)?\\.ts') },
   { area: 'run publication', specs: ['attribution', 'viewer-pane'], match: src('run-publish\\.ts') },
   { area: 'model connection', specs: [...START, 'import-undo-model'], match: src('connection-(?:check|test)\\.ts|default-model\\.ts') },
@@ -219,6 +220,8 @@ export function gate(needs) {
   const result = (job) => needs?.[job]?.result ?? 'missing'
   if (result('plan') !== 'success') problems.push(`plan: ${result('plan')}, so nothing says what had to run`)
   if (result('checks') !== 'success') problems.push(`checks: ${result('checks')}, expected success`)
+  // On Windows only when the run asked for it.
+  if (!['success', 'skipped'].includes(result('windows'))) problems.push(`windows: ${result('windows')}, expected success or skipped`)
   const integration = needs?.plan?.outputs?.integration
   if (integration !== 'true' && integration !== 'false') problems.push(`plan: its integration output is ${JSON.stringify(integration)}`)
   const browser = needs?.plan?.outputs?.browser
