@@ -341,7 +341,7 @@ test('Plugins and Settings stay until the user leaves them, with no Viewer work 
   const parked = page.locator('[data-os-optics-viewer-parked]')
   await expect(parked).not.toBeInViewport()
   expect(await parked.boundingBox()).toMatchObject({ width: size!.width, height: size!.height })
-  expect(await parked.locator('iframe').evaluate((el) => { el.focus(); return document.activeElement === el })).toBe(false)
+  expect(await visibleFrame(page).evaluate((el) => { el.focus(); return document.activeElement === el })).toBe(false)
   await page.screenshot({ path: shotPath('nav-06-plugins', info.outputDir) })
 
   await page.getByRole('button', { name: 'Account menu' }).click()
