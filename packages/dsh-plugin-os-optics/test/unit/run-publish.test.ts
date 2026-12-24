@@ -136,6 +136,58 @@ test('PowerShell: continued lines, variables, Join-Path, loops and blocks', () =
   for (const command of ['"', "os-optics 'x", '(', '{'.repeat(4000), '('.repeat(4000), '$(', '`', '$', '@"\n', 'foreach ($x in']) assert.deepEqual(ps(command), [], command.slice(0, 20))
 })
 
+test('bash: runs behind other words, continued lines, here-documents, comments, variables and loops', () => {
+  const sh = (command: string) => publishRequests(command, '/w', 'linux')
+  const run = [{ runDir: '/w/r', project: '/w/p.json' }]
+  const document = JSON.stringify({ surfaces: Array.from({ length: 400 }, (_, i) => ({ id: `s${i}`, note: "it's; a | b" })) }, null, 1)
+  assert.ok(document.length > MAX_COMMAND_CHARS)
+  for (const command of [
+    'timeout 600 os-optics project run p.json --out-dir r',
+    'MPLBACKEND=Agg timeout -k 5 --signal=INT 10m os-optics project run p.json --out-dir r',
+    'time os-optics project run p.json --out-dir r',
+    'nohup nice -n 5 os-optics project run p.json --out-dir r > r.log 2>&1',
+    'env A=1 B=2 os-optics project run p.json --out-dir r',
+    'uv run os-optics project run p.json --out-dir r',
+    'os-optics project run p.json \\\n  --progress none \\\n  --out-dir r',
+    'timeout 600 os-optics project run p.json \\\r\n  --out-dir \\\r\n  r',
+    `cat > p.json <<'EOF'\n${document}\nEOF\nos-optics project run p.json --out-dir r`,
+    "python3 - <<PY && os-optics project run p.json --out-dir r\nprint('don\\'t')\nPY",
+    "# don't overwrite the earlier run; os-optics project run x.json --out-dir y\nos-optics project run p.json --out-dir r # it's done",
+    'OUT=r; os-optics project run p.json --out-dir "$OUT"',
+    'export BASE=/w OUT=r && os-optics project run ${BASE}/p.json --out-dir "$BASE/$OUT"',
+    'PY=/v/bin/python; $PY -m os_optics project run p.json --out-dir "$PWD/r"',
+    '"$HOME/v/bin/os-optics" project run p.json --out-dir r',
+    'if os-optics project run p.json --out-dir r; then echo ok; else echo no; fi',
+    'if [ -f p.json ]; then os-optics project run p.json --out-dir r; fi',
+    '! os-optics project run p.json --out-dir r',
+    '(cd sub && ls); os-optics project run p.json --out-dir r',
+    '(cd / && cd w && os-optics project run p.json --out-dir r)',
+    'result=$(os-optics project run p.json --out-dir r 2>&1); echo "$result" | tail -3',
+    'echo "$(cd sub; echo ")")" && os-optics project run p.json --out-dir r',
+    "bash -lc 'cd /w && os-optics project run p.json --out-dir r'",
+    "timeout 60 bash -c 'OUT=r; os-optics project run p.json --out-dir $OUT'",
+  ]) assert.deepEqual(sh(command), run, command.slice(0, 200))
+  // One run per value of a loop that is written out.
+  const each = (...names: string[]) => names.map(n => ({ runDir: `/w/runs/${n}`, project: `/w/${n}.json` }))
+  const body = 'os-optics project run "$n.json" --out-dir "runs/${n}"'
+  assert.deepEqual(sh(`for n in a b; do ${body}; done`), each('a', 'b'))
+  assert.deepEqual(sh(`for n in a b\ndo\n  mkdir -p runs\n  if ! ${body}; then\n    break\n  fi\ndone | tail; n=c; ${body}`), each('a', 'b', 'c'))
+  for (const list of ['1 2 3', '{1..3}', '$(seq 3)', '$(seq 1 3)', '{1,2,3}', '$NAMES']) {
+    assert.deepEqual(sh(`NAMES="1 2 3"; for n in ${list}; do ${body}; done`), each('1', '2', '3'), list)
+  }
+  assert.deepEqual(sh('for a in x y; do for b in 1 2; do os-optics project run p.json --out-dir $a$b; done; done; os-optics project run p.json --out-dir z')
+    .map(r => r.runDir), ['/w/x1', '/w/x2', '/w/y1', '/w/y2', '/w/z'])
+  // Many runs on one line.
+  assert.equal(sh(Array.from({ length: 20 }, (_, i) => `os-optics project run p${i}.json --progress none --out-dir r${i} > r${i}.log 2>&1`).join('\n')).length, 20)
+  // A folder the line does not show names no run, nor does text that is no command.
+  for (const command of ['os-optics project run p.json --out-dir $OUT', 'os-optics project run p.json --out-dir "$(mktemp -d)"',
+    'os-optics project run p.json --out-dir "${OUT:-r}"', 'cd "$DIR" && os-optics project run p.json --out-dir r', 'for f in *.json; do os-optics project run $f --out-dir runs/$f; done',
+    "cat > run.sh <<'EOF'\nos-optics project run p.json --out-dir r\nEOF", 'echo "os-optics project run p.json --out-dir r"',
+    'timeout 600', 'env', 'for n in', 'for n in a; do', '$(', '"$(', '`', '${', '$', '((((', '))))']) assert.deepEqual(sh(command), [], command)
+  // PowerShell's here-string is input too.
+  assert.deepEqual(publishRequests(`@'\n${document}\n'@ | Set-Content p.json\nos-optics project run p.json --out-dir r`, '/w', 'linux', true), run)
+})
+
 test('parsing is bounded: a long line gives nothing, a command cut at the token bound is dropped', () => {
   const tail = ' && os-optics project run p.json --out-dir r'
   assert.deepEqual(publishRequests(`echo ${'x'.repeat(MAX_COMMAND_CHARS)}${tail}`, '/w', 'linux'), [])
@@ -144,7 +196,7 @@ test('parsing is bounded: a long line gives nothing, a command cut at the token 
   // `echo` + n words + the 7 tokens of the tail.
   assert.deepEqual(publishRequests(`echo ${words(MAX_TOKENS - 8)}${tail}`, '/w', 'linux'), [{ runDir: '/w/r', project: '/w/p.json' }])
   assert.deepEqual(publishRequests(`echo ${words(MAX_TOKENS - 7)}${tail}`, '/w', 'linux'), [])
-  assert.equal(shellTokens(words(500)).length, MAX_TOKENS)
+  assert.equal(shellTokens(words(MAX_TOKENS + 1)).length, MAX_TOKENS)
 })
 
 test('the status contract variable on the line: only `requirements` keeps the default contract', () => {

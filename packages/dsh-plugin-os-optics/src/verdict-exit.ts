@@ -11,7 +11,7 @@
  *   Under another status contract 1 and 2 can also mean "did not complete", so the document has to say it completed.
  * - The Kit: 1 and 2 with the `status` in {@link KIT_VERDICTS}. A refusal exits 4 and prints nothing on stdout.
  */
-import { MAX_COMMAND_CHARS, MAX_TOKENS, base, programArgs, segments, tokenize } from './command-line.ts'
+import { MAX_COMMAND_CHARS, MAX_TOKENS, base, commandText, programArgs, segments, tokenize } from './command-line.ts'
 
 /** The verdicts of the Kit's commands: the `status` they print, and the exit code that goes with it. */
 const KIT_VERDICTS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
@@ -63,24 +63,22 @@ export function verdictOf(command: string, exit: number | undefined, output: str
  * background, or an earlier command (another OS Optics one, or one that prints a file) could have printed the document.
  */
 function decidingCommand(command: string): string[] | undefined {
-  // Here-documents are input (`cat > spec.json <<'EOF'`), and a backslash at a line's end joins the next one.
-  const line = command.replace(/<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n(?:[^\n]*\n)*?[ \t]*\2(?=\n|$)/g, '$3').replace(/(\s)\\\r?\n/g, '$1')
+  const line = commandText(command)
   if (line.length > MAX_COMMAND_CHARS) return undefined
   const { tokens, truncated } = tokenize(line, MAX_TOKENS)
   if (truncated) return undefined
-  const all = segments(tokens, false).filter(segment => !segment.words[0]!.startsWith('#'))
+  const all = segments(tokens, false)
   const last = all.pop()
   if (last === undefined || (last.after !== undefined && last.after !== ';' && last.after !== '\n')) return undefined
   let piped = false
   for (const { words, after } of all) {
     if (after === '&') return undefined
-    const plain = withoutTimer(words)
-    if (programArgs(plain, 'os_optics') !== undefined || programArgs(plain, 'os_optics_kit') !== undefined) return undefined
+    if (programArgs(words, 'os_optics') !== undefined || programArgs(words, 'os_optics_kit') !== undefined) return undefined
     // (`cat` alone wrote a here-document into a file; what goes into a pipe is not on stdout)
     if (after !== '|' && (words.length > 1 || piped) && PRINTS_FILES.has(base(words[0]!))) return undefined
     piped = after === '|'
   }
-  return withoutTimer(last.words)
+  return last.words
 }
 
 /** What a tool that failed writes on stderr: the Kit's and the Engine's error document, or Python's own words. */
@@ -119,15 +117,6 @@ function firstLines(words: readonly string[]): number | undefined {
   if (at < 0) return undefined
   const value = words[at]!.includes(':') ? words[at]!.split(':')[1]! : words[at + 1] ?? ''
   return /^[1-9]\d{0,5}$/.test(value) ? Number(value) : undefined
-}
-
-/** `time CMD` and `timeout [options] DURATION CMD` exit with the code of CMD. */
-function withoutTimer(words: string[]): string[] {
-  if (words[0] === 'time') return words.slice(1)
-  if (words[0] !== 'timeout') return words
-  let i = 1
-  while (words[i]?.startsWith('-') === true) i += words[i] === '-k' || words[i] === '-s' ? 2 : 1
-  return words.slice(i + 1)
 }
 
 /** Whether the Engine's document says that the calculation completed. */

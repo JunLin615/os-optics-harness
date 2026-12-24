@@ -31,7 +31,8 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix, win32 } from 'node:path'
-import { ASSIGNMENT, MAX_COMMAND_CHARS, MAX_TOKENS, base, programArgs, segments, tokenize, type Segment } from './command-line.ts'
+import { bashCommands } from './bash-line.ts'
+import { MAX_COMMAND_CHARS, MAX_TOKENS, base, commandStart, commandText, programArgs, segments, tokenize, type Segment } from './command-line.ts'
 import { hostCallEnv, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import type { DesignBinding } from './design-binding-contract.ts'
 import { UNKNOWN, powershellCommands } from './powershell-line.ts'
@@ -84,17 +85,23 @@ function changedDirectory(words: readonly string[]): string | undefined {
 }
 
 /**
- * A command that runs another command line: `cmd /c ...` (`/s`, `/q`, `/d` ... before it; `/k` too) and `powershell` /
- * `pwsh` with `-Command` (or any prefix of it, `-c`), after their other options. Returns the index of the wrapped
- * command's first word, whether PowerShell reads it, and the folder PowerShell's `-WorkingDirectory` names.
+ * A command that runs another command line: `cmd /c ...` (`/s`, `/q`, `/d` ... before it; `/k` too), `powershell` /
+ * `pwsh` with `-Command` (or any prefix of it, `-c`), after their other options, and `bash -c '...'` (`-lc`; `sh` too).
+ * Returns the index of the wrapped command's first word, the shell that reads it, and the folder PowerShell's
+ * `-WorkingDirectory` names.
  */
-function wrapper(words: readonly string[]): { from: number; pwsh: boolean; workdir?: string } | undefined {
-  let i = 0
-  while (i < words.length && ASSIGNMENT.test(words[i]!)) i++
+function wrapper(words: readonly string[]): { from: number; shell: Shell; workdir?: string } | undefined {
+  let i = commandStart(words)
   const name = base(words[i] ?? '')
+  if (/^(ba|z|da)?sh(\.exe)?$/.test(name)) {
+    for (i++; i < words.length && words[i]!.startsWith('-'); i++) {
+      if (/^-[a-z]*c$/.test(words[i]!)) return i + 1 < words.length ? { from: i + 1, shell: 'bash' } : undefined
+    }
+    return undefined
+  }
   if (name === 'cmd' || name === 'cmd.exe') {
     for (i++; i < words.length && words[i]!.startsWith('/'); i++) {
-      if (/^\/[ck]$/i.test(words[i]!)) return i + 1 < words.length ? { from: i + 1, pwsh: false } : undefined
+      if (/^\/[ck]$/i.test(words[i]!)) return i + 1 < words.length ? { from: i + 1, shell: 'cmd' } : undefined
     }
     return undefined
   }
@@ -103,7 +110,7 @@ function wrapper(words: readonly string[]): { from: number; pwsh: boolean; workd
     for (i++; i < words.length && words[i]!.startsWith('-'); i++) {
       const option = words[i]!.toLowerCase()
       if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(option)) {
-        return i + 1 < words.length ? { from: i + 1, pwsh: true, ...(workdir === undefined ? {} : { workdir }) } : undefined
+        return i + 1 < words.length ? { from: i + 1, shell: 'pwsh', ...(workdir === undefined ? {} : { workdir }) } : undefined
       }
       if (PWSH_VALUE_OPTIONS.has(option)) {
         if (option === '-workingdirectory' || option === '-wd') workdir = words[i + 1]
@@ -126,10 +133,12 @@ function wrappedLines(words: readonly string[], raw: string): string[] {
   return [...new Set(out)]
 }
 
-/** Runs one line may name at most (a PowerShell loop names one per value). */
+/** Runs one line may name at most (a loop names one per value). */
 const MAX_REQUESTS = 64
+/** Whose rules read a line. `cmd` also reads PowerShell inside another shell: words and separators only. */
+type Shell = 'bash' | 'pwsh' | 'cmd'
 
-function parseLine(command: string, cwd: string, platform: NodeJS.Platform, pwsh: boolean, depth: number, out: PublishRequest[]): void {
+function parseLine(command: string, cwd: string, platform: NodeJS.Platform, shell: Shell, depth: number, out: PublishRequest[]): void {
   const paths = platform === 'win32' ? win32 : posix
   const state = { folder: cwd, variables: new Map<string, string>() }
   /** `path` from the folder the line stands in; undefined when the line does not show it. */
@@ -138,7 +147,7 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, pwsh
     if (paths.isAbsolute(path)) return paths.resolve(path)
     return state.folder === UNKNOWN ? undefined : paths.resolve(state.folder, path)
   }
-  const visit = ({ words, starts, ends }: Segment): void => {
+  const visit = ({ words, starts, ends }: Pick<Segment, 'words' | 'starts' | 'ends'>): void => {
     if (words.length === 0) return
     const moved = changedDirectory(words)
     if (moved !== undefined) { state.folder = at(moved) ?? UNKNOWN; return }
@@ -147,9 +156,10 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, pwsh
       // One level: the wrapped line is parsed like a command line of its own, from this folder.
       const folder = wrapped.workdir === undefined ? state.folder : at(wrapped.workdir) ?? UNKNOWN
       const raw = command.slice(starts[wrapped.from], ends.at(-1))
-      for (const line of wrappedLines(words.slice(wrapped.from), raw)) {
+      const inner = wrapped.shell === 'pwsh' && shell !== 'pwsh' ? 'cmd' : wrapped.shell
+      for (const line of inner === 'bash' ? [words[wrapped.from]!] : wrappedLines(words.slice(wrapped.from), raw)) {
         const found: PublishRequest[] = []
-        parseLine(line, folder, platform, pwsh && wrapped.pwsh, depth + 1, found)
+        parseLine(line, folder, platform, inner, depth + 1, found)
         if (found.length > 0) { out.push(...found); break }
       }
       return
@@ -178,7 +188,8 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, pwsh
       ...(contract === undefined ? {} : { statusContract: contract }),
     })
   }
-  if (pwsh) { powershellCommands(command, state, visit); return }
+  if (shell === 'pwsh') { powershellCommands(command, state, visit); return }
+  if (shell === 'bash') { bashCommands(command, state, visit); return }
   const { tokens, truncated } = tokenize(command, MAX_TOKENS)
   for (const segment of segments(tokens, truncated)) visit(segment)
 }
@@ -186,17 +197,18 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, pwsh
 /**
  * The runs a shell command line wrote with `os-optics project run ... --out-dir D` (the CLI by any path or Windows
  * launcher name, the PowerShell call operator, or the Engine module through a Python), resolved against the call's
- * working directory `cwd` (and a `cd DIR` earlier on the line). One level of `cmd /c`, `powershell -Command` and
- * `pwsh -c` is unwrapped. Bounded: a line longer than {@link MAX_COMMAND_CHARS} gives nothing.
+ * working directory `cwd` (and a `cd DIR` earlier on the line). One level of `cmd /c`, `powershell -Command`, `pwsh -c`
+ * and `bash -c` is unwrapped. Bounded: a line longer than {@link MAX_COMMAND_CHARS} without its here-documents gives
+ * nothing. Variables and loops that the line writes out are followed; a run folder that it does not show (`$HOME`,
+ * `$env:X`, a command's output) names no run.
  * @param platform - whose path rules resolve the folders (Windows paths on `win32`).
- * @param pwsh - the line is PowerShell's (`powershell-line.ts` says what is read of it): a backslash is a plain
- *   character, a backtick continues a line, and variables the line sets are followed. A run folder that the line does
- *   not show (`$env:X`, a command's output) names no run.
+ * @param pwsh - the line is PowerShell's (`powershell-line.ts` says what is read of it), else `bash`'s (`bash-line.ts`).
  */
 export function publishRequests(command: string, cwd: string, platform: NodeJS.Platform = process.platform, pwsh = false): PublishRequest[] {
-  if (command.length > MAX_COMMAND_CHARS) return []
+  const line = commandText(command, pwsh)
+  if (line.length > MAX_COMMAND_CHARS) return []
   const out: PublishRequest[] = []
-  parseLine(command, cwd, platform, pwsh, 0, out)
+  parseLine(line, cwd, platform, pwsh ? 'pwsh' : 'bash', 0, out)
   return out
 }
 
