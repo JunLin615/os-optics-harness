@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { FAREMA_ENV, SHELL_TRIAL, readTrial } from '../../src/farema.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -233,19 +233,127 @@ test('the team record shows an end: a task instance end or close, a final review
   assert.equal(journalFacts(undefined).exists, false)
 })
 
-test('a review opened with --inputs is not dispatched: this Host mounts no frozen view; other prompts pass', async () => {
+/** A workspace record of reviews opened with `--inputs`, and the runtime around the lead and a helper S-r of it. */
+function viewRuntime() {
   const f = fakeRuntime()
-  const dispatch = (tool: string, prompt: string) => f.listeners.get('tools/pre-execute')!({ name: tool, agent: f.agents.get('S-lead'),
-    arguments: { name: 'reviewer', agent_preset: STAFF_PRESET, prompt } }, async () => ({ kind: 'allow' }))
-  for (const tool of ['subagent', 'subagent_fork']) {
-    for (const prompt of ['Read brief-initial.md in the supplied view.', 'Read .os-optics/designs/d-0a1b2c3d4e5f/team/reviews/R1/initial-tmpa_1/brief-initial.md and follow it.',
-      'Read C:\\w\\.os-optics\\team\\reviews\\R1\\initial-tmpa_1\\brief-initial.md and follow it.']) {
-      const decision = await dispatch(tool, prompt)
-      assert.deepEqual([decision.kind, decision.info?.code], ['deny', 'REVIEW_VIEW_UNSUPPORTED'], prompt)
-      assert.match(decision.reason, /without --inputs/)
-    }
+  const team = '.os-optics/team'
+  const events: Record<string, unknown>[] = []
+  const record = (event: Record<string, unknown>) => {
+    events.push({ schema: 'os-optics-kit.team.event', schema_version: 1, actor: { session: 'S-lead', root: 'S-lead' }, ...event })
+    mkdirSync(join(f.workspace, team), { recursive: true })
+    writeFileSync(join(f.workspace, team, 'journal.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n')
   }
-  assert.equal((await dispatch('subagent', 'Compare the initial view of the lens with brief-initial notes.')).kind, 'allow')
+  const open = (id: string, extra = {}) => {
+    const view = `${team}/reviews/${id}/initial-tmp${id}`
+    mkdirSync(join(f.workspace, view, 'inputs'), { recursive: true })
+    record({ type: 'review', action: 'start', id, kind: 'optical', packet: { view, brief: `${view}/brief-initial.md` }, ...extra })
+    return view
+  }
+  const helper = (id: string) => f.agents.set(id, { id, status: 'idle', session: { header: { id, origin: 'subagent', parentSession: 'S-lead', agentPreset: STAFF_PRESET } }, ctx: {} })
+  helper('S-r')
+  const pre = (agent: string, name: string, args: unknown) => f.listeners.get('tools/pre-execute')!({ name, agent: f.agents.get(agent), arguments: args }, async () => ({ kind: 'allow' }))
+  const dispatch = async (prompt: string, tool = 'subagent') => {
+    const decision = await pre('S-lead', tool, { name: 'reviewer', agent_preset: STAFF_PRESET, prompt })
+    return { code: decision.info?.code ?? decision.kind, reason: decision.reason as string }
+  }
+  const first = async (agent: string, prompt: string) => (await f.listeners.get('agent/pre-step')!({ agent: f.agents.get(agent) },
+    async () => ({ kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: prompt }] }] }))).messages
+  const folder = (agent: string, path: string | null = null) => f.listeners.get('working-directory/access')!({ agent: f.agents.get(agent), path }, async () => '/live')
+  return { ...f, team, record, open, helper, pre, dispatch, first, folder }
+}
+const BARE = 'Read brief-initial.md in the supplied view.'
+
+test('a frozen view goes to the review the record names; two open reviews are never guessed between', async () => {
+  const f = viewRuntime()
+  assert.equal((await f.dispatch('Compare the initial view of the lens with brief-initial notes.')).code, 'allow')
+  assert.equal((await f.dispatch(BARE)).code, 'REVIEW_VIEW_UNKNOWN')
+  // Another conversation's review is not meant by a prompt that names none.
+  f.open('R1', { actor: { session: 'S-other', root: 'S-other' } })
+  assert.equal((await f.dispatch(BARE)).code, 'REVIEW_VIEW_UNKNOWN')
+  const two = f.open('R2')
+  assert.equal((await f.dispatch(BARE, 'subagent_fork')).code, 'REVIEW_NOT_INDEPENDENT')
+  assert.equal((await f.dispatch(BARE)).code, 'allow')
+  assert.equal((await f.dispatch(`Read ${two}/brief-initial.md and follow it.`)).code, 'ALREADY_DISPATCHED', 'the same review by its path')
+  const three = f.open('R3')
+  const unclear = await f.dispatch(BARE)
+  assert.equal(unclear.code, 'REVIEW_VIEW_AMBIGUOUS')
+  // Each prompt the refusal offers is accepted as it stands.
+  const offered = [...unclear.reason.matchAll(/`(Read [^`]+)`/g)].map(m => m[1]!)
+  assert.deepEqual(offered.map(prompt => prompt.includes(two) ? 'R2' : prompt.includes(three) ? 'R3' : prompt), ['R2', 'R3'])
+  assert.equal((await f.dispatch(offered[1]!)).code, 'allow')
+  assert.equal((await f.dispatch(`${BARE} It is R2.`)).code, 'ALREADY_DISPATCHED')
+  // A view the record does not hold (an interrupted start leaves one), and a finished review.
+  assert.equal((await f.dispatch(`Read ${three}x/brief-initial.md and follow it.`)).code, 'REVIEW_VIEW_UNKNOWN')
+  f.record({ type: 'review', action: 'submit', id: 'R3', stage: 'final' })
+  assert.equal((await f.dispatch(offered[1]!)).code, 'REVIEW_VIEW_UNKNOWN')
+})
+
+test('the reviewer of a frozen view works beside it and sees nothing else of the workspace until its final judgement', async () => {
+  const f = viewRuntime()
+  const view = join(f.workspace, f.open('R1'))
+  const inbox = join(f.workspace, f.team, 'reviews/R1/inbox')
+  assert.equal(await f.folder('S-r'), '/live', 'not bound before its first step')
+  await f.dispatch(BARE)
+  const messages = await f.first('S-r', BARE)
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].source.kind, 'os-optics-review-view')
+  assert.ok(messages[1].content[0].text.includes(`read ${view}/brief-initial.md`))
+  assert.equal((await f.first('S-r', BARE)).length, 1, 'told once')
+  assert.equal(await f.folder('S-r'), inbox)
+  assert.ok(existsSync(inbox))
+  assert.equal(await f.folder('S-r', '/given'), '/live', 'a move is not redirected')
+  assert.equal(await f.folder('S-lead'), '/live')
+
+  const code = async (name: string, args: unknown) => { const d = await f.pre('S-r', name, args); return d.info?.code ?? d.kind }
+  const shell = (command: string) => code('bash', { command })
+  const live = join(f.workspace, 'designs/lens/main')
+  for (const command of [`cat ${view}/inputs/p.json`, 'ls; pwd', `cd ${view}/inputs && ls ..`, 'ls ../initial-tmpR1/inputs', 'sed -n 1,5p initial.md | grep a/b',
+    `os-optics project run ${view}/inputs/p.json --out-dir run`, `python3 -c "print(open('${view}/inputs/p.json').read())"`,
+    `cat > initial.md <<'EOF'\nThe limits ... leave ../margins and "a / b" open.\nEOF\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
+    assert.equal(await shell(command), 'allow', command)
+  }
+  for (const command of [`cat ${live}/p.json`, `cat ${f.workspace}/${f.team}/journal.jsonl`, 'cat ../../../journal.jsonl', 'ls ..', 'cd .. && ls', `cd ${view}/inputs && ls ../../..`,
+    `for f in ${live}/*; do cat "$f"; done`, `python3 - <<'EOF'\nprint(open('../../../journal.jsonl').read())\nEOF`, `python3 -c "open('${live}/p.json')"`, `bash -c "cat ${live}/p.json"`,
+    `grep -r spot ${join(f.workspace, '..')}`, 'cat "$DSH_OSO_DESIGN_DIR/p.json"', 'git log', 'os-optics-kit node log', 'bash -c "os-optics-kit node show HEAD --project"', 'python3 -m os_optics_kit requirement list',
+    'os-optics-kit team status', 'os-optics-kit team review submit R2 --stage initial initial.md', 'os-optics-kit team review history R1']) {
+    assert.equal(await shell(command), 'REVIEW_VIEW_ONLY', command)
+  }
+  assert.equal(await code('bash', { command: 'ls', workdir: live }), 'REVIEW_VIEW_ONLY')
+  assert.equal(await code('read', { file_path: `${view}/brief-initial.md` }), 'allow')
+  assert.equal(await code('read', { file_path: 'initial.md' }), 'allow')
+  assert.equal(await code('read', { file_path: `${live}/p.json` }), 'REVIEW_VIEW_ONLY')
+  symlinkSync(f.workspace, join(inbox, 'link'))
+  assert.equal(await code('read', { file_path: 'link/p.json' }), 'REVIEW_VIEW_ONLY')
+  assert.equal(await code('grep', { pattern: 'spot', path: f.workspace }), 'REVIEW_VIEW_ONLY')
+  assert.equal(await code('grep', { pattern: '../x' }), 'allow', 'a search text is no path')
+  assert.equal(await code('glob', { pattern: `${live}/**/*.json` }), 'REVIEW_VIEW_ONLY')
+  assert.equal(await code('requirement', { action: 'show' }), 'REVIEW_VIEW_ONLY')
+  assert.equal(await code('team_task_list', {}), 'REVIEW_VIEW_ONLY')
+
+  // Stage two: the released view is added, the live project stays out.
+  const history = `${f.team}/reviews/R1/history-tmp2`
+  f.record({ type: 'review', action: 'submit', id: 'R1', stage: 'initial' })
+  assert.equal(await shell('os-optics-kit team review history R1'), 'allow')
+  assert.equal(await shell('os-optics-kit team review history R1 --inputs x'), 'REVIEW_VIEW_ONLY')
+  assert.equal(await code('read', { file_path: join(f.workspace, history, 'brief-history.md') }), 'REVIEW_VIEW_ONLY')
+  f.record({ type: 'review-history', id: 'R1', packet: { view: history } })
+  assert.equal(await code('read', { file_path: join(f.workspace, history, 'brief-history.md') }), 'allow')
+  assert.equal(await shell(`cat ${live}/p.json`), 'REVIEW_VIEW_ONLY')
+  f.record({ type: 'review', action: 'submit', id: 'R1', stage: 'final' })
+  assert.equal(await shell(`cat ${live}/p.json`), 'allow')
+  assert.equal(await f.folder('S-r'), '/live')
+})
+
+test('after a restart the reviewer of a frozen view is found again by the notice in its Session', async () => {
+  const f = viewRuntime()
+  const view = f.open('R1')
+  const events = [
+    { type: 'user/message', data: { source: { kind: 'subagent' }, content: [{ type: 'text', text: BARE }] } },
+    { type: 'user/message', data: { source: { kind: 'os-optics-review-view' }, content: [{ type: 'text', text: `Its supplied view is ${f.workspace}/${view}: read ${f.workspace}/${view}/brief-initial.md` }] } },
+  ]
+  ;(f.ctx.get('sessionQuery') as { observeSession: unknown }).observeSession = async (id: string) => ({ events: id === 'S-r' ? events : [], inheritedEventCount: 0, [Symbol.dispose]() {} })
+  assert.equal(await f.folder('S-r'), join(f.workspace, f.team, 'reviews/R1/inbox'))
+  assert.equal((await f.observer.binding('S-r'))?.key, 'review:R1')
 })
 
 test('before its first judgement a review helper cannot open the team record, but may read its own brief', () => {
