@@ -92,6 +92,10 @@ The agent the user talks to is asked to write short progress updates while it wo
 - **Upgrading the runtime.** `npm run test:smoke` (group f) fails once the pinned runtime ships upstream's section. Then delete the backport and `NOTICE.md`, and decide two things: where the continuation sentence goes, and whether commanders and secretaries keep the upstream row they would inherit from `standard`. A runtime row of the same name in a preset's scope wins over this global one, so the guidance is never sent twice in the meantime.
 - Tests: `test/unit/progress-updates.test.ts` (who gets the text; the pinned system-prompt service: one section after the persona, empty for staff, a same-named scoped row wins, disposal), `test/integration/progress-updates.test.ts` (a real `dsh web` with the product composition: lead and standard guided once per request with the workspace instructions once; Chat, Creator and PTC not; staff, commander and secretary children not, and their reports reach the lead; a helper on the lead's preset inherits it; an update with a tool call continues to the final answer; negative control: an update without a tool call ends the turn) and `test/e2e/progress-updates.spec.ts` (below).
 
+## PowerShell on Windows
+
+On Windows every agent but Chat reads one more system-prompt section (`src/windows-shell-note.ts`): what Windows PowerShell 5.1, the shell of a stock Windows, does to redirected files, `2>&1` and a pipe cut with `Select-Object -First`, and how to write, read and shorten output instead. Other platforms get no section.
+
 ## Command-line runtime
 
 The OS Optics launcher loads `os-optics-headless.patch.yml` and the adjacent

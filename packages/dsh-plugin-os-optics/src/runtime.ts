@@ -7,6 +7,7 @@ import { installIdentityEnv, type IdentityContext } from './identity-env.ts'
 import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, type ObserverContext } from './team-observer.ts'
 import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner, type KitHostRunner } from './design-binding.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
+import { installWindowsShellNote } from './windows-shell-note.ts'
 
 interface SkillsService {
   registerProvider(factory: (control: Control) => ProjectSkillProvider): unknown
@@ -67,6 +68,8 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   }
   // Model-written progress updates for the lead and standard agents (backport of DSH progress-updates).
   installProgressUpdates(ctx as unknown as ProgressHostContext)
+  // On Windows: what the agent's PowerShell does to files and output.
+  installWindowsShellNote(ctx as unknown as ProgressHostContext)
   // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,
   // route, the choice or the automatic registration before the first write); its shell calls and the host's Kit calls
   // carry it (`DSH_OSO_DESIGN_*`) and run in its working folder (`working-directory/access`).
