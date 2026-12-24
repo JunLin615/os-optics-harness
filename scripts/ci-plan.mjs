@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// What the workbench workflow runs for a change, and whether everything it chose passed. The rules, budgets and
-// exceptions are in docs/ci.md. No dependencies: it runs before `npm ci`.
+// Which workbench tests cover a change, and whether every job of the workbench workflow passed. The workflow is started
+// by hand and runs everything (docs/ci.md); the choice by changed path is for local use. No dependencies: it runs before
+// `npm ci`.
 //
 //   node scripts/ci-plan.mjs [--base <ref>] [--landing] [--json]   plan the change <base>...HEAD (default origin/main)
 //   node scripts/ci-plan.mjs --gate                                check the finished jobs ($NEEDS: `toJSON(needs)`)
@@ -117,7 +118,7 @@ const RULES = [
   { area: 'test support', specs: 'all', unlessUnused: true, match: pkg('test/(?:support|fixtures)/.*') },
 ]
 
-/** Host files that speak to the Kit: hosted CI has no Kit, so these need the local check docs/ci.md describes. */
+/** Host files that speak to the Kit: hosted CI has no Kit, so only the local check in docs/ci.md covers these. */
 const KIT_FACING = src('(?:design-binding|run-publish|team-observer|delivery-review|farema|headless|workspace-viewer)(?:-contract)?\\.ts|(?:run-host|run-observation|team-control)/.*|client/(?:viewer-(?:auth|endpoint|pool|protocol)|layout-events)\\.ts')
 
 const seconds = (spec) => SECONDS[spec] ?? DEFAULT_SECONDS
@@ -199,9 +200,9 @@ export function plan({ files, specs, support, reach, problem, landing = false, r
   const skips = []
   if (!integration) skips.push(`integration tests: ${prose ? 'only prose changed' : 'nothing of the plugin changed'}`)
   if (skipped.length > 0) {
-    skips.push(`browser specs ${skipped.join(', ')}: ${landing && browser ? 'the pull request ran them on this tree' : browser ? 'no changed path selects them; they run when the pull request lands' : 'no product file changed'}`)
+    skips.push(`browser specs ${skipped.join(', ')}: ${landing && browser ? 'the pull request ran them on this tree' : browser ? 'no changed path selects them' : 'no product file changed'}`)
   }
-  skips.push(`tests against a real Kit: this workflow has none${kit ? '. THIS CHANGE TOUCHES THE KIT BOUNDARY: run scripts/check-upstream-mains.mjs and record its commits (docs/ci.md)' : ''}`)
+  skips.push(`tests against a real Kit: this workflow has none${kit ? '. THIS CHANGE TOUCHES THE KIT BOUNDARY: only scripts/check-upstream-mains.mjs covers it (docs/ci.md)' : ''}`)
   return {
     integration, browser, shards: jobs, specs: chosen, skipped, kit, reasons, skips,
     estimate: {

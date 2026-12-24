@@ -23,8 +23,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The parent commit is the base the runtime pin check compares the plugin version history with.
-          fetch-depth: 2
+          # With main and the history: the runtime pin check compares with the commit where the branch left main.
+          fetch-depth: 0
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -42,7 +42,11 @@ jobs:
 
       - name: Runtime pins agree (both packages, installed runtime, base plugin version)
         working-directory: .
-        run: node scripts/check-runtime-pins.mjs --require-installed dsh --base-ref HEAD^1
+        # On main itself that commit is HEAD, so its first parent is the base.
+        run: |
+          base=$(git merge-base HEAD origin/main)
+          if [ "$base" = "$(git rev-parse HEAD)" ]; then base='HEAD^1'; fi
+          node scripts/check-runtime-pins.mjs --require-installed dsh --base-ref "$base"
 
       - name: Check the generated GUI layers (design team, LAN-only)
         run: npm run check:generated

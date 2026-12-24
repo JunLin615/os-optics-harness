@@ -10,9 +10,11 @@ External contributions retain maintainer review. Publication needs separate auth
 
 No automatic suite starts on a pull request. Select the workflow and topic branch in Actions. For example, `gh workflow run workbench.yml --ref my-branch` requests plugin checks.
 
-- `workbench.yml` covers build, types, unit and integration tests, runtime pins and browser specs.
+- `workbench.yml` covers build, types, unit and integration tests, runtime pins and all browser specs.
 - `model-access.yml` exercises the pinned runtime against a loopback model stub.
 - `desktop.yml` checks the desktop patches against the upstream tag.
+
+To see which browser specs cover your committed changes, for example to run only those locally:
 
 ```sh
 git fetch origin && node scripts/ci-plan.mjs          # committed changes against origin/main
@@ -34,6 +36,9 @@ No routine runner minutes. Choose the relevant workflow for the question at hand
 ## Changing CI
 
 Keep expensive tests callable and report failures honestly.
+
+Name a new browser spec `test/e2e/<name>.spec.ts`: the browser jobs pass specs by name, so the plan fails on any other
+test file there.
 
 ## Measuring, and reacting to drift
 
