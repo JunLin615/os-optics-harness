@@ -7,12 +7,12 @@ Subject: [PATCH 25/25] Out of memory: a Host that ran out of memory says so in t
 ---
  apps/desktop/src/crash-report.ts   |   3 +
  apps/desktop/src/fatal-recovery.ts |  25 +++--
- apps/desktop/src/host-process.ts   |   6 +-
+ apps/desktop/src/host-process.ts   |  13 ++-
  apps/desktop/src/locale.ts         |   6 +-
- apps/desktop/src/main.ts           |   4 +
- apps/desktop/src/oso-host-exit.ts  | 159 +++++++++++++++++++++++++++++
+ apps/desktop/src/main.ts           |  12 ++-
+ apps/desktop/src/oso-host-exit.ts  | 203 +++++++++++++++++++++++++++++++++++++
  apps/desktop/tsconfig.client.json  |   3 +-
- 7 files changed, 194 insertions(+), 12 deletions(-)
+ 7 files changed, 249 insertions(+), 16 deletions(-)
  create mode 100644 apps/desktop/src/oso-host-exit.ts
 
 diff --git a/apps/desktop/src/crash-report.ts b/apps/desktop/src/crash-report.ts
@@ -37,7 +37,7 @@ index b4c01408483463d404198affe6d90d586fd7098d..5a07841e088952b8e1f0df0ec0215757
      '',
      '--- error ---',
 diff --git a/apps/desktop/src/fatal-recovery.ts b/apps/desktop/src/fatal-recovery.ts
-index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..6d68314d0cae30da3c3fe80153a6dbc2b675f013 100644
+index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..be24522a186f6ef260105d537aa8e900b9e3d7a4 100644
 --- a/apps/desktop/src/fatal-recovery.ts
 +++ b/apps/desktop/src/fatal-recovery.ts
 @@ -2,7 +2,8 @@
@@ -88,7 +88,7 @@ index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..6d68314d0cae30da3c3fe80153a6dbc2
      await this.waitForReport(report)
      let detail = desktopErrorState(error).message
 -    let message = messages.fatalSummary
-+    // OS Optics: an out-of-memory Host exit says so instead of quoting the Host's last log line as the cause.
++    // OS Optics: an out-of-memory exit says so instead of quoting the Host's last log line as the cause.
 +    let outOfMemory = osoOutOfMemoryFailure(error)
 +    let message = outOfMemory === undefined ? messages.fatalSummary : messages.osoOutOfMemorySummary
      for (;;) {
@@ -112,18 +112,32 @@ index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..6d68314d0cae30da3c3fe80153a6dbc2
      }
    }
 diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
-index 3eac24036c0b14817a436011a1fa01b4ddf2af57..9a69793388edc3fac128328fef2aa55edd7e30d8 100644
+index 3eac24036c0b14817a436011a1fa01b4ddf2af57..38362364dc9c1ec9cb3ad66484bddf9c2f0d0629 100644
 --- a/apps/desktop/src/host-process.ts
 +++ b/apps/desktop/src/host-process.ts
 @@ -6,6 +6,7 @@ import { join } from 'node:path'
  import { z } from 'zod'
  import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
  import { desktopNodeEnvironment } from './node-environment.ts'
-+import { osoClassifyHostExit } from './oso-host-exit.ts'
++import { osoBrokenHostChannel, osoClassifyHostExit } from './oso-host-exit.ts'
  import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
  
  /** The parts of a spawned Host process a {@link DesktopHostChannel} uses; a `ChildProcess` satisfies it. */
-@@ -330,8 +331,9 @@ export class DesktopHostProcess {
+@@ -275,7 +276,12 @@ export class DesktopHostProcess {
+     child.stderr?.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
+     child.stdout?.pipe(process.stdout)
+     const receivers = channels.map(channel => channel.attach(child, {
+-      fail: (error) => { this.fail(error) },
++      fail: (error) => {
++        // OS Optics: a send can fail because the Host is already going down; its exit, a moment later, says why (out of
++        // memory, for example), so that report comes first. Without an exit the failed send is the report.
++        if (!osoBrokenHostChannel(error) || this.exitPromise === undefined) this.fail(error)
++        else void exitsWithin(this.exitPromise, 1_000).then(() => { this.fail(error) })
++      },
+       stopping: () => this.stopping,
+     }))
+     child.on('message', (message: unknown) => {
+@@ -330,8 +336,9 @@ export class DesktopHostProcess {
      this.exitPromise = new Promise<void>((resolve) => {
        child.once('close', (code) => {
          const suffix = this.stderr.trim() === '' ? '' : `: ${this.stderr.trim()}`
@@ -163,14 +177,14 @@ index 20e7a04c8981255d90e3354a94077e48f122bd3b..8c0090aba8e7755a3fe3de77f6d1d5d6
  
  /** Resolve Electron's locale to one shipped Desktop dictionary. */
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 11bfc3d5b2d9d404cca83473950fec54f116ca58..a2926721aed30faa2c094d4b7ece0932d2d8db18 100644
+index 11bfc3d5b2d9d404cca83473950fec54f116ca58..eea6b9ebde907fdb84c4bed4319d69efd8b00710 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -79,6 +79,7 @@ import {
    type OsoThemeSource,
  } from './oso-startup.ts'
  import { OSO_STARTUP_IPC } from './oso-startup-ipc.ts'
-+import { osoOutOfMemoryReportSummary } from './oso-host-exit.ts'
++import { osoClassifyRendererExit, osoOutOfMemoryReportSummary, osoOutOfMemoryStartupError } from './oso-host-exit.ts'
  import { DesktopUpdateDialog, type UpdateDialogOptions } from './update-dialog.ts'
  import { readDesktopRuntime } from './runtime-tree.ts'
  import { DesktopBrowserGuests } from './browser-guests.ts'
@@ -178,7 +192,7 @@ index 11bfc3d5b2d9d404cca83473950fec54f116ca58..a2926721aed30faa2c094d4b7ece0932
  
  function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
    const directory = app.getPath('logs')
-+  // OS Optics: an out-of-memory Host exit opens the report with that cause and what to do.
++  // OS Optics: an out-of-memory exit opens the report with that cause and what to do.
 +  const summary = osoOutOfMemoryReportSummary(error, currentDesktopLocale().messages, resolveDesktopLocale('en').messages)
    const report = writeCrashReport(directory, {
      operationHistoryPlanned: !shuttingDown && !operationReportsStopping,
@@ -187,21 +201,45 @@ index 11bfc3d5b2d9d404cca83473950fec54f116ca58..a2926721aed30faa2c094d4b7ece0932
      phase: backendReady ? 'running' : 'startup',
      error,
      ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
+@@ -197,8 +201,10 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
+ function reportFatal(error: unknown, source: CrashReportSource): void {
+   console.error(error)
+   // OS Optics: a failure before the workspace opens replaces the startup page with the error state (the boot page
+-  // shows its own failures).
+-  if (!shuttingDown && !startupQuitRequested && source !== 'web-boot') startupFeedback?.fail(error)
++  // shows its own failures); an out-of-memory exit says so there too.
++  if (!shuttingDown && !startupQuitRequested && source !== 'web-boot') {
++    startupFeedback?.fail(osoOutOfMemoryStartupError(error, currentDesktopLocale().messages))
++  }
+   if (shuttingDown) {
+     // No dialog during shutdown, but the report still records what failed on the way out.
+     void persistCrashReport(error, source)
+@@ -1653,7 +1659,7 @@ async function main(): Promise<void> {
+       void textures.reset().catch((error: unknown) => { console.error('Shared texture cleanup failed', error) })
+       navigation = undefined
+       if (!quitting && !window.isDestroyed() && details.reason !== 'clean-exit') {
+-        reportFatal(new Error(`Desktop renderer exited: ${details.reason}`), 'renderer')
++        reportFatal(osoClassifyRendererExit(new Error(`Desktop renderer exited: ${details.reason}`), details), 'renderer')
+       }
+     })
+     return window
 diff --git a/apps/desktop/src/oso-host-exit.ts b/apps/desktop/src/oso-host-exit.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987ed3093569
+index 0000000000000000000000000000000000000000..2a04b70fab467702879436dd774521453dc7299d
 --- /dev/null
 +++ b/apps/desktop/src/oso-host-exit.ts
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,203 @@
 +/**
-+ * OS Optics: an out-of-memory Host exit says that it ran out of memory.
++ * OS Optics: an out-of-memory exit of the Host or of the window's renderer says that it ran out of memory.
 + *
 + * Upstream reports every Host exit as "dsh desktop host exited with <code>: <the Host's stderr tail>". When the Host
 + * runs out of memory its last stderr line is whatever it logged before (a model listing, a key check), so the
 + * recovery dialog and the crash report read like a model or key problem. The Host process marks such an exit
-+ * ({@link osoClassifyHostExit}); the recovery dialog then leads with "OS Optics ran out of memory" and what to do, and
-+ * the crash report starts with the same summary. The exit code and the stderr tail stay in the dialog's details and in
-+ * the report. Every other exit reads as before.
++ * ({@link osoClassifyHostExit}); the recovery dialog then leads with "OS Optics ran out of memory" and what to do, the
++ * crash report starts with the same summary, and before the workspace opens the startup window's error state says it too
++ * ({@link osoOutOfMemoryStartupError}). The exit code and the stderr tail stay in the details and in the report. When
++ * the whole computer is short of memory the window's renderer can go first: Electron then names the reason `oom`
++ * ({@link osoClassifyRendererExit}). Every other exit reads as before.
 + */
 +import { OSO_PRODUCT_DATA } from './oso-product.ts'
 +
@@ -246,7 +284,7 @@ index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987e
 +  return `${code === null ? '' : `exit code ${String(code)}, `}the Host reported "${quoted}"`
 +}
 +
-+/** The property an out-of-memory Host failure carries; the crash report's inspected error shows it. */
++/** The property an out-of-memory failure carries; the crash report's inspected error shows it. */
 +const MARK = 'osoOutOfMemory'
 +
 +/**
@@ -263,9 +301,34 @@ index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987e
 +}
 +
 +/**
++ * Mark a renderer exit error when Electron says the renderer ran out of memory; any other reason leaves it as it was.
++ * Other child processes (GPU, utilities) need no such mark: Electron restarts them and no failure is reported for them.
++ * @param error - The renderer exit error as upstream words it.
++ * @param details - Electron's `render-process-gone` details.
++ * @returns The same error.
++ */
++export function osoClassifyRendererExit(error: Error, details: { readonly reason: string; readonly exitCode: number }): Error {
++  if (details.reason === 'oom') {
++    Object.assign(error, { [MARK]: `Electron ended the window's renderer with the reason "oom" (exit code ${String(details.exitCode)})` })
++  }
++  return error
++}
++
++/** What a send to a process whose IPC channel is already gone fails with. */
++const BROKEN_CHANNEL = new Set(['EPIPE', 'ECONNRESET', 'ERR_IPC_CHANNEL_CLOSED'])
++
++/**
++ * @param error - A failure one of the Host's message channels reports.
++ * @returns Whether it only says that the Host is gone: the Host's exit, which follows, says why.
++ */
++export function osoBrokenHostChannel(error: Error): boolean {
++  return 'code' in error && typeof error.code === 'string' && BROKEN_CHANNEL.has(error.code)
++}
++
++/**
 + * @param error - A fatal failure: the Host's error, or an aggregate or cause chain that holds it.
 + * @param depth - Nesting already walked; the walk stops after eight levels.
-+ * @returns The out-of-memory evidence of a marked Host failure, else `undefined`.
++ * @returns The out-of-memory evidence of a marked failure, else `undefined`.
 + */
 +export function osoOutOfMemoryFailure(error: unknown, depth = 0): string | undefined {
 +  if (depth > 8 || typeof error !== 'object' || error === null) return undefined
@@ -334,6 +397,23 @@ index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987e
 +}
 +
 +/**
++ * The failure as the startup window's error state shows it (`osoStartupFailure`: `what` and `hint` in the app's
++ * language, then the technical text, whose end is kept): an out-of-memory failure leads with the cause and what to do,
++ * and its evidence follows the raw error.
++ * @param error - The fatal failure.
++ * @param messages - The app's dictionary.
++ * @returns The failure to show; any other failure unchanged.
++ */
++export function osoOutOfMemoryStartupError(
++  error: unknown, messages: OsoHostExitMessages & { readonly restartApplication: string },
++): unknown {
++  const evidence = osoOutOfMemoryFailure(error)
++  if (evidence === undefined) return error
++  const what = messages.osoOutOfMemorySummary
++  return Object.assign(new AggregateError([error, new Error(evidence)], what), { what, hint: osoOutOfMemoryAdvice(messages) })
++}
++
++/**
 + * The crash report's opening summary for an out-of-memory failure: the app's language, then English when the app
 + * shows another language, then the evidence.
 + * @param error - The fatal failure.
@@ -350,7 +430,7 @@ index 0000000000000000000000000000000000000000..092bf0ebca44b4a79df13b43d4b2987e
 +  if (evidence === undefined) return undefined
 +  const copy = (dictionary: typeof messages) => [dictionary.osoOutOfMemorySummary, osoOutOfMemoryAdvice(dictionary)]
 +  const lines = messages.osoOutOfMemorySummary === english.osoOutOfMemorySummary ? copy(english) : [...copy(messages), ...copy(english)]
-+  return [...lines, `Cause: ${evidence}. The full error and the Host's stderr tail follow below.`].join('\n')
++  return [...lines, `Cause: ${evidence}. The full error follows below.`].join('\n')
 +}
 diff --git a/apps/desktop/tsconfig.client.json b/apps/desktop/tsconfig.client.json
 index d094b63eb0311ce2387bd8611b0a239507ba8328..e787124a173b8687f0aa2a392c180fd0354be619 100644

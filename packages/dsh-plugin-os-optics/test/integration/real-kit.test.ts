@@ -4,7 +4,8 @@
  * - a bound requirement: the Host's run publication, the Kit's own recording of the run as a node, a committed run, and
  *   a solution and a derived requirement started through the Kit and seeded by it, each in its working folder;
  * - a FAREMA assignment: the Host and the Kit accept the same settings and compute the same digest (the Kit refuses a
- *   Host-started review whose digest differs).
+ *   Host-started review whose digest differs);
+ * - calculations that miss their requirement: their exit codes and documents still give their design signals.
  *
  * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`), and with a
  * Kit that has no `node lineage`.
@@ -12,14 +13,15 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { DesignBindings, kitSeeder, kitSolutionAnswer, newDesignId, runAction, type ActionRequest } from '../../src/design-binding.ts'
 import { FAREMA_ENV, readTrial } from '../../src/farema.ts'
 import { hostCallEnv } from '../../src/identity-env.ts'
 import { installRunPublish, type PublishOutcome } from '../../src/run-publish.ts'
-import { kitProcessEnv, resolveKitCommand, runKitProcess } from '../../src/team-observer.ts'
+import { classify, kitProcessEnv, resolveKitCommand, runKitProcess } from '../../src/team-observer.ts'
+import { bothWays } from '../support/shell-results.ts'
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
 const skip = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding os-optics and os-optics-kit'
@@ -142,4 +144,32 @@ test('a FAREMA assignment means the same to the Host and the real Kit: accepted 
     try { const trial = readTrial({ [FAREMA_ENV]: raw })!; host = [trial.requested, trial.effective, trial.sha256] } catch { /* refused */ }
     assert.deepEqual(answers[i], JSON.parse(JSON.stringify(host)), raw)
   })
+})
+
+test('calculations that miss their requirement give their design signals; refused ones give none', { timeout: 120_000, skip }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'oso-verdicts-'))
+  const env = kitMachine(root)
+  const sh = (command: string, exit: number, seen: string[] = []) => {
+    const done = spawnSync('bash', ['-c', command], { cwd: root, env, encoding: 'utf8', maxBuffer: 1 << 26 })
+    assert.equal(done.status, exit, `${command}: ${done.stdout.slice(0, 300)} ${done.stderr.slice(-600)}`)
+    const [live, stored] = bothWays({ command, exit, stdout: done.stdout, stderr: done.stderr }).map(call => classify(call, new Set(seen)))
+    assert.deepEqual(stored, live, command)
+    return [live!.signal?.kind, live!.branches]
+  }
+  sh('os-optics-kit cases copy interop-optimization --dest c', 0)
+  const at = existsSync(join(root, 'c', 'project.json')) ? 'c' : join('c', 'interop-optimization')
+  const project = JSON.parse(readFileSync(join(root, at, 'project.json'), 'utf8'))
+  project.targets[0].maximum = 1e-9
+  writeFileSync(join(root, at, 'miss.json'), JSON.stringify(project))
+  writeFileSync(join(root, at, 'pair.json'), JSON.stringify({ ...project, configurations: [{ configuration_id: 'a' }, { configuration_id: 'b' }] }))
+  writeFileSync(join(root, at, 'partial.json'), JSON.stringify({ ...project, compute_budget: { max_trace_steps: 1 } }))
+  const optimize = (spec: string, more: string) => `cd ${at} && os-optics-kit optimize studies/${spec}.json --workspace . --commit-best ${more}`
+  assert.deepEqual(sh(optimize('optimize-expander-infeasible', '--branch b --out o1'), 1, ['a']), ['unmet-after-optimisation', []])
+  assert.deepEqual(sh(optimize('optimize-expander', '--branch b --out o2 --max-evaluations 8'), 2, ['a']), ['routes', ['b']])
+  assert.deepEqual(sh(optimize('no-such-spec', '--branch b --out o3'), 4, ['a']), [undefined, []])
+  assert.deepEqual(sh(`cd ${at} && os-optics project run miss.json --out-dir r1`, 1), ['engine', []])
+  assert.deepEqual(sh(`cd ${at} && os-optics project run pair.json`, 1), ['engine', []])
+  assert.deepEqual(sh(`cd ${at} && os-optics project evaluate miss.json --outputs requirements`, 1), ['engine', []])
+  assert.deepEqual(sh(`cd ${at} && os-optics project run partial.json`, 3), [undefined, []])
+  assert.deepEqual(sh(`cd ${at} && os-optics project run partial.json --status-contract execution`, 1), [undefined, []])
 })

@@ -394,6 +394,8 @@ test('the bar\'s words in English and Chinese, singular and plural', () => {
   assert.deepEqual([designStopEn['stop.whole'], designStopZh['stop.whole']], ['Stop all work in this conversation', '停止本对话的全部工作'])
   assert.deepEqual([designStopEn['stop.wholeShort'], designStopZh['stop.wholeShort']], ['Stop all', '全部停止'])
   for (const dictionary of [designStopEn, designStopZh]) {
+    // The pill's accessible name starts with the label it shows (WCAG 2.5.3, Label in Name).
+    assert.ok(dictionary['stop.wholePill'].startsWith(dictionary['stop.wholeShort']))
     for (const [key, text] of Object.entries(dictionary)) assert.doesNotMatch(text, /whole design|整个设计/i, key)
   }
   assert.equal(designStopText(HIDDEN, tEn), '')

@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 24 Dec 2026 12:01:00 +0300
+Subject: [PATCH 28/28] Recommended automations name OS Optics
+
+---
+ .../client/ui-schedule/src/client/index.ts    |  6 +++--
+ .../client/ui-schedule/src/client/oso-copy.ts | 23 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+ create mode 100644 packages/client/ui-schedule/src/client/oso-copy.ts
+
+diff --git a/packages/client/ui-schedule/src/client/index.ts b/packages/client/ui-schedule/src/client/index.ts
+index 59aa484ed3e11490aacc5fb01e025373ba3a2b2f..fa567231d241d2c948cd557bac7df3a3a77800bf 100644
+--- a/packages/client/ui-schedule/src/client/index.ts
++++ b/packages/client/ui-schedule/src/client/index.ts
+@@ -62,6 +62,7 @@ import { TaskManagerIcon } from './TaskManagerIcon.tsx'
+ import { sessionLinkState } from './session-link.ts'
+ import { en, ja, es, fr, de, ru, pt, NS, zh, type ScheduleCatalogKey } from './locales.ts'
+ import { en as managerEn, ja as managerJa, es as managerEs, fr as managerFr, de as managerDe, ru as managerRu, pt as managerPt, zh as managerZh, type TaskManagerKey } from './task-manager-locales.ts'
++import { osoScheduleDictionaries } from './oso-copy.ts'
+ 
+ const MANAGER_NS = 'schedule.manager'
+ const PANEL_ID = 'schedules' as MainPanelId
+@@ -105,7 +106,8 @@ function inputCorrection(error: RemoteFailure): 'host.notFuture' | 'host.invalid
+  */
+ export function apply(ctx: ClientContext): void {
+   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-schedule: dictionaries')
+-  const managerDictionaries = {
++  // OS Optics: the recommended automations name OS Optics, not the runtime product (oso-copy.ts).
++  const managerDictionaries = osoScheduleDictionaries({
+     zh: managerZh,
+     en: managerEn,
+     ja: managerJa,
+@@ -114,7 +116,7 @@ export function apply(ctx: ClientContext): void {
+     de: managerDe,
+     ru: managerRu,
+     pt: managerPt,
+-  }
++  })
+   ctx.effect(() => ctx.locale.register(MANAGER_NS, managerDictionaries), 'ui-schedule: manager dictionaries')
+   const t = ctx.locale.bind(MANAGER_NS)
+   ctx.effect(() => ctx.sidebarRightTabs.register(scheduleTaskDefinition(t)), 'ui-schedule: task tab type')
+diff --git a/packages/client/ui-schedule/src/client/oso-copy.ts b/packages/client/ui-schedule/src/client/oso-copy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9bd0bcee18111682c4efba1e7490d383340c239
+--- /dev/null
++++ b/packages/client/ui-schedule/src/client/oso-copy.ts
+@@ -0,0 +1,23 @@
++/**
++ * OS Optics copy over the task-manager dictionaries (OS Optics patch series, see os-optics-harness desktop/README.md).
++ *
++ * One recommended automation, the plugin compatibility check, watches for new versions of "DSH", in its description
++ * and in the request it puts in the composer. In the OS Optics app that is OS Optics: the product name comes from the
++ * generated `oso-product.ts`. Every language keeps its own copy; other strings stay exactly the upstream ones.
++ */
++import { OSO_PRODUCT_NAME } from './oso-product.ts'
++
++/** The upstream product as these dictionaries name it. */
++const UPSTREAM_PRODUCT = /\bDSH\b/gu
++
++/**
++ * Every language's dictionary naming OS Optics. The input is not modified.
++ * @param dictionaries - upstream dictionaries by language.
++ * @returns the same languages and keys.
++ */
++export function osoScheduleDictionaries<T extends Readonly<Record<string, Readonly<Record<string, string>>>>>(dictionaries: T): T {
++  return Object.fromEntries(Object.entries(dictionaries).map(([language, dictionary]) => [
++    language,
++    Object.fromEntries(Object.entries(dictionary).map(([key, text]) => [key, text.replace(UPSTREAM_PRODUCT, OSO_PRODUCT_NAME)])),
++  ])) as T
++}
