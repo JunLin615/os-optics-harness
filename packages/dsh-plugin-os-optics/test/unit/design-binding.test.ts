@@ -330,11 +330,26 @@ test('a binding that appears while another is prepared is never overwritten: the
     store.bind('S-5', auto)
     return done
   }) as typeof store.prepare
-  const late = refused(await runAction(d, lead('S-5', ws), { action: 'continue', requirement: a.design }, 'user', true), 'DESIGN_BUSY')
+  const late = refused(await runAction(d, lead('S-5', ws), { action: 'continue', requirement: a.design }, 'user', true), 'CHOICE_SETTLED')
   assert.equal(late.error.message, `while this call ran, the runtime bound this conversation to requirement ${b.design}, solution s1; this call changed nothing. `
     + 'Work there, or call again to move the conversation')
   assert.deepEqual(store.bindingFor('S-5'), auto)
+  // A `new` or a `derive` that loses leaves neither a requirement nor a folder behind.
+  for (const [i, request] of [{ action: 'new', name: 'Telescope', statement: '200 mm F/8' }, { action: 'derive', source: a.design, name: 'Faster' }].entries()) {
+    store.prepare = (async (binding, options) => {
+      const done = await prepare(binding, options)
+      store.bind(`S-late-${i}`, auto)
+      return done
+    }) as typeof store.prepare
+    refused(await runAction(d, lead(`S-late-${i}`, ws), request as ActionRequest, 'user', true), 'CHOICE_SETTLED')
+  }
+  assert.deepEqual([listDesigns(ws).map(r => r.id).sort(), folders()], [[a.design, b.design].sort(), made])
+  // Nor does a `new` whose folder cannot be made; the same call works once it can.
+  store.prepare = (async () => { throw new Error('simulated: the disk is full') }) as typeof store.prepare
+  refused(await run(d, lead('S-6', ws), { action: 'new', name: 'Telescope', statement: '200 mm F/8' }), 'UNAVAILABLE')
+  assert.deepEqual([listDesigns(ws).length, store.bindingFor('S-6')], [2, undefined])
   store.prepare = prepare
+  assert.equal(ok(await run(d, lead('S-6', ws), { action: 'new', name: 'Telescope', statement: '200 mm F/8' })).reused, undefined)
 })
 
 test('variant (the earlier name of solution): a new solution of the bound requirement from the newest node of the current one', async () => {

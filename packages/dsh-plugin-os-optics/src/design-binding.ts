@@ -2468,6 +2468,14 @@ function writeRecord(workspace: string, record: DesignRecord): void {
   registrations++
 }
 
+/** Remove a registration whose binding was given up, unless something was written to it or a conversation works in it. */
+function discardRecord(deps: ActionDeps, workspace: string, id: string): void {
+  if (hasWrites(workspace, id)) return
+  for (const [, bound] of deps.store.entries()) if (bound.workspace === workspace && bound.design === id) return
+  try { rmSync(designDir(workspace, id), { recursive: true, force: true }) } catch { /* it stays listed */ }
+  registrations++
+}
+
 /**
  * Change a requirement's name and/or statement (its `design.json`, atomically; every other field kept, unknown ones
  * included). A changed statement moves the earlier one to `revisions` (dated now, oldest first, at most
@@ -2590,7 +2598,7 @@ export class BoundMeanwhile extends Error {
 function unavailable(action: ToolAction, error: unknown): Fail {
   if (error instanceof BoundMeanwhile) {
     const by = error.binding.origin === 'user' ? 'the user, in the workbench' : error.binding.origin === 'auto' ? 'the runtime' : 'another call of this conversation'
-    return fail(action, 'DESIGN_BUSY', `while this call ran, ${by} bound this conversation to requirement ${error.binding.design}, solution ${solutionOf(error.binding)}; `
+    return fail(action, 'CHOICE_SETTLED', `while this call ran, ${by} bound this conversation to requirement ${error.binding.design}, solution ${solutionOf(error.binding)}; `
       + 'this call changed nothing. Work there, or call again to move the conversation')
   }
   return fail(action, 'UNAVAILABLE', `${errorText(error)}; nothing changed. The same call would fail the same way: tell the user what could not be made, or choose another start point or name`)
@@ -2954,6 +2962,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     // The same request again before anything was written: the same requirement (a retried call, not a second one).
     const same = records.filter(r => r.created_by.root === caller.root && key(nameOf(r)) === key(name)
       && (key(statementOf(r)) === key(statement) || key(r.spec) === key(statement)) && !hasWrites(workspace, r.id)).at(-1)
+    let made: DesignRecord | undefined
     try {
       if (same !== undefined) {
         const solution = firstSolution ?? (current?.design === same.id ? solutionOf(current) : defaultSolution(workspace, same))
@@ -2961,9 +2970,11 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
           ? current : await bindTo(deps, caller.id, workspace, same, origin, { variant: solution }, { placeholder })
         return done(binding, { reused: true })
       }
-      const record = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
-      return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { placeholder }))
+      // Registered at once, so the same call made twice in one step finds it; removed again when nothing is bound.
+      made = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
+      return done(await bindTo(deps, caller.id, workspace, made, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { placeholder }))
     } catch (error) {
+      if (made !== undefined) discardRecord(deps, workspace, made.id)
       return unavailable(action, error)
     }
   }
@@ -4329,8 +4340,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
 
   ctx.inject(['connection'], (child) => {
     const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
-    const refuse = (status: number, code: DesignBindingErrorCode, message: string, candidates?: readonly DesignSummary[]): Response =>
-      json(status, { schema: DESIGN_BINDING_SCHEMA, v: 1, error: { code, message }, ...(candidates === undefined ? {} : { candidates }) } satisfies DesignBindingError)
+    const refuse = (status: number, code: DesignBindingErrorCode, message: string, candidates?: readonly DesignSummary[],
+                    state: Pick<DesignBindingError, 'binding' | 'design'> = {}): Response =>
+      json(status, { schema: DESIGN_BINDING_SCHEMA, v: 1, error: { code, message }, ...(candidates === undefined ? {} : { candidates }), ...state } satisfies DesignBindingError)
     child.effect(() => {
       const dispose = child.connection.fetch.register({
         path: DESIGN_BINDING_PATH,
@@ -4370,6 +4382,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       // requirement of a conversation that has none: nothing changes under running work, and a person who answers
       // the pending choice must not have to wait for the turn to end.
       const mutating = request.action !== 'status' && request.action !== 'list' && request.action !== 'rename'
+      const wasUnbound = store.bindingFor(id) === undefined
       // The last resort is registering a requirement for this conversation right now: the request is answered against
       // the binding that registration leaves (a click never overwrites it, nor it the click).
       const inFlight = mutating ? registering.get(id) : undefined
@@ -4377,10 +4390,23 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
         try { await inFlight } catch { /* the registration failed: the conversation is still unbound */ }
       }
       const unbound = store.bindingFor(id) === undefined
-      if (mutating && !unbound && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
-        return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns')
-      }
       const name = request.name ?? request.title
+      /** What the conversation is bound to now, as the answers and the refusals tell the page. */
+      const state = (): Pick<DesignBindingAnswer, 'binding' | 'design'> => {
+        const binding = store.bindingFor(id)
+        if (binding === undefined) return {}
+        return { binding, design: summaryOf(binding.workspace, readDesign(binding.workspace, binding.design)
+          ?? { schema: DESIGN_SCHEMA, v: 1, id: binding.design, title: binding.design, spec: '', created_at: binding.bound_at,
+               updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps, true) }
+      }
+      // A click made for a conversation without a requirement that has one now: it came after the last resort's
+      // registration, or it is the nameless "Start a new requirement" of a page that has not seen the binding yet.
+      if (mutating && !unbound && (wasUnbound || (request.action === 'new' && name === undefined))) {
+        return refuse(409, 'CHOICE_SETTLED', 'this conversation got a requirement before this request; nothing else was changed', undefined, state())
+      }
+      if (mutating && !unbound && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
+        return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns', undefined, state())
+      }
       const statement = request.statement ?? request.spec
       const action: ActionRequest = request.action === 'status' ? { action: 'current' }
         : request.action === 'variant' ? { action: 'variant', solution: request.variant ?? request.solution, from: request.from ?? request.base }
@@ -4398,16 +4424,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       }
       const result = await (pending ?? runAction(deps, caller, action, 'user', true))
       if (!result.ok) {
-        const status = result.error.code === 'DESIGN_NOT_FOUND' ? 404 : result.error.code === 'DESIGN_BUSY' || result.error.code === 'DESIGN_AMBIGUOUS' ? 409 : 400
-        return refuse(status, result.error.code, result.error.message, result.candidates)
+        const { code, message } = result.error
+        const settled = code === 'CHOICE_SETTLED'
+        const status = code === 'DESIGN_NOT_FOUND' ? 404 : settled || code === 'DESIGN_BUSY' || code === 'DESIGN_AMBIGUOUS' ? 409 : 400
+        return refuse(status, code, message, result.candidates, settled || code === 'DESIGN_BUSY' ? state() : {})
       }
-      const binding = store.bindingFor(id)
-      const design = binding === undefined ? undefined : summaryOf(binding.workspace, readDesign(binding.workspace, binding.design)
-        ?? { schema: DESIGN_SCHEMA, v: 1, id: binding.design, title: binding.design, spec: '', created_at: binding.bound_at,
-             updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps, true)
       const answer: DesignBindingAnswer = {
         schema: DESIGN_BINDING_SCHEMA, v: 1, kind: request.action, rootSessionId: id,
-        ...(binding === undefined ? {} : { binding }), ...(design === undefined ? {} : { design }),
+        ...state(),
         ...(request.action === 'list' ? { designs: result.designs ?? [] } : {}),
       }
       const choice = await pendingChoice(id)

@@ -835,11 +835,18 @@ test('gate-intent race: the person\'s click while the last resort registers wait
   release()
   allowed(await write)
   const answer = await click
-  // The registration came first: the click is answered against it (the conversation is working now), and it is not
-  // overwritten by the click either. One new requirement, one binding, one notice.
-  assert.deepEqual([answer.status, answer.body.error?.code], [409, 'DESIGN_BUSY'], JSON.stringify(answer.body))
+  // The registration came first: the click is told so, with the binding there is now, and it is not overwritten by the
+  // click either. One new requirement, one binding, one notice.
+  assert.deepEqual([answer.status, answer.body.error?.code], [409, 'CHOICE_SETTLED'], JSON.stringify(answer.body))
   const bound = h.store.bindingFor('S-lead')!
   assert.equal(bound.origin, 'auto')
+  assert.deepEqual([answer.body.binding, answer.body.design.title], [bound, nameOf(readDesign(ws, bound.design)!)])
+  // A page that has not seen the binding yet: its "Start a new requirement" is told the same, and its "Continue" gets
+  // the binding with the refusal of a conversation at work.
+  const second = await h.post({ action: 'new', rootSessionId: 'S-lead', locale: 'en' })
+  assert.deepEqual([second.status, second.body.error?.code, second.body.binding], [409, 'CHOICE_SETTLED', bound])
+  const third = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
+  assert.deepEqual([third.status, third.body.error?.code, third.body.binding], [409, 'DESIGN_BUSY', bound])
   assert.notEqual(bound.design, id)
   assert.equal(listDesigns(ws).length, 2)
   assert.equal(h.modeOf(lead), 'workspace-write')
