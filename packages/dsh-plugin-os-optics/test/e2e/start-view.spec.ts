@@ -197,7 +197,7 @@ test.describe('open an existing project', () => {
   let rt: Runtime
   let scratch: string
   test.beforeAll(async () => {
-    rt = await startRuntime('start-view-projects')
+    rt = await startRuntime('start-view-projects', { env: { DISPLAY: '', WAYLAND_DISPLAY: '' } })
     scratch = mkdtempSync(join(rt.root, 'folders-'))
   })
   test.afterAll(async () => { await rt?.stop() })
@@ -241,7 +241,7 @@ test.describe('open an existing project', () => {
 
     // A folder by its path: it becomes a project and opens.
     await start.locator('[data-os-optics-project-path]').fill(typed)
-    await start.locator('[data-os-optics-project-add]').click()
+    await start.locator('[data-os-optics-project-path]').press('Enter')
     await expect(start).toHaveCount(0)
     await reopen()
     await expect(where.locator('.oss-path')).toHaveText(realpathSync(typed))
@@ -251,6 +251,34 @@ test.describe('open an existing project', () => {
     await reopen()
     await expect(where.locator('.oss-path')).toHaveText(realpathSync(picked))
     await expect(projects).toHaveCount(4)
+    await page.context().close()
+  })
+
+  test('where no folder window can open, Choose folder says so and asks for the path', async ({ browser }) => {
+    const page = await startPage(browser, rt, { locale: 'zh-CN', colorScheme: 'light', size: SIZES[0]! })
+    await page.locator('[data-os-optics-start-toggle]').click()
+    const start = page.locator('[data-os-optics-start]')
+    await start.locator('[data-os-optics-entry="open"]').click()
+    await start.locator('[data-os-optics-project-choose]').click()
+    await expect(start.locator('[data-os-optics-no-chooser]')).toHaveText(startZh['projects.noChooser'])
+    await page.context().close()
+  })
+
+  test('the values for a local server: Copied is said of the value that was copied only', async ({ browser }) => {
+    const page = await startPage(browser, rt, { locale: 'en-US', colorScheme: 'light', size: SIZES[0]! })
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+    await page.locator('[data-os-optics-start-toggle]').click()
+    const card = page.locator('[data-os-optics-model-card]')
+    await card.locator('[data-os-optics-model-setup-toggle]').click()
+    await card.locator('[data-os-optics-setup-choice="local"]').click()
+    const copy = card.locator('.osw-copy:has([data-os-optics-preset-value="endpoint"])')
+    await copy.locator('button').click()
+    await expect(copy.locator('button')).toHaveText('Copied')
+    await card.locator('[data-os-optics-local-kind]').nth(1).click()
+    await expect(copy.locator('button')).not.toHaveText('Copied')
+    await copy.locator('button').click()
+    await expect(copy.locator('button')).toHaveText('Copied')
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await copy.locator('code').textContent())
     await page.context().close()
   })
 })
