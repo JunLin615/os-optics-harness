@@ -48,7 +48,7 @@ import { boundDesignOf, HIDDEN as DESIGN_BINDING_HIDDEN, teamActivityText, viewe
 import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingControl.tsx'
 import { DesignStopBar } from './DesignStopBar.tsx'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
-import { projectViewerPane } from './project-viewer-pane.ts'
+import { PROJECT_SLOW_MS, projectViewerPane } from './project-viewer-pane.ts'
 import { conversationRunStatus, sessionRunStatus, type RunStatus } from './run-status.ts'
 import { RUN_OUTCOME_KEY, type RunOutcome } from '../run-outcome.ts'
 
@@ -780,6 +780,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
                 onboarding={controls.onboarding}
                 project={projectViewer}
+                onProjectRetry={lease === undefined ? undefined : () => { lease.retry() }}
                 activity={activityText}
               />
             </>
@@ -968,7 +969,7 @@ const SAVE_NOTICE_MS = 6000
  * Entries render in insertion order and are only hidden, never moved, so a
  * cached Viewer keeps its document when it becomes visible again.
  */
-function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project, activity }: {
+function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project, onProjectRetry, activity }: {
   pool: ViewerPool
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
@@ -979,6 +980,8 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   onboarding: OnboardingControls
   /** What the OS Optics launcher says about the focused project's own Viewer (C10), when known. */
   project?: ProjectViewerStatus | undefined
+  /** Have the launcher try that Viewer again. */
+  onProjectRetry?: (() => void) | undefined
   /** The team activity line (Command Center, before the first scene), when something runs. */
   activity?: string | undefined
 }): ReactNode {
@@ -1027,6 +1030,14 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   const pane = projectPane?.text !== undefined
     ? { text: projectPane.text, offerHome: false, ...(projectPane.code === undefined ? {} : { code: projectPane.code }) }
     : ownViewer ? { ...poolPane, offerHome: false, hint: undefined } : poolPane
+  const coming = projectPane?.text === 'project.starting' || projectPane?.text === 'project.startingAgain'
+  const [slowFor, setSlowFor] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    if (!coming) return undefined
+    const timer = setTimeout(() => { setSlowFor(focusPath) }, PROJECT_SLOW_MS)
+    return () => { clearTimeout(timer); setSlowFor(undefined) }
+  }, [coming, focusPath])
+  const slow = coming && slowFor !== undefined && slowFor === focusPath
   const overlay = pane.text === undefined ? undefined : t(pane.text)
   const refusal = pane.code
   const offerHome = pane.offerHome
@@ -1073,6 +1084,10 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
           )
           : null}
         {pane.hint !== undefined ? <span className="osw-overlay-hint" data-os-optics-viewer-hint="">{t(pane.hint)}</span> : null}
+        {slow ? <span className="osw-overlay-status" role="status" data-os-optics-project-slow="">{t('project.slow')}</span> : null}
+        {projectPane?.retry === true && onProjectRetry !== undefined
+          ? <button type="button" className="osw-reset" data-os-optics-project-retry="" onClick={onProjectRetry}>{t('project.retry')}</button>
+          : null}
         {offerHome && homeRow !== undefined
           ? (
             <button type="button" className="osw-reset" data-os-optics-viewer-home="" onClick={() => { void onboarding.openProject(homeRow.workspaceId) }}>

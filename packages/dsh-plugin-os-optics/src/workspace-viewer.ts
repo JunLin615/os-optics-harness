@@ -9,6 +9,8 @@
  * - A lease ends when its window gives it back (Chat Only, the window's Viewer pool goes away), when nobody renewed
  *   it for LEASE_TTL_MS (the window closed or shows another project), or when its workspace leaves the list. A
  *   project is listed while any lease on it lasts; at most VIEWER_REQUEST_MAX, the most recently renewed first.
+ * - The launcher takes a project it gave up on (`failed`, `off`, `refused`) up again only after it saw it off the list.
+ *   So a retry, or a new lease on such a project, keeps it off the list until the launcher's status has dropped it.
  * - The Host writes the list atomically and reads the launcher's status back; it starts, stops and reads no process.
  *   Without a data folder (a plain runtime without the OS Optics launcher) or without a running launcher, the answer
  *   says `service: 'none'`.
@@ -49,6 +51,9 @@ export interface LeaseDeps {
 /** A status entry as the launcher writes it. */
 interface StatusEntry { readonly path: string; readonly state: string; readonly code?: string; readonly reason?: string }
 
+/** The launcher does nothing more about a project in one of these states while it stays listed. */
+const GIVEN_UP = new Set<string>(['failed', 'off', 'refused'])
+
 const STATUS_STATES = new Set<ProjectViewerState>(['starting', 'running', 'reused', 'off', 'refused', 'failed'])
 
 function readJson(file: string): unknown {
@@ -67,6 +72,8 @@ const defaultAlive = (pid: number): boolean => {
 /** The leases of this Host and the request file they make. */
 export class ProjectLeases {
   private readonly leased = new Map<string, Leased>()
+  /** Leased projects kept off the list until the launcher's status has dropped them (see `retry`). */
+  private readonly withheld = new Set<string>()
   private written: string | undefined
   private readonly deps: LeaseDeps
 
@@ -106,6 +113,8 @@ export class ProjectLeases {
     if (entry === undefined) {
       entry = { workspaceId, path, holders: new Map() }
       this.leased.set(key, entry)
+      // The launcher may not have seen yet that the last lease ended: its old answer must not stand for this one.
+      if (this.givenUp(path)) this.withheld.add(key)
     }
     entry.holders.set(holder, this.now())
     // The newest leases win: the least recently renewed project leaves the list.
@@ -114,6 +123,21 @@ export class ProjectLeases {
       this.leased.delete(oldest[0])
     }
     this.flush()
+  }
+
+  /**
+   * Renew a lease and have the launcher try again, when it gave up on this project.
+   * @param workspaceId - the workspace id.
+   * @param path - its folder, from the runtime's list.
+   * @param holder - the lease holder.
+   */
+  retry(workspaceId: string, path: string, holder: string): void {
+    if (this.givenUp(path)) this.withheld.add(this.key(path))
+    this.want(workspaceId, path, holder)
+  }
+
+  private givenUp(path: string): boolean {
+    return GIVEN_UP.has(this.launcherStatus()?.of(path)?.state ?? '')
   }
 
   /**
@@ -140,32 +164,55 @@ export class ProjectLeases {
   }
 
   /** Whether a workspace folder is listed now. */
-  listed(path: string): boolean { return this.leased.has(this.key(path)) }
+  listed(path: string): boolean { return this.leased.has(this.key(path)) && !this.withheld.has(this.key(path)) }
 
   /** The folders listed now, newest lease first. */
   list(): string[] {
-    return [...this.leased.values()].sort((a, b) => last(b) - last(a)).map(e => e.path)
+    return this.entries().map(e => e.path)
+  }
+
+  private entries(): Leased[] {
+    return [...this.leased].filter(([key]) => !this.withheld.has(key)).map(([, entry]) => entry).sort((a, b) => last(b) - last(a))
   }
 
   private serialize(): string {
-    const entries = [...this.leased.values()].sort((a, b) => last(b) - last(a))
-    return JSON.stringify(entries.map(e => ({ path: e.path, workspace_id: e.workspaceId })))
+    return JSON.stringify(this.entries().map(e => ({ path: e.path, workspace_id: e.workspaceId })))
   }
 
   private flush(): void {
     const dataDir = this.deps.dataDir
     if (dataDir === undefined) return
+    if (this.withheld.size > 0) {
+      const status = this.launcherStatus()
+      for (const key of this.withheld) {
+        const entry = this.leased.get(key)
+        if (entry === undefined || status?.of(entry.path) === undefined) this.withheld.delete(key)
+      }
+    }
     const text = this.serialize()
     const file = join(dataDir, VIEWER_REQUESTS_REL)
     // Unchanged list: nothing to write, unless the launcher removed the file meanwhile (a start clears an earlier
     // start's list, which this Host may have adopted), so a listed project is always on file.
-    if (text === this.written && (this.leased.size === 0 || existsSync(file))) return
-    if (this.leased.size === 0) {
+    const empty = text === '[]'
+    if (text === this.written && (empty || existsSync(file))) return
+    if (empty) {
       try { unlinkSync(file) } catch { /* nothing listed */ }
     } else {
       writeJsonAtomic(file, { schema: VIEWER_REQUESTS_SCHEMA, v: 1, workspaces: JSON.parse(text) as unknown })
     }
     this.written = text
+  }
+
+  /** The running launcher's status file, or undefined without a running launcher. */
+  private launcherStatus(): { readonly startup: unknown; of(path: string): StatusEntry | undefined } | undefined {
+    const dataDir = this.deps.dataDir
+    if (dataDir === undefined) return undefined
+    const doc = readJson(join(dataDir, VIEWER_STATUS_REL)) as { schema?: unknown; v?: unknown; pid?: unknown; startup?: unknown; workspaces?: unknown } | undefined
+    if (doc?.schema !== VIEWER_STATUS_SCHEMA || doc.v !== 1 || typeof doc.pid !== 'number' || !(this.deps.alive ?? defaultAlive)(doc.pid)) {
+      return undefined
+    }
+    const entries = Array.isArray(doc.workspaces) ? doc.workspaces as StatusEntry[] : []
+    return { startup: doc.startup, of: path => entries.find(w => typeof w?.path === 'string' && samePlace(w.path, path, this.windows)) }
   }
 
   /**
@@ -174,15 +221,11 @@ export class ProjectLeases {
    * @returns the answer for the client.
    */
   answer(path: string): ProjectViewerAnswer {
-    const dataDir = this.deps.dataDir
-    if (dataDir === undefined) return { service: 'none' }
-    const doc = readJson(join(dataDir, VIEWER_STATUS_REL)) as { schema?: unknown; v?: unknown; pid?: unknown; startup?: unknown; workspaces?: unknown } | undefined
-    if (doc?.schema !== VIEWER_STATUS_SCHEMA || doc.v !== 1 || typeof doc.pid !== 'number' || !(this.deps.alive ?? defaultAlive)(doc.pid)) {
-      return { service: 'none' }
-    }
-    if (typeof doc.startup === 'string' && samePlace(doc.startup, path, this.windows)) return { service: 'running', state: 'startup' }
-    const found = (Array.isArray(doc.workspaces) ? doc.workspaces as StatusEntry[] : [])
-      .find(w => typeof w?.path === 'string' && samePlace(w.path, path, this.windows))
+    const status = this.launcherStatus()
+    if (status === undefined) return { service: 'none' }
+    if (typeof status.startup === 'string' && samePlace(status.startup, path, this.windows)) return { service: 'running', state: 'startup' }
+    if (this.withheld.has(this.key(path))) return { service: 'running', state: 'requested' }
+    const found = status.of(path)
     if (found === undefined || !STATUS_STATES.has(found.state as ProjectViewerState)) {
       return { service: 'running', state: this.listed(path) ? 'requested' : 'released' }
     }
@@ -227,7 +270,7 @@ export interface WorkspaceViewerHostContext {
 const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
 
 /**
- * Answer one lease request (`POST {workspace_path, holder, want}`).
+ * Answer one lease request (`POST {workspace_path, holder, want, retry?}`).
  * @param leases - the list keeper.
  * @param registry - the runtime's workspace list, when available.
  * @param request - the request.
@@ -236,9 +279,10 @@ const json = (status: number, body: unknown): Response => Response.json(body, { 
 export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace | undefined, request: Request): Promise<Response> {
   let b: unknown
   try { b = await request.json() } catch { return json(400, { error: 'bad-request' }) }
-  const body = b as { workspace_path?: unknown; holder?: unknown; want?: unknown } | null
+  const body = b as { workspace_path?: unknown; holder?: unknown; want?: unknown; retry?: unknown } | null
   if (body === null || typeof body !== 'object' || typeof body.workspace_path !== 'string' || body.workspace_path.length > 4096
-    || !isAbsolute(body.workspace_path) || typeof body.holder !== 'string' || !HOLDER.test(body.holder) || typeof body.want !== 'boolean') {
+    || !isAbsolute(body.workspace_path) || typeof body.holder !== 'string' || !HOLDER.test(body.holder) || typeof body.want !== 'boolean'
+    || (body.retry !== undefined && typeof body.retry !== 'boolean')) {
     return json(400, { error: 'bad-request' })
   }
   if (registry === undefined) return json(409, { error: 'unavailable' })
@@ -250,7 +294,8 @@ export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace
   const path = resolve(workspace.path)
   // The OS Optics workspace has the launcher's own Viewer: it never takes one of the project slots.
   if (body.want && leases.answer(path).state === 'startup') return json(200, leases.answer(path))
-  if (body.want) leases.want(workspace.id, path, body.holder)
+  if (body.want && body.retry === true) leases.retry(workspace.id, path, body.holder)
+  else if (body.want) leases.want(workspace.id, path, body.holder)
   else leases.release(path, body.holder)
   return json(200, leases.answer(path))
 }

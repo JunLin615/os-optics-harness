@@ -80,7 +80,7 @@ These keep OS Optics state out of any existing DSH installation (`~/.dsh`, `~/.a
 
 ### Account sign-in as an optional provider feature
 
-Default onboarding has no DeepSeek account sign-in. A deployment that wants sign-in as an explicitly optional provider feature applies the opt-in groups `optionalAccount` and, for web and desktop, `optionalAccountGui`, after the other OS Optics overlays. A profile-layer edit cannot do it, because the overlay wins.
+Default onboarding has no DeepSeek account sign-in. A deployment that wants sign-in as an explicitly optional provider feature applies the opt-in groups `optionalAccount` and, for web and desktop, `optionalAccountGui`, after the other OS Optics overlays. A profile-layer edit cannot do it, because the overlay wins. Do not combine them with the LAN-only groups: they would add the cloud route `llm-deepseek-account` back. The OS Optics launcher never applies them.
 
 | Group | File | Profiles | Effect |
 | --- | --- | --- | --- |
@@ -275,7 +275,7 @@ A product release must still check this on a real air-gapped LAN:
 ## Known runtime facts
 
 - **Session-title side request.** The first turn of a session makes a second request to the same route and model, from entry `session-title-llm`. It carries no tools, and its output cap is `max_tokens: 4096` whatever the model's `maxTokens`, clamped only to the context. Servers see it as ordinary traffic. Disabling `session-title-llm` removes it, and the title then falls back to the first words of the brief.
-- **pi-ai version.** `@deepseek-ai/dsh-llm-pi-ai` declares a range of `@earendil-works/pi-ai`, and upstream builds it with a pnpm patch that npm does not apply; the lockfile pins what npm resolved. Observed on 0.2.2-rc.5: range `^1.3.0`, patch against 1.3.0 (quadratic re-parse of streamed tool-call arguments, Gemini thought signatures), lockfile 1.9.1, so very large tool arguments were slower than upstream. Observed on 0.3.0-rc.2: range `^1.9.0`, patch against 1.10.0 (Gemini thought signatures on OpenAI-compatible endpoints only), lockfile 1.10.0, so a Gemini route through the OpenAI-compatible API can lose the thought signature on replay.
+- **pi-ai version.** `@deepseek-ai/dsh-llm-pi-ai` declares a range of `@earendil-works/pi-ai`, and upstream builds it with a pnpm patch that npm does not apply; the lockfile pins what npm resolved. Observed on 0.2.2-rc.5: range `^1.3.0`, patch against 1.3.0 (quadratic re-parse of streamed tool-call arguments, Gemini thought signatures), lockfile 1.9.1, so very large tool arguments were slower than upstream. Observed on 0.3.0-rc.2: range `^1.9.0`, patch against 1.10.0 (Gemini thought signatures on OpenAI-compatible endpoints only), lockfile 1.10.0, so a Gemini route through the OpenAI-compatible API can lose the thought signature on replay. Give a Gemini route `api: google-generative-ai` instead (**Gemini API** on the Models page), with the API version in its base URL (for example `https://generativelanguage.googleapis.com/v1beta`) and its key under `apiKeyEnv`.
 - **Catalog drift.** The built-in pi-ai catalog changes with the pi-ai version (observed: 42 chat providers with pi-ai 1.9.1 and with 1.10.0). The tests read the installed catalog; do not rely on exact catalog contents beyond the lockfile.
 - **Patch warnings.** A patch row with an unknown id or a mismatched `name` is skipped. The warning appears only on `--dump-config` stderr, which also exits 0. To check a composition, run `dsh --profile <p> --patch … --dump-config` and require empty stderr.
 

@@ -15,7 +15,12 @@ export interface ProjectPane {
   readonly code?: string
   /** The launcher's plain reason (English), folded away with the code. */
   readonly reason?: string
+  /** Another try can help: the pane offers it. */
+  readonly retry?: true
 }
+
+/** A start that takes longer than this gets a word that it is still being tried (the launcher allows each try 120 s). */
+export const PROJECT_SLOW_MS = 45_000
 
 const REFUSED: Readonly<Record<string, ProjectViewerKey>> = {
   PROJECT_TOO_WIDE: 'project.tooWide',
@@ -41,17 +46,18 @@ export function projectViewerPane(state: ViewerState, status: ProjectViewerStatu
   switch (status.state) {
     case 'requested':
     case 'starting':
-      return { text: 'project.starting' }
+      // A code here is the last failed try's: the launcher is at its next one.
+      return status.code === undefined ? { text: 'project.starting' } : { text: 'project.startingAgain', ...folded }
     case 'running':
     case 'reused':
       // Running, and its descriptor not read yet (it is published once the Viewer is ready): it is still coming.
       return state === 'no-endpoint' ? { text: 'project.starting' } : {}
     case 'refused':
-      return { text: REFUSED[status.code ?? ''] ?? 'project.off', ...folded }
+      return { text: REFUSED[status.code ?? ''] ?? 'project.off', ...folded, ...(status.code === 'PROJECT_MISSING' ? { retry: true as const } : {}) }
     case 'off':
-      return { text: status.code === 'EMBED_ENDPOINT_UNPROTECTED' ? 'project.unprotected' : 'project.off', ...folded }
+      return { text: status.code === 'EMBED_ENDPOINT_UNPROTECTED' ? 'project.unprotected' : 'project.off', ...folded, retry: true }
     case 'failed':
-      return { text: 'project.failed', ...folded }
+      return { text: 'project.failed', ...folded, retry: true }
     default:
       return {}
   }

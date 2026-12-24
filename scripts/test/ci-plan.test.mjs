@@ -133,6 +133,7 @@ test('the run after a merge adds what the pull request skipped, and repeats ever
 test('the result fails unless each chosen job passed and only the others were skipped', () => {
   const needs = (browserOutput, plan, checks, browser) => ({
     plan: { result: plan, outputs: { browser: browserOutput, integration: 'true' } }, checks: { result: checks }, browser: { result: browser },
+    windows: { result: 'skipped' },
   })
   assert.deepEqual(gate(needs('true', 'success', 'success', 'success')), [])
   assert.deepEqual(gate(needs('false', 'success', 'success', 'skipped')), [])
@@ -144,6 +145,9 @@ test('the result fails unless each chosen job passed and only the others were sk
   assert.notDeepEqual(gate(needs('false', 'success', 'success', 'success')), [], 'a job nobody chose ran')
   assert.notDeepEqual(gate(needs(undefined, 'success', 'success', 'skipped')), [], 'the plan said nothing')
   assert.notDeepEqual(gate({}), [])
+  const windows = (result) => gate({ ...needs('true', 'success', 'success', 'success'), windows: { result } })
+  assert.deepEqual(windows('success'), [], 'the run asked for Windows')
+  for (const bad of ['failure', 'cancelled', undefined]) assert.notDeepEqual(windows(bad), [], `windows ${bad}`)
   const quiet = needs('true', 'success', 'success', 'success')
   delete quiet.plan.outputs.integration
   assert.notDeepEqual(gate(quiet), [], 'the plan said nothing about the integration tests')

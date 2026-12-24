@@ -1,10 +1,10 @@
 /** Exporting the pinned upstream tag (lib/upstream.mjs) from a synthetic local repository. */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import { exportUpstream, tarCommand } from '../scripts/lib/upstream.mjs'
+import { exportUpstream, relinkDirectories, tarCommand } from '../scripts/lib/upstream.mjs'
 import { temporaryDirectory } from './support.mjs'
 
 function git(cwd, ...args) {
@@ -68,6 +68,21 @@ test('a symlink that comes before its target in the archive is extracted as that
   assert.equal(lstatSync(link).isSymbolicLink(), true)
   assert.equal(readlinkSync(link).replaceAll('\\', '/'), 'config/linux-packaging/test.env.example')
   assert.equal(readFileSync(link, 'utf8'), 'OSO_TEST=1\n')
+})
+
+test('a link to a folder becomes a directory link; file links, links to nothing and folders stay as they are', (t) => {
+  const root = temporaryDirectory(t)
+  mkdirSync(join(root, '.agents', 'skills'), { recursive: true })
+  mkdirSync(join(root, '.claude'))
+  writeFileSync(join(root, '.agents', 'skills', 'a.md'), 'a')
+  symlinkSync(join('..', '.agents', 'skills'), join(root, '.claude', 'skills'), 'file') // as tar makes it on Windows
+  symlinkSync(join('.agents', 'skills', 'a.md'), join(root, 'a.md'), 'file')
+  symlinkSync('gone', join(root, 'dangling'), 'file')
+  const made = []
+  const relinked = relinkDirectories(root, (target, path, type) => { made.push([target, type]); symlinkSync(target, path, type) })
+  assert.deepEqual([relinked, made], [[join(root, '.claude', 'skills')], [[join('..', '.agents', 'skills'), 'dir']]])
+  assert.deepEqual(readdirSync(join(root, '.claude', 'skills')), ['a.md'])
+  assert.equal(readFileSync(join(root, 'a.md'), 'utf8'), 'a')
 })
 
 test('on Windows a missing system tar is refused before anything is exported',

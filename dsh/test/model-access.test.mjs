@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { PINNED_RUNTIME, createTestHome, nonLoopbackNetwork, overlays, patchWarnings, runBrief } from './support/harness.mjs'
+import { PINNED_RUNTIME, assertComposed, createTestHome, nonLoopbackNetwork, overlays, runBrief } from './support/harness.mjs'
 import { startStub } from './support/stub-server.mjs'
 import { auditZeroIntervention, interactiveToolCalls } from './support/interaction-audit.mjs'
 import { MAGPIE_HEADER_PATCH, STORED_CREDENTIALS_PATCH, builtinCatalog, exampleSelection, providerExample } from './support/fixtures.mjs'
@@ -29,7 +29,7 @@ function assertCommonRun(run, stub, { exitCode = 0, outcome = 'completed' } = {}
   assert.equal(run.timedOut, false, 'the run ended on its own')
   assert.equal(run.code, exitCode, `exit code (stderr: ${run.stderr})`)
   assert.equal(run.final?.reason?.kind, outcome, JSON.stringify(run.final))
-  assert.deepEqual(patchWarnings(run.stderr), [])
+  assertComposed(run)
   assert.deepEqual(auditZeroIntervention({ brief: BRIEF, run }), [], 'zero post-submission interventions')
   assert.deepEqual(nonLoopbackNetwork(run.netlog), [], 'the run reached nothing but the loopback stub')
   for (const request of stub.requests) assert.match(request.headers['user-agent'], PINNED_USER_AGENT, 'pinned runtime on the wire')

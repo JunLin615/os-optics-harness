@@ -1013,7 +1013,7 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 +  // A replacement that an earlier start did not finish leaves its moved-aside folder; it is never needed again.
 +  try {
 +    for (const name of readdirSync(options.profile)) {
-+      if (name.startsWith(OSO_PLUGIN_ASIDE_PREFIX)) rmSync(join(options.profile, name), { recursive: true, force: true, maxRetries: 5 })
++      if (/^\.os-optics-plugin-replaced-[0-9a-f]{8}$/u.test(name)) rmSync(join(options.profile, name), { recursive: true, force: true, maxRetries: 5 })
 +    }
 +  } catch {
 +    // Only clean-up: a folder that cannot be removed now is removed at a later start.

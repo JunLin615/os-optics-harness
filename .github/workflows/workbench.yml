@@ -3,6 +3,12 @@ name: workbench
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'linux: everything below on Linux. windows: build, unit and integration tests on Windows. all: both.'
+        type: choice
+        options: [linux, windows, all]
+        default: linux
 
 permissions:
   contents: read
@@ -10,6 +16,7 @@ permissions:
 jobs:
   plan:
     name: plan
+    if: inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -106,6 +113,55 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  windows:
+    # What starts a process behaves differently on Windows: folder names, `.cmd` wrappers, line endings, file locks.
+    name: windows build, unit, integration
+    if: inputs.platform != 'linux'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/dsh-plugin-os-optics
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+          cache: npm
+          cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Folders without short (8.3) names, and one packed plugin for all tests
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\t" | Out-Null
+          "TEMP=$env:RUNNER_TEMP\t", "TMP=$env:RUNNER_TEMP\t", "OS_OPTICS_WB_RUNTIME_DIR=$env:RUNNER_TEMP\wb" >> $env:GITHUB_ENV
+          "OS_OPTICS_WB_TARBALL=$(node scripts/pack.mjs | Select-Object -Last 1)" >> $env:GITHUB_ENV
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Integration tests (Kit parts skip)
+        if: success() || failure()
+        # The files left out script the agent's shell in bash, which the runtime does not offer on Windows.
+        run: |
+          $bash = 'assignment', 'design-binding', 'design-stop', 'requirement-tree', 'team-control', 'team-observer'
+          $files = Get-ChildItem test/integration/*.test.ts | Where-Object { $_.Name.Replace('.test.ts', '') -notin $bash }
+          node --test $files.FullName
+
+      - name: Desktop tests (those that need the patched upstream tree skip)
+        if: success() || failure()
+        working-directory: desktop
+        run: npm test
+
   browser:
     # Not after `checks`: the two run side by side, so a browser failure is known as early as a unit failure.
     name: browser ${{ matrix.shard.name }}
@@ -161,8 +217,8 @@ jobs:
   workbench:
     # The one result of this workflow, under the name its single job used to have. It runs whatever happened before it.
     name: workbench plugin (build, unit, smoke, e2e)
-    needs: [plan, checks, browser]
-    if: always()
+    needs: [plan, checks, windows, browser]
+    if: always() && inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -1504,7 +1504,15 @@ const LOOKUP_PROGRAMS: ReadonlySet<string> = new Set(['ls', 'dir', 'cat', 'type'
 /** PowerShell lookups (cmdlets and their aliases), always case-insensitive; `Format-*` too. */
 const LOOKUP_CMDLETS: ReadonlySet<string> = new Set(['get-content', 'gc', 'get-childitem', 'gci', 'get-item', 'gi',
   'get-location', 'gl', 'select-string', 'sls', 'test-path', 'resolve-path', 'get-command', 'write-output', 'write-host',
-  'measure-object', 'select-object', 'where-object', 'sort-object', 'convertfrom-json', 'convertto-json', 'get-filehash'])
+  'measure-object', 'select-object', 'where-object', 'sort-object', 'convertfrom-json', 'convertto-json', 'get-filehash',
+  'out-string'])
+/** `os-optics-lens` commands: they print, and have no option that writes a file (`project` and `index` do). */
+const LENS_LOOKUPS: ReadonlySet<string> = new Set(['info', 'facets', 'fields', 'search', 'compare', 'inspect', 'help'])
+/**
+ * A PowerShell assignment of a plain value to a variable of the session (the masked segment): a quoted string, a number,
+ * `$true`, `$false` or `$null`. Not `$env:X` (the programs after it read that) and nothing that runs a command.
+ */
+const PLAIN_ASSIGNMENT = /^\s*\$\w+\s*=\s*(?:'_*'|"_*"|-?\d+(?:\.\d+)?|\$true|\$false|\$null)\s*$/i
 /** `find` actions that change files or write their own output. */
 const FIND_WRITES = /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/
 const GIT_LOOKUPS: ReadonlySet<string> = new Set(['status', 'log', 'diff', 'show', 'rev-parse', 'ls-files'])
@@ -1787,6 +1795,7 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean, alsoKit?: (
   const shell = shellWords(segment, pwsh)
   const all = shell.map(word => word.text)
   if (all.length === 0) return true
+  if (pwsh && PLAIN_ASSIGNMENT.test(mask)) return true
   const [first = '', ...rest] = all
   const base = first.split(/[\\/]/).at(-1) ?? first
   const lower = base.toLowerCase()
@@ -1823,7 +1832,10 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean, alsoKit?: (
   if (PYTHON.test(plain) && rest[0] !== undefined && /(?:^|[\\/])outcome\.py$/.test(rest[0])) {
     return HELP.test(rest.slice(1).join(' ')) || words(rest.slice(1).join(' '))[0] !== 'write'
   }
+  if (plain === 'os-optics-lens') return LENS_LOOKUPS.has(rest[0] ?? '')
   if (!bare) return false
+  // Only with one block, which was checked above: `ForEach-Object Delete` calls a method of what it is given.
+  if (pwsh && (lower === 'foreach-object' || lower === '%')) return /^\s*\S+\s*\{[^{}]*\}\s*$/.test(mask)
   if (PYTHON.test(plain) && rest[0] === '-m' && rest[1] === 'json.tool') return jsonToolRead(withoutInput(rest.slice(2)))
   if (LOOKUP_CMDLETS.has(lower) || /^format-[a-z]+$/.test(lower)) return true
   if (name === 'jq') return true
@@ -1850,7 +1862,8 @@ function lookupSegment(segment: string, mask: string, pwsh: boolean, alsoKit?: (
  * lookups such as ls/cat/grep/find without actions, PowerShell `Get-*`/`Select-*`/`Format-*` lookups, `git status|log|
  * diff|show|rev-parse|ls-files` and a listing `git branch`, `<program> --help|-h|--version`, the read-only Kit and Engine
  * verbs, `scripts/outcome.py` without `write`, `jq`, a printing `sed -n`, an `awk` that cannot write or run anything,
- * `python -m json.tool` with at most one file); words as the shell glues them (`"p"';w x'` is one word), and for the
+ * `python -m json.tool` with at most one file, the `os-optics-lens` searches, a PowerShell variable set to a plain value);
+ * words as the shell glues them (`"p"';w x'` is one word), and for the
  * programs whose arguments are checked no `$` expansion, and for sed, awk, jq and find no glued quoted piece; a
  * PowerShell `{...}` block only comparing values (no command, alias, `.` or `&`); no unquoted output redirection (but
  * `2>&1` and `>/dev/null`, `>$null`, `>NUL`), no unquoted `(` (a PowerShell subexpression, a bash process substitution),
