@@ -33,6 +33,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix, win32 } from 'node:path'
 import { hostCallEnv, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import type { DesignBinding } from './design-binding-contract.ts'
+import { UNKNOWN, powershellCommands } from './powershell-line.ts'
 import {
   KIT_COMMAND, PACKAGED_ROOT_ENV, bindingOfAgent, findOnPath, kitAnswer, kitProcessEnv, resolveKitCommand, withBinding, type BindingSource, type KitFileCheck, type KitLaunch, type KitRunner,
 } from './team-observer.ts'
@@ -169,7 +170,8 @@ function engineRunArgs(words: readonly string[]): string[] | undefined {
   if (program === undefined) return undefined
   const name = base(program)
   if (ENGINE_PROGRAMS.has(name)) i++
-  else if (/^(python[\d.]*|py)(\.exe)?$/.test(name)) {
+  else if (/^(python[\d.]*|py)(\.exe)?$/.test(name) || program.includes(UNKNOWN)) {
+    // `& $py -m os_optics ...` too: only a Python takes these words, whatever the variable holds.
     // A Python's own flags, then `-m os_optics`.
     for (i++; i < words.length && words[i] !== '-m' && words[i]!.startsWith('-'); i++) { /* -s, -P, -3, -X ... */ }
     if (words[i] !== '-m' || words[i + 1] !== 'os_optics') return undefined
@@ -191,15 +193,15 @@ function changedDirectory(words: readonly string[]): string | undefined {
 /**
  * A command that runs another command line: `cmd /c ...` (`/s`, `/q`, `/d` ... before it; `/k` too) and `powershell` /
  * `pwsh` with `-Command` (or any prefix of it, `-c`), after their other options. Returns the index of the wrapped
- * command's first word and the folder PowerShell's `-WorkingDirectory` names.
+ * command's first word, whether PowerShell reads it, and the folder PowerShell's `-WorkingDirectory` names.
  */
-function wrapper(words: readonly string[]): { from: number; workdir?: string } | undefined {
+function wrapper(words: readonly string[]): { from: number; pwsh: boolean; workdir?: string } | undefined {
   let i = 0
   while (i < words.length && ASSIGNMENT.test(words[i]!)) i++
   const name = base(words[i] ?? '')
   if (name === 'cmd' || name === 'cmd.exe') {
     for (i++; i < words.length && words[i]!.startsWith('/'); i++) {
-      if (/^\/[ck]$/i.test(words[i]!)) return i + 1 < words.length ? { from: i + 1 } : undefined
+      if (/^\/[ck]$/i.test(words[i]!)) return i + 1 < words.length ? { from: i + 1, pwsh: false } : undefined
     }
     return undefined
   }
@@ -208,7 +210,7 @@ function wrapper(words: readonly string[]): { from: number; workdir?: string } |
     for (i++; i < words.length && words[i]!.startsWith('-'); i++) {
       const option = words[i]!.toLowerCase()
       if (/^-c(o(m(m(a(n(d)?)?)?)?)?)?$/.test(option)) {
-        return i + 1 < words.length ? { from: i + 1, ...(workdir === undefined ? {} : { workdir }) } : undefined
+        return i + 1 < words.length ? { from: i + 1, pwsh: true, ...(workdir === undefined ? {} : { workdir }) } : undefined
       }
       if (PWSH_VALUE_OPTIONS.has(option)) {
         if (option === '-workingdirectory' || option === '-wd') workdir = words[i + 1]
@@ -231,27 +233,36 @@ function wrappedLines(words: readonly string[], raw: string): string[] {
   return [...new Set(out)]
 }
 
-function parseLine(command: string, cwd: string, platform: NodeJS.Platform, depth: number, out: PublishRequest[]): void {
+/** Runs one line may name at most (a PowerShell loop names one per value). */
+const MAX_REQUESTS = 64
+
+function parseLine(command: string, cwd: string, platform: NodeJS.Platform, pwsh: boolean, depth: number, out: PublishRequest[]): void {
   const paths = platform === 'win32' ? win32 : posix
-  const { tokens, truncated } = tokenize(command, MAX_TOKENS)
-  let here = cwd
-  for (const { words, starts, ends } of segments(tokens, truncated)) {
+  const state = { folder: cwd, variables: new Map<string, string>() }
+  /** `path` from the folder the line stands in; undefined when the line does not show it. */
+  const at = (path: string): string | undefined => {
+    if (path.includes(UNKNOWN)) return undefined
+    if (paths.isAbsolute(path)) return paths.resolve(path)
+    return state.folder === UNKNOWN ? undefined : paths.resolve(state.folder, path)
+  }
+  const visit = ({ words, starts, ends }: Segment): void => {
+    if (words.length === 0) return
     const moved = changedDirectory(words)
-    if (moved !== undefined) { here = paths.resolve(here, moved); continue }
+    if (moved !== undefined) { state.folder = at(moved) ?? UNKNOWN; return }
     const wrapped = depth === 0 ? wrapper(words) : undefined
     if (wrapped !== undefined) {
       // One level: the wrapped line is parsed like a command line of its own, from this folder.
-      const at = wrapped.workdir === undefined ? here : paths.resolve(here, wrapped.workdir)
+      const folder = wrapped.workdir === undefined ? state.folder : at(wrapped.workdir) ?? UNKNOWN
       const raw = command.slice(starts[wrapped.from], ends.at(-1))
       for (const line of wrappedLines(words.slice(wrapped.from), raw)) {
         const found: PublishRequest[] = []
-        parseLine(line, at, platform, depth + 1, found)
+        parseLine(line, folder, platform, pwsh && wrapped.pwsh, depth + 1, found)
         if (found.length > 0) { out.push(...found); break }
       }
-      continue
+      return
     }
     const args = engineRunArgs(words)
-    if (args === undefined) continue
+    if (args === undefined) return
     let runDir: string | undefined
     let project: string | undefined
     let contract: string | undefined
@@ -265,13 +276,18 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, dept
       if (arg.startsWith('-')) continue
       project ??= arg
     }
-    if (runDir === undefined || runDir === '') continue
+    const folder = runDir === undefined || runDir === '' ? undefined : at(runDir)
+    if (folder === undefined || out.length >= MAX_REQUESTS) return
+    const file = project === undefined || project === '-' ? undefined : at(project)
     out.push({
-      runDir: paths.resolve(here, runDir),
-      ...(project === undefined || project === '-' ? {} : { project: paths.resolve(here, project) }),
+      runDir: folder,
+      ...(file === undefined ? {} : { project: file }),
       ...(contract === undefined ? {} : { statusContract: contract }),
     })
   }
+  if (pwsh) { powershellCommands(command, state, visit); return }
+  const { tokens, truncated } = tokenize(command, MAX_TOKENS)
+  for (const segment of segments(tokens, truncated)) visit(segment)
 }
 
 /**
@@ -280,11 +296,14 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, dept
  * working directory `cwd` (and a `cd DIR` earlier on the line). One level of `cmd /c`, `powershell -Command` and
  * `pwsh -c` is unwrapped. Bounded: a line longer than {@link MAX_COMMAND_CHARS} gives nothing.
  * @param platform - whose path rules resolve the folders (Windows paths on `win32`).
+ * @param pwsh - the line is PowerShell's (`powershell-line.ts` says what is read of it): a backslash is a plain
+ *   character, a backtick continues a line, and variables the line sets are followed. A run folder that the line does
+ *   not show (`$env:X`, a command's output) names no run.
  */
-export function publishRequests(command: string, cwd: string, platform: NodeJS.Platform = process.platform): PublishRequest[] {
+export function publishRequests(command: string, cwd: string, platform: NodeJS.Platform = process.platform, pwsh = false): PublishRequest[] {
   if (command.length > MAX_COMMAND_CHARS) return []
   const out: PublishRequest[] = []
-  parseLine(command, cwd, platform, 0, out)
+  parseLine(command, cwd, platform, pwsh, 0, out)
   return out
 }
 
@@ -521,7 +540,7 @@ export class RunPublisher {
       if (typeof command !== 'string' || agent === undefined) return
       const cwd = this.callFolder(agent, args?.workdir)
       if (cwd === undefined) return
-      const requests = publishRequests(command, cwd, this.platform)
+      const requests = publishRequests(command, cwd, this.platform, exec.name === 'pwsh')
       if (requests.length === 0) return
       const before = new Map<string, ManifestSnapshot>()
       for (const request of requests) before.set(request.runDir, await manifestSnapshot(request.runDir))
@@ -550,7 +569,7 @@ export class RunPublisher {
       const exit = value.exitCode
       if (exit !== 0 && exit !== 1 && exit !== 2) return
       if (exit !== 0 && capture === undefined) return
-      const done = this.settle(agent, exit, command, value, capture)
+      const done = this.settle(agent, exit, command, exec.name === 'pwsh', value, capture)
         .catch((error: unknown) => { this.ctx.logger?.warn(`os-optics run publish: ${errorText(error)}`) })
         .finally(() => { this.settling.delete(done) })
       this.settling.add(done)
@@ -559,14 +578,14 @@ export class RunPublisher {
     }
   }
 
-  private async settle(agent: AgentLike, exit: 0 | 1 | 2, command: string, value: { cwd?: unknown },
-                       capture: Capture | undefined): Promise<void> {
+  private async settle(agent: AgentLike, exit: 0 | 1 | 2, command: string, pwsh: boolean,
+                       value: { cwd?: unknown }, capture: Capture | undefined): Promise<void> {
     if (capture === undefined) {
       // A call pre-execute did not see (exit 0 only): the folder the result names, the binding of now; the Kit verifies.
       const workdir = value.cwd
       if (typeof workdir !== 'string' || workdir === '' || !(this.platform === 'win32' ? win32 : posix).isAbsolute(workdir)) return
       const binding = await bindingOfAgent(this.options.bindings, agent, this.root(agent))
-      for (const request of publishRequests(command, workdir, this.platform)) {
+      for (const request of publishRequests(command, workdir, this.platform, pwsh)) {
         if (await this.foreign(request, binding)) continue
         this.start(agent, request, workdir, binding)
       }

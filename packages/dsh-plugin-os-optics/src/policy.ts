@@ -20,11 +20,11 @@
  *
  * Pure decisions and constants; the Host wiring is `policy-host.ts`.
  */
-import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { writeJsonAtomic } from './import-files.ts'
 import { DESIGN_MODES, type DesignMode, type ModeSource } from './policy-contract.ts'
 
 export { DESIGN_MODES as MODES, type DesignMode, type ModeSource } from './policy-contract.ts'
@@ -141,15 +141,7 @@ export async function writeSettings(path: string, mode: DesignMode): Promise<boo
   if (current.state === 'unreadable' || (current.state === 'ok' && !current.writable)) return false
   const document = { ...(current.state === 'ok' ? current.document : {}), [SETTINGS_KEY]: mode,
                      schema: SETTINGS_SCHEMA, schema_version: SETTINGS_VERSION }
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = join(dirname(path), `.settings.json.${process.pid}-${randomUUID().slice(0, 12)}.tmp`)
-  try {
-    await writeFile(temporary, `${JSON.stringify(document, null, 1)}\n`, 'utf8')
-    await rename(temporary, path)
-  } catch (error) {
-    await rm(temporary, { force: true })
-    throw error
-  }
+  writeJsonAtomic(path, document)
   return true
 }
 
@@ -206,13 +198,16 @@ export type TeamAction = 'enable' | 'disable' | 'leave'
  * @param input.mode - the design mode in force.
  * @param input.preset - the Session's preset.
  * @param input.source - the runtime's creation source (`startup` for a new Session; `resume`, `clear`, `compact`).
+ * @param input.unused - whether no turn ever started in it. After an app restart, New session reuses such a stored blank
+ *   Session by resuming it: it is as new as one just made.
  * @param input.origin - the Session header's origin (`subagent` for a helper).
  * @param input.saved - the Session's own saved Team selection, if any (a selection or task in its log).
  * @returns `enable` only for a new root Session on the lead in Autonomous with nothing saved; else `leave`.
  */
-export function newRootTeamMode(input: { mode: DesignMode; preset: string | undefined; source: string;
+export function newRootTeamMode(input: { mode: DesignMode; preset: string | undefined; source: string; unused?: boolean;
                                          origin: string | undefined; saved: boolean | undefined }): TeamAction {
-  if (input.source !== 'startup' || input.origin === 'subagent' || input.saved !== undefined) return 'leave'
+  const fresh = input.source === 'startup' || (input.source === 'resume' && input.unused === true)
+  if (!fresh || input.origin === 'subagent' || input.saved !== undefined) return 'leave'
   return input.mode === 'autonomous' && input.preset === LEAD_PRESET ? 'enable' : 'leave'
 }
 
