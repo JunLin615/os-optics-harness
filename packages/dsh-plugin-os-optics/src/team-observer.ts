@@ -1520,7 +1520,7 @@ export class TeamObserver {
         const first = events.find(event => event.type === 'user/message'
           && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
         // Nothing said yet: the helper is just starting, so its mandate is not known to be missing.
-        if (first === undefined) this.bindings.delete(childId)
+        if (first === undefined && this.bindings.get(childId) === found) this.bindings.delete(childId)
         const textOf = (event: SessionEventLike | undefined): string => contentText((event?.data as { content?: unknown } | undefined)?.content)
         // The prompt of a frozen view may name no review. The notice this Host added does.
         const view = events.find(event => event.type === 'user/message'

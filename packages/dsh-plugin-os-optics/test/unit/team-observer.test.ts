@@ -296,7 +296,8 @@ test('a frozen view goes to the review the record names; two open reviews are ne
   const offered = [...unclear.reason.matchAll(/`(Read [^`]+)`/g)].map(m => m[1]!)
   assert.deepEqual(offered.map(prompt => prompt.includes(two) ? 'R2' : prompt.includes(three) ? 'R3' : prompt), ['R2', 'R3'])
   assert.equal((await f.dispatch(offered[1]!)).code, 'allow')
-  assert.equal((await f.dispatch(`${BARE} It is R2.`)).code, 'ALREADY_DISPATCHED')
+  assert.equal((await f.dispatch(`${BARE} This is review R2.`)).code, 'ALREADY_DISPATCHED')
+  assert.equal((await f.dispatch(`${BARE} Check the radius R3 = 41 mm.`)).code, 'REVIEW_VIEW_AMBIGUOUS', 'a lens radius names no review')
   // A view the record does not hold (an interrupted start leaves one), and a finished review.
   assert.equal((await f.dispatch(`Read ${three}x/brief-initial.md and follow it.`)).code, 'REVIEW_VIEW_UNKNOWN')
   f.record({ type: 'review', action: 'submit', id: 'R3', stage: 'final' })
@@ -324,10 +325,13 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   const live = join(f.workspace, 'designs/lens/main')
   for (const command of [`cat ${view}/inputs/p.json`, 'ls; pwd', `cd ${view}/inputs && ls ..`, 'ls ../initial-tmpR1/inputs', 'sed -n 1,5p initial.md | grep a/b',
     `os-optics project run ${view}/inputs/p.json --out-dir run`, `python3 -c "print(open('${view}/inputs/p.json').read())"`,
+    'mkdir -p work && cd work && python3 ../calc.py',
+    `cat > initial.md <<'EOF'\nI read only ${view}. The project ${live} was not consulted.\nEOF\nwc -w initial.md`,
     `cat > initial.md <<'EOF'\nThe limits ... leave ../margins and "a / b" open.\nEOF\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
     assert.equal(await shell(command), 'allow', command)
   }
-  for (const command of [`cat ${live}/p.json`, `cat ${f.workspace}/${f.team}/journal.jsonl`, 'cat ../../../journal.jsonl', 'ls ..', 'cd .. && ls', `cd ${view}/inputs && ls ../../..`,
+  for (const command of [`cat ${live}/p.json`, `cat ${f.workspace}/${f.team}/journal.jsonl`, 'cat ../../../journal.jsonl', 'ls ..', 'cd work && cat ../../initial.md',
+    `cat > a.sh <<'EOF'\ncat ${live}/p.json\nEOF\nbash a.sh`, 'cd .. && ls', `cd ${view}/inputs && ls ../../..`,
     `for f in ${live}/*; do cat "$f"; done`, `python3 - <<'EOF'\nprint(open('../../../journal.jsonl').read())\nEOF`, `python3 -c "open('${live}/p.json')"`, `bash -c "cat ${live}/p.json"`,
     `grep -r spot ${join(f.workspace, '..')}`, 'cat "$DSH_OSO_DESIGN_DIR/p.json"', 'git log', 'os-optics-kit node log', 'bash -c "os-optics-kit node show HEAD --project"', 'python3 -m os_optics_kit requirement list',
     'os-optics-kit team status', 'os-optics-kit team review submit R2 --stage initial initial.md', 'os-optics-kit team review history R1']) {
