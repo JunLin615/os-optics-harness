@@ -57,7 +57,7 @@
   function report(entry) {
     const body = JSON.stringify({ ...entry, instanceId, pageLoadId, pageSeq: ++seq, pageOrigin: location.origin })
     try {
-      fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, body, keepalive: true }).catch(() => {})
+      return fetch('/report', { method: 'POST', headers: { 'content-type': 'text/plain' }, body, keepalive: true }).catch(() => {})
     } catch { /* reporting must never break the page */ }
   }
 
@@ -242,8 +242,9 @@
   if (params.get('probe') === 'navigate' && parentOrigin !== null) {
     const to = params.get('to') ?? ''
     const via = params.get('via') ?? 'location'
-    setTimeout(() => {
-      report({ kind: 'navigate-attempt', via, to })
+    setTimeout(async () => {
+      // The report first: a frame that is removed for leaving can take a request on its way with it.
+      await report({ kind: 'navigate-attempt', via, to })
       if (via === 'meta') {
         const m = document.createElement('meta')
         m.httpEquiv = 'refresh'

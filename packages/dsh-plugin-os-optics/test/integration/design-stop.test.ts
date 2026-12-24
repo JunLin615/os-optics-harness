@@ -224,8 +224,10 @@ describe('Stop all work in this conversation in the product composition', { time
     await until(() => names.map(size), sizes => sizes.every(n => n > 0), 'all three commands work')
 
     const stop = await route(rt, 'stop', lead)
-    assert.equal(stop.body.root, 'stopped', JSON.stringify(stop.body))
-    const after = await until(() => route(rt, 'status', lead), s => s.body.backgroundJobs === 1, 'only the job started on purpose still runs', 30_000)
+    // 'stopping': on a busy computer the lead can need longer than the answer waits.
+    assert.ok(['stopped', 'stopping'].includes(stop.body.root), JSON.stringify(stop.body))
+    const after = await until(() => route(rt, 'status', lead), s => !s.body.rootRunning && s.body.backgroundJobs === 1,
+      'the lead ended, and only the job started on purpose still runs', 30_000)
     assert.equal(after.body.stopped, true)
     const before = names.map(size)
     await until(() => size('viewer'), n => n > before[1]!, 'the job started on purpose still works')
