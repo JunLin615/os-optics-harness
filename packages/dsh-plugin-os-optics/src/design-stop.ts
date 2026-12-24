@@ -69,6 +69,9 @@ export function designStopsFile(env: Readonly<Record<string, string | undefined>
 
 const ids = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [])
 
+/** Messages the user writes: in the chat box, or as the answer to a question left open (the runtime's timed questions). */
+const USER_KINDS: ReadonlySet<unknown> = new Set(['user', 'user-question-reply'])
+
 /** The Host's record of user-stopped design trees, by the conversation's top-level Session id. */
 export class DesignStops {
   private readonly records = new Map<string, StopRecord>()
@@ -189,15 +192,15 @@ export class DesignStops {
   }
 
   /**
-   * A message entered an agent's inbox. A new message from the user to the lead lifts the stop; one to a helper lets
-   * that helper work again. Anything else (a helper's report, a notice, a message the gate put back) changes nothing.
+   * A message entered an agent's inbox. A new message from the user to the lead (an answer to a question too) lifts
+   * the stop; one to a helper lets that helper work again. Anything else (a helper's report, a notice, a message the gate put back) changes nothing.
    * @param ancestry - the receiving agent's id followed by its subagent ancestors, nearest first.
    * @param message - the inserted message.
    * @returns what changed.
    */
   observeInserted(ancestry: readonly string[], message: { id?: unknown; source?: { kind?: unknown } }):
     'lifted' | 'allowed' | 'none' {
-    if (message.source?.kind !== 'user') return 'none'
+    if (!USER_KINDS.has(message.source?.kind)) return 'none'
     const root = this.stoppedRootOf(ancestry)
     if (root === undefined) return 'none'
     const record = this.records.get(root)!

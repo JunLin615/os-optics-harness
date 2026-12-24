@@ -133,6 +133,10 @@ test('the record: written by a stop, gates the tree, lifted only by the user\'s 
   assert.equal(stops.gate(['late']), 'reject')
   assert.equal(stops.lift('lead'), true)
   assert.equal(stops.lift('lead'), false)
+  // An answer to a question left open is the user's word too, unless it was already waiting at the stop.
+  stops.stop('lead', [], ['answer-1'])
+  assert.equal(stops.observeInserted(['lead'], { id: 'answer-1', source: { kind: 'user-question-reply' } }), 'none')
+  assert.equal(stops.observeInserted(['lead'], { id: 'answer-2', source: { kind: 'user-question-reply' } }), 'lifted')
 })
 
 test('isDesignStopped reads the process-wide record', () => {

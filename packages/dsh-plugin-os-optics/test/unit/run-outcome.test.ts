@@ -38,7 +38,7 @@ test('a later turn nobody asked for never completes stopped or failed work', () 
       assert.equal(outcome(['user', end], [source, 'completed'], [source, 'completed']), kept)
     }
     assert.equal(outcome(['user', end], [undefined, 'blocked']), kept)
-    for (const source of ['user', 'retry', 'schedule', 'goal']) assert.equal(outcome(['user', end], [source, 'completed']), 'completed', `${end}, then ${source}`)
+    for (const source of ['user', 'user-question-reply', 'retry', 'schedule', 'goal']) assert.equal(outcome(['user', end], [source, 'completed']), 'completed', `${end}, then ${source}`)
   }
   assert.equal(outcome(['user', 'aborted'], ['subagent-settled', 'error']), 'failed')
   assert.equal(outcome(['user', 'completed'], ['subagent-settled', 'completed']), 'completed')
