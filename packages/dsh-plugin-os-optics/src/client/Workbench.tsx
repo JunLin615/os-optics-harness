@@ -462,7 +462,11 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const viewerStateText = t(`viewer.state.${viewerState}` as keyof WorkbenchDict)
   // Shown as plain text only (React escapes it); the follower already stripped controls and capped it.
   const agentReason = follow.active?.reason
-  const showReason = agentReason !== undefined && !follow.pinned
+  // Chat Only has no chat card to lay out: neither the agent's reason nor Follow agent could change what is shown.
+  const showReason = agentReason !== undefined && !follow.pinned && !chatOnly
+  const showFollow = follow.pinned && !chatOnly
+  // The reason's panel closes with its control, and does not open by itself when the control comes back.
+  useEffect(() => { if (!showReason) setReasonOpen(false) }, [showReason])
   // Command Center, before this conversation's own first scene: what its lead and helpers are doing now (the Host's
   // status answer only; nothing is shown while nothing runs). The Viewer's connection state stays its own.
   const root = focus.target === undefined ? undefined : focus.target.conversationId ?? focus.target.sessionId
@@ -565,7 +569,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
               </button>
             )
             : null}
-          {follow.pinned
+          {showFollow
             ? (
               <button
                 type="button"
@@ -614,6 +618,41 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
               </label>
             )
             : null}
+          {/* Chat Only has no chat card to dock, float, minimize or reset. These sit before the view switch, so the
+              switch keeps its place beside About when they go. */}
+          {chatOnly
+            ? null
+            : (
+              <>
+                <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="">
+                  {(['docked', 'floating', 'minimized'] as const).map(mode => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={layout.mode === mode}
+                      aria-label={t(`mode.${mode}`)}
+                      title={t(`mode.${mode}`)}
+                      data-os-optics-mode-button={mode}
+                      onClick={() => { controls.setMode(mode) }}
+                    >
+                      <HeaderIcon name={mode} />
+                      <span className="osw-btn-text">{t(`mode.${mode}`)}</span>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="osw-hbtn osw-hbtn-icon"
+                  data-os-optics-reset-layout=""
+                  aria-label={t('layout.reset')}
+                  title={t('layout.resetHint')}
+                  onClick={() => { controls.resetLayout() }}
+                >
+                  <HeaderIcon name="reset" />
+                  <span className="osw-btn-text">{t('layout.reset')}</span>
+                </button>
+              </>
+            )}
           {/* The view switch: always there (also without a Viewer), the user's choice only. */}
           <div
             className="osw-views"
@@ -638,35 +677,6 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
               </button>
             ))}
           </div>
-          {/* Chat Only has no chat card to dock, float or minimize. */}
-          <div className="osw-modes" role="group" aria-label={t('mode.group')} data-os-optics-modes="" hidden={chatOnly}>
-            {(['docked', 'floating', 'minimized'] as const).map(mode => (
-              <button
-                key={mode}
-                type="button"
-                aria-pressed={layout.mode === mode}
-                aria-label={t(`mode.${mode}`)}
-                title={t(`mode.${mode}`)}
-                data-os-optics-mode-button={mode}
-                onClick={() => { controls.setMode(mode) }}
-              >
-                <HeaderIcon name={mode} />
-                <span className="osw-btn-text">{t(`mode.${mode}`)}</span>
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="osw-hbtn osw-hbtn-icon"
-            data-os-optics-reset-layout=""
-            hidden={chatOnly}
-            aria-label={t('layout.reset')}
-            title={t('layout.resetHint')}
-            onClick={() => { controls.resetLayout() }}
-          >
-            <HeaderIcon name="reset" />
-            <span className="osw-btn-text">{t('layout.reset')}</span>
-          </button>
           <button
             type="button"
             className="osw-hbtn osw-hbtn-icon"

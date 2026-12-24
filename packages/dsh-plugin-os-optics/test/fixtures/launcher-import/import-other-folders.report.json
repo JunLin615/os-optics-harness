@@ -1,0 +1,247 @@
+{
+ "schema": "os-optics-agent.import-report",
+ "schema_version": 3,
+ "product": "OS Optics",
+ "version": "1.1.0",
+ "import_id": "1",
+ "source": "/fixture/旧版 OS Optics/data",
+ "target": "/fixture/用户 数据/OS Optics",
+ "desktop": true,
+ "carry_conversations": true,
+ "lang": "en",
+ "started_at": "20261224-181556",
+ "status": "complete",
+ "copied": [
+  "oso/settings.json",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics--/session-00000000-0000-4000-8000-0000000000b1/session.v4.jsonl.zstd",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-00000000000a/session.v4.jsonl.zstd",
+  "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-00000000-0000-4000-8000-0000000000b2/session.v4.jsonl.zstd",
+  "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-00000000000a.json",
+  "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-0000000000b1.json",
+  "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-0000000000b2.json",
+  "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-0000000000b3.json"
+ ],
+ "replaced_defaults": [],
+ "conflicts": [],
+ "already_kept_conflicts": [],
+ "identical": 4,
+ "old_defaults_kept": [
+  "workspace/AGENTS.md"
+ ],
+ "not_moved": [],
+ "tree": null,
+ "tree_unclean": [],
+ "skipped_links": [],
+ "skipped_product_files": [
+  "dsh/profiles/web/package.json"
+ ],
+ "web_plugins_not_imported": [],
+ "skipped_sidecars": [],
+ "unclean_databases": [],
+ "retired_official_skills": [],
+ "tree_runtime_kept": [],
+ "tree_runtime_aside": [],
+ "staging": "/fixture/用户 数据/OS Optics/oso/i/1/s",
+ "conflicts_folder": "/fixture/用户 数据/OS Optics/oso/i/1/c",
+ "replaced_folder": "/fixture/用户 数据/OS Optics/oso/i/1/r",
+ "workspace_list": null,
+ "desktop_profile": {
+  "profile": "dsh/profiles/desktop/cordis.patch.yml",
+  "added": [],
+  "identical": [],
+  "conflicts": [],
+  "skipped": []
+ },
+ "providers": {
+  "profile": "dsh/profiles/desktop/cordis.patch.yml",
+  "status": "entry-level",
+  "saved": null,
+  "missing": [
+   "node",
+   "yaml"
+  ]
+ },
+ "default_model": null,
+ "settings": {
+  "profile": "dsh/profiles/desktop/cordis.patch.yml",
+  "from": "dsh/profiles/web/cordis.patch.yml",
+  "how": "entries",
+  "saved": null,
+  "added": [],
+  "merged": [],
+  "identical": [],
+  "conflicts": [],
+  "skipped": [],
+  "added_sha256": {}
+ },
+ "design_mode": {
+  "before": "user-directed",
+  "older": "autonomous",
+  "after": "user-directed",
+  "result": "kept",
+  "own": true,
+  "file": {
+   "path": "oso/settings.json",
+   "saved": null,
+   "result": "absent",
+   "added_keys": [],
+   "identical_keys": [],
+   "kept_keys": []
+  }
+ },
+ "credentials": {
+  "path": "dsh/.credentials.yaml"
+ },
+ "sessions": [
+  {
+   "id": "session-00000000-0000-4000-8000-00000000000a",
+   "title": "healthy",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/fixture/旧版 OS Optics/data/workspace",
+   "messages": 2,
+   "log": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-00000000000a/session.v4.jsonl.zstd"
+  }
+ ],
+ "sessions_elsewhere": [
+  {
+   "id": "session-00000000-0000-4000-8000-0000000000b1",
+   "title": "Telescope beside data",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/fixture/旧版 OS Optics",
+   "messages": 3,
+   "log": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics--/session-00000000-0000-4000-8000-0000000000b1/session.v4.jsonl.zstd",
+   "listed": false
+  },
+  {
+   "id": "session-00000000-0000-4000-8000-0000000000b2",
+   "title": "Relay notes",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/projects/其他 项目",
+   "messages": 1,
+   "log": "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-00000000-0000-4000-8000-0000000000b2/session.v4.jsonl.zstd",
+   "listed": false
+  }
+ ],
+ "sessions_left_out": [
+  {
+   "id": "session-00000000-0000-4000-8000-00000000000a",
+   "title": "healthy",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/fixture/旧版 OS Optics/data/workspace",
+   "messages": 2,
+   "log": "dsh/sessions/--elsewhere--/session-00000000-0000-4000-8000-00000000000a/session.v4.jsonl.zstd",
+   "reason": "duplicate",
+   "saved": "c/dsh/sessions/--elsewhere--/session-00000000-0000-4000-8000-00000000000a"
+  },
+  {
+   "id": "session-00000000-0000-4000-8000-00000000000b",
+   "title": null,
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/fixture/旧版 OS Optics/data/workspace",
+   "messages": null,
+   "log": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-00000000000b/session.v4.jsonl",
+   "reason": "encoding",
+   "saved": "c/dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-00000000000b"
+  },
+  {
+   "id": "session-00000000-0000-4000-8000-0000000000b4",
+   "title": null,
+   "created_at": null,
+   "cwd": null,
+   "messages": null,
+   "log": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-0000000000b4.jsonl.zstd",
+   "reason": "layout",
+   "saved": "c/dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-0000000000b4.jsonl.zstd"
+  },
+  {
+   "id": "session-00000000-0000-4000-8000-0000000000b3",
+   "title": "locked",
+   "created_at": "2026-12-15T21:07:17.204Z",
+   "cwd": "/locked",
+   "messages": 1,
+   "log": "dsh/sessions/--locked--/session-00000000-0000-4000-8000-0000000000b3",
+   "reason": "unreadable",
+   "saved": null
+  }
+ ],
+ "conversation_folders": [],
+ "live": {
+  "this_folder": null,
+  "added": [],
+  "identical": [],
+  "conflicts": [],
+  "conflicts_kept": [],
+  "duplicates": [],
+  "channels": [],
+  "not_carried": []
+ },
+ "skills": {
+  "added": [],
+  "conflicts": [],
+  "retired": []
+ },
+ "attachments": {
+  "added": 0,
+  "conflicts": 0
+ },
+ "files": [
+  {
+   "path": "oso/settings.json",
+   "sha256": "4bb80890675145ac5101475eb95360cd80c8224d2ac7b372293ddedc9b760178",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics--/session-00000000-0000-4000-8000-0000000000b1/session.v4.jsonl.zstd",
+   "sha256": "3ef718e61d796dfb6c646ae5d7bea91655aace336991e08acdc6909f7cfa25b9",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-00000000000a/session.v4.jsonl.zstd",
+   "sha256": "01d1d2d84b932ef7c98c23e4485ae22037fcfa8072eb4fa4488e43c870c8a758",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-00000000-0000-4000-8000-0000000000b2/session.v4.jsonl.zstd",
+   "sha256": "816fb3455c5f3f813e2d08138c21683f973486351864863a4e3665b694bf66f8",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-00000000000a.json",
+   "sha256": "01bd58d62503119eaae14f3c7ed378bb5d439f98acb5f764f6bacdaf03499424",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-0000000000b1.json",
+   "sha256": "679fa01426a5d95fa757b539c33b02a3a43d5744c91cb80cc0d7127c2a72bed8",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-0000000000b2.json",
+   "sha256": "cc8ec2448897ca11a1018060c82c3d88de077a1f2aa91ec0bad1423943a4462a",
+   "kind": "added",
+   "aside": null
+  },
+  {
+   "path": "dsh/storages/session_projcache/sessions/session-00000000-0000-4000-8000-0000000000b3.json",
+   "sha256": "5ef568ac83e1d5f4d35a3a4e4efbac3ce8debb7f99f85bfb03d19502490ea969",
+   "kind": "added",
+   "aside": null
+  }
+ ],
+ "created_dirs": [
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics--",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics--/session-00000000-0000-4000-8000-0000000000b1",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--",
+  "dsh/sessions/--fixture-~65E7~7248~0020OS~0020Optics-data-workspace--/session-00000000-0000-4000-8000-00000000000a",
+  "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--",
+  "dsh/sessions/--projects-~5176~4ED6~0020~9879~76EE--/session-00000000-0000-4000-8000-0000000000b2"
+ ],
+ "tree_aside": null,
+ "finished_at": "20261224-181556"
+}

@@ -24,12 +24,13 @@ export const VARIABLE_MARK = '\u0001'
 
 /**
  * The command text without the bodies of its here-documents, which are input (`cat > p.json <<'EOF'`, PowerShell's
- * `@'...'@`), and with its continued lines joined. A text that is too long to read is returned as it is.
+ * `@'...'@`), and with its continued lines joined (a comment line is none, whatever it ends with). A text that is too long to read is returned as it is.
  */
 export function commandText(command: string, pwsh = false): string {
   if (command.length > MAX_SCRIPT_CHARS) return command
   if (pwsh) return command.replace(/@(['"])[ \t]*\r?\n[^]*?\n\1@/g, '@$1\n$1@')
-  return command.replace(/(?<!<)<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n(?:[^\n]*\n)*?[ \t]*\2(?=\r?\n|$)/g, '$3').replace(/(\s)\\\r?\n/g, '$1')
+  return command.replace(/(?<!<)<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n(?:[^\n]*\n)*?[ \t]*\2(?=\r?\n|$)/g, '$3')
+    .replace(/^[ \t]*#[^\n]*/gm, '').replace(/(\s)\\\r?\n/g, '$1')
 }
 
 /** Where the `(` at `from` closes in a `bash` text (quotes are skipped), or the text's length. */

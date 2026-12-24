@@ -20,8 +20,7 @@
  * working folder. A call that goes on in the background is handed over when its job ends.
  *
  * The call is never delayed or changed beyond reading the run's manifest before it: publication is fire-and-forget
- * after the result, bounded by a timeout, at most one in flight per run directory (a second request while one runs is
- * dropped: the Kit's idempotence covers a later one). Any failure here is logged only.
+ * after the result, bounded by a timeout, one after another within a conversation. Any failure here is logged only.
  *
  * The Kit's Python: `OS_OPTICS_KIT_PYTHON` when set; else in the packaged app the bundle's own Python (with the flags
  * and environment its Kit wrapper uses); else the Python beside the `os-optics-kit` executable found on PATH (its

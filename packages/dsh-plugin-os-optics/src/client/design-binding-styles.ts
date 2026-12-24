@@ -1,6 +1,7 @@
 /** Styles of the header's requirement control, the Command Center's team activity line and the stopped run status. */
 export const DESIGN_BINDING_CSS = `
 .osw-header .osw-binding { flex: 0 1 auto; min-width: 0; max-width: 32ch; gap: 6px; }
+@container osw (max-width: 1079px) { .osw-header .osw-binding { max-width: 24ch; } }
 .osw-binding-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .osw-binding[data-os-optics-design-binding="unbound"] { color: var(--osw-label-3); }
 .osw-binding[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); }

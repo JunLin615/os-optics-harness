@@ -17,5 +17,6 @@ Absolute paths were replaced by `/fixture/...` (and the runtime's folder key of 
 | `import-interrupted.status.json` | an import whose process was killed part way (as the launcher's kill tests do); the next start undid it from its journal (`IMPORT_INTERRUPTED`) |
 | `undo-stopped.status.json` | an undo that stopped on an error part way (a file in use, injected into the launcher run: `IMPORT_FAILED`); the report stays complete, so it can be asked for again |
 | `import-helper-missing.report.json` | an import by an installation without its import helper (`providers.status: helper-missing`, `providers.missing`) |
+| `import-other-folders.report.json` | an import from an older folder without a workspace list: conversations started in other folders (`sessions_elsewhere`) and ones the runtime cannot load (`sessions_left_out`) |
 
 When the launcher's report changes, regenerate them from that scenario rather than editing them by hand.

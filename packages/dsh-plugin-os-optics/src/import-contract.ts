@@ -8,6 +8,7 @@
  * reads what the launcher recorded (`oso/i/<n>/status.json` and `report.json`). The one thing the plugin does after
  * an import is continue the older conversations in the imported workspace (a fork at the latest completed turn; the
  * originals stay byte-identical and are only archived once their fork exists), recorded in `continued.json`.
+ * Conversations started in other folders are continued one by one, each only when the user asks for it.
  */
 
 /** Browser-relative routes on the runtime's authenticated `/api` channel (exact paths, owner only). */
@@ -149,6 +150,20 @@ export interface OlderSession {
   readonly messages: number | null
 }
 
+/** Why the launcher left a conversation out: the runtime cannot load its log (`unreadable`: the system refused to read it). */
+export const LEFT_OUT_REASONS = ['encoding', 'layout', 'version', 'identity', 'duplicate', 'header', 'unreadable'] as const
+export type LeftOutReason = typeof LEFT_OUT_REASONS[number] | 'other'
+
+/** An older conversation the import did not bring, and where its copy is. */
+export interface LeftOutSession {
+  readonly title: string | null
+  readonly reason: LeftOutReason
+  /** The copy the import kept; absent when the log could not be read. */
+  readonly saved?: string
+  /** Its log, relative to the older data folder. */
+  readonly log?: string
+}
+
 export interface ModelRef { readonly provider: string; readonly model: string }
 
 /** Names by outcome: added from the older folder, already the same here, or different (this folder's kept). */
@@ -167,6 +182,13 @@ export interface ReportSummary {
   readonly source?: string
   readonly carryConversations: boolean
   readonly sessions: readonly OlderSession[]
+  /**
+   * Conversations started in other folders that were copied but that no workspace here lists. Each one is continued
+   * only when the user asks for it.
+   */
+  readonly elsewhere: readonly OlderSession[]
+  /** Conversations the launcher left out, because the runtime cannot load their logs. */
+  readonly leftOut: readonly LeftOutSession[]
   /** Model routes, route by route; `status` other than `merged` means they could not be merged route by route. */
   readonly providers: ByOutcome & {
     readonly status?: string
@@ -202,6 +224,9 @@ export interface ReportSummary {
    */
   readonly olderRecords: readonly { readonly title?: string; readonly path?: string; readonly sessions: number; readonly readOnlyIntent: boolean }[]
 }
+
+/** The failure code of a helper's (subagent) or side conversation: it is not continued by itself. */
+export const NOT_ORDINARY = 'NOT_ORDINARY'
 
 /** Continuation of one older conversation. */
 export type ContinuationState =
@@ -249,7 +274,7 @@ export interface UndoModelRepair {
   readonly child: string
   /** The model it used. */
   readonly from: ModelRef
-  /** `set`: it now uses `to`, the model for new chats; `choose`: no usable model for new chats, the user picks one. */
+  /** `choose`: the user gives it a model; `set`: an earlier version of the plugin set it to `to`, the model for new chats. */
   readonly state: 'set' | 'choose'
   readonly to?: ModelRef
 }
@@ -343,6 +368,14 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined)
 const strings = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : []
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined)
+/** A path a report names, or undefined (no real path is longer than this). */
+const path = (v: unknown): string | undefined => (str(v) !== undefined && (v as string).length <= 4096 ? v as string : undefined)
+/** A path the launcher writes relative to a folder: forward slashes, never leaving that folder. */
+const pathBelow = (v: unknown): string | undefined => {
+  const p = path(v)
+  return p !== undefined && !p.includes('\\') && p.split('/').every(part => part !== '' && part !== '.' && part !== '..') ? p : undefined
+}
+const title = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v.slice(0, 500) : null)
 const unique = (items: readonly string[]): string[] => [...new Set(items)]
 
 /** A session id as the runtime writes it (`session-<uuid>`), bounded. */
@@ -450,6 +483,20 @@ const DEFAULT_MODEL_ENTRY = 'agent-default-model'
 /** The last path part (a skill folder's name). */
 const leaf = (p: string): string => p.split('/').filter(Boolean).at(-1) ?? p
 
+/** The report's rows of conversations that a click can continue here; a row without a valid session id is dropped. */
+function olderSessions(v: unknown): OlderSession[] {
+  return (Array.isArray(v) ? v : []).flatMap((s) => {
+    if (!isRecord(s) || typeof s.id !== 'string' || !SESSION_ID.test(s.id)) return []
+    return [{
+      id: s.id,
+      title: title(s.title),
+      ...(str(s.created_at) === undefined ? {} : { created_at: str(s.created_at)! }),
+      ...(path(s.cwd) === undefined ? {} : { cwd: path(s.cwd)! }),
+      messages: num(s.messages) ?? null,
+    }]
+  })
+}
+
 /**
  * The parts of a launcher import report the result panel shows. Every field may be absent (an older report, or a
  * part the import did not reach); absent parts read as empty.
@@ -459,15 +506,20 @@ const leaf = (p: string): string => p.split('/').filter(Boolean).at(-1) ?? p
  */
 export function summarizeReport(raw: unknown, request?: { carry_conversations?: unknown }, resolve: (rel: string) => string = rel => rel): ReportSummary {
   const r = isRecord(raw) ? raw : {}
-  const sessions: OlderSession[] = (Array.isArray(r.sessions) ? r.sessions : []).flatMap((s) => {
-    if (!isRecord(s) || typeof s.id !== 'string' || !SESSION_ID.test(s.id)) return []
-    return [{
-      id: s.id,
-      title: typeof s.title === 'string' && s.title.trim() !== '' ? s.title : null,
-      ...(str(s.created_at) === undefined ? {} : { created_at: str(s.created_at)! }),
-      ...(str(s.cwd) === undefined ? {} : { cwd: str(s.cwd)! }),
-      messages: num(s.messages) ?? null,
-    }]
+  const sessions = olderSessions(r.sessions)
+  const carried = new Set(sessions.map(s => s.id))
+  // `listed`: a workspace here already shows it, so there is nothing to offer.
+  const elsewhere = olderSessions(Array.isArray(r.sessions_elsewhere) ? r.sessions_elsewhere.filter(s => isRecord(s) && s.listed === false) : [])
+    .filter(s => !carried.has(s.id))
+  const leftOut = (Array.isArray(r.sessions_left_out) ? r.sessions_left_out.filter(isRecord) : []).map((s): LeftOutSession => {
+    const saved = pathBelow(s.saved)
+    const log = pathBelow(s.log)
+    return {
+      title: title(s.title),
+      reason: LEFT_OUT_REASONS.find(x => x === s.reason) ?? 'other',
+      ...(saved === undefined ? {} : { saved: resolve(saved) }),
+      ...(log === undefined ? {} : { log }),
+    }
   })
   const relPath = (v: unknown): string | undefined => (str(v) === undefined ? undefined : resolve(str(v)!))
 
@@ -530,6 +582,8 @@ export function summarizeReport(raw: unknown, request?: { carry_conversations?: 
     ...(str(r.source) === undefined ? {} : { source: str(r.source)! }),
     carryConversations: carry,
     sessions,
+    elsewhere,
+    leftOut,
     providers: {
       added: byResult('added'),
       identical: byResult('identical'),

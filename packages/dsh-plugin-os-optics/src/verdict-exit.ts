@@ -52,7 +52,7 @@ export function verdictOf(command: string, exit: number | undefined, output: str
   }
   const kit = programArgs(words, 'os_optics_kit')
   const verdicts = kit?.[0] !== undefined && Object.hasOwn(KIT_VERDICTS, kit[0]) ? KIT_VERDICTS[kit[0]]! : undefined
-  const result = verdicts === undefined ? undefined : members(stdout)
+  const result = verdicts === undefined ? undefined : kitDocument(stdout)
   if (typeof result?.status !== 'string' || !Object.hasOwn(verdicts!, result.status) || verdicts![result.status] !== exit) return undefined
   const commit = result.commit as { node_id?: unknown; branch?: unknown } | null | undefined
   return typeof commit?.node_id === 'string' && typeof commit.branch === 'string' ? { committed: commit.branch } : {}
@@ -128,6 +128,17 @@ function engineCompleted(stdout: string): boolean {
     return !stdout.startsWith('{') && /"exit_contract"\s*:\s*"requirements"\s*\}$/.test(stdout)
   }
   return (document.execution as { complete?: unknown } | null | undefined)?.complete === true
+}
+
+/**
+ * The Kit's document: one line, the last of stdout (an earlier command of the line may have printed something before it).
+ * Where the runtime cut the text, the document either follows the cut or starts before it.
+ */
+function kitDocument(stdout: string): Record<string, unknown> | undefined {
+  const document = members(stdout.slice(stdout.lastIndexOf('\n') + 1))
+  const cut = stdout.indexOf(GAP)
+  if (document !== undefined || cut < 0) return document
+  return members(stdout.slice(stdout.slice(0, cut).trimEnd().lastIndexOf('\n') + 1))
 }
 
 /** The members of the one JSON object `text` is; of one cut at {@link GAP}, those that are whole before the cut. */
