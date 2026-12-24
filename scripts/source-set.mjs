@@ -86,6 +86,9 @@ export function describeCheckout(component, path) {
     const env = { GIT_INDEX_FILE: join(scratch, 'index'), GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects }
     git(path, ['read-tree', 'HEAD'], component, env)
     git(path, ['add', '--all'], component, env)
+    // A file staged against .gitignore is an edit too, and the plugin may ship it.
+    const staged = git(path, ['diff', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', 'HEAD'], component).split('\0').filter(file => file !== '' && existsSync(join(path, file)))
+    if (staged.length > 0) git(path, ['--literal-pathspecs', 'add', '--force', '--', ...staged], component, env)
     const tree = git(path, ['write-tree'], component, env).trim()
     const edits = git(path, ['diff-tree', '-r', '-z', '--no-renames', '--name-only', 'HEAD', tree], component, env).split('\0').filter(Boolean)
     return { repo: repository(component), commit, from: 'checkout', path, tree, ...edits.length > 0 ? { local_edits: edits } : {} }

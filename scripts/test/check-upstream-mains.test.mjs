@@ -106,6 +106,14 @@ test('the present contents of a checkout are described, untracked files included
   assert.equal(git('status', '--porcelain'), 'M file.py\n?? new/')
   git('add', '-A')
   assert.equal(edited.tree, git('write-tree'))
+  commit('two')
+  writeFileSync(join(folder, '.gitignore'), '*.out\n')
+  commit('three')
+  writeFileSync(join(folder, 'b.out'), '')
+  assert.equal(describeCheckout('os-optics-harness', folder).local_edits, undefined)
+  git('add', '--force', 'b.out')
+  const staged = describeCheckout('os-optics-harness', folder)
+  assert.deepEqual([staged.local_edits, staged.tree], [['b.out'], git('write-tree')])
 })
 
 test('a checkout that its commit does not describe is refused', (t) => {
