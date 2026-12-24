@@ -108,6 +108,7 @@ export const START_CSS = `
 .oss-project-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .oss-conv { flex-wrap: wrap; }
 .oss-conv-title { flex: 1 1 180px; min-width: 0; font-weight: 550; overflow-wrap: anywhere; }
+.oss-conv-line { flex: 1 0 100%; min-width: 0; margin: 0; }
 .oss-check { display: flex; gap: 8px; align-items: flex-start; margin-top: 10px; cursor: pointer; }
 .oss-check input { margin-top: 3px; }
 .oss-inline-list { list-style: none; display: flex; flex-wrap: wrap; gap: 2px 0; margin: 4px 0 0; padding: 0; font-size: 12px; }

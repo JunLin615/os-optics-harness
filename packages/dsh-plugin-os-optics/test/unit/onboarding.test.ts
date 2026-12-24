@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  DRAFT_KINDS, modelCardState, INITIAL_START, PI_AI_CARD_KEY, draftText, failureKeys, requestConnectionTest, routeViewOf, startVisible, undoModelLine, withRoute,
+  DRAFT_KINDS, modelCardState, INITIAL_START, PI_AI_CARD_KEY, draftText, failureKeys, requestConnectionTest, routeViewOf, startVisible, undoModelLine, usableSelection, withRoute,
   type RouteView, type UndoModelRecord,
 } from '../../src/client/onboarding.ts'
 import { CONNECTION_TEST_ROUTE, CONNECTION_TEST_SCHEMA, FAILURE_CLASSES } from '../../src/connection-check.ts'
@@ -123,6 +123,15 @@ test('M1: a default nobody chose that cannot serve asks for a choice; a chosen o
   // The Host's answer survives route updates.
   const known = { ...INITIAL_START, defaultChosen: false }
   assert.equal(withRoute(known, route).defaultChosen, false)
+})
+
+test('a conversation\'s own model counts only while a route can serve it now', () => {
+  const groups = [{ id: 'mine', name: 'Mine', models: [{ id: 'm', name: 'M' }] }]
+  assert.deepEqual(usableSelection({ lastUsed: null, next: { provider: 'mine', model: 'm', reasoningEffort: 'high' } }, groups), { provider: 'mine', model: 'm' })
+  assert.equal(usableSelection({ next: { provider: 'gone', model: 'm' } }, groups), undefined, 'its route was removed')
+  assert.equal(usableSelection({ next: { provider: 'mine', model: 'other' } }, groups), undefined)
+  assert.equal(usableSelection({ lastUsed: { provider: 'mine', model: 'm' }, next: null }, groups), undefined)
+  assert.equal(usableSelection(undefined, groups), undefined)
 })
 
 test('the undo result\'s model line follows the live default and only borrows the launcher\'s words while they hold', () => {

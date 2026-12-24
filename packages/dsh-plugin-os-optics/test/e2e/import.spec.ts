@@ -76,6 +76,9 @@ test.describe('import from an older OS Optics folder', () => {
   let dataDir: string
   let older: string
   const requestFile = (): string => join(dataDir, ...REQUEST_REL.split('/'))
+  /** The conversations that continue `original` (a side conversation of it is not one). */
+  const continuationsOf = (original: string): unknown[] => sessionFiles((rt as unknown as { dshHome: string }).dshHome)
+    .filter(({ header }) => header.parentSession === original && header.origin !== 'side').map(({ header }) => header.id)
 
   test.beforeAll(async () => {
     scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'oso-import-e2e-'))
@@ -196,6 +199,13 @@ test.describe('import from an older OS Optics folder', () => {
     const dshHome = (rt as unknown as { dshHome: string }).dshHome
     const originalFile = sessionFiles(dshHome).find(s => s.header.id === original)!.file
     const originalHash = fileHash(originalFile)
+    // A side conversation of it, and a conversation started in a third folder that the import copied (#24).
+    const { sessionId: side } = await rt.api('session', 'fork', { sessionId: original, origin: 'side' })
+    const { path: thirdPath, workspaceId: thirdId } = await (rt as unknown as { addWorkspace(o: { name: string }): Promise<{ path: string; workspaceId: string }> }).addWorkspace({ name: 'third-folder' })
+    const { sessionId: third } = await rt.api('session', 'create', { workspaceId: thirdId })
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: third, mode: 'queue', content: [{ type: 'text', text: 'Design a scan lens.' }] })
+    await rt.waitForTrace(third, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+    await rt.api('session', 'wait', { sessionId: third, timeoutMs: 30_000 })
     const catalog = await rt.api('models', 'catalog')
     const working = catalog.groups.find((g: { id: string }) => g.id === 'probe-ok')
 
@@ -208,7 +218,10 @@ test.describe('import from an older OS Optics folder', () => {
     const routeId = (id: string): string => (id === olderRoute ? 'probe-ok' : id)
     report.source = join(older, 'data')
     report.workspace_list.workspace = rt.workspace
-    report.sessions = [{ ...report.sessions[0], id: original, title: 'Relay lens', cwd: olderWs.path, messages: 2 }]
+    const row0 = { ...report.sessions[0], id: original, title: 'Relay lens', cwd: olderWs.path, messages: 2 }
+    report.sessions = [row0, { ...row0, id: side, title: 'Side question' }]
+    report.sessions_elsewhere = [{ ...row0, id: third, title: 'Scan lens', cwd: thirdPath, listed: false }]
+    report.sessions_left_out = launcherFile('import-other-folders.report.json').sessions_left_out
     report.providers.routes = report.providers.routes.map((r: any) => ({ ...r, id: routeId(r.id) }))
     report.credentials.routes = report.credentials.routes.map((r: any) => ({ ...r, route: routeId(r.route) }))
     report.default_model = { ...report.default_model, kept: catalog.default, older: { provider: 'probe-ok', model: working.models[0].id } }
@@ -226,6 +239,30 @@ test.describe('import from an older OS Optics folder', () => {
     const child = await row.locator('[data-os-optics-conversation-open]').getAttribute('data-os-optics-conversation-open')
     expect(child).toMatch(/^session-/)
     expect(child).not.toBe(original)
+    await expect(result.locator(`[data-os-optics-conversation="${side}"]`), 'a side conversation has no row of its own').toHaveCount(0)
+    await expect(result.locator('[data-os-optics-conv-note="failed"]')).toHaveCount(0)
+    // Left out: each with its reason in words and where its copy is.
+    const leftOut = result.locator('[data-os-optics-left-out]')
+    await expect(leftOut).toHaveCount(report.sessions_left_out.length)
+    for (const [i, s] of report.sessions_left_out.entries()) {
+      await expect(leftOut.nth(i)).toContainText(startEn[`res.leftOut.${s.reason}` as keyof typeof startEn])
+      await expect(leftOut.nth(i)).toContainText(s.saved === null ? s.log : join(dir, ...s.saved.split('/')))
+    }
+    // Started in another folder: named, left alone, and continued in this workspace by a click only.
+    const thirdRow = result.locator(`[data-os-optics-elsewhere] [data-os-optics-conversation="${third}"]`)
+    await expect(thirdRow).toHaveAttribute('data-state', 'not-requested')
+    await expect(thirdRow).toContainText(thirdPath)
+    expect(rt.childTraces(third)).toEqual([])
+    await thirdRow.scrollIntoViewIfNeeded()
+    await page.screenshot({ path: shotPath('import-elsewhere-en-light', testInfo.outputDir) })
+    const thirdFile = sessionFiles(dshHome).find(s => s.header.id === third)!.file
+    const thirdHash = fileHash(thirdFile)
+    await thirdRow.locator('[data-os-optics-conversation-continue]').click()
+    await expect(thirdRow).toHaveAttribute('data-state', 'continued', { timeout: 30_000 })
+    const thirdChild = (await thirdRow.locator('[data-os-optics-conversation-open]').getAttribute('data-os-optics-conversation-open'))!
+    expect(realpathSync(String(sessionFiles(dshHome).find(s => s.header.id === thirdChild)!.header.cwd))).toBe(realpathSync(rt.workspace))
+    expect(rt.sessionTrace(thirdChild).filter(r => r.type === 'workspace-root/change' && r.data?.cwd !== realpathSync(rt.workspace)), 'its working directory never leaves this workspace').toEqual([])
+    expect(fileHash(thirdFile), 'the original is unchanged').toBe(thirdHash)
     // Keys and sign-ins by name, each in its group: a key both folders set differently is a conflict, not "already here".
     const credentials = result.locator('[data-os-optics-import-credentials]')
     const c = report.credentials
@@ -272,13 +309,13 @@ test.describe('import from an older OS Optics folder', () => {
     // The original: byte-identical, and archived (a pin is refused for an archived session).
     expect(fileHash(originalFile)).toBe(originalHash)
     await expect(rt.api('workspace', 'pinSession', { sessionId: original })).rejects.toThrow(/archived/)
-    expect(JSON.parse(readFileSync(join(dir, 'continued.json'), 'utf8'))).toEqual({ [original]: child })
+    expect(JSON.parse(readFileSync(join(dir, 'continued.json'), 'utf8'))).toEqual({ [original]: child, [third]: thirdChild })
 
     // Idempotent: another load (and status read) neither forks again nor changes the record.
     await page.reload()
     await expect(row).toHaveAttribute('data-state', 'continued', { timeout: 30_000 })
-    expect(rt.childTraces(original).map(c => c.sessionId)).toEqual([child])
-    expect(JSON.parse(readFileSync(join(dir, 'continued.json'), 'utf8'))).toEqual({ [original]: child })
+    expect(continuationsOf(original)).toEqual([child])
+    expect(JSON.parse(readFileSync(join(dir, 'continued.json'), 'utf8'))).toEqual({ [original]: child, [third]: thirdChild })
 
     // Use the older folder's model: it is tested, then set for new chats.
     await result.locator('[data-os-optics-use-older-button]').click()
@@ -300,7 +337,7 @@ test.describe('import from an older OS Optics folder', () => {
     await result.locator('[data-os-optics-import-undo]').click()
     const dialog = page.locator('[data-os-optics-confirm]')
     await expect(dialog).toContainText(startEn['res.undoBody'])
-    await expect(dialog.locator('[data-os-optics-undo-continued]')).toHaveText(startEn['res.undoContinued'].replace('{n}', '1'))
+    await expect(dialog.locator('[data-os-optics-undo-continued]')).toHaveText(startEn['res.undoContinued'].replace('{n}', '2'))
     await expect(dialog).toContainText(startEn['res.undoList'])
     // Its own words about when the undo happens, not the import's.
     await expect(dialog.locator('[data-os-optics-undo-restart]')).toHaveText(startEn['res.undoRestartPortable'])
@@ -498,7 +535,7 @@ test.describe('import from an older OS Optics folder', () => {
     const dir1 = join(dataDir, 'oso', 'i', '1')
     const recorded = JSON.parse(readFileSync(join(dir1, 'continued.json'), 'utf8')) as Record<string, string>
     const [original, child] = Object.entries(recorded)[0]!
-    expect(rt.childTraces(original).map(c => c.sessionId)).toEqual([child])
+    expect(continuationsOf(original)).toEqual([child])
     const report = JSON.parse(readFileSync(join(dir1, 'report.json'), 'utf8'))
     const status1 = readFileSync(join(dir1, 'status.json'), 'utf8')
     // The launcher undid import 1 (the continued conversation stays); the same folder is then imported again, and
@@ -524,7 +561,7 @@ test.describe('import from an older OS Optics folder', () => {
     try {
       // Import 2: the earlier import's record names the child.
       expect(await again('2')).toBe(child)
-      expect(rt.childTraces(original).map(c => c.sessionId), 'no second copy').toEqual([child])
+      expect(continuationsOf(original), 'no second copy').toEqual([child])
       expect(JSON.parse(readFileSync(join(dataDir, 'oso', 'i', '2', 'continued.json'), 'utf8'))).toEqual({ [original]: child })
       // Import 3, with every earlier record gone: the runtime's own session index still knows the child.
       writeFileSync(join(dataDir, 'oso', 'i', '2', 'status.json'), JSON.stringify({ ...launcherFile('undo-after-continuation.status.json'), import_id: '2' }))
@@ -535,7 +572,7 @@ test.describe('import from an older OS Optics folder', () => {
         hidden.push(file)
       }
       expect(await again('3')).toBe(child)
-      expect(rt.childTraces(original).map(c => c.sessionId), 'no second copy').toEqual([child])
+      expect(continuationsOf(original), 'no second copy').toEqual([child])
     } finally {
       for (const file of hidden) { writeFileSync(file, readFileSync(`${file}.hidden`)); rmSync(`${file}.hidden`) }
       for (const d of ['2', '3']) rmSync(join(dataDir, 'oso', 'i', d), { recursive: true, force: true })

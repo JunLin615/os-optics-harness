@@ -9,7 +9,7 @@ import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_GRACE_STEPS, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
   PACKAGED_KIT_PREFIX, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
-  finalAnswer, recordedEnd, turnFinalAnswer, reviewCheckText, storedShellCalls, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
+  finalAnswer, recordedEnd, turnFinalAnswer, reviewCheckText, storedShellCalls, targetsVerdict, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
@@ -362,10 +362,26 @@ async function call(f: Fake, agentId: string, command: string, output = '{"statu
   await f.listeners.get('tools/post-execute')!(exec, result, async () => ({ kind: 'accept' }))
 }
 
+/** One step as the runtime makes it: the pre-step decision, then the recorded step start and its messages. */
 async function step(f: Fake, agentId: string): Promise<{ source: { kind: string } }[]> {
-  const decision = await f.listeners.get('agent/pre-step')!({ agent: f.agents.get(agentId) }, async () => ({ kind: 'enter', messages: [] }))
+  const agent = f.agents.get(agentId)
+  const decision = await f.listeners.get('agent/pre-step')!({ agent }, async () => ({ kind: 'enter', messages: [] }))
+  const record = f.listeners.get('session/event')!
+  record(agent.session, { type: 'step/start', data: {} })
+  for (const data of decision.messages) record(agent.session, { type: 'user/message', data })
   return decision.messages
 }
+
+test('runtime: an optimisation without a feasible design brings the checkpoint; a refused one does not', async () => {
+  const f = fakeRuntime()
+  const optimize = async (exitCode: number, text: string) => {
+    const exec = { name: 'bash', arguments: { command: 'os-optics-kit optimize spec.json --out o' }, agent: f.agents.get('S-lead') }
+    await f.listeners.get('tools/post-execute')!(exec, { isError: false, value: { exitCode, stdout: { text } }, content: [] }, async () => ({ kind: 'accept' }))
+    return (await step(f, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary)
+  }
+  assert.deepEqual(await optimize(4, ''), [])
+  assert.deepEqual(await optimize(1, '{"status":"NO_FEASIBLE","best":null}\n'), ['Team checkpoint: an optimize run left a requirement unmet'])
+})
 
 test('runtime: one checkpoint at the first substantive signal, delivered at the lead\'s next step, never again', async () => {
   const f = fakeRuntime()
@@ -497,12 +513,14 @@ const unmet: Signal = { kind: 'unmet-after-optimisation', detail: 'an optimize r
 test('corrective decision: only an ignored, delivered checkpoint of an Autonomous root lead with no help, once', () => {
   const base: CorrectiveFacts = {
     mode: 'autonomous', preset: 'os-optics-lead', isRoot: true, signal: unmet, checkpoint: 'delivered',
-    attempted: false, decided: false, helpers: 0, kitHelp: 0, steps: CORRECTIVE_GRACE_STEPS,
+    attempted: false, decided: false, helpers: 0, kitHelp: 0, steps: CORRECTIVE_GRACE_STEPS, targetsUnmet: false,
   }
   assert.deepEqual(correctiveDecision(base), { act: true })
   // The lead's grace after its checkpoint step; the outcome about to be written never waits.
   assert.deepEqual(correctiveDecision({ ...base, steps: CORRECTIVE_GRACE_STEPS - 1 }), { act: false, why: 'grace' })
   assert.deepEqual(correctiveDecision({ ...base, steps: 0, signal: { kind: 'terminal', detail: 'the outcome is about to be written' } }), { act: true })
+  // Nor does it wait for a design that still misses its own targets; any other signal does.
+  assert.deepEqual(correctiveDecision({ ...base, targetsUnmet: true, signal: { kind: 'terminal', detail: 'the outcome is about to be written' } }), { act: true })
   // The outcome about to be written counts as a costly signal too.
   assert.deepEqual(correctiveDecision({ ...base, signal: { kind: 'terminal', detail: 'the outcome is about to be written' } }), { act: true })
   const cases: [Partial<CorrectiveFacts>, string][] = [
@@ -518,6 +536,7 @@ test('corrective decision: only an ignored, delivered checkpoint of an Autonomou
     [{ helpers: 1 }, 'help-exists'],
     [{ kitHelp: 1 }, 'help-exists'],
     [{ steps: 0 }, 'grace'],
+    [{ targetsUnmet: true }, 'targets-unmet'],
   ]
   for (const [change, why] of cases) assert.deepEqual(correctiveDecision({ ...base, ...change }), { act: false, why }, why)
 })
@@ -617,7 +636,7 @@ async function ignoreCheckpoint(f: Fake): Promise<string[]> {
   await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
   assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
   await graceSteps(f)
-  await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
+  await call(f, 'S-lead', 'os-optics-kit sensitivity r')
   return (await step(f, 'S-lead')).map(m => m.source.kind)
 }
 
@@ -925,7 +944,7 @@ test('standalone Harness (no OS_OPTICS_ROOT): the Kit on PATH as before; on Wind
   assert.equal(await findOnPath('os-optics-kit', wrappers, 'win32', pathExt), undefined)
 })
 
-test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', POSIX_HOST, async () => {
+test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', async () => {
   // The real launch path (resolveKitCommand, kitProcessEnv, runKitProcess through execFile without a shell) with the
   // Windows layout forced; the stand-in python.exe records what it got and answers through the Kit shim.
   const root = packagedRoot(hardFolder(), 'win32')
@@ -1097,6 +1116,63 @@ test("the lead's answer of the turn is its last assistant message's text, never 
   assert.equal(turnFinalAnswer([]), '')
 })
 
+test('a shell call\'s verdict on the design\'s own targets, whatever its exit code', () => {
+  const verdict = (command: string, output: string, ok = true) => targetsVerdict({ command, ok, output })
+  // The Engine and the Kit exit non-zero when a target is missed.
+  assert.equal(verdict('os-optics project run p.json --out-dir r', '{"targets":[{"assessment":"MET"},{"assessment":"UNMET"}]}', false), 'unmet')
+  assert.equal(verdict('os-optics project run p.json --out-dir r', '{"status":"PASS","targets":[{"assessment": "MET"}]}'), 'met')
+  assert.equal(verdict('os-optics-kit summary r', '{"requirement_outcome":"FAIL"}', false), 'unmet')
+  assert.equal(verdict('python scripts/evaluate.py p.json', '{"requirement_outcome":"PASS"}'), 'met')
+  // A search succeeds with one candidate that meets the targets.
+  assert.equal(verdict('os-optics-kit optimize s.json', '{"status":"NO_FEASIBLE","feasible_count":0}', false), 'unmet')
+  assert.equal(verdict('os-optics-kit optimize s.json', '{"status":"STOPPED","feasible_count":3}', false), 'met')
+  assert.equal(verdict('os-optics-kit sweep s.json', '{"top_rows":[{"outcome":"PASS"},{"outcome":"FAIL"}]}'), 'met')
+  assert.equal(verdict('os-optics-kit sweep s.json', '{"top_rows":[{"outcome":"FAIL"}]}'), 'unmet')
+  // No verdict: another command (a tolerance sample is not the nominal design), help, or an output without one.
+  for (const [command, output] of [['os-optics-kit tolerance r', '{"outcome":"FAIL"}'], ['os-optics-kit optimize --help', '"outcome": "PASS"'],
+    ['os-optics project run p.json | head -1', '{']] as const) assert.equal(verdict(command, output), undefined, command)
+})
+
+test('runtime: no host-started review while the design misses its own targets; it comes once they are met or at the outcome', async () => {
+  const failing = async (f: Fake) => {
+    await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+    await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+    await step(f, 'S-lead')
+    await graceSteps(f)
+    await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
+    await call(f, 'S-lead', 'os-optics-kit tolerance r')
+    assert.deepEqual(await step(f, 'S-lead'), [])
+  }
+  const met = correctiveRuntime()
+  await failing(met)
+  assert.equal(met.starts.length + met.kitCalls.length, 0)
+  await call(met, 'S-lead', 'os-optics project run p.json', '{"targets":[{"assessment":"MET"}]}')
+  await call(met, 'S-lead', 'os-optics-kit tolerance r')
+  assert.deepEqual((await step(met, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+  assert.equal(met.starts.length, 1)
+  // Delivered as it is, with an outcome: the review starts before the write.
+  const outcome = correctiveRuntime()
+  await failing(outcome)
+  await outcome.listeners.get('tools/pre-execute')!({ name: 'bash', arguments: { command: 'python scripts/outcome.py write' }, agent: outcome.agents.get('S-lead') }, async () => ({ kind: 'allow' }))
+  assert.equal(outcome.starts.length, 1)
+  // Answered without an outcome: the delivery check starts the reviews.
+  const answered = correctiveRuntime()
+  await failing(answered)
+  assert.deepEqual((await stopTurn(answered)).map(m => m.source.summary), ['Delivery check: reviews started (2)'])
+  // After a restart the last verdict is read from the stored calls.
+  const stored = (output: string) => [
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    ...Array.from({ length: CORRECTIVE_GRACE_STEPS + 1 }, () => ({ type: 'step/start', data: {} })),
+    { type: 'tool/call', data: { name: 'bash', callId: 'c1', arguments: { command: 'os-optics project run p.json' } } },
+    { type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: output }] } } },
+  ]
+  for (const [output, starts] of [['{"assessment":"UNMET"}\n[exit code: 1]', 0], ['{"assessment":"MET"}', 1]] as const) {
+    const f = correctiveRuntime({ prior: stored(output) })
+    await call(f, 'S-lead', 'os-optics-kit tolerance r')
+    assert.equal(f.starts.length, starts, output)
+  }
+})
+
 test('delivery notices: what was started, what was not and why; the unreviewed scope is never called reviewed', () => {
   const started = startedText('an optimize run left a requirement unmet',
     [{ kind: 'optical', review: 'R1', name: 'optical-reviewer' }, { kind: 'mission', review: 'R2', name: 'mission-reviewer' }], [])
@@ -1108,7 +1184,8 @@ test('delivery notices: what was started, what was not and why; the unreviewed s
   assert.match(partial, /Not started: the mission review \(all 1 helper slots/)
   const nothing = startedText('x', [], [{ kind: 'optical', reason: 'r' }, { kind: 'mission', reason: 'r' }])
   assert.match(nothing, /Nothing was started, and OS Optics will not try again/)
-  assert.match(nothing, /state the unreviewed scope apart from the physical results/)
+  assert.match(nothing, /add only one or two sentences .* \(do not repeat the answer\)/)
+  assert.equal(nothing.match(/unreviewed scope/g)?.length, 1, 'the scope is asked for once')
   // kit#216 S4a: a lead that recorded its decision ("lead alone" for a quick feasibility answer) is not pushed to
   // commission reviews; it is asked for one or two sentences added to its answer, not a second answer.
   const surfaced = surfaceText('work on solution b', ['optical', 'mission'], 'decided', false)
@@ -1266,9 +1343,13 @@ test('runtime: the corrective review waits for the lead\'s grace steps after its
   await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
   assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
   await call(f, 'S-lead', 'os-optics-kit optimize s', '{"outcome":"FAIL"}')
-  // A wake whose messages were all removed (step 1, nothing to say) spends no step.
-  const wake = await f.listeners.get('agent/pre-step')!({ agent: f.agents.get('S-lead'), turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
-  assert.deepEqual(wake.messages, [])
+  await call(f, 'S-lead', 'os-optics-kit optimize s', '{"status":"CONVERGED","feasible_count":2}')
+  // A pre-step whose messages were all removed ends the turn: at its first step or a later one the runtime records no
+  // step start, so it spends none of the grace.
+  for (const step of [1, 2, 3, 4, 5]) {
+    const wake = await f.listeners.get('agent/pre-step')!({ agent: f.agents.get('S-lead'), turn: 2, step }, async () => ({ kind: 'enter', messages: [] }))
+    assert.deepEqual(wake.messages, [])
+  }
   for (let i = 0; i < CORRECTIVE_GRACE_STEPS; i++) {
     assert.deepEqual(await step(f, 'S-lead'), [])
     await call(f, 'S-lead', 'os-optics-kit tolerance r')

@@ -20,6 +20,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { basename, dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { either, sh } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
@@ -210,16 +211,13 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth, 'Reset gives the product default back')
   })
 
-  test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', {
-    skip: process.platform === 'win32' && 'its commands are written for bash',
-  }, async (t) => {
+  test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', async (t) => {
     const fetches = 12
     const delay = 1500
     // Whole nanoseconds, cut to milliseconds here: `date +%3N` of uutils coreutils drops leading zeros (57 ms is "570").
-    const shell = (label: string) => ({ tool: 'bash', args: {
-      description: `Timed step ${label}`,
-      command: `s=$(date +%s%N); sleep 1; e=$(date +%s%N); echo "${label} $s $e" >> policy-shell-times.txt`,
-    } })
+    const now = '[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()'
+    const shell = (label: string) => sh(either(`s=$(date +%s%N); sleep 1; e=$(date +%s%N); echo "${label} $s $e" >> policy-shell-times.txt`,
+      `$s = ${now}; sleep 1; $e = ${now}; Add-Content policy-shell-times.txt "${label} $s $e"`))
     const script = scriptMarker({ steps: [[
       ...Array.from({ length: fetches }, (_, i) => ({ tool: 'web_fetch', args: { url: `${rt.mock.origin}/slow/${delay}?n=${i}` } })),
       shell('a'), shell('b'),

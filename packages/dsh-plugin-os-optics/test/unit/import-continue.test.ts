@@ -241,6 +241,94 @@ test('a side or subagent conversation is not continued as an ordinary one', asyn
   f.addOriginal('session-a1', s.older, turn, { origin: 'side' })
   assert.deepEqual((await continueImport(f.rt, s.data)).outcomes['session-a1'], { state: 'failed', code: 'NOT_ORDINARY' })
   assert.deepEqual(f.archived, [])
+  // It belongs to the conversation that started it, so the result has no row for it.
+  const view = statusView({ dataDir: s.data, shell: 'portable' }, true)
+  assert.deepEqual([view.latest?.report?.sessions, view.latest?.continuation], [[], {}])
+})
+
+/** A second older folder's conversation (`session-e1`), which the import copied but no workspace lists. */
+function withElsewhere(t: { after(fn: () => void): void }, f: ReturnType<typeof fakeRuntime>, carry = true) {
+  const s = setup(t, ['session-a1'], carry)
+  const other = join(s.root, 'other project')
+  mkdirSync(other)
+  const report = JSON.parse(readFileSync(join(s.dir, 'report.json'), 'utf8'))
+  writeFileSync(join(s.dir, 'report.json'), JSON.stringify({ ...report, sessions_elsewhere: [
+    { id: 'session-e1', cwd: other, listed: false }, { id: 'session-e2', cwd: other, listed: false }, { id: 'session-e3', cwd: other, listed: true },
+  ] }))
+  f.addOriginal('session-a1', s.older, turn)
+  // Its history moved its working directory inside the other folder.
+  const moved = [...turn.slice(0, 3), ev(3, 'workspace-root/change', undefined, { cwd: other }), ev(4, 'turn/end')]
+  for (const id of ['session-e1', 'session-e2', 'session-e3']) f.addOriginal(id, other, moved)
+  const state = (id: string) => statusView({ dataDir: s.data, shell: 'portable' }, true).latest?.continuation[id]
+  return { ...s, other, state }
+}
+
+test('a conversation started in another folder is continued only when it is the one asked for, and works in this workspace', async (t) => {
+  const f = fakeRuntime()
+  const s = withElsewhere(t, f)
+  await continueImport(f.rt, s.data)
+  await continueImport(f.rt, s.data, undefined, undefined, true)
+  assert.deepEqual(f.archived, ['session-a1'], 'neither the automatic run nor "all" touches the others')
+  assert.equal(needsContinuation(s.data), false)
+  assert.deepEqual(s.state('session-e1'), { state: 'not-requested' }, 'never pending')
+
+  const one = await continueImport(f.rt, s.data, undefined, 'session-e1', true)
+  assert.deepEqual(Object.keys(one.outcomes), ['session-e1'])
+  const outcome = one.outcomes['session-e1']
+  const child = outcome?.state === 'continued' ? outcome.child : ''
+  assert.deepEqual(s.state('session-e1'), { state: 'continued', child, archived: true })
+  assert.deepEqual(s.state('session-e2'), { state: 'not-requested' })
+  // No access to the other folder: the child's folder and working directory are this workspace, and no entry names it.
+  const header = f.sessions.get(child)!.header
+  assert.deepEqual([header.cwd, header.parentSession, f.agentDirs.get(child)], [s.ws, 'session-e1', s.ws])
+  assert.deepEqual([...f.workspaces.keys()], [s.ws])
+  // One a workspace already lists is not offered.
+  assert.equal((await continueImport(f.rt, s.data, undefined, 'session-e3', true)).reason, 'unknown-session')
+})
+
+test('one asked for whose run was cut off is finished at the next start, so its child never stays in the other folder', async (t) => {
+  const f = fakeRuntime()
+  const s = withElsewhere(t, f, false)
+  assert.equal(needsContinuation(s.data), false)
+  const inherited = f.sessions.get('session-e1')!.events
+  f.sessions.set('session-planned1', { header: { id: 'session-planned1', cwd: s.ws, parentSession: 'session-e1' }, events: inherited, bytes: '' })
+  writeJournal(s.dir, { planned: { 'session-e1': 'session-planned1' }, failed: {}, archived: [], empty: [] })
+  assert.equal(needsContinuation(s.data), true)
+  const result = await continueImport(f.rt, s.data)
+  assert.deepEqual(result.outcomes, { 'session-e1': { state: 'continued', child: 'session-planned1', archived: true } }, 'only that one')
+  assert.equal(f.agentDirs.get('session-planned1'), s.ws)
+  assert.equal(needsContinuation(s.data), false)
+})
+
+test('a retry that was cut off is finished at the next start too', async (t) => {
+  const failFork = new Set(['session-e1'])
+  const f = fakeRuntime({ failFork })
+  const s = withElsewhere(t, f, false)
+  await continueImport(f.rt, s.data, undefined, 'session-e1', true)
+  assert.equal(needsContinuation(s.data), false, 'a failure is not retried by itself')
+  failFork.clear()
+  // The app dies before the new conversation's working directory is set.
+  const { set } = f.rt.workingDirectory
+  const died = new Promise<void>((resolve) => {
+    f.rt.workingDirectory.set = () => { resolve(); return new Promise<string>(() => undefined) }
+  })
+  void continueImport(f.rt, s.data, undefined, 'session-e1', true)
+  await died
+  f.rt.workingDirectory.set = set
+  assert.equal(needsContinuation(s.data), true)
+  const outcome = (await continueImport(f.rt, s.data)).outcomes['session-e1']
+  assert.equal(outcome?.state === 'continued' && f.agentDirs.get(outcome.child), s.ws)
+  assert.equal(f.log.filter(l => l.startsWith('fork')).length, 1)
+})
+
+test('one the runtime has listed since the import is not offered any more; a continued one keeps its row', async (t) => {
+  const f = fakeRuntime()
+  const s = withElsewhere(t, f)
+  await continueImport(f.rt, s.data, undefined, 'session-e1', true)
+  mkdirSync(join(s.data, 'dsh', 'storages'), { recursive: true })
+  writeFileSync(join(s.data, 'dsh', 'storages', 'workspace.json'), JSON.stringify({ tables: { workspaces: { w: { path: s.other, sessionIds: ['session-e1', 'session-e2'] }, broken: null } } }))
+  assert.equal(s.state('session-e1')?.state, 'continued')
+  assert.equal(s.state('session-e2'), undefined)
 })
 
 test('the Host continuer runs the automatic continuation once per import, and serially', async (t) => {

@@ -794,11 +794,11 @@ describe('controller', () => {
       ;(request.argv as string[]).shift()
       return { receipt: receiptOf(request, request.attempt === 1 && request.job === 'job-1' ? { status: 'transient' } : {}) }
     } })
-    controller.observe((event) => { if (event.action === 'receipt' && event.args.measurements !== undefined) (event.args.measurements[0] as any).value = 0.9 })
+    controller.observe((event) => { if (event.action === 'receipt' && event.args.measurements !== undefined) (event.args.measurements[0] as any).value = 0.123456 })
     await compute(controller, 'root', JOB, never)
     await compute(controller, 'root', JOB, never)
     assert.deepEqual(seen, [['x'], ['x'], ['x']])
-    assert.ok(!JSON.stringify([events, controller.readHistory('root')]).includes('0.9'))
+    assert.ok(!JSON.stringify([events, controller.readHistory('root')]).includes('0.123456'))
     assert.equal(controller.report().coverage.observer, 'failed', 'events are frozen, so that observer broke')
     controller.providePackets({ name: 'kit', freeze: async ({ rules, explanations, rank }) => {
       const [low, high] = [0.1, 0.2].map(value => ({ readings: [{ quantity: 'mtf' as const, unit: '1', value }] }))

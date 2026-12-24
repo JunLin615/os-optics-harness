@@ -9,9 +9,10 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  OLDER_TITLE_SUFFIX, REJECTED_REL, UNDO_DEFAULT_MODEL_UNUSABLE, localizeOlderTitle, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
+  LEFT_OUT_REASONS, OLDER_TITLE_SUFFIX, REJECTED_REL, UNDO_DEFAULT_MODEL_UNUSABLE, localizeOlderTitle, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
   unseenImportKey,
 } from '../../src/import-contract.ts'
+import { startEn, startZh } from '../../src/client/start-locales.ts'
 import { statusView } from '../../src/import-files.ts'
 
 const FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'launcher-import')
@@ -75,6 +76,37 @@ test('settings that differ are listed with where the older values were saved; ro
   assert.equal(e.defaultModel, undefined)
   // Whole files saved aside are listed too.
   assert.deepEqual(s.fileConflicts.paths, merged.conflicts)
+})
+
+test('conversations started in other folders, and ones left out with their reason and copy, are read from the launcher\'s report', () => {
+  const raw = fixture('import-other-folders.report.json')
+  const r = summarizeReport(raw, undefined, rel => `/i/1/${rel}`)
+  assert.deepEqual(r.elsewhere.map(s => [s.id, s.title, s.cwd, s.messages]), raw.sessions_elsewhere.map((s: any) => [s.id, s.title, s.cwd, s.messages]))
+  assert.equal(r.elsewhere.length, 2)
+  assert.deepEqual(r.leftOut.map(s => [s.reason, s.title, s.log]), raw.sessions_left_out.map((s: any) => [s.reason, s.title, s.log]))
+  assert.deepEqual(r.leftOut.map(s => s.saved), raw.sessions_left_out.map((s: any) => (s.saved === null ? undefined : `/i/1/${s.saved}`)))
+  assert.deepEqual(r.leftOut.map(s => s.reason), ['duplicate', 'encoding', 'layout', 'unreadable'])
+  for (const dict of [startEn, startZh]) for (const reason of LEFT_OUT_REASONS) assert.ok(dict[`res.leftOut.${reason}`].length > 5, reason)
+})
+
+test('an older launcher\'s report has neither list, and a malformed one is read without trusting it', () => {
+  for (const raw of [undefined, {}, { sessions_elsewhere: null, sessions_left_out: 'x' }]) {
+    const r = summarizeReport(raw)
+    assert.deepEqual([r.elsewhere, r.leftOut], [[], []])
+  }
+  const row = { id: 'session-e1', listed: false }
+  const r = summarizeReport({
+    sessions: [{ id: 'session-a1' }],
+    sessions_elsewhere: [
+      { ...row, cwd: '/x'.repeat(5000), title: 'x'.repeat(9999), messages: -1 }, { ...row, listed: true }, { id: 'session-e2' }, { ...row, id: '../e3' },
+      { ...row, id: 'session-a1' }, null, 7,
+    ],
+    sessions_left_out: [
+      { reason: 'toString', saved: '../../../etc/passwd', log: '/etc/passwd', title: 5 }, { reason: 'header', saved: 'c/dsh/../../x', log: 'dsh\\x' }, null,
+    ],
+  })
+  assert.deepEqual(r.elsewhere, [{ id: 'session-e1', title: 'x'.repeat(500), messages: null }])
+  assert.deepEqual(r.leftOut, [{ title: null, reason: 'other' }, { title: null, reason: 'header' }])
 })
 
 test('Live history, private skills, attachments and the design tree are read from the launcher\'s shapes', () => {
