@@ -22,7 +22,7 @@ export function renderedText({ exit, stdout, stderr = '' }: Finished): string {
 export function bothWays(done: Finished): [live: ShellCall, stored: ShellCall] {
   const text = renderedText(done)
   const live = shellCall({ command: done.command }, {
-    isError: false, value: { exitCode: done.exit, stdout: { text: done.stdout.slice(-SHELL_BYTES) } }, content: [{ type: 'text', text }],
+    isError: false, value: { exitCode: done.exit, stdout: { text: done.stdout.slice(-SHELL_BYTES) }, stderr: { text: done.stderr ?? '' } }, content: [{ type: 'text', text }],
   })!
   const [stored] = storedShellCalls([
     { type: 'tool/call', data: { name: 'bash', callId: 'c', arguments: { command: done.command } } },

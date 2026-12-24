@@ -83,7 +83,7 @@ import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
-import { verdictOf } from './verdict-exit.ts'
+import { cutShort, verdictOf } from './verdict-exit.ts'
 import { BINDING_ENV, DESIGNS_DIR, DESIGN_ID_PATTERN, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
 export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
@@ -140,7 +140,8 @@ const article = (word: string): string => (/^[aeiou]/i.test(word) ? `an ${word}`
 /** One finished shell call, as the classifier sees it. */
 export interface ShellCall {
   readonly command: string
-  /** It exited 0. A finished calculation that missed its requirement did not: `classify` alone tells it from a failure. */
+  /** It exited 0, or only PowerShell's `Select-Object -First` ended it (`cutShort`). A finished calculation that missed
+   *  its requirement did not: `classify` alone tells it from a failure. */
   readonly ok: boolean
   /** Its exit code, when it ran to its end. */
   readonly exit?: number
@@ -167,11 +168,12 @@ const WRITTEN = /"status"\s*:\s*"WRITTEN"/
 export function shellCall(args: unknown, result: { isError: boolean; value?: unknown; content?: unknown }): ShellCall | undefined {
   const command = (args as { command?: unknown } | null)?.command
   if (typeof command !== 'string') return undefined
-  const value = result.value as { exitCode?: unknown; stdout?: { text?: unknown } } | undefined
-  const exit = value?.exitCode
+  const value = result.value as { exitCode?: unknown; stdout?: { text?: unknown }; stderr?: { text?: unknown } } | undefined
+  const exit = typeof value?.exitCode === 'number' ? value.exitCode : undefined
   const stdout = typeof value?.stdout?.text === 'string' ? value.stdout.text : contentText(result.content)
-  return { command, ok: !result.isError && (exit === undefined || exit === 0), output: stdout,
-           ...(!result.isError && typeof exit === 'number' ? { exit } : {}) }
+  const stderr = typeof value?.stderr?.text === 'string' ? value.stderr.text : ''
+  return { command, ok: !result.isError && ((value?.exitCode ?? 0) === 0 || cutShort(command, exit, stdout, stderr)), output: stdout,
+           ...(!result.isError && exit !== undefined ? { exit } : {}) }
 }
 
 /**
@@ -198,8 +200,9 @@ export function storedShellCalls(events: readonly { readonly type: string; reado
       commands.delete(id as string)
       const output = contentText(message?.content)
       const isError = message?.isError === true
-      const ok = !isError && !/\[exit code: (?!0\])-?\d+\]|\n\[killed by signal: [^\]\n]+\]/.test(output)
       const exit = [...output.matchAll(/(?:^|\n)\[exit code: (-?\d+)\]/g)].at(-1)?.[1]
+      const ok = !isError && !/\n\[killed by signal: [^\]\n]+\]/.test(output)
+        && (!/\[exit code: (?!0\])-?\d+\]/.test(output) || cutShort(command, Number(exit), output))
       out.push({ command, ok, output, ...(isError || exit === undefined ? {} : { exit: Number(exit) }) })
     }
   }

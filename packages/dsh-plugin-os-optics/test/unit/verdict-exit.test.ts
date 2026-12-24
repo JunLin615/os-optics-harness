@@ -115,3 +115,31 @@ test('after a restart a killed call is a failed one, as it was live', () => {
   assert.equal(call!.ok, false)
   assert.deepEqual(classify(call!, new Set()), { branches: [] })
 })
+
+test('a program that PowerShell cut at `Select-Object -First N` did its work (exit 1, all N lines, no error)', () => {
+  const lines = (n: number): string => Array.from({ length: n }, (_, i) => `line ${i}\r\n`).join('')
+  const evaluate = 'os-optics project evaluate p.json'
+  const cut = [
+    { command: `${evaluate} | Select-Object -First 5`, exit: 1, stdout: lines(5) },
+    { command: `$env:X = '1'; & 'C:\\Program Files\\OS\\os-optics.cmd' project evaluate p.json | select -first 5`, exit: 1, stdout: lines(5) },
+    { command: `python -m os_optics project evaluate p.json | Out-String -Stream | Select-Object -First:5`, exit: 1, stdout: lines(5), stderr: 'progress 3/4\n' },
+  ]
+  for (const done of cut) {
+    for (const call of bothWays(done)) {
+      assert.equal(call.ok, true, done.command)
+      assert.equal(classify(call, new Set()).signal?.kind, 'engine', done.command)
+    }
+  }
+  const failed = [
+    { command: `${evaluate} | Select-Object -First 5`, exit: 1, stdout: lines(4) },
+    { command: `${evaluate} | Select-Object -First 5`, exit: 1, stdout: '' },
+    { command: `${evaluate} | Select-Object -First 5`, exit: 1, stdout: lines(5), stderr: '{"error": {"code": "X"}}\n' },
+    { command: `${evaluate} | Select-Object -First 5`, exit: 4, stdout: lines(5) },
+    { command: `${evaluate} 2>&1 | Select-Object -First 5`, exit: 1, stdout: lines(5) },
+    { command: `${evaluate} | Select-Object -Last 5`, exit: 1, stdout: lines(5) },
+    { command: `${evaluate}; Get-ChildItem | Select-Object -First 5`, exit: 1, stdout: lines(5) },
+    { command: `${evaluate} | Select-Object -First 5; Get-Item nothing`, exit: 1, stdout: lines(5) },
+    { command: `Get-ChildItem | Select-Object -First 5; ${evaluate}`, exit: 1, stdout: lines(5) },
+  ]
+  for (const done of failed) for (const call of bothWays(done)) assert.equal(call.ok, false, `${done.command} ${done.exit}`)
+})

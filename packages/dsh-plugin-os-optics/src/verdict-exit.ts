@@ -2,6 +2,9 @@
  * A calculation that finished and missed its requirement exits non-zero, like a call that failed. This module tells the
  * two apart: by the exit code of the one command that has it, and by the result document that command printed.
  *
+ * The other way round, `cutShort` recognises a call that exits 1 only because PowerShell cut the output of a program that
+ * had worked.
+ *
  * The contracts (os-optics `cli_exit.py`; os-optics-kit `workflow_common.emit` and each command's `EXIT_CODES`):
  * - `os-optics project run|evaluate`: 1 a target is not met, 2 one is undetermined, both of a completed calculation.
  *   3 means it did not complete; 64, 65, 70 and 130 are a usage error, a refused Project, a crash and an interruption.
@@ -78,6 +81,44 @@ function decidingCommand(command: string): string[] | undefined {
     piped = after === '|'
   }
   return withoutTimer(last.words)
+}
+
+/** What a tool that failed writes on stderr: the Kit's and the Engine's error document, or Python's own words. */
+const ERROR_TEXT = /"error"\s*:|\bTraceback \(most recent call last\)|\b\w*(?:Error|Exception)\b/
+
+/**
+ * Whether PowerShell itself ended the OS Optics program of this call: `os-optics ... | Select-Object -First N` stops it
+ * once N lines came, and the call exits 1 although the program had done its work and was printing the result. So all N
+ * lines are there and no error is. With fewer lines the program ended by itself, and the exit code is its own.
+ * @param output - the call's stdout, or its whole text with the `[stderr]` section.
+ * @param stderr - its stderr, when that is not in `output`.
+ */
+export function cutShort(command: string, exit: number | undefined, output: string, stderr = ''): boolean {
+  // With `2>&1` an error's lines count as output too.
+  if (exit !== 1 || command.length > MAX_COMMAND_CHARS || /2>&1/.test(command) || ERROR_TEXT.test(stderr)) return false
+  const { tokens, truncated } = tokenize(command, MAX_TOKENS)
+  if (truncated) return false
+  // The line's last pipeline has its exit code.
+  const all = segments(tokens, false)
+  const pipeline = all.slice(all.findLastIndex((segment, i) => i < all.length - 1 && segment.after !== '|') + 1).map(segment => segment.words)
+  const ours = pipeline.findIndex(words => {
+    const plain = words[0] === '&' ? words.slice(1) : words
+    return programArgs(plain, 'os_optics') !== undefined || programArgs(plain, 'os_optics_kit') !== undefined
+  })
+  const select = ours < 0 ? undefined : pipeline.slice(ours + 1).find(words => /^select(?:-object)?$/i.test(words[0]!))
+  const lines = select === undefined ? undefined : firstLines(select)
+  if (lines === undefined) return false
+  // The runtime's own lines (`[stderr]`, `[exit code: 1]`) end the stdout of a stored result.
+  const [stdout, ...rest] = output.split(/(?:^|\n)(?=\[(?:stderr\]\n|exit code: |output truncated))/)
+  return stdout!.trimEnd().split('\n').length >= lines && stdout!.trim() !== '' && !ERROR_TEXT.test(rest.join('\n'))
+}
+
+/** N of `Select-Object -First N` (`-First:N`, and the parameter shortened as PowerShell allows). */
+function firstLines(words: readonly string[]): number | undefined {
+  const at = words.findIndex(word => /^-f(?:i(?:r(?:st?)?)?)?(?::|$)/i.test(word))
+  if (at < 0) return undefined
+  const value = words[at]!.includes(':') ? words[at]!.split(':')[1]! : words[at + 1] ?? ''
+  return /^[1-9]\d{0,5}$/.test(value) ? Number(value) : undefined
 }
 
 /** `time CMD` and `timeout [options] DURATION CMD` exit with the code of CMD. */
