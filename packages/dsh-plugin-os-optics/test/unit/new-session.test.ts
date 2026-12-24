@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { startAfterNewSession, watchNewSession } from '../../src/client/new-session.ts'
+import { startAfterNewSession, watchNewSession, watchPickedSession } from '../../src/client/new-session.ts'
 import { INITIAL_START, type StartState } from '../../src/client/onboarding.ts'
 
 const ready = { state: 'ready', provider: 'p', model: 'm', routable: ['p'] } as const
@@ -34,4 +34,23 @@ test('the watcher runs before the navigation\'s own startSession and is removed 
   console.error = () => undefined
   try { assert.equal(nav.startSession('w3'), 'done') } finally { console.error = error; failing() }
   assert.equal(watchNewSession({}, () => undefined)(), undefined)
+})
+
+test('a picked conversation is told apart from a New session on the same service, and both undo cleanly', () => {
+  const seen: string[] = []
+  class Navigation {
+    startSession(): void { seen.push('start') }
+    openSession(id: string): void { seen.push(`open:${id}`) }
+  }
+  const nav = new Navigation()
+  const undoNew = watchNewSession(nav, () => { seen.push('new') })
+  const undoPicked = watchPickedSession(nav, () => { seen.push('picked') })
+  nav.openSession('s1')
+  nav.startSession()
+  assert.deepEqual(seen, ['picked', 'open:s1', 'new', 'start'])
+  undoNew()
+  undoPicked()
+  nav.openSession('s2')
+  assert.deepEqual(seen.slice(4), ['open:s2'])
+  assert.deepEqual(Object.keys(nav), [])
 })
