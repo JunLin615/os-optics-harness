@@ -58,10 +58,11 @@ import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignActiv
 import { HIDDEN as DESIGN_BINDING_HIDDEN, boundDesignOf, installDesignBindingClient, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
 import { DESIGN_BINDING_CSS } from './design-binding-styles.ts'
+import { bindMemoryNotice, type MemoryNoticeControls } from './memory-notice.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
 import type { RunStatus } from './run-status.ts'
 import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
-import { startAfterNewSession, watchNewSession } from './new-session.ts'
+import { startAfterNewSession, watchNewSession, watchPickedSession } from './new-session.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -269,19 +270,31 @@ export function apply(ctx: Context): void {
     return { kind: 'error', message: `${code ?? 'error'}` }
   }
 
+  const pageVisible = (): boolean => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+  const onPageVisible = (listener: () => void): (() => void) => {
+    if (typeof document === 'undefined') return () => undefined
+    const onChange = (): void => { if (document.visibilityState !== 'hidden') listener() }
+    document.addEventListener('visibilitychange', onChange)
+    return () => { document.removeEventListener('visibilitychange', onChange) }
+  }
+
+  // ---- The low-memory notice, from the Host's memory readings ----
+  const memoryShown = cell(false)
+  let memoryNotice: MemoryNoticeControls | undefined
+  ctx.effect(() => {
+    const bound = bindMemoryNotice({ fetcher: (input, init) => globalThis.fetch(input, init), visible: pageVisible, onVisible: onPageVisible }, memoryShown)
+    memoryNotice = bound
+    return () => { bound.dispose(); memoryNotice = undefined }
+  }, 'os-optics: low-memory notice')
+
   // ---- The user's design mode: the Kit settings file, through the plugin Host's design-mode route ----
   const designMode = cell<DesignModeView>({ state: 'unavailable' })
   let setDesignMode: (mode: DesignMode) => void = () => undefined
   ctx.effect(() => {
     const bound = bindDesignMode({
       fetcher: (input, init) => globalThis.fetch(input, init),
-      visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
-      onVisible: (listener) => {
-        if (typeof document === 'undefined') return () => undefined
-        const onChange = (): void => { if (document.visibilityState !== 'hidden') listener() }
-        document.addEventListener('visibilitychange', onChange)
-        return () => { document.removeEventListener('visibilitychange', onChange) }
-      },
+      visible: pageVisible,
+      onVisible: onPageVisible,
     }, designMode)
     setDesignMode = bound.set
     return () => {
@@ -298,6 +311,10 @@ export function apply(ctx: Context): void {
     child.effect(() => () => { workspaceNavigation = undefined }, 'os-optics: workspace navigation')
     // An explicit New session shows that conversation in the chosen view, also when Start covered it (new-session.ts).
     child.effect(() => watchNewSession(child.uiWorkspace, () => { newSessionRequested() }), 'os-optics: new session')
+    // So does a conversation picked in the sidebar: under a covering Start view the click would change nothing in sight.
+    child.effect(() => watchPickedSession(child.uiWorkspace, () => {
+      if (startVisible(onboarding.start.getSnapshot())) onboarding.setOpen(false)
+    }), 'os-optics: picked conversation')
   })
   const newSessionRequested = (): void => {
     const now = onboarding.start.getSnapshot()
@@ -334,7 +351,7 @@ export function apply(ctx: Context): void {
     focus,
     sessions: ctx.sessions.list as unknown as DesignStopClientFaces['sessions'],
     sessionStatus: ctx.uiSession.sessionStatus as unknown as DesignStopClientFaces['sessionStatus'],
-    visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+    visible: pageVisible,
     cell,
   })
   ctx.effect(() => {
@@ -467,6 +484,7 @@ export function apply(ctx: Context): void {
     product: brand.product,
     designStop: { view: designStopView, activity: designActivity, stop: () => stopDesign() },
     designBinding,
+    memory: { shown: memoryShown, dismiss: () => { memoryNotice?.dismiss() } },
   }
 
   const diagnostics = (): string => {
