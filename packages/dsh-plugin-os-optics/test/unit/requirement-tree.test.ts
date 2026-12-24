@@ -400,18 +400,15 @@ const DECIDE = 'Decide from the user\'s own words and the record. Taking an exis
 const DECIDE_AUTONOMOUS = `${DECIDE} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
 const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
 const READ_ONLY = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
-/** What read-only changes on Windows besides writing (harness HFIX5 H1). */
-const WINDOWS_NOTE = 'On Windows, PowerShell may then run in constrained language: cmdlets work, .NET method calls do not, '
+/** What read-only changes besides writing, where a result has shown PowerShell in constrained language. */
+const CONSTRAINED = 'PowerShell runs in constrained language then: cmdlets work, .NET method calls do not, '
   + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
-/** The rule as this Host's texts say it (the platform the tests run on): with the note on Windows. */
-const READ_ONLY_HERE = process.platform === 'win32' ? `${READ_ONLY} ${WINDOWS_NOTE}` : READ_ONLY
-const NOTE_HERE = process.platform === 'win32' ? ` ${WINDOWS_NOTE}` : ''
 const OWN_MODE = 'Until it has chosen, this conversation\'s file writes are refused; its commands run in the permission mode the user chose.'
 const CONTINUE_LINE = 'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}'
 const SHARED_LINE = 'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.'
 const NEW_LINE = 'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}'
 /** What a lead reads to choose, after the list: the two exact answers, what it may read first, what runs until then, how to decide. */
-const CHOICE_BODY = (decide: string, rule = READ_ONLY_HERE): string[] => [
+const CHOICE_BODY = (decide: string, rule = READ_ONLY): string[] => [
   CONTINUE_LINE,
   SHARED_LINE,
   NEW_LINE,
@@ -420,7 +417,7 @@ const CHOICE_BODY = (decide: string, rule = READ_ONLY_HERE): string[] => [
   rule,
   decide,
 ]
-const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY_HERE): string => [
+const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY): string => [
   `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. `
     + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
   ...rows,
@@ -429,7 +426,7 @@ const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY_HERE):
 ].join('\n')
 const HELPER_TOLD = 'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
   + 'and stop writing until it has. The runtime has given your lead the list.'
-const EXPECTED_HELPER = (count: string, rule = READ_ONLY_HERE): string => [
+const EXPECTED_HELPER = (count: string, rule = READ_ONLY): string => [
   `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${count}. Nothing ran and no file was changed.`,
   HELPER_TOLD,
   rule,
@@ -1195,7 +1192,7 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
     'This conversation has no requirement yet. Requirements of this workspace (2):',
     `1. ${second} "望远物镜": 200 mm F/8`,
     `2. ${first} "Expander": 2x, 780 nm`,
-    `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written.${NOTE_HERE} `
+    `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written. `
       + 'To write, choose with the `requirement` tool: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
       + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"} for a new one. '
       + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
@@ -2136,9 +2133,11 @@ test('read-only on Windows (H1): the preamble\'s two error records go from a hel
   const lead = h.addAgent('S-lead', ws)
   // A held lead's read: its output only, nothing counted.
   await h.step(lead)
+  assert.ok(!h.contextText(lead).includes('PowerShell'), 'a runtime that keeps the full language is not described as constrained')
   const ls = await h.run(lead, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'notes.json\r\n', stderr: PREAMBLE_EN })
   assert.equal(h.modeOf(lead), 'read-only')
   assert.equal(ls.text, 'notes.json\r\n')
+  assert.ok(h.contextText(lead).includes(CONSTRAINED), 'the preamble\'s errors show it: the session context says so from here on')
   assert.deepEqual(ls.post, { kind: 'accept', content: [{ type: 'text', text: 'notes.json\r\n' }] })
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'a read counts for nothing')
   // Its own error stays; a bash result is never touched.
@@ -2160,18 +2159,18 @@ test('read-only on Windows (H1): the preamble\'s two error records go from a hel
     `[stderr]\n${OWN_CLM_ERROR}[exit code: 1]`)
 })
 
-test('read-only on Windows (H1): the texts say what read-only changes for PowerShell there, and only there', () => {
+test('read-only on Windows (H1): the texts say what read-only changes for PowerShell once it is known', () => {
   const rows: DesignSummary[] = [{ id: 'd-000000000001', title: 'Expander', spec: '2x', status: 'idle', updated_at: '2026-12-18T09:00:00.000Z', source: null }]
-  assert.ok(choiceMessage(rows, { windows: true }).includes(`${READ_ONLY} ${WINDOWS_NOTE}`))
+  assert.ok(choiceMessage(rows, { constrained: true }).includes(`${READ_ONLY} ${CONSTRAINED}`))
   assert.ok(!choiceMessage(rows).includes('PowerShell'))
-  assert.ok(helperChoiceMessage(rows, { windows: true }).endsWith(`${READ_ONLY} ${WINDOWS_NOTE}`))
-  assert.ok(!choiceMessage(rows, { windows: true, readOnly: false }).includes('PowerShell'), 'nothing runs read-only where the person chose the mode')
+  assert.ok(helperChoiceMessage(rows, { constrained: true }).endsWith(`${READ_ONLY} ${CONSTRAINED}`))
+  assert.ok(!choiceMessage(rows, { constrained: true, readOnly: false }).includes('PowerShell'), 'nothing runs read-only where the person chose the mode')
   const store = new DesignBindings()
-  const context = folderContextText(store, 'S-x', rows, { windows: true })
-  assert.ok(context.includes(`nothing can be written. ${WINDOWS_NOTE} To write, choose`), context)
+  const context = folderContextText(store, 'S-x', rows, { constrained: true })
+  assert.ok(context.includes(`nothing can be written. ${CONSTRAINED} To write, choose`), context)
   assert.ok(!folderContextText(store, 'S-x', rows).includes('PowerShell'))
-  assert.ok(folderContextText(store, 'S-x', rows, { helper: true, windows: true }).includes(`nothing can be written. ${WINDOWS_NOTE} `))
-  assert.ok(!folderContextText(store, 'S-x', rows, { windows: true, readOnly: false }).includes('PowerShell'))
+  assert.ok(folderContextText(store, 'S-x', rows, { helper: true, constrained: true }).includes(`nothing can be written. ${CONSTRAINED} `))
+  assert.ok(!folderContextText(store, 'S-x', rows, { constrained: true, readOnly: false }).includes('PowerShell'))
 })
 
 test('read-only (H2): a blocked write is told in any display language: the zh-CN Set-Content refusal gets the choice and counts, although the runtime saw no denial', async () => {
