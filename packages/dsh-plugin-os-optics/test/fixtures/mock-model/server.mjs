@@ -231,6 +231,7 @@ export const SCRIPTS = Object.freeze({
       sh('os-optics-kit sensitivity run.json'),
       sh('os-optics-kit team ledger add criterion "spot radius below 5 um"'),
       sh('os-optics-kit node commit --branch c -m "third route"'),
+      sh('os-optics-kit summary run'),
       sh('os-optics-kit dfx check project.json'),
       sh('os-optics-kit cad export project.json --step out.step'),
       sh('os-optics-kit candidates --requirement requirement.json'),
