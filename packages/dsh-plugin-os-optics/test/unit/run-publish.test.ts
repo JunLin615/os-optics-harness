@@ -399,10 +399,7 @@ test('publication never holds the call; one in flight per run directory; a slow 
   assert.ok(Date.now() - started < 400, 'the calls returned before the publisher answered')
   assert.deepEqual(slow.publisher.running, [WINDOWS ? join(slow.ws, 'r').toLowerCase() : join(slow.ws, 'r')])
   await slow.publisher.idle()
-  assert.equal(calls(slow.dir).length, 1, 'at most one publication in flight per run directory')
-  await slow.call('os-optics project run p.json --out-dir r')
-  await slow.publisher.idle()
-  assert.equal(calls(slow.dir).length, 2, 'a later run of the same folder is handed over again (the Kit dedupes)')
+  assert.equal(calls(slow.dir).length, 2, 'the calls that came meanwhile are handed over once more (the Kit dedupes)')
   const late = publisherIn({ delayS: 2, timeoutMs: 200 })
   await late.call('os-optics project run p.json --out-dir r')
   await late.publisher.idle()
@@ -415,6 +412,40 @@ test('publication never holds the call; one in flight per run directory; a slow 
   await none.call('os-optics project run p.json --out-dir r')
   await none.publisher.idle()
   assert.match(String((none.outcomes[0] as { failed?: string }).failed), /no Python of the OS Optics Kit/)
+})
+
+test('the runs of a loop are published one at a time and in order; a folder run again meanwhile is not lost', async () => {
+  let running = 0
+  let most = 0
+  const begun: string[] = []
+  const p = publisherIn({ run: async (_bin, args) => {
+    begun.push(args[2]!.slice(-1))
+    most = Math.max(most, ++running)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    running--
+    return { exit: 0, stdout: '{"status":"PUBLISHED"}', stderr: '' }
+  } })
+  const r = (n: number) => join(p.ws, `r${n}`)
+  await p.run('for n in 5 4 3 2 1; do os-optics project run p.json --out-dir r$n; done', { during: () => { for (let n = 1; n <= 5; n++) writeRun(r(n)) } })
+  assert.deepEqual(begun, ['5', '4', '3', '2', '1'])
+  assert.equal(most, 1)
+  // The folder is written again while its first run is being published.
+  begun.length = 0
+  const again = (id: string) => ({ name: 'bash', callId: id, arguments: { command: 'os-optics project run p.json --out-dir r1' }, agent: p.lead })
+  for (const id of ['a', 'b']) {
+    await p.publisher.beforeCall(again(id))
+    writeRun(r(1))
+    p.publisher.afterCall(again(id), { isError: false, value: { cwd: p.ws, exitCode: 0 } })
+    while (begun.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+  }
+  await p.publisher.idle()
+  assert.deepEqual(begun, ['1', '1'])
+  // Another conversation does not wait.
+  most = 0
+  const other = { id: 'S-other', session: { header: { id: 'S-other' } }, ctx: {} }
+  await Promise.all([p.call('os-optics project run p.json --out-dir r1'), p.call('os-optics project run p.json --out-dir r2', {}, other)])
+  await p.publisher.idle()
+  assert.equal(most, 2)
 })
 
 // ---- which calls are handed over: fresh manifests, exit codes, contracts, cancellation, working folders, bindings

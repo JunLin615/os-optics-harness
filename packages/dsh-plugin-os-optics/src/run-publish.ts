@@ -404,7 +404,8 @@ interface Background { readonly agent: AgentLike; readonly capture: Capture }
 const MAX_CAPTURES = 256
 
 /**
- * Publishes the runs Engine calls wrote; one in flight per run directory.
+ * Publishes the runs Engine calls wrote, one after another within a conversation: in the order of the runs, so the Live
+ * view ends on the last one, and with one Python at a time however many runs a loop wrote.
  *
  * Before a call (`beforeCall`, after every gate allowed it) the runs its command line names, each run's manifest as it
  * is, and the binding the call runs under are captured by call id. After it (`afterCall`) a run is handed to the Kit
@@ -420,7 +421,11 @@ const MAX_CAPTURES = 256
  * publication runs under the captured binding even when the conversation's binding changed since.
  */
 export class RunPublisher {
-  private readonly inFlight = new Map<string, Promise<void>>()
+  /** The last publication of each conversation (by its lead's id); the next one waits for it. */
+  private readonly last = new Map<string, Promise<void>>()
+  /** Run directories whose publication waits: it will find whatever is there when its turn comes. */
+  private readonly waiting = new Set<string>()
+  private readonly inFlight = new Set<string>()
   private readonly settling = new Set<Promise<void>>()
   private readonly captures = new Map<unknown, Capture>()
   /** Calls that go on as background jobs, by job id. */
@@ -436,13 +441,13 @@ export class RunPublisher {
 
   /** Every publication in flight has ended (tests). */
   async idle(): Promise<void> {
-    while (this.inFlight.size > 0 || this.settling.size > 0) {
-      await Promise.allSettled([...this.inFlight.values(), ...this.settling])
+    while (this.last.size > 0 || this.settling.size > 0) {
+      await Promise.allSettled([...this.last.values(), ...this.settling])
     }
   }
 
   /** Run directories being published now. */
-  get running(): readonly string[] { return [...this.inFlight.keys()] }
+  get running(): readonly string[] { return [...this.inFlight] }
 
   private get platform(): NodeJS.Platform { return this.options.platform ?? process.platform }
 
@@ -597,16 +602,19 @@ export class RunPublisher {
 
   private start(agent: AgentLike, request: PublishRequest, cwd: string, binding: DesignBinding | undefined): void {
     const key = this.platform === 'win32' ? request.runDir.toLowerCase() : request.runDir
-    if (this.inFlight.has(key)) return
-    const done = this.publish(agent, request, cwd, binding)
+    if (this.waiting.has(key)) return
+    this.waiting.add(key)
+    const root = this.root(agent)
+    const done = (this.last.get(root) ?? Promise.resolve())
+      .then(() => { this.waiting.delete(key); this.inFlight.add(key); return this.publish(agent, request, cwd, binding) })
       .then((outcome) => {
         if ('failed' in outcome) this.ctx.logger?.warn(`os-optics run publish: ${outcome.runDir}: ${outcome.failed}`)
         else this.ctx.logger?.info?.(`os-optics run publish: ${outcome.runDir}: ${String(outcome.answer.status)}${typeof outcome.answer.reason === 'string' ? ` (${outcome.answer.reason})` : ''}`)
         this.options.onPublished?.(outcome)
       })
       .catch((error: unknown) => { this.ctx.logger?.warn(`os-optics run publish: ${request.runDir}: ${errorText(error)}`) })
-      .finally(() => { this.inFlight.delete(key) })
-    this.inFlight.set(key, done)
+      .finally(() => { this.inFlight.delete(key); if (this.last.get(root) === done) this.last.delete(root) })
+    this.last.set(root, done)
   }
 
   private async publish(agent: AgentLike, request: PublishRequest, cwd: string, binding: DesignBinding | undefined): Promise<PublishOutcome> {
