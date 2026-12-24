@@ -533,6 +533,24 @@ test('the delivery has a requirement before the first call, is held for Kit call
   assert.deepEqual([run.report?.qualified, run.report?.coverage.delivery, run.events.at(-1)?.text], [true, 'ledger', 'The set is closed.'])
 })
 
+for (const [how, more] of [['outlasts its time limit', { timeoutMs: 300 }], ['is sent to the background', { run_in_background: true }]] as const) {
+  test(`a closing that ${how} is known before its call returns`, async t => {
+    const { start, root } = await managed(t, { arm: 'B0' }, { delivery: true })
+    const close = sh('sleep 2; os-optics-kit node portfolio close')
+    const run = await start('Improve the lens. ' + script([
+      [{ ...close, args: { ...close.args, ...more } }],
+      [job('ok')],
+    ], 'The set is closed.'))
+    run.ok()
+    consistent(run.log)
+    assert.deepEqual(readJsonl(join(root, 'delivery.ndjson')).slice(1).map((item: any) => [item.step, item.closed]),
+      [['enter', undefined], ['leave', true], ['finish', undefined]])
+    assert.ok(!/background/.test(toolResults(run.trace)[0]!), 'the agent reads the ordinary result')
+    assert.deepEqual(run.denied(), ['numerical-job DELIVERY_CLOSED'])
+    assert.deepEqual([run.report?.qualified, run.report?.missing], [true, []])
+  })
+}
+
 test('closing the delivery ends the work of the others, and the closing answer is the last one', async t => {
   const { start } = await managed(t, {}, { delivery: true })
   const run = await start(script([

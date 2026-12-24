@@ -11,7 +11,7 @@ import { canonicalDigest, canonicalJson, sha256 } from '../../src/team-control/c
 import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type Assignment, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
 import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type HistoryEntry, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
-import { readManagedRun } from '../../src/team-control/install.ts'
+import { endOf, readManagedRun } from '../../src/team-control/install.ts'
 import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
 import { jobInputs, teamTools } from '../../src/team-control/tools.ts'
 
@@ -1625,4 +1625,50 @@ test('the workbench does not start with a manifest it could not enforce', t => {
   const ctx = { get: () => (code: number) => { exits.push(code) } }
   assert.throws(() => { applyWorkbench(ctx as never, {} as never) }, /not supported in the workbench/)
   assert.deepEqual(exits, [1])
+})
+
+describe('the end of a shell command that the runtime moved to the background', () => {
+  type View = { status: string; detail?: string; exitCode?: number }
+  const jobs = (views: (View | Error)[], chunks: { channel?: string; text: string }[] = []) => {
+    const calls: string[] = []
+    return { calls, service: {
+      async wait(id: string) {
+        calls.push(`wait ${id}`)
+        const view = views.shift()!
+        if (view instanceof Error) throw view
+        return view
+      },
+      readAt: () => ({ chunks, lossy: false }),
+      kill: (id: string) => { calls.push(`kill ${id}`) },
+      remove: (id: string) => { calls.push(`remove ${id}`) },
+    } }
+  }
+  const moved = { kind: 'promoted', jobId: 'bash-1', cwd: '/work', timeoutMs: 60_000 }
+  const { signal } = new AbortController()
+
+  test('is the result of the call, with its exit code and all its output', async () => {
+    const { calls, service } = jobs([{ status: 'running' }, { status: 'completed', detail: 'exit code: 4', exitCode: 4 }],
+      [{ channel: 'stdout', text: 'a' }, { channel: 'stderr', text: 'x' }, { channel: 'stdout', text: 'b' }])
+    assert.deepEqual(await endOf(service, 'lead', moved, signal), { kind: 'foreground', cwd: '/work', exitCode: 4, signal: null, timedOut: false,
+      aborted: false, timeoutMs: 60_000, stdout: { text: 'ab', truncated: false }, stderr: { text: 'x', truncated: false } })
+    assert.deepEqual(calls, ['wait bash-1', 'wait bash-1', 'remove bash-1'])
+  })
+
+  test('leaves a command alone that ended within its call', async () => {
+    const { calls, service } = jobs([])
+    assert.equal(await endOf(service, 'lead', { kind: 'foreground', exitCode: 0 }, signal), undefined)
+    assert.deepEqual(calls, [])
+  })
+
+  test('never turns a command without an outcome into a success', async () => {
+    const killed = await endOf(jobs([{ status: 'killed', detail: 'signal: SIGTERM' }]).service, 'lead', { ...moved, kind: 'background' }, signal)
+    assert.deepEqual([(killed as any).exitCode, (killed as any).signal], [null, 'SIGTERM'])
+    await assert.rejects(endOf(jobs([{ status: 'failed', detail: 'no such shell' }]).service, 'lead', moved, signal), /no such shell/)
+  })
+
+  test('stops the command with its call', async () => {
+    const { calls, service } = jobs([new Error('wait aborted'), { status: 'killed' }])
+    await assert.rejects(endOf(service, 'lead', moved, AbortSignal.abort()), /tool call aborted/)
+    assert.deepEqual(calls, ['wait bash-1', 'kill bash-1', 'wait bash-1'])
+  })
 })
