@@ -87,9 +87,19 @@ await build({
   footer: { js: 'return module.exports}});' },
   logLevel: 'warning',
 })
+/** Rename over `to`. Windows refuses while a test or a runtime reads that file, so it is tried again for up to 5 s there. */
+function replace(from, to) {
+  for (let attempt = 1; ; attempt++) {
+    try { renameSync(from, to); return } catch (error) {
+      if (process.platform !== 'win32' || attempt >= 100 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    }
+  }
+}
+
 const lib = join(root, 'lib')
 mkdirSync(lib, { recursive: true })
 const files = readdirSync(staging)
-for (const file of files) renameSync(join(staging, file), join(lib, file))
+for (const file of files) replace(join(staging, file), join(lib, file))
 for (const file of readdirSync(lib)) if (!files.includes(file)) rmSync(join(lib, file), { recursive: true, force: true })
 console.log(`built ${pkg.name}@${pkg.version}: lib/index.js, lib/client.js, headless module and overlay, run host`)

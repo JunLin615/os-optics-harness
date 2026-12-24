@@ -151,7 +151,16 @@ jobs:
 
       - name: Integration tests (Kit parts skip)
         if: success() || failure()
-        run: npm run test:integration
+        # The files left out script the agent's shell in bash, which the runtime does not offer on Windows.
+        run: |
+          $bash = 'assignment', 'design-binding', 'design-stop', 'requirement-tree', 'team-control', 'team-observer'
+          $files = Get-ChildItem test/integration/*.test.ts | Where-Object { $_.Name.Replace('.test.ts', '') -notin $bash }
+          node --test $files.FullName
+
+      - name: Desktop tests (those that need the patched upstream tree skip)
+        if: success() || failure()
+        working-directory: desktop
+        run: npm test
 
   browser:
     # Not after `checks`: the two run side by side, so a browser failure is known as early as a unit failure.

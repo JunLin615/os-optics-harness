@@ -15,10 +15,9 @@
  */
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
 import { pluginTarball } from '../support/plugin-tarball.ts'
@@ -211,7 +210,9 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth, 'Reset gives the product default back')
   })
 
-  test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', async (t) => {
+  test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', {
+    skip: process.platform === 'win32' && 'its commands are written for bash',
+  }, async (t) => {
     const fetches = 12
     const delay = 1500
     // Whole nanoseconds, cut to milliseconds here: `date +%3N` of uutils coreutils drops leading zeros (57 ms is "570").
@@ -339,8 +340,9 @@ describe('a Session resumed after a restart', { timeout: TIMEOUT }, () => {
 
 /** The trace file of a Session under a DSH home (the second runtime writes into the first one's home). */
 function findTrace(dshHome: string, sessionId: string): string {
-  const out = execFileSync('find', [join(dshHome, 'sessions'), '-path', `*/${sessionId}/session.v*.jsonl`], { encoding: 'utf8' })
-  const file = out.trim().split('\n').filter(Boolean).sort().at(-1)
+  const sessions = join(dshHome, 'sessions')
+  const file = readdirSync(sessions, { recursive: true, encoding: 'utf8' })
+    .filter(path => basename(dirname(path)) === sessionId && /^session\.v\d+\.jsonl$/.test(basename(path))).sort().map(path => join(sessions, path)).at(-1)
   if (file === undefined) throw new Error(`no trace for ${sessionId}`)
   return file
 }
