@@ -34,7 +34,8 @@
  *     (`DesignBindingAnswer.choice`), so the person can settle it there. The last resort: a lead whose writes were
  *     refused or blocked in `CHOICE_REFUSALS_AUTONOMOUS` (3) or `CHOICE_REFUSALS_USER_DIRECTED` (6) separate model
  *     steps and writes again gets a new requirement started by the runtime (fallback fields), which never changes an
- *     existing one, and the lead and the person are told. The count is kept in memory: a restart starts it again.
+ *     existing one, and the lead and the person are told. The pending choice and its count are kept with the
+ *     bindings (`PendingChoice`), so both are still there after a restart.
  *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
  *   `KIT_TREE_COMMANDS`), never creates a requirement. A registration or working folder
  *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
@@ -946,6 +947,23 @@ export interface SandboxHold {
   readonly before: SandboxMode | null
 }
 
+/**
+ * A conversation (by its lead's Session id) that has no requirement and was refused a write until the lead chooses.
+ * `refusals` and `mode` are kept with the bindings file, so after a restart the workbench still offers the choice and
+ * the last resort comes when it would have; both go once the conversation is bound.
+ */
+export interface PendingChoice {
+  /** The separate steps of the lead that were refused (0: only a helper was). */
+  readonly refusals: number
+  /** The design mode of the last refusal: the count is per mode, so a change of mode starts it again and the lead
+   *  reads the text of the mode in force before the last resort comes. */
+  readonly mode?: DesignMode | undefined
+  /** This process only: the last refused step (every write of that step gets the same refusal). */
+  readonly step?: number | undefined
+  /** This process only: the choice sent to the lead when a helper was refused (once; after a restart, once more). */
+  readonly notice?: unknown
+}
+
 /** Whether two bindings name the same requirement (same workspace and id; the solution may differ). */
 function sameDesign(a: DesignBinding, b: DesignBinding): boolean {
   return a.workspace === b.workspace && a.design === b.design
@@ -1028,6 +1046,8 @@ export class DesignBindings {
   private readonly holds = new Map<string, SandboxHold>()
   /** Conversations (lead Session ids) whose person changed the mode the plugin had set: it is never switched again. */
   private readonly ownMode = new Set<string>()
+  /** The conversations that must choose a requirement (`PendingChoice`, by their lead's Session id). */
+  private readonly choices = new Map<string, PendingChoice>()
 
   /** How working folders are seeded and linked. */
   useWorkingCopies(options: WorkingCopyOptions): this { this.copies = options; return this }
@@ -1046,6 +1066,7 @@ export class DesignBindings {
     this.last.clear()
     this.holds.clear()
     this.ownMode.clear()
+    this.choices.clear()
     this.file = options.dataDir === undefined ? undefined : join(options.dataDir, ...BINDINGS_FILE)
     if (this.file !== undefined) this.load(this.file)
     return this
@@ -1090,6 +1111,29 @@ export class DesignBindings {
       }
     }
     for (const root of Array.isArray(sandbox?.own_mode) ? sandbox.own_mode : []) if (typeof root === 'string') this.ownMode.add(root)
+    // The choices still pending (absent in earlier files).
+    const choices = (doc as { choices?: unknown }).choices
+    for (const [root, value] of Object.entries(choices !== null && typeof choices === 'object' && !Array.isArray(choices) ? choices as Record<string, unknown> : {})) {
+      const row = value as { refusals?: unknown; mode?: unknown } | null
+      if (row === null || typeof row !== 'object' || !Number.isSafeInteger(row.refusals) || (row.refusals as number) < 0 || this.own.has(root)) continue
+      const mode = row.mode === 'autonomous' || row.mode === 'user-directed' ? row.mode : undefined
+      this.choices.set(root, { refusals: row.refusals as number, ...(mode === undefined ? {} : { mode }) })
+    }
+  }
+
+  /** The choice a conversation has pending, if any. */
+  choiceOf(root: string): PendingChoice | undefined { return this.choices.get(root) }
+
+  /** Record a conversation's pending choice (its count and mode persisted). */
+  noteChoice(root: string, choice: PendingChoice): void {
+    const before = this.choices.get(root)
+    this.choices.set(root, choice)
+    if (before?.refusals !== choice.refusals || before.mode !== choice.mode) this.save()
+  }
+
+  /** Forget a conversation's pending choice (it is made); persisted. */
+  settleChoice(root: string): void {
+    if (this.choices.delete(root)) this.save()
   }
 
   /** The plugin's read-only hold of a Session, if it has one. */
@@ -1146,7 +1190,9 @@ export class DesignBindings {
       })]))
       const sandbox = this.holds.size === 0 && this.ownMode.size === 0 ? {}
         : { sandbox: { holds: Object.fromEntries(this.holds), own_mode: [...this.ownMode] } }
-      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last, ...sandbox })
+      const choices = this.choices.size === 0 ? {}
+        : { choices: Object.fromEntries([...this.choices].map(([root, { refusals, mode }]) => [root, { refusals, ...(mode === undefined ? {} : { mode }) }])) }
+      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last, ...sandbox, ...choices })
     } catch (error) {
       this.options.warn?.(`os-optics design binding: could not write ${this.file}: ${errorText(error)}`)
     }
@@ -3752,8 +3798,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     // The conversation is bound now: what the plugin held read-only gets its mode back, the lead first.
     try { restoreHeld(change.sessionId) } catch (error) { ctx.logger?.warn(`os-optics design binding: mode of ${change.sessionId}: ${errorText(error)}`) }
     // The choice is made (by the lead, by the person, or by the last resort): nothing of it stays pending.
-    const asked = choices.get(change.sessionId)
-    choices.delete(change.sessionId)
+    const asked = store.choiceOf(change.sessionId)
+    store.settleChoice(change.sessionId)
     if (asked?.notice !== undefined) {
       const left = (notices.get(change.sessionId) ?? []).filter(notice => notice !== asked.notice)
       if (left.length > 0) notices.set(change.sessionId, left)
@@ -3776,20 +3822,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   }
   /** The language of a marker: the workbench's, else that of the name it shows. */
   const localeFor = (name: string | undefined): MarkerLocale => markerLocale ?? (/[\u3400-\u9fff]/.test(name ?? '') ? 'zh' : 'en')
-  /**
-   * Conversations (by their lead's Session id) that have no requirement and were refused a write until the lead
-   * chooses: `refusals` counts the separate steps of the lead that were refused, `step` is the last of them (every
-   * write of that step gets the same refusal), `notice` is the choice sent to the lead when a helper was refused
-   * (once), `mode` the design mode of the last refusal: the count is per mode, so a change of mode starts it again and
-   * the lead reads the text of the mode in force before the last resort comes. Removed when the conversation is bound.
-   * In memory only: after a restart the count starts again, so the last resort comes that much later; nothing else is
-   * lost.
-   */
-  const choices = new Map<string, { refusals: number; step: number | undefined; mode?: DesignMode | undefined; notice?: unknown }>()
   const steps = new Map<string, number>()
   /** The pending choice of a conversation without a requirement, as the route tells the workbench. */
   const pendingChoice = async (root: string): Promise<RequirementChoice | undefined> => {
-    const asked = choices.get(root)
+    const asked = store.choiceOf(root)
     if (asked === undefined || store.bindingFor(root) !== undefined) return undefined
     let mode: DesignMode | undefined
     try { mode = await deps.mode() } catch { mode = undefined }
@@ -4045,12 +4081,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
    * per design mode. `last-resort`: the lead was refused in `choiceLimit` separate steps and writes again.
    */
   const refuseWrite = (agent: LiveAgent, caller: Caller, rows: readonly DesignSummary[], mode: DesignMode | undefined): 'helper' | 'lead' | 'last-resort' => {
-    const asked = choices.get(caller.root) ?? { refusals: 0, step: undefined }
-    choices.set(caller.root, asked)
+    let asked: PendingChoice = store.choiceOf(caller.root) ?? { refusals: 0 }
     if (caller.id !== caller.root) {
       if (asked.notice === undefined) {
-        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), windows)
-        notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
+        const notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), windows)
+        store.noteChoice(caller.root, { ...asked, notice })
+        notices.set(caller.root, [...(notices.get(caller.root) ?? []), notice].slice(-MAX_PENDING_MARKERS))
         ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
       }
       return 'helper'
@@ -4059,16 +4095,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     // count starts again and the lead reads this mode's text at least once before the last resort.
     if (asked.refusals > 0 && asked.mode !== mode) {
       ctx.logger?.info?.(`os-optics design binding: the design mode of conversation ${caller.root} changed since its lead was refused; the count of refusals starts again`)
-      asked.refusals = 0
-      asked.step = undefined
+      asked = { ...asked, refusals: 0, step: undefined }
     }
     const step = steps.get(agent.id)
     const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
     if (sameStep || asked.refusals < choiceLimit(mode)) {
       if (!sameStep) {
-        asked.refusals++
-        asked.step = step
-        asked.mode = mode
+        asked = { ...asked, refusals: asked.refusals + 1, step, mode }
+        store.noteChoice(caller.root, asked)
         ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
       }
       return 'lead'
@@ -4415,7 +4449,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
               : request.action === 'rename' ? { action: 'rename', requirement: request.design, name, statement }
                 : { action: request.action, requirement: request.design, name, statement, solution: request.solution,
                     // "Start a new requirement" as the person's answer to a pending choice: named from the first message.
-                    ...(request.action === 'new' && name === undefined && unbound && choices.has(id) ? { fallbackName: true } : {}) }
+                    ...(request.action === 'new' && name === undefined && unbound && store.choiceOf(id) !== undefined ? { fallbackName: true } : {}) }
       // While an unbound conversation's binding is chosen here, its last resort waits (see `routing`).
       const pending = mutating && unbound ? runAction(deps, caller, action, 'user', true) : undefined
       if (pending !== undefined) {

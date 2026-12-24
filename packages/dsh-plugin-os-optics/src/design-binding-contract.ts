@@ -61,8 +61,8 @@ export const FIRST_SOLUTION = 's1'
  * chooses. The last resort, when the lead itself was refused in this many separate model steps and writes again without
  * choosing: the runtime starts a new requirement for the conversation
  * (never touching an existing one) and says so. Fewer steps when nobody can be asked (Autonomous mode), more while a
- * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted in memory per
- * conversation: an app restart starts the count again.
+ * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted per conversation,
+ * across app restarts.
  */
 export const CHOICE_REFUSALS_AUTONOMOUS = 3
 export const CHOICE_REFUSALS_USER_DIRECTED = 6

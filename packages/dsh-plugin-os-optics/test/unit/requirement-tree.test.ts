@@ -811,6 +811,68 @@ test('gate-intent: the count of refusals is per design mode: after User-Directed
   assert.notEqual(h.store.bindingFor('S-lead')?.design, id)
 })
 
+test('a pending choice survives a restart: the workbench still offers it, the count goes on, and it is gone from the file once settled', async () => {
+  const ws = tmp()
+  const data = tmp()
+  const file = join(data, ...BINDINGS_FILE)
+  const kept = (): any => JSON.parse(readFileSync(file, 'utf8')).choices
+  const first = host({ data })
+  const id: string = (await first.tool(first.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  assert.equal(kept(), undefined)
+  for (const session of ['S-lead', 'S-other']) {
+    const lead = first.addAgent(session, ws)
+    for (let refusal = 1; refusal <= 2; refusal++) {
+      await first.step(lead)
+      denied(await first.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+    }
+  }
+  // One whose helper only was refused: pending, and its lead has used none of its refusals.
+  first.addAgent('S-asked', ws)
+  await first.run(first.addAgent('S-helper', ws, 'S-asked'), 'bash', WRITE, { writes: true })
+  assert.deepEqual(kept(), { 'S-asked': { refusals: 0 }, 'S-lead': { refusals: 2, mode: 'autonomous' }, 'S-other': { refusals: 2, mode: 'autonomous' } })
+
+  // The app restarts. Step numbers start again there, so the next refused step is a new one whatever its number.
+  const again = host({ data })
+  const lead = again.addAgent('S-lead', ws, undefined, 'idle', 'read-only')
+  const other = again.addAgent('S-other', ws, undefined, 'idle', 'read-only')
+  const pending = async (session: string): Promise<unknown> => (await again.post({ action: 'status', rootSessionId: session })).body.choice
+  const asked = again.addAgent('S-asked', ws)
+  again.addAgent('S-first', ws)
+  assert.deepEqual([await pending('S-lead'), await pending('S-other'), await pending('S-asked'), await pending('S-first')],
+    [{ refusals: 2, limit: 3 }, { refusals: 2, limit: 3 }, { refusals: 0, limit: 3 }, undefined])
+  assert.equal((await again.tool(asked, { action: 'continue', requirement: id })).value.ok, true)
+  await again.step(lead)
+  denied(await again.call(lead, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+  assert.deepEqual(kept()['S-lead'], { refusals: 3, mode: 'autonomous' })
+  await again.step(lead)
+  allowed(await again.call(lead, 'write', WRITE_FILE))
+  assert.equal(again.store.bindingFor('S-lead')?.origin, 'auto', 'the last resort, not three refusals later')
+  assert.deepEqual(kept(), { 'S-other': { refusals: 2, mode: 'autonomous' } })
+  // The person's answer in the line works before the conversation did anything in this process; the lead is told.
+  const started = await again.post({ action: 'new', rootSessionId: 'S-other', locale: 'en' })
+  assert.deepEqual([started.status, started.body.binding?.origin], [200, 'user'], JSON.stringify(started.body))
+  assert.equal(kept(), undefined)
+  assert.equal((await again.step(other)).length, 1)
+
+  // What cannot be read is left out, an entry of a bound conversation too; nothing else of the file is lost.
+  const doc = JSON.parse(readFileSync(file, 'utf8'))
+  writeFileSync(file, JSON.stringify({ ...doc, choices: { 'S-1': { refusals: 1, mode: 'later' }, 'S-2': { refusals: '1' }, 'S-3': null, 'S-4': { refusals: -1 }, 'S-lead': { refusals: 1 } } }))
+  const tolerant = new DesignBindings().configure({ dataDir: data })
+  assert.deepEqual(['S-1', 'S-2', 'S-3', 'S-4', 'S-lead'].map(root => tolerant.choiceOf(root)), [{ refusals: 1 }, undefined, undefined, undefined, undefined])
+  writeFileSync(file, JSON.stringify({ ...doc, choices: ['S-1'] }))
+  assert.equal(new DesignBindings().configure({ dataDir: data }).bindingFor('S-first')?.design, id)
+
+  // A data folder that cannot be written: the choice works in memory, and the Host says what it could not write.
+  const blocked = join(tmp(), 'file')
+  writeFileSync(blocked, '')
+  const memory = host({ data: blocked })
+  const solo = memory.addAgent('S-solo', ws)
+  await memory.step(solo)
+  denied(await memory.call(solo, 'write', WRITE_FILE), 'REQUIREMENT_CHOICE')
+  assert.deepEqual((await memory.post({ action: 'status', rootSessionId: 'S-solo' })).body.choice, { refusals: 1, limit: 3 })
+  assert.match(memory.warnings.join('\n'), /could not write/)
+})
+
 /** Lets the macrotask queue run once: every promise chain started before has run up to its next real wait. */
 const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
