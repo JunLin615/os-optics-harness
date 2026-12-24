@@ -82,6 +82,52 @@ test('the answer says what the running launcher reports, and "none" without one'
   } finally { f.done() }
 })
 
+test('a retry keeps a project the launcher gave up on off the list until the launcher dropped it', () => {
+  const f = fixture()
+  const launcher = (...workspaces: unknown[]) => { f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: null, workspaces }) }
+  const failed = { path: '/p/one', state: 'failed', code: 'VIEWER_FAILED' }
+  try {
+    launcher()
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    f.leases.want('w1', '/p/one', 'holderBBBB') // a second window shows it too
+    f.leases.want('w2', '/p/two', 'holderAAAA')
+    launcher({ path: '/p/one', state: 'starting' }, { path: '/p/two', state: 'running' })
+    f.leases.retry('w1', '/p/one', 'holderAAAA') // still being tried: nothing changes
+    assert.equal(f.leases.listed('/p/one'), true)
+    launcher(failed, { path: '/p/two', state: 'running' })
+    f.leases.want('w1', '/p/one', 'holderAAAA') // a renewal is not a retry
+    assert.equal(f.leases.answer('/p/one').state, 'failed')
+    f.leases.retry('w1', '/p/one', 'holderAAAA')
+    assert.deepEqual(f.requests()!.workspaces.map(w => w.path), ['/p/two'])
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'running', state: 'requested' })
+    f.leases.want('w1', '/p/one', 'holderBBBB') // the launcher has not looked yet, whoever renews
+    assert.equal(f.leases.listed('/p/one'), false)
+    launcher({ path: '/p/two', state: 'running' })
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    assert.deepEqual(f.requests()!.workspaces.map(w => w.path).sort(), ['/p/one', '/p/two'])
+    assert.equal(f.leases.answer('/p/one').state, 'requested')
+  } finally { f.done() }
+})
+
+test('Chat Only and back at once does not return to the launcher\'s old failure; a lease given back meanwhile ends', () => {
+  const f = fixture()
+  const launcher = (...workspaces: unknown[]) => { f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: null, workspaces }) }
+  try {
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    launcher({ path: '/p/one', state: 'failed' })
+    f.leases.release('/p/one', 'holderAAAA')
+    f.leases.want('w1', '/p/one', 'holderAAAA') // the launcher has not looked in between
+    assert.equal(f.requests(), undefined)
+    assert.equal(f.leases.answer('/p/one').state, 'requested')
+    f.leases.release('/p/one', 'holderAAAA')
+    launcher()
+    f.leases.sweep()
+    assert.equal(f.requests(), undefined)
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    assert.equal(f.leases.listed('/p/one'), true)
+  } finally { f.done() }
+})
+
 test('a refreshed Host adopts the list, and its adopted leases end unless renewed', () => {
   const f = fixture()
   try {

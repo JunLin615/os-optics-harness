@@ -15,13 +15,14 @@
  *    its own.
  * 3. A folder the launcher does not serve (one of OS Optics' own folders) is explained in that project, with what to
  *    do; no Viewer is started for it and the pane never sends the user back to the OS Optics workspace.
+ *    A project whose Viewer could not run offers Try again, and gets its Viewer once the cause is gone.
  * 4. First-run onboarding stays: the Start view a first start shows by itself (no model yet) is kept by New session.
  *
  * Screenshots go to OS_OPTICS_PROJECT_EVIDENCE when set, else to the test's output folder.
  */
 import { spawnSync } from 'node:child_process'
 import { test, expect, type Page } from '@playwright/test'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { leaveSidebar, openWorkbench, startRuntime, type Runtime } from './support.ts'
 import { en as wbEn } from '../../src/client/locales.ts'
@@ -194,6 +195,26 @@ test.describe('a project the user adds', () => {
     await expect(page.locator('[data-os-optics-viewer-home]')).toHaveCount(0)
     expect(existsSync(join(own.path, '.os-optics')), 'nothing was started or written there').toBe(false)
     await page.screenshot({ path: shot('project-refused-private', info.outputDir) })
+  })
+
+  test('a project whose Viewer could not run gets it with Try again, once the cause is gone', async ({}, info) => {
+    test.skip(!withViewers || process.platform === 'win32', projectViewersUnavailable() ?? 'POSIX folder permissions')
+    const shared = join(rt.root, 'shared')
+    mkdirSync(join(shared, 'bench'), { recursive: true })
+    chmodSync(shared, 0o777) // others can change it: the Kit refuses to keep a private address below it
+    const created = await rt.api('workspace', 'create', { path: join(shared, 'bench') })
+    await newSessionIn(page, { name: 'bench', workspaceId: created.workspace.workspaceId as string })
+    const retry = page.locator('[data-os-optics-project-retry]')
+    await expect(page.locator('[data-os-optics-viewer-text]')).toHaveText(wbEn['project.unprotected'], { timeout: 60_000 })
+    await expect(retry).toHaveText(wbEn['project.retry'])
+    await page.locator('.osw-overlay-details summary').click()
+    await expect(page.locator('[data-os-optics-project-reason]')).toBeVisible()
+    await page.screenshot({ path: shot('project-retry', info.outputDir) })
+    chmodSync(shared, 0o755)
+    await retry.click()
+    await expect(pane(page)).toHaveAttribute('data-os-optics-viewer-state', 'connected', { timeout: 60_000 })
+    await expect(retry).toHaveCount(0)
+    pids.push((JSON.parse(readFileSync(join(shared, 'bench', '.os-optics', 'run', 'viewer.json'), 'utf8')) as { pid: number }).pid)
   })
 })
 
