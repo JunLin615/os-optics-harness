@@ -4,6 +4,7 @@
  */
 import { ENGINE_COMMANDS, KIT_COMMANDS, type CommandTable } from '../command-tables.ts'
 import { readOnlyCommand } from '../design-binding.ts'
+import { cmdletOf, givenLines, notFileCommand, onlyReads, powershellLines, readPowerShell } from './powershell-rules.ts'
 
 /** Programs that only move, show or compare files. A metered run lets the shell run these and nothing else. */
 const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cmp', 'comm', 'cp', 'cut', 'date', 'diff', 'dirname',
@@ -182,7 +183,7 @@ function substitutions(text: string): Parsed {
   return out
 }
 
-function parse(source: string): Parsed {
+export function parse(source: string): Parsed {
   const out: Parsed = { commands: [], bodies: [] }
   let docs: Heredoc[] = []
   let words: string[] = []
@@ -349,8 +350,12 @@ function* commandLines(words: readonly string[]): Generator<readonly string[]> {
   if (shell >= 0) yield* textLines(words.slice(shell + 1).join(' '))
 }
 
-/** The same for a shell text. */
-export function* textLines(text: string): Generator<readonly string[]> {
+/** The same for the arguments of a job, which on Windows may start PowerShell. */
+const jobLines = (words: readonly string[]): (readonly string[])[] => [...commandLines(words), ...givenLines(words, commandLines)]
+
+/** The same for a shell text. `pwsh`: PowerShell reads it. */
+export function* textLines(text: string, pwsh = false): Generator<readonly string[]> {
+  if (pwsh) { yield* powershellLines(text, commandLines); return }
   const { commands, bodies } = parse(text.replaceAll('<<<', ' '))
   for (const words of commands) yield* commandLines(words)
   // Text that is piped or fed to a shell runs as well.
@@ -370,13 +375,13 @@ function portfolioChange(words: readonly string[]): string | undefined {
 }
 
 /** What a shell text or a job command line does with the Kit: nothing, or whether it closes the delivery. */
-export function kitUse(command: string | readonly string[]): { readonly closes: boolean } | undefined {
-  const lines = [...typeof command === 'string' ? textLines(command) : commandLines(command)]
+export function kitUse(command: string | readonly string[], pwsh = false): { readonly closes: boolean } | undefined {
+  const lines = typeof command === 'string' ? [...textLines(command, pwsh)] : jobLines(command)
   return lines.some(words => kitArguments(words) !== undefined) ? { closes: lines.some(words => portfolioChange(words) === 'close') } : undefined
 }
 
 /** Rules about delivery authority, for shell commands and job command lines alike. */
-export function portfolioRefusal(words: readonly string[], owner: boolean): Refusal | undefined { return firstRefusal(commandLines(words), owner) }
+export function portfolioRefusal(words: readonly string[], owner: boolean): Refusal | undefined { return firstRefusal(jobLines(words), owner) }
 
 function firstRefusal(lines: Iterable<readonly string[]>, owner: boolean): Refusal | undefined {
   for (const words of lines) {
@@ -409,27 +414,32 @@ function kitRecords(args: readonly string[]): boolean {
 }
 
 /** Whether a metered run lets the shell run this command. Anything that may compute goes through a numerical job. */
-function meteredRefusal(words: readonly string[]): Refusal | undefined {
+function meteredCommand(words: readonly string[]): boolean {
   const program = programOf(words[0]!)
   const module = /^python[\d.]*$/.test(program) && (words[1] === '-mos_optics_kit' || (words[1] === '-m' && words[2] === 'os_optics_kit'))
-  const allowed = program === 'os-optics-kit' || module ? kitRecords(kitArguments(words)!)
+  return program === 'os-optics-kit' || module ? kitRecords(kitArguments(words)!)
     : FILE_PROGRAMS.has(program) && STARTS[program]?.(words.slice(1)) !== true
-  return allowed ? undefined : {
-    code: 'NUMERICAL_ROUTE_REQUIRED',
-    reason: 'Computation is metered in this run, so the shell only runs basic file commands. '
-      + `${JSON.stringify(words.slice(0, 2).join(' ').slice(0, 60))} is not one of them. Run it with the numerical_job tool.`,
-  }
 }
 
+const numericalRoute = (what: string, pwsh = false): Refusal => ({
+  code: 'NUMERICAL_ROUTE_REQUIRED',
+  reason: `Computation is metered in this run, so the shell only runs basic file commands${pwsh ? ', such as Get-Content, Set-Content, Get-ChildItem and Select-String' : ''}. `
+    + `${JSON.stringify(what.slice(0, 60))} is not one of them. Run it with the numerical_job tool.`,
+})
+
+/** `set` is no file command in PowerShell: it gives a variable a value that the text does not show. */
+const meteredProgram = (words: readonly string[]): boolean => cmdletOf(words) !== 'set' && meteredCommand([cmdletOf(words), ...words.slice(1)])
+
 /** The first rule a shell command breaks. */
-export function shellRefusal(command: string, options: { owner: boolean; metered: boolean }): Refusal | undefined {
-  const refusal = firstRefusal(textLines(command), options.owner)
+export function shellRefusal(command: string, options: { owner: boolean; metered: boolean; pwsh?: boolean }): Refusal | undefined {
+  const refusal = firstRefusal(textLines(command, options.pwsh), options.owner)
   if (refusal !== undefined || !options.metered) return refusal
-  for (const words of shellCommands(command)) {
-    const unmetered = meteredRefusal(words)
-    if (unmetered !== undefined) return unmetered
+  if (options.pwsh === true) {
+    const other = notFileCommand(command, meteredProgram)
+    return other === undefined ? undefined : numericalRoute(other, true)
   }
-  return undefined
+  const other = shellCommands(command).find(words => !meteredCommand(words))
+  return other === undefined ? undefined : numericalRoute(other.slice(0, 2).join(' '))
 }
 
 /** Kit commands that select or publish a design as it is. */
@@ -472,9 +482,12 @@ function writesUnseen(words: readonly string[]): boolean {
  * select designs that exist.
  */
 export function inspectionRefusal(command: string, options: { owner: boolean; pwsh: boolean }): Refusal | undefined {
-  const refusal = shellRefusal(command, { owner: options.owner, metered: true })
+  const { owner, pwsh } = options
+  const refusal = shellRefusal(command, { owner, metered: true, pwsh })
   if (refusal !== undefined && refusal.code !== 'NUMERICAL_ROUTE_REQUIRED') return refusal
-  if (refusal === undefined && !shellCommands(command).some(writesUnseen) && readOnlyCommand(command, { pwsh: options.pwsh, ...(options.owner ? { alsoKit: selects } : {}) })) return undefined
+  const lookup = (text: string): boolean => readOnlyCommand(text, { pwsh, ...(owner ? { alsoKit: selects } : {}) })
+  const commands = pwsh ? readPowerShell(command).map(({ words }) => [cmdletOf(words), ...words.slice(1)]) : shellCommands(command)
+  if (refusal === undefined && !commands.some(writesUnseen) && (lookup(command) || (pwsh && onlyReads(command, lookup)))) return undefined
   return { code: 'EXECUTION_RESERVED', reason: options.owner
     ? 'In this run you direct and select, and a post does the work. Your shell only reads files and records, and commits, marks or selects designs that a post made, one plain command each. Delegate the rest.'
     : 'You keep the record of this team. Your shell only reads files and records.' }
@@ -489,8 +502,8 @@ const PROGRAMS: Readonly<Record<string, string>> = { 'os-optics-kit': 'os-optics
   'os-optics-lens': 'os-optics-lens', os_optics_lens: 'os-optics-lens' }
 
 /** What a command line starts, in words that are safe to report: `[os-optics-kit, study, imaging, evaluate]`, `[python]` or `[other]`. */
-export function launched(command: string | readonly string[]): string[] {
-  const lines = [...typeof command === 'string' ? textLines(command) : commandLines(command)]
+export function launched(command: string | readonly string[], pwsh = false): string[] {
+  const lines = typeof command === 'string' ? [...textLines(command, pwsh)] : jobLines(command)
   for (const words of lines) {
     const at = words.findIndex((word, i) => Object.hasOwn(PROGRAMS, programOf(word)) && (!word.includes('_') || words[i - 1] === '-m'))
     if (at < 0) continue

@@ -34,6 +34,14 @@
         sandbox: danger-full-access
         approval: never
 
+# The runtime tries the command sandbox once, with 5 seconds for the answer, and keeps the verdict until it ends. On a
+# busy machine a sandbox that works can take longer, and every later command would then be refused as "no sandbox
+# backend is usable on this host". A sandbox that is missing still fails at once.
+- id: sandbox
+  name: '@deepseek-ai/dsh-sandbox-local'
+  config:
+    probeTimeoutMs: 30000
+
 # DeepSeek account sign-in is omitted from default onboarding. API-key access,
 # including DeepSeek API-key access through the `llm-deepseek` route, third-party
 # catalog providers and custom endpoints remain available. To offer sign-in as an

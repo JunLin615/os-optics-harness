@@ -61,8 +61,8 @@ export const FIRST_SOLUTION = 's1'
  * chooses. The last resort, when the lead itself was refused in this many separate model steps and writes again without
  * choosing: the runtime starts a new requirement for the conversation
  * (never touching an existing one) and says so. Fewer steps when nobody can be asked (Autonomous mode), more while a
- * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted in memory per
- * conversation: an app restart starts the count again.
+ * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted per conversation,
+ * across app restarts.
  */
 export const CHOICE_REFUSALS_AUTONOMOUS = 3
 export const CHOICE_REFUSALS_USER_DIRECTED = 6
@@ -264,6 +264,8 @@ export interface RequirementChoice {
 
 /**
  * A refusal. `DESIGN_BUSY`: the conversation is inside a turn (a binding never changes under running work);
+ * `CHOICE_SETTLED`: the request was made for a conversation without a requirement, which got one meanwhile (the
+ * runtime's last resort, the lead's own choice): that one stands and nothing else was changed or left behind;
  * `DESIGN_NOT_FOUND`; `DESIGN_AMBIGUOUS` (`candidates` lists recognizable names); `DESIGN_INVALID` (bad id, name,
  * solution or workspace); `NOT_A_CONVERSATION` (not a lead Session); `UNAVAILABLE`. The codes are protocol values and
  * keep their names.
@@ -273,9 +275,12 @@ export interface DesignBindingError {
   readonly v: 1
   readonly error: { readonly code: DesignBindingErrorCode | string; readonly message: string }
   readonly candidates?: readonly DesignSummary[]
+  /** `CHOICE_SETTLED` and `DESIGN_BUSY`: what the conversation is bound to now, for a page that has not seen it yet. */
+  readonly binding?: DesignBinding
+  readonly design?: DesignSummary
 }
 
-export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'DESIGN_NOT_FOUND' | 'DESIGN_AMBIGUOUS' | 'DESIGN_INVALID'
+export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'CHOICE_SETTLED' | 'DESIGN_NOT_FOUND' | 'DESIGN_AMBIGUOUS' | 'DESIGN_INVALID'
   | 'NOT_A_CONVERSATION' | 'UNAVAILABLE'
 
 /**

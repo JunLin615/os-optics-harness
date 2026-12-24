@@ -88,6 +88,43 @@ const TRANSIENT: ReadonlySet<string> = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_
 const FAILURE = 'RUN_CONTROL_'
 const REVIEWER_PRESET = 'os-optics-run-reviewer'
 const MAX_TIMER_MS = 2 ** 31 - 1
+/** How long a killed command gets to end. */
+const KILL_WAIT_MS = 10_000
+
+/** The runtime's background jobs, as far as {@link endOf} needs them. */
+interface Jobs {
+  wait(id: string, timeoutMs: number, caller: string, signal?: AbortSignal): Promise<{ readonly status: string; readonly detail?: string; readonly exitCode?: number }>
+  readAt(id: string, from: number, caller: string): { readonly chunks: readonly { readonly channel?: string; readonly text: string }[]; readonly lossy: boolean }
+  kill(id: string, caller: string, reason: string): unknown
+  remove(id: string, caller: string): void
+}
+
+/**
+ * The result of a shell call once its command has ended. The runtime moves a command to the background when it takes longer than its
+ * time limit, a minute by default, or when the agent asks for that, and then returns without an outcome.
+ */
+export async function endOf(jobs: Jobs, caller: string, value: unknown, signal: AbortSignal): Promise<object | undefined> {
+  const { kind, jobId, cwd, timeoutMs = 0 } = (value ?? {}) as { kind?: string; jobId?: string; cwd?: string; timeoutMs?: number }
+  if ((kind !== 'promoted' && kind !== 'background') || jobId === undefined) return undefined
+  let job
+  try {
+    do job = await jobs.wait(jobId, MAX_TIMER_MS, caller, signal)
+    while (job.status === 'running' || job.status === 'stopping')
+  } catch (error) {
+    // The call is over, and the command with it.
+    jobs.kill(jobId, caller, 'tool call aborted')
+    await jobs.wait(jobId, KILL_WAIT_MS, caller)
+    throw signal.aborted ? new Error('tool call aborted', { cause: error }) : error
+  }
+  const { chunks, lossy } = jobs.readAt(jobId, 0, caller)
+  jobs.remove(jobId, caller)
+  if (job.status === 'failed') throw new Error(job.detail ?? 'the command did not start')
+  const stream = (of: 'stdout' | 'stderr'): object =>
+    ({ text: chunks.filter(({ channel }) => (channel === 'stderr') === (of === 'stderr')).map(({ text }) => text).join(''), truncated: lossy })
+  const exitCode = job.exitCode ?? null
+  return { kind: 'foreground', cwd, exitCode, signal: exitCode === null ? /signal: (\w+)/.exec(job.detail ?? '')?.[1] ?? 'SIGKILL' : null,
+    timedOut: false, aborted: false, timeoutMs, stdout: stream('stdout'), stderr: stream('stderr') }
+}
 
 const INFO_NAME = 'OsOpticsRunControl'
 const denial = (error: RunControlError) => ({
@@ -132,7 +169,8 @@ function organizationText(rights: Capabilities, metered: boolean, part: { owner:
     ...(metered && part.executes ? [ORGANIZATION.numerical] : []),
     // The same for the owner in every arm.
     ...(owner && capacity !== undefined ? [`The delivery is the set of designs in your portfolio, at most ${capacity}. It starts with the given design. Commit a design `
-      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work.'] : []),
+      + 'with `os-optics-kit node commit`, then change the set with `os-optics-kit node portfolio` (list, add, replace, remove). `close` ends the work. '
+      + 'The Kit refuses it while a job still runs.'] : []),
   ].join('\n')
 }
 
@@ -217,6 +255,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       if (agent === undefined) return
       agent.cancel({ kind: 'parent' })
       await agent.whenIdle()
+    },
+    async dismiss(instances) {
+      for (const instance of instances) live(instance)?.cancel({ kind: 'parent' })
+      // The notice of an end is with the lead before its instance is gone. The lead's closing answer then comes after all of them.
+      await ctx.subagents.waitForTreeWork(root!)
     },
     stopAll(reason) {
       // Let the operation that hit the limit report first.
@@ -369,7 +412,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
         : { code: 'CAPABILITY_ABSENT', reason: `${name} is not part of your work in this run.` }
     }
     if (!controller.executes(agent.id)) return inspection(exec, agent, owner)
-    if (SHELL_TOOLS.has(name) && typeof args?.command === 'string') return shellRefusal(args.command, { owner, metered: controller.metered })
+    if (SHELL_TOOLS.has(name) && typeof args?.command === 'string') return shellRefusal(args.command, { owner, metered: controller.metered, pwsh: name === 'pwsh' })
     if (name === 'numerical_job' && Array.isArray(args?.command)) return portfolioRefusal(args.command.map(String), owner)
     return undefined
   }
@@ -383,15 +426,24 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   const hold = async (exec: ToolExecution, agent: Agent): Promise<void> => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
     const job = exec.name === 'numerical_job'
+    const pwsh = exec.name === 'pwsh'
     if (!job && !SHELL_TOOLS.has(exec.name)) return
-    const use = typeof command === 'string' ? kitUse(command) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
+    const use = typeof command === 'string' ? kitUse(command, pwsh) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
     if (use === undefined) return
-    if (!job) controller.kitCommand(agent.id, exec.callId ?? null, launched(String(command)))
+    if (!job) controller.kitCommand(agent.id, exec.callId ?? null, launched(String(command), pwsh))
     const leave = await controller.enterDelivery(agent.id, use.closes && !job, exec.signal)
     // Its receipts have to reach the ledger while a job runs.
     if (job) await leave()
     else holds.set(exec, leave)
   }
+  // Its call ends with the command. Otherwise the Kit could change or close the delivery after the ledger has gone on.
+  ctx.on('tools/execute', async (exec, next) => {
+    const result = await next()
+    const jobs = ctx.get('jobs' as never) as Jobs | undefined
+    if (result.isError || jobs === undefined || !controller.delivers || !holds.has(exec)) return result
+    const value = await endOf(jobs, exec.agent!.id, result.value, exec.signal)
+    return value === undefined ? result : { ...result, value: value as typeof result.value }
+  })
   const unanswered = new WeakSet<object>()
   // A tool that asks for approval while it runs, such as for a wider sandbox. The runtime logs every such request before it
   // decides, under any approval policy. The answer is always no.

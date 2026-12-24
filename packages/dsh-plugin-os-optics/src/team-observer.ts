@@ -29,6 +29,7 @@
  *    its first judgement it cannot read the team's records through the file tools or name them in a shell command, so
  *    it judges the design first. That is a guard against accidental anchoring, not a sandbox: a shell command can
  *    still reach any file.
+ *    The reviewer of a review opened with `--inputs` works beside its frozen view instead (`review-view.ts`).
  *
  * 4. **One host-started review when the checkpoint is ignored.** In Autonomous mode, when the root lead got the
  *    checkpoint, made no decision (no helper, no Kit task or review, no in-flight dispatch, no
@@ -73,7 +74,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, readFile, readdir, stat } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, stat } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
 import { asksForHelp } from './command-tables.ts'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
@@ -84,6 +85,7 @@ import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
+import { REVIEW_VIEW_KIND, mountOf, viewDenial, viewOf, viewText, type RecordedReview, type ReviewMount } from './review-view.ts'
 import { cutShort, verdictOf } from './verdict-exit.ts'
 import { BINDING_ENV, DESIGNS_DIR, DESIGN_ID_PATTERN, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
@@ -93,7 +95,7 @@ export const CHILD_FAILED_KIND = 'os-optics-team-child-failed'
 export const CORRECTIVE_KIND = 'os-optics-team-corrective'
 /** Every message source kind this module writes: plugin notices, never human input. */
 export const NOTICE_KINDS: readonly string[] = Object.freeze([CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND,
-  DELIVERY_KIND])
+  DELIVERY_KIND, REVIEW_VIEW_KIND])
 export { DELIVERY_KIND } from './delivery-review.ts'
 export const STAFF_PRESET = 'os-optics-staff'
 export const COMMANDER_PRESET = 'os-optics-commander'
@@ -120,6 +122,8 @@ declare module '@deepseek-ai/dsh-llm' {
     'os-optics-team-child-failed': { kind: 'os-optics-team-child-failed'; form: 'notice'; summary: string }
     /** The checkpoint was ignored: the host started one independent review, or says why it could not. */
     'os-optics-team-corrective': { kind: 'os-optics-team-corrective'; form: 'notice'; summary: string }
+    /** Where the reviewer of a review opened with `--inputs` finds its frozen view. */
+    'os-optics-review-view': { kind: 'os-optics-review-view'; form: 'notice'; summary: string }
   }
 }
 
@@ -218,12 +222,12 @@ function contentText(content: unknown): string {
 
 /**
  * The commands a shell text runs, as words, without its help requests: quoted text is one word, a line that goes on is one
- * command, and the text that `bash -c` runs counts too. The tool is not known here, so PowerShell's folders (`.\bin\x.exe`)
- * and its line continuation are put into the POSIX form first.
+ * command, and the text that `bash -c` runs counts too. `pwsh`: PowerShell reads it. Where the tool is not known, PowerShell's
+ * folders (`.\bin\x.exe`) and its line continuation are put into the POSIX form first.
  */
-function commandsIn(text: string): (readonly string[])[] {
+function commandsIn(text: string, pwsh = false): (readonly string[])[] {
   const posix = text.replace(/\r\n/g, '\n').replace(/(\s)`\n/g, '$1').replace(/\\(?=[\w.-])/g, '/')
-  return [...textLines(posix)].filter((words) => {
+  return [...pwsh ? textLines(text, true) : textLines(posix)].filter((words) => {
     const kit = kitArguments(words)
     return kit?.[0] !== 'help' && !asksForHelp(kit ?? words)
   })
@@ -751,13 +755,7 @@ export interface Binding {
 
 /** A team store: the workspace-wide one, or a bound design's (`.os-optics/designs/<id>/team`). */
 const TEAM_STORE = String.raw`\.os-optics\/(?:designs\/[a-z0-9][a-z0-9._-]{0,62}\/)?team`
-const BRIEF = new RegExp(`(${TEAM_STORE})\\/(briefs\\/(lead|optical-staff|tactical-commander|secretary)(?:-(.+?))?-\\d+\\.md|reviews\\/(R\\d+)\\/brief-initial\\.md)`)
-
-/**
- * A review opened with `team review start --inputs DIR`: its brief lies in a frozen view that the host has to mount for
- * the reviewer (the Kit's prompt names no path). This Host mounts none.
- */
-const REVIEW_VIEW = new RegExp(`\\bbrief-initial\\.md in the supplied view\\b|${TEAM_STORE}\\/reviews\\/R\\d+\\/initial-[^/\\s]+\\/brief-initial\\.md`)
+const BRIEF = new RegExp(`(${TEAM_STORE})\\/(briefs\\/(lead|optical-staff|tactical-commander|secretary)(?:-(.+?))?-\\d+\\.md|reviews\\/(R\\d+)\\/(?:initial-[^/\\s]+\\/)?brief-initial\\.md)`)
 
 /** The Kit mandate a prompt hands over, if it names a Kit brief (of the workspace's team or of a design's). */
 export function bindingOf(prompt: string): Binding | undefined {
@@ -862,7 +860,7 @@ export interface JournalFacts {
   readonly closedTasks: ReadonlySet<string>
   /** Kit tasks opened (any task event names one). */
   readonly tasks: ReadonlySet<string>
-  readonly reviews: ReadonlyMap<string, { kind: string; stages: ReadonlySet<string> }>
+  readonly reviews: ReadonlyMap<string, RecordedReview>
   /**
    * The conversation (attested root, else session) that opened each review and each task; undefined when the event
    * carries no attestation. A shared workspace holds several conversations' records.
@@ -902,7 +900,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
   const instanceEnds = new Map<string, Set<string>>()
   const closedTasks = new Set<string>()
   const tasks = new Set<string>()
-  const reviews = new Map<string, { kind: string; stages: Set<string> }>()
+  const reviews = new Map<string, { kind: string; stages: Set<string>; views: string[] }>()
   const reviewRoots = new Map<string, string | undefined>()
   const taskRoots = new Map<string, Set<string | undefined>>()
   let requirement: { root: string | undefined } | undefined
@@ -924,10 +922,15 @@ export function journalFacts(text: string | undefined): JournalFacts {
     }
     if (event.type === 'review' && typeof event.id === 'string') {
       if (event.action === 'start' && typeof event.kind === 'string') {
-        reviews.set(event.id, { kind: event.kind, stages: new Set() })
+        reviews.set(event.id, { kind: event.kind, stages: new Set(), views: [] })
         reviewRoots.set(event.id, actorRoot(event))
       }
       if (event.action === 'submit' && typeof event.stage === 'string') reviews.get(event.id)?.stages.add(event.stage)
+    }
+    // The frozen views of a review opened with `--inputs`: the first with its start, the history with its release.
+    if ((event.type === 'review' || event.type === 'review-history') && typeof event.id === 'string') {
+      const view = (event.packet as { view?: unknown } | undefined)?.view
+      if (typeof view === 'string') reviews.get(event.id)?.views.push(view)
     }
   }
   return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews, reviewRoots, taskRoots, requirement }
@@ -977,7 +980,7 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   const command = record?.command
   if (typeof command !== 'string') return undefined
   if (TEAM_DIR.test(command.replace(/\\/g, '/').split(review.brief).join(''))) return reason
-  return commandsIn(command).some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
+  return commandsIn(command, tool === 'pwsh').some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
 }
 
 // ------------------------------------------------------------------------------------------------ runtime
@@ -1016,6 +1019,8 @@ export interface ObserverContext {
   on(event: 'session/event', listener: (session: { readonly header: HeaderLike }, event: SessionEventLike) => void): unknown
   on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal },
                                         next: () => Promise<StepDecision>) => Promise<StepDecision>,
+     options?: { prepend?: boolean }): unknown
+  on(event: 'working-directory/access', listener: (request: { agent: LiveAgent; path: string | null }, next: () => Promise<string>) => Promise<string>,
      options?: { prepend?: boolean }): unknown
   on(event: 'subagent/end', listener: (info: { id: string; parentSessionId: string; stopReason?: string }) => void): unknown
   on(event: 'agent/turn-stopping', listener: (payload: { agent: LiveAgent; turn?: number; signal?: AbortSignal }) => Promise<void>): unknown
@@ -1113,17 +1118,22 @@ const KIT_TIMEOUT_MS = 120_000
 /**
  * Run one command without a shell and report its exit and output (never throws). The arguments go to the program as
  * an array; on Windows Node quotes each one for the program's C runtime (a `.exe` such as the bundle's Python), so
- * spaces, quotes and shell characters in user text arrive unchanged.
+ * spaces, quotes and shell characters in user text arrive unchanged. A command that is stopped because it takes longer
+ * than `timeoutMs` says so in the last line of `stderr`, where callers look for the reason.
  */
-export const runKitProcess: KitRunner = (bin, args, options) => new Promise((resolve) => {
-  execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: KIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024,
-                             windowsHide: true, shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
-    const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
+export const boundedProcess = (timeoutMs: number, maxBuffer = 1024 * 1024): KitRunner => (bin, args, options) => new Promise((resolve) => {
+  execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: timeoutMs, maxBuffer, windowsHide: true, shell: false,
+                             encoding: 'utf8' }, (error, stdout, stderr) => {
+    const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null; killed?: boolean }) | null
     const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
       : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
-    resolve({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
+    const late = failure?.killed === true && typeof failure.code !== 'string'
+    resolve({ exit, stdout: String(stdout ?? ''),
+              stderr: String(stderr ?? '') + (late ? `\nit took longer than ${timeoutMs / 1000} s and was stopped` : '') })
   })
 })
+
+export const runKitProcess: KitRunner = boundedProcess(KIT_TIMEOUT_MS, 8 * 1024 * 1024)
 
 /** Whether `file` is a regular file the host can start (POSIX: also executable). */
 export type KitFileCheck = (file: string, platform: NodeJS.Platform) => Promise<boolean>
@@ -1314,6 +1324,9 @@ interface DescendantEntry { kind?: string; id?: string; activity?: string; path?
 export class TeamObserver {
   private readonly roots = new Map<string, Promise<RootState>>()
   private readonly bindings = new Map<string, Promise<Binding | null>>()
+  /** Reviews with a frozen view being handed over: by the dispatch, and by its caller and prompt for the child's first step. */
+  private readonly viewDispatches = new WeakMap<object, Binding>()
+  private readonly viewPrompts = new Map<string, Binding>()
   private readonly pending = new Map<string, unknown[]>()
   private readonly inFlight = new Map<string, number>()
   private readonly deniedOnce = new Set<string>()
@@ -1511,12 +1524,57 @@ export class TeamObserver {
       found = this.ownEvents(childId).then((events) => {
         const first = events.find(event => event.type === 'user/message'
           && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
-        const text = contentText((first?.data as { content?: unknown } | undefined)?.content)
-        return bindingOf(text) ?? null
+        // Nothing said yet: the helper is just starting, so its mandate is not known to be missing.
+        if (first === undefined && this.bindings.get(childId) === found) this.bindings.delete(childId)
+        const textOf = (event: SessionEventLike | undefined): string => contentText((event?.data as { content?: unknown } | undefined)?.content)
+        // The prompt of a frozen view may name no review. The notice this Host added does.
+        const view = events.find(event => event.type === 'user/message'
+          && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind === REVIEW_VIEW_KIND)
+        return bindingOf(textOf(view)) ?? bindingOf(textOf(first)) ?? null
       })
       this.bindings.set(childId, found)
     }
     return found
+  }
+
+  /** Where the reviewer `agent` of a review with frozen views works, until its final judgement. */
+  private async mount(agent: LiveAgent, id: string, review: RecordedReview | undefined): Promise<ReviewMount | undefined> {
+    if (review === undefined || review.views.length === 0 || review.stages.has('final')) return undefined
+    const workspace = (await this.designOf(agent))?.workspace ?? this.workspace(agent)
+    return workspace === undefined ? undefined : mountOf(id, review, workspace)
+  }
+
+  /** The folder of a frozen review's reviewer (`working-directory/access`): its inbox, made when missing. */
+  async reviewFolder(agent: LiveAgent): Promise<string | undefined> {
+    if (!isSubagent(agent.session.header)) return undefined
+    const id = (await this.binding(agent.id))?.review
+    const mount = id === undefined ? undefined : await this.mount(agent, id, (await this.journal(agent)).reviews.get(id))
+    if (mount !== undefined) await mkdir(mount.inbox, { recursive: true })
+    return mount?.inbox
+  }
+
+  /**
+   * The first step of a helper started on a frozen review: bind it to the review its dispatch was checked for, and add
+   * where its view is. The notice stays in its Session, so the binding is found again after a restart.
+   */
+  async giveView(agent: LiveAgent, decision: StepDecision): Promise<StepDecision> {
+    if (decision.kind !== 'enter' || !isSubagent(agent.session.header)) return decision
+    // The runtime puts the sender's name in a part of its own before the prompt.
+    const parts = decision.messages.flatMap((message) => {
+      const { content } = message as { content?: unknown }
+      return Array.isArray(content) ? content as { text?: unknown }[] : []
+    })
+    for (const { text } of parts) {
+      const key = `${agent.session.header.parentSession}\n${String(text)}`
+      const binding = this.viewPrompts.get(key)
+      if (binding?.review === undefined) continue
+      this.viewPrompts.delete(key)
+      this.bindings.set(agent.id, Promise.resolve(binding))
+      const mount = await this.mount(agent, binding.review, (await this.journal(agent)).reviews.get(binding.review))
+      if (mount === undefined) return decision
+      return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_VIEW_KIND, `Frozen view of review ${binding.review}`, viewText(mount))] }
+    }
+    return decision
   }
 
   /** The agent's design binding (its conversation's), or undefined when unbound. */
@@ -1606,6 +1664,11 @@ export class TeamObserver {
     const binding = await this.binding(agent.id)
     if (binding?.review === undefined) return { kind: 'allow' }
     const review = (await this.journal(agent)).reviews.get(binding.review)
+    const mount = await this.mount(agent, binding.review, review)
+    if (mount !== undefined) {
+      const outside = viewDenial(exec.name, exec.arguments, mount)
+      return outside === undefined ? { kind: 'allow' } : deny('REVIEW_VIEW_ONLY', outside)
+    }
     if (review === undefined || review.stages.has('initial')) return { kind: 'allow' }
     if (earlyHistory(this.policy, review.kind)) return { kind: 'allow' }
     const reason = isolationDenial(exec.name, exec.arguments, { id: binding.review, kind: review.kind, brief: binding.path })
@@ -1613,16 +1676,13 @@ export class TeamObserver {
   }
 
   private async guardDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string): Promise<GuardDecision> {
-    if (REVIEW_VIEW.test(prompt.replace(/\\/g, '/'))) {
-      return deny('REVIEW_VIEW_UNSUPPORTED', 'This review was opened with --inputs. Its brief is in a frozen view, which OS Optics '
-        + 'cannot give a reviewer. Open the review again without --inputs '
-        + '(`os-optics-kit team review start optical|mission`) and pass the prompt it returns.')
-    }
-    const binding = bindingOf(prompt)
-    if (binding === undefined) return { kind: 'allow' }
     const root = this.rootOf(agent)
-    const slot = `${root}\n${binding.key}`
     const facts = await this.journal(agent)
+    const view = viewOf(prompt, facts.reviews, id => (facts.reviewRoots.get(id) ?? root) === root)
+    if (view !== undefined && 'code' in view) return deny(view.code, view.reason)
+    const binding = view === undefined ? bindingOf(prompt) : { key: `review:${view.id}`, path: view.brief, review: view.id }
+    if (binding === undefined) return { kind: 'allow' }
+    const slot = `${root}\n${binding.key}`
     const kind = binding.review === undefined ? undefined : facts.reviews.get(binding.review)?.kind
     if (this.policy.team_arch !== 'farema' || (binding.role === 'secretary' && !this.policy.secretary_handoff)
       || (binding.role === 'optical-staff' && !this.policy.optical_review)
@@ -1656,6 +1716,10 @@ export class TeamObserver {
       return decision
     }
     this.inFlight.set(slot, (this.inFlight.get(slot) ?? 0) + 1)
+    if (view !== undefined) {
+      this.viewDispatches.set(exec, binding)
+      this.viewPrompts.set(`${agent.id}\n${prompt}`, binding)
+    }
     return decision
   }
 
@@ -2007,7 +2071,7 @@ export class TeamObserver {
   }
 
   private async afterDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string, result: ResultLike): Promise<void> {
-    const binding = bindingOf(prompt)
+    const binding = this.viewDispatches.get(exec) ?? bindingOf(prompt)
     if (binding === undefined) return
     const slot = `${this.rootOf(agent)}\n${binding.key}`
     const count = (this.inFlight.get(slot) ?? 0) - 1
@@ -2336,11 +2400,18 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     void observer.afterHelper(info).catch((error: unknown) => { warn('helper end', error) })
   })
   ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next()
+    let decision = await next()
     if (payload.signal?.aborted === true) return decision
+    try { decision = await observer.giveView(payload.agent, decision) } catch (error) { warn('review view', error) }
     let root = payload.agent.id
     try { root = rootSessionId(payload.agent.session.header, id => observer.header(id)) } catch { /* the agent's own id */ }
     return observer.deliver(payload.agent.id, decision, root)
+  }, { prepend: true })
+  // Outside the design binding's listener, whose folder is the live project. A failure fails the access: the reviewer
+  // never works in the live project instead.
+  ctx.on('working-directory/access', async (request, next) => {
+    const folder = await next()
+    return request.path === null ? await observer.reviewFolder(request.agent) ?? folder : folder
   }, { prepend: true })
   ctx.on('session/event', (session, event) => { observer.recorded(session.header.id, event) })
   // Before the root lead's answer stands: one delivery check per scope of unreviewed work (promise 5). A notice is
