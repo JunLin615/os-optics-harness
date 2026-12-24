@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_GRACE_STEPS, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
-  PACKAGED_KIT_PREFIX, boundedProcess, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  PACKAGED_KIT_PREFIX, boundedProcess, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, isStrategyDecision, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   finalAnswer, recordedEnd, turnFinalAnswer, reviewCheckText, storedShellCalls, targetsVerdict, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
@@ -72,6 +72,63 @@ test('the classifier maps design work to signal classes', () => {
   for (const [call, seen, expected] of cases) {
     assert.equal(classify(call, seen).signal?.kind, expected, call.command)
   }
+})
+
+test('the pwsh tool\'s commands are read as PowerShell, as agents on Windows write them', () => {
+  const kit = '& "C:\\OS Optics\\bin\\os-optics-kit.cmd"'
+  const cases: [command: string, kind: string | undefined, branches?: string[]][] = [
+    [`${kit} optimize spec.json --out out\\ --commit-best --branch b2`, 'routes', ['b2']],
+    ["$kit = 'C:\\OS Optics\\bin\\os-optics-kit.cmd'; & $kit tolerance run.json", 'manufacturing'],
+    ['$kit = Join-Path $env:OSO_BIN "os-optics-kit.cmd"\r\n& $kit study run st', 'criteria'],
+    ['& "$env:OSO_BIN\\OS-Optics-Kit.EXE" optimize s.json', 'criteria'],
+    ["$b = 'b2'; os-optics-kit node commit p.json --branch $b", 'routes', ['b2']],
+    ["foreach ($b in 'b2','b3') { os-optics-kit node commit \"$b.json\" --branch $b }", 'routes', ['b2', 'b3']],
+    ['os-optics-kit node commit p.json `\r\n  --solution `\r\n  b2', 'routes', ['b2']],
+    ["Set-Location C:\\work\\; if ($?) { os-optics project run p.json --out-dir 'r\\' }", 'engine'],
+    ["$env:PYTHONUTF8='1'; .\\venv\\Scripts\\python.exe -m os_optics project evaluate p.json", 'engine'],
+    ["@'\nit's a \"note\n'@ | Set-Content note.md\nos-optics-kit cad export p.json --step a.step", 'manufacturing'],
+    ["Start-Process os-optics-kit -ArgumentList 'optimize','s.json' -Wait", 'criteria'],
+    ['cmd /c "os-optics-kit.cmd dfx check p.json"', 'manufacturing'],
+    ['$o = os-optics-kit architecture a.json --out o; $o | Select-Object -First 20', 'criteria'],
+    // No command: the text of a note, a message with quotes, a search, help.
+    ["@'\nit's next:\nos-optics-kit optimize s.json\n'@ | Set-Content note.md", undefined],
+    ['os-optics-kit node commit p.json -m "a `"wide`" one --branch zz; os-optics-kit tolerance x"', undefined],
+    ["Select-String -Path notes\\*.md -Pattern 'os-optics-kit optimize'", undefined],
+    ["# os-optics-kit optimize s.json\nGet-ChildItem out\\", undefined],
+    ['os-optics-kit optimize --help | Select-Object -First 20', undefined],
+    // A name that the line does not show is no solution of that name.
+    ['os-optics-kit node commit p.json --branch $env:B', undefined],
+    ["if ($wide) { $b = 'b2' } else { $b = 'b3' }; os-optics-kit node commit p.json --branch $b", undefined],
+  ]
+  for (const [command, kind, branches = []] of cases) {
+    const found = classify({ ...ok(command), tool: 'pwsh' }, new Set(['s1']))
+    assert.deepEqual([found.signal?.kind, found.branches], [kind, branches], command)
+  }
+  assert.deepEqual(['-m first', '--branch $env:B', '--branch b'].map(more => commitsBoundSolution(`${kit} node commit p.json ${more}`, 'pwsh')), [true, false, false])
+  assert.equal(targetsVerdict({ command: "$kit = 'os-optics-kit'; & $kit summary 'r\\'", tool: 'pwsh', ok: true, output: '{"requirement_outcome":"FAIL"}' }), 'unmet')
+  assert.ok(isStrategyDecision({ command: `${kit} team ledger add strategy 'I''m alone; no team'`, tool: 'pwsh', ok: true, output: '' }))
+})
+
+test('stored calls keep the name of their tool; records without one are read as before', () => {
+  const stored = (name: string | undefined, command: string) => storedShellCalls([
+    { type: 'tool/call', data: { ...(name === undefined ? {} : { name }), callId: 'c', arguments: { command } } },
+    { type: 'tool/result', surfaceOp: 'append', data: { message: { toolCallId: 'c', isError: false, content: [{ type: 'text', text: '{}' }] } } },
+  ])[0]!
+  const command = "$b = 'b2'; os-optics-kit node commit p.json --branch $b"
+  assert.deepEqual([stored('pwsh', command).tool, classify(stored('pwsh', command), new Set(['a'])).branches], ['pwsh', ['b2']])
+  for (const name of [undefined, 'bash']) {
+    assert.equal(stored(name, command).tool, name)
+    assert.deepEqual(classify(stored(name, '.\\venv\\Scripts\\os-optics-kit.cmd optimize s.json `\r\n  --branch b2'), new Set(['a'])).branches, ['b2'])
+  }
+})
+
+test('of several evaluations on a line the last one gives the verdict', () => {
+  const run = (assessment: string) => `{\n  "targets": [{"assessment": "${assessment}"}]\n}\n`
+  const search = '{"status":"COMPLETED","feasible_count":2}\n'
+  const verdict = (command: string, output: string) => targetsVerdict({ command, ok: true, output })
+  assert.equal(verdict('os-optics project run a.json; os-optics project run b.json', run('UNMET') + run('MET')), 'met')
+  assert.equal(verdict('os-optics-kit optimize s.json; os-optics project run best.json', search + run('UNMET')), 'unmet')
+  assert.equal(verdict('os-optics project run a.json; os-optics-kit optimize s.json; os-optics-kit node commit b.json', `${run('UNMET')}${search}{"status":"COMMITTED"}\n`), 'met')
 })
 
 test('a failed call gives no signal; a branch seen before gives no new routes signal', () => {

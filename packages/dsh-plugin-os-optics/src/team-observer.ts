@@ -80,6 +80,7 @@ import { asksForHelp } from './command-tables.ts'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { DEFAULT_POLICY, FAREMA_ENV, SHELL_TRIAL, earlyHistory, readTrial, reviewEnabled, type Policy, type Trial } from './farema.ts'
 import { kitArguments, programOf, textLines } from './team-control/shell-rules.ts'
+import { UNKNOWN } from './powershell-line.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
@@ -145,6 +146,8 @@ const article = (word: string): string => (/^[aeiou]/i.test(word) ? `an ${word}`
 /** One finished shell call, as the classifier sees it. */
 export interface ShellCall {
   readonly command: string
+  /** The shell tool that ran it (`bash`, `pwsh`). Unknown for records without a name. */
+  readonly tool?: string
   /** It exited 0, or only PowerShell's `Select-Object -First` ended it (`cutShort`). A finished calculation that missed
    *  its requirement did not: `classify` alone tells it from a failure. */
   readonly ok: boolean
@@ -169,16 +172,16 @@ const ENGINE_RUN = /(?:(?:^|[\s;&|(/\\'"])os-optics(?:\.exe)?|\s-m\s+os_optics)\
 const STRATEGY = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+strategy\\b`)
 const WRITTEN = /"status"\s*:\s*"WRITTEN"/
 
-/** The shell call in a tool execution: any tool whose arguments carry a `command` string. */
-export function shellCall(args: unknown, result: { isError: boolean; value?: unknown; content?: unknown }): ShellCall | undefined {
+/** The shell call in an execution of `tool`: any tool whose arguments carry a `command` string. */
+export function shellCall(args: unknown, result: { isError: boolean; value?: unknown; content?: unknown }, tool?: string): ShellCall | undefined {
   const command = (args as { command?: unknown } | null)?.command
   if (typeof command !== 'string') return undefined
   const value = result.value as { exitCode?: unknown; stdout?: { text?: unknown }; stderr?: { text?: unknown } } | undefined
   const exit = typeof value?.exitCode === 'number' ? value.exitCode : undefined
   const stdout = typeof value?.stdout?.text === 'string' ? value.stdout.text : contentText(result.content)
   const stderr = typeof value?.stderr?.text === 'string' ? value.stderr.text : ''
-  return { command, ok: !result.isError && ((value?.exitCode ?? 0) === 0 || cutShort(command, exit, stdout, stderr)), output: stdout,
-           ...(!result.isError && exit !== undefined ? { exit } : {}) }
+  return { command, ok: !result.isError && ((value?.exitCode ?? 0) === 0 || cutShort(command, exit, stdout, stderr, tool === 'pwsh')), output: stdout,
+           ...(tool === undefined ? {} : { tool }), ...(!result.isError && exit !== undefined ? { exit } : {}) }
 }
 
 /**
@@ -188,27 +191,29 @@ export function shellCall(args: unknown, result: { isError: boolean; value?: unk
  * restart.
  */
 export function storedShellCalls(events: readonly { readonly type: string; readonly data?: unknown; readonly surfaceOp?: unknown }[]): ShellCall[] {
-  const commands = new Map<string, string>()
+  const commands = new Map<string, Pick<ShellCall, 'command' | 'tool'>>()
   const out: ShellCall[] = []
   for (const event of events) {
     if (event.type === 'tool/call') {
-      const data = event.data as { callId?: unknown; arguments?: unknown } | undefined
+      const data = event.data as { callId?: unknown; name?: unknown; arguments?: unknown } | undefined
       let args = data?.arguments
       if (typeof args === 'string') { try { args = JSON.parse(args) } catch { args = undefined } }
       const command = (args as { command?: unknown } | null | undefined)?.command
-      if (typeof data?.callId === 'string' && typeof command === 'string') commands.set(data.callId, command)
+      if (typeof data?.callId === 'string' && typeof command === 'string') {
+        commands.set(data.callId, { command, ...(typeof data.name === 'string' ? { tool: data.name } : {}) })
+      }
     } else if (event.type === 'tool/result' && (event.surfaceOp === undefined || event.surfaceOp === 'append')) {
       const message = (event.data as { message?: { toolCallId?: unknown; isError?: unknown; content?: unknown } } | undefined)?.message
       const id = message?.toolCallId
-      const command = typeof id === 'string' ? commands.get(id) : undefined
-      if (command === undefined) continue
+      const call = typeof id === 'string' ? commands.get(id) : undefined
+      if (call === undefined) continue
       commands.delete(id as string)
       const output = contentText(message?.content)
       const isError = message?.isError === true
       const exit = [...output.matchAll(/(?:^|\n)\[exit code: (-?\d+)\]/g)].at(-1)?.[1]
       const ok = !isError && !/\n\[killed by signal: [^\]\n]+\]/.test(output)
-        && (!/\[exit code: (?!0\])-?\d+\]/.test(output) || cutShort(command, Number(exit), output))
-      out.push({ command, ok, output, ...(isError || exit === undefined ? {} : { exit: Number(exit) }) })
+        && (!/\[exit code: (?!0\])-?\d+\]/.test(output) || cutShort(call.command, Number(exit), output, '', call.tool === 'pwsh'))
+      out.push({ ...call, ok, output, ...(isError || exit === undefined ? {} : { exit: Number(exit) }) })
     }
   }
   return out
@@ -222,12 +227,12 @@ function contentText(content: unknown): string {
 
 /**
  * The commands a shell text runs, as words, without its help requests: quoted text is one word, a line that goes on is one
- * command, and the text that `bash -c` runs counts too. `pwsh`: PowerShell reads it. Where the tool is not known, PowerShell's
- * folders (`.\bin\x.exe`) and its line continuation are put into the POSIX form first.
+ * command, and the text that `bash -c` runs counts too. PowerShell reads what the `pwsh` tool ran. Where the tool is not
+ * known, PowerShell's folders (`.\bin\x.exe`) and its line continuation are put into the POSIX form first.
  */
-function commandsIn(text: string, pwsh = false): (readonly string[])[] {
+function commandsIn(text: string, tool?: string): (readonly string[])[] {
   const posix = text.replace(/\r\n/g, '\n').replace(/(\s)`\n/g, '$1').replace(/\\(?=[\w.-])/g, '/')
-  return [...pwsh ? textLines(text, true) : textLines(posix)].filter((words) => {
+  return [...tool === 'pwsh' ? textLines(text, true) : textLines(posix)].filter((words) => {
     const kit = kitArguments(words)
     return kit?.[0] !== 'help' && !asksForHelp(kit ?? words)
   })
@@ -243,19 +248,19 @@ function namedSolution(words: readonly string[]): string | undefined {
 const nodeCommit = (kit: readonly string[] | undefined): kit is readonly string[] => kit?.[0] === 'node' && kit[1] === 'commit'
 
 /** The solutions a command names (`node commit --branch B` or `--solution B`, `architecture` or `optimize` with
- * `--branch B`, `evaluate.py --branch B`). */
-export function branchesOf(command: string): string[] {
-  return [...new Set(commandsIn(command).flatMap((words) => {
+ * `--branch B`, `evaluate.py --branch B`). A name that the line does not show is left out. */
+export function branchesOf(command: string, tool?: string): string[] {
+  return [...new Set(commandsIn(command, tool).flatMap((words) => {
     const kit = kitArguments(words)
     const commits = nodeCommit(kit) || kit?.[0] === 'architecture' || kit?.[0] === 'optimize'
     const name = commits || words.some(word => programOf(word) === 'evaluate.py') ? namedSolution(words) : undefined
-    return name === undefined || name === '' ? [] : [name]
+    return name === undefined || name === '' || name.includes(UNKNOWN) ? [] : [name]
   }))]
 }
 
 /** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
-export function commitsBoundSolution(command: string): boolean {
-  return commandsIn(command).some((words) => {
+export function commitsBoundSolution(command: string, tool?: string): boolean {
+  return commandsIn(command, tool).some((words) => {
     const kit = kitArguments(words)
     return nodeCommit(kit) && namedSolution(kit) === undefined
   })
@@ -268,28 +273,31 @@ export function commitsBoundSolution(command: string): boolean {
  * @param bound - the solution the call wrote without naming it (a commit of an agent bound to it), if any.
  */
 export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bound: readonly string[] = []): { signal?: Signal; branches: string[] } {
-  const verdict = call.ok ? undefined : verdictOf(call.command, call.exit, call.output)
+  const verdict = call.ok ? undefined : verdictOf(call.command, call.exit, call.output, call.tool === 'pwsh')
   if (!call.ok && verdict === undefined) return { branches: [] }
   // Without a feasible design `--commit-best --branch B` writes no solution B.
-  const named = branchesOf(call.command).filter(name => verdict === undefined || name === verdict.committed)
+  const named = branchesOf(call.command, call.tool).filter(name => verdict === undefined || name === verdict.committed)
   const branches = [...named, ...bound]
   const signal = classifyCommand(call, branches, branchesSeen)
   return signal === undefined ? { branches } : { signal, branches }
 }
 
-/** A command line without its help requests: `os-optics-kit optimize --help; os-optics-kit candidates --help` is
+/** The commands of a line without its help requests: `os-optics-kit optimize --help; os-optics-kit candidates --help` is
  * reading, not an optimisation or a catalog query (kit#216: help calls set off the checkpoint). Every command has one
  * spelling: the Kit is `os-optics-kit` however it was started, and a word holds no blank or separator. */
-export function withoutHelp(command: string): string {
+function plainCommands(command: string, tool?: string): string[] {
   const plain = (word: string): string => programOf(word) === 'os-optics' ? 'os-optics' : word.replace(/[\s;&|'"]+/g, '_')
-  return commandsIn(command).map((words) => {
+  return commandsIn(command, tool).map((words) => {
     const kit = kitArguments(words)
     return (kit === undefined ? words : ['os-optics-kit', ...kit]).map(plain).join(' ')
-  }).join(' ; ')
+  })
 }
 
+/** {@link plainCommands} as one line. */
+export const withoutHelp = (command: string, tool?: string): string => plainCommands(command, tool).join(' ; ')
+
 function classifyCommand(call: ShellCall, branches: readonly string[], seen: ReadonlySet<string>): Signal | undefined {
-  const command = withoutHelp(call.command)
+  const command = withoutHelp(call.command, call.tool)
   const { output } = call
   if (OUTCOME_WRITE.test(command) && WRITTEN.test(output)) {
     return { kind: 'terminal', detail: 'the outcome was written', step: 'the outcome write' }
@@ -428,7 +436,7 @@ export const FIRST_MESSAGE_SOURCE = "the user's first message (recorded by the O
 
 /** Whether a successful command records the lead's own organisation decision (its explicit opt-out). */
 export function isStrategyDecision(call: ShellCall): boolean {
-  return call.ok && STRATEGY.test(withoutHelp(call.command))
+  return call.ok && STRATEGY.test(withoutHelp(call.command, call.tool))
 }
 
 /** What the corrective decision depends on; every fact is read before the call. */
@@ -470,16 +478,20 @@ const MET = /"(?:outcome|requirement_outcome)"\s*:\s*"PASS"|"(?:assessment|statu
 /**
  * What a shell call says about the design's own targets, or undefined when it evaluates no design or reports no verdict.
  * A run that misses its targets also exits non-zero, so the exit code does not matter here, only the reported outcome.
+ * Of several evaluations on the line the last one counts, by the last document that reports an outcome.
  */
 export function targetsVerdict(call: ShellCall): 'met' | 'unmet' | undefined {
-  const command = withoutHelp(call.command)
-  if (OPTIMISE_OR_SWEEP.test(command)) {
-    if (SEARCH_MET.test(call.output)) return 'met'
-    return NOT_MET.test(call.output) || /"NO_FEASIBLE"/.test(call.output) ? 'unmet' : undefined
+  const evaluations = plainCommands(call.command, call.tool).filter(command => [OPTIMISE_OR_SWEEP, EVALUATION, ENGINE_RUN].some(kind => kind.test(command)))
+  const last = evaluations.at(-1)
+  if (last === undefined) return undefined
+  const output = evaluations.length === 1 ? call.output
+    : call.output.split(/^(?=\{)/m).findLast(document => [NOT_MET, MET, SEARCH_MET].some(outcome => outcome.test(document))) ?? ''
+  if (OPTIMISE_OR_SWEEP.test(last)) {
+    if (SEARCH_MET.test(output)) return 'met'
+    return NOT_MET.test(output) || /"NO_FEASIBLE"/.test(output) ? 'unmet' : undefined
   }
-  if (!EVALUATION.test(command) && !ENGINE_RUN.test(command)) return undefined
-  if (NOT_MET.test(call.output)) return 'unmet'
-  return MET.test(call.output) ? 'met' : undefined
+  if (NOT_MET.test(output)) return 'unmet'
+  return MET.test(output) ? 'met' : undefined
 }
 
 export type CorrectiveVerdict =
@@ -980,7 +992,7 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   const command = record?.command
   if (typeof command !== 'string') return undefined
   if (TEAM_DIR.test(command.replace(/\\/g, '/').split(review.brief).join(''))) return reason
-  return commandsIn(command, tool === 'pwsh').some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
+  return commandsIn(command, tool).some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
 }
 
 // ------------------------------------------------------------------------------------------------ runtime
@@ -1656,7 +1668,7 @@ export class TeamObserver {
     if (typeof command === 'string') {
       const state = await this.state(this.rootOf(agent))
       // The outcome is about to be written (delivery): the last moment for the corrective review.
-      if (!isSubagent(agent.session.header) && OUTCOME_WRITE.test(command)) {
+      if (!isSubagent(agent.session.header) && OUTCOME_WRITE.test(withoutHelp(command, exec.name))) {
         await this.correct(agent, state, { kind: 'terminal', detail: 'the outcome is about to be written' }, exec.signal)
       }
     }
@@ -1734,14 +1746,14 @@ export class TeamObserver {
       await this.afterDispatch(exec, agent, prompt, result)
       return
     }
-    const call = shellCall(exec.arguments, result)
+    const call = shellCall(exec.arguments, result, exec.name)
     if (call === undefined) return
     const root = this.rootOf(agent)
     const state = await this.state(root)
     // The lead's commit that names no solution writes the one it is bound to: a second solution started with the
     // `requirement` tool is a second line of work exactly as `--branch B` was.
     let bound: string[] = []
-    if (call.ok && !isSubagent(agent.session.header) && commitsBoundSolution(call.command)) {
+    if (call.ok && !isSubagent(agent.session.header) && commitsBoundSolution(call.command, call.tool)) {
       try {
         const binding = await this.designOf(agent)
         if (binding !== undefined) {
