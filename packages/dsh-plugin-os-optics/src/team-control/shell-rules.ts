@@ -2,7 +2,8 @@
  * What a managed run refuses in a shell command or a numerical job. These rules stop ordinary mistakes at the tool
  * boundary. They read the command text and are no sandbox: a program can still do what its name does not say.
  */
-import { KIT_TREE_COMMANDS, readOnlyCommand } from '../design-binding.ts'
+import { ENGINE_COMMANDS, KIT_COMMANDS, type CommandTable } from '../command-tables.ts'
+import { readOnlyCommand } from '../design-binding.ts'
 
 /** Programs that only move, show or compare files. A metered run lets the shell run these and nothing else. */
 const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cmp', 'comm', 'cp', 'cut', 'date', 'diff', 'dirname',
@@ -13,11 +14,11 @@ const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cm
 /** Kit commands that keep or read records and compute no optics. `node` and `cases` have rules of their own. */
 const KIT_RECORDS: ReadonlySet<string> = new Set(['mode', 'team', 'requirement', 'skills', 'summary', 'compare', 'help', '--help', '-h', '--version', '-V'])
 /** `verify` re-reads and validates stored designs. `reproduce` runs the Engine, so it needs a numerical job. */
-const KIT_NODE: ReadonlySet<string> = new Set(Object.keys(KIT_TREE_COMMANDS.node).filter(name => name !== 'reproduce'))
+const KIT_NODE: ReadonlySet<string> = new Set(Object.keys(KIT_COMMANDS.node).filter(name => name !== 'reproduce'))
 const KIT_CASES: ReadonlySet<string> = new Set(['list', 'show', 'copy', 'vocabulary'])
 const KEYWORDS: ReadonlySet<string> = new Set(['command', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'time', '!', '{', '}'])
 /** Changes to the delivery portfolio, which only the owner may make. `event` is the host's alone. */
-const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(Object.entries(KIT_TREE_COMMANDS.node.portfolio!)
+const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(Object.entries(KIT_COMMANDS.node.portfolio)
   .filter(([, kind]) => kind === 'write').map(([name]) => name))
 
 /** Programs that run the text they are given as shell commands. */
@@ -324,7 +325,8 @@ function stripPrefix(words: string[]): string[] {
   return words.slice(at)
 }
 
-const programOf = (word: string): string => (word.split(/[\\/]/).at(-1) ?? word).replace(/\.(?:exe|cmd|bat)$/i, '')
+/** The program a word names, without its folder and its Windows extension. */
+export const programOf = (word: string): string => (word.split(/[\\/]/).at(-1) ?? word).replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
 
 /** The Kit command line in `words`, whether run by name or as a Python module; else undefined. */
 export function kitArguments(words: readonly string[]): readonly string[] | undefined {
@@ -348,7 +350,7 @@ function* commandLines(words: readonly string[]): Generator<readonly string[]> {
 }
 
 /** The same for a shell text. */
-function* textLines(text: string): Generator<readonly string[]> {
+export function* textLines(text: string): Generator<readonly string[]> {
   const { commands, bodies } = parse(text.replaceAll('<<<', ' '))
   for (const words of commands) yield* commandLines(words)
   // Text that is piped or fed to a shell runs as well.
@@ -482,12 +484,9 @@ export function inspectionRefusal(command: string, options: { owner: boolean; pw
 }
 
 /** Words of the command trees of the Kit and the Engine. Anything else in a command line, such as a name, is never reported. */
-const VOCABULARY: ReadonlySet<string> = new Set([...Object.keys(KIT_TREE_COMMANDS), ...Object.values(KIT_TREE_COMMANDS).flatMap(tree =>
-  Object.entries(tree).flatMap(([name, sub]) => [name, ...(typeof sub === 'object' ? Object.keys(sub) : [])])),
-...('summary edit sweep compare plot report sensitivity tolerance candidates measurements fans field sfr study image mtf field-points optimize architecture zos zoom render '
-  + 'present view live import-prescription export modulator cad dfx jobs team mode cases skills contrib figure init run resume inspect aggregate imaging evaluate budget create '
-  + 'profile profiles rules metrics validate schema catalog project assembly doctor capabilities layout results surface resolve resolve-parts products native interop workspace '
-  + 'update check describe targets exposures ghosts focal-field freshness arrivals paraxial pupil cavity solids example copy list show status').split(' ')])
+const names = (table: CommandTable): string[] => Object.entries(table).flatMap(([name, sub]) => [name, ...(typeof sub === 'object' ? names(sub) : [])])
+const VOCABULARY: ReadonlySet<string> = new Set([...names(KIT_COMMANDS), ...names(ENGINE_COMMANDS),
+  ...'resume update describe targets exposures ghosts focal-field freshness arrivals'.split(' ')])
 
 const PROGRAMS: Readonly<Record<string, string>> = { 'os-optics-kit': 'os-optics-kit', os_optics_kit: 'os-optics-kit', 'os-optics': 'os-optics', os_optics: 'os-optics',
   'os-optics-lens': 'os-optics-lens', os_optics_lens: 'os-optics-lens' }

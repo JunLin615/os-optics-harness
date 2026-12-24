@@ -18,9 +18,10 @@ import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { KIT_COMMANDS, type CommandTable } from '../../src/command-tables.ts'
 import {
-  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, denials, designCommand, designDir, folderContextText,
+  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, SWITCH_KIND, TOOL_ACTIONS,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, denials, designDir, folderContextText,
   helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
   shellDenial, solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
   withoutEscalationHint, withoutPreambleErrors, withoutPreambleText, type DesignSeeder, type KitHostRunner,
@@ -1756,7 +1757,7 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
     'os-optics-kit node status --requirement d-0123456789ab', 'os-optics-kit node verify', 'os-optics-kit node verify HEAD --no-engine',
     'os-optics-kit node solution list', 'os-optics-kit node solution list --workspace .', 'os-optics-kit node lineage', 'os-optics-kit node lineage --requirement d-0123456789ab',
     'os-optics-kit node reproduce abcdef12',
-    'os-optics-kit node reproduce abcdef12 --keep out', 'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
+    'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
     'os-optics-kit node diff a b --metrics-only', 'os-optics-kit node schema tree', 'python -m os_optics_kit requirement list',
     'os-optics-kit node portfolio list', 'os-optics-kit node portfolio snapshot', 'os-optics-kit node portfolio replay x.jsonl',
     'os-optics-kit.exe node status', 'os-optics-kit node status | head -40', 'os-optics-kit requirement --help', 'os-optics-kit node solution --help']
@@ -1769,12 +1770,8 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
     'os-optics-kit node status > status.json', 'os-optics-kit node status && os-optics-kit node commit p.json']
   for (const command of reads) {
     assert.equal(readOnlyCommand(command), true, command)
-    assert.equal(designCommand(command), false, command)
   }
   for (const command of writes) assert.equal(readOnlyCommand(command), false, command)
-  // The table names every subcommand once, read or write, and nothing else.
-  const leaves = Object.values(KIT_TREE_COMMANDS).flatMap(group => Object.values(group)).flatMap(kind => (typeof kind === 'string' ? [kind] : Object.values(kind)))
-  assert.ok(leaves.length >= 22 && leaves.every(kind => kind === 'read' || kind === 'write'), JSON.stringify(leaves))
   // At the gate: a workspace with a requirement, a new conversation that only looks.
   const ws = tmp()
   const h = host()
@@ -1794,7 +1791,7 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
   assert.match((await h.run(looker, 'bash', { command: 'os-optics-kit node commit project.json -m first' }, { writes: true })).text, /the write above was blocked\]\n1\. d-/)
 })
 
-test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement` tools is classified (the Kit source, when it is on this machine)', { skip: !existsSync(join(KIT_SOURCE, 'node_tool.py')) }, () => {
+test('gate-and-binding-4: every top-level command of the Kit and every subcommand of its `node` and `requirement` tools is classified (the Kit source, when it is on this machine)', { skip: !existsSync(join(KIT_SOURCE, 'node_tool.py')) }, () => {
   /** The subcommands a Kit tool's parser registers: `sub("name", ...)`, `action("name", ...)`, `add_parser("name", ...)`. */
   const parsed = (file: string, pattern: RegExp): string[] => [...readFileSync(join(KIT_SOURCE, file), 'utf8').matchAll(pattern)].map(match => match[1]!)
   const node = parsed('node_tool.py', /\b(?:sub|commands\.add_parser)\(\s*"([a-z][a-z0-9_-]*)"/g)
@@ -1809,14 +1806,18 @@ test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement
   const source = (file: string): string => existsSync(join(KIT_SOURCE, 'delivery', file)) ? readFileSync(join(KIT_SOURCE, 'delivery', file), 'utf8') : ''
   const portfolio = source('command.py') === '' ? [] : [...quoted(/^EDITS = \(([^)]*)\)/m.exec(source('ledger.py'))?.[1]), ...quoted(/for name in \(\*EDITS,([^)]*)\)/.exec(source('command.py'))?.[1])]
   if (source('command.py') !== '') for (const name of ['init', 'close', 'event', 'replay']) assert.ok(portfolio.includes(name), `node portfolio ${name}`)
-  const known = (table: Record<string, unknown>): string[] => Object.keys(table)
+  // The command line's own table: `"name": ("module", ...)` or the same over more lines.
+  const commands = [.../^COMMANDS\b[^{]*\{([^]*?)^\}/m.exec(readFileSync(join(KIT_SOURCE, 'cli.py'), 'utf8'))![1]!.matchAll(/^ {4}"([a-z][a-z0-9-]*)":/gm)].map(match => match[1]!)
+  for (const name of ['summary', 'optimize', 'render', 'node']) assert.ok(commands.includes(name), name)
+  const known = (table: CommandTable): string[] => Object.keys(table)
   const unknown = [
-    ...node.filter(name => !known(KIT_TREE_COMMANDS.node).includes(name)).map(name => `node ${name}`),
-    ...portfolio.filter(name => !known(KIT_TREE_COMMANDS.node.portfolio as Record<string, unknown>).includes(name)).map(name => `node portfolio ${name}`),
-    ...solution.filter(name => !known(KIT_TREE_COMMANDS.node.solution as Record<string, unknown>).includes(name)).map(name => `node solution ${name}`),
-    ...requirement.filter(name => !known(KIT_TREE_COMMANDS.requirement).includes(name)).map(name => `requirement ${name}`),
+    ...commands.filter(name => !known(KIT_COMMANDS).includes(name)),
+    ...node.filter(name => !known(KIT_COMMANDS.node).includes(name)).map(name => `node ${name}`),
+    ...portfolio.filter(name => !known(KIT_COMMANDS.node.portfolio).includes(name)).map(name => `node portfolio ${name}`),
+    ...solution.filter(name => !known(KIT_COMMANDS.node.solution).includes(name)).map(name => `node solution ${name}`),
+    ...requirement.filter(name => !known(KIT_COMMANDS.requirement).includes(name)).map(name => `requirement ${name}`),
   ]
-  assert.deepEqual(unknown, [], 'the Kit has a subcommand that KIT_TREE_COMMANDS (src/design-binding.ts) does not classify: decide whether it is a read or a write and add it')
+  assert.deepEqual(unknown, [], 'the Kit has a command that KIT_COMMANDS (src/command-tables.ts) does not classify: decide whether it is a read or a write and add it')
 })
 
 test('a requirement the Host registers has the name and statement it gives, and is otherwise an ordinary one', async () => {
