@@ -45,6 +45,26 @@ test('default CLI mounts a real lead and scoped staff, waits for the child, and 
   assert.equal(child.requests.length, 0)
 })
 
+test('an answer survives a later turn that fails, and the run still ends as failed', async t => {
+  const { run } = await fixture(t)
+  // The helper's message wakes the lead after its answer; the model then refuses that turn.
+  const task = scriptMarker({
+    steps: [[{ tool: 'subagent', args: { name: 'second', description: 'Read the objective facts', agent_preset: 'os-optics-staff',
+      prompt: scriptMarker({ steps: [], final: 'An independent judgement.' }) } }]],
+    final: 'The whole answer.', thenHttp: 400,
+  })
+  const result = await run(task)
+  assert.deepEqual(result.trace.filter(row => row.type === 'turn/end').map(row => row.data.reason.kind), ['completed', 'error'], result.diagnostic)
+  assert.equal(result.code, 1)
+  assert.equal(result.events.at(-1)?.type, 'final')
+  assert.equal(result.events.at(-1)?.reason.kind, 'error')
+  assert.equal(result.events.at(-1)?.text, 'The whole answer.')
+  assert.match(result.stderr, /a later turn did not complete/)
+  const text = await run(task, { plain: true })
+  assert.equal(text.code, 1)
+  assert.equal(text.stdout, 'The whole answer.\n')
+})
+
 test('L0 blocks delegation, L1 permits ordinary helpers, and an experiment cannot change on resume', async t => {
   const { run } = await fixture(t)
   const l0 = await run(delegate(), { trial: '{"team_arch":"off"}', lan: true })
