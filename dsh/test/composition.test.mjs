@@ -109,6 +109,10 @@ for (const { profile, groups } of CASES) {
       assert.equal(preset.sandbox, row(baseRows, 'permission').config.presets[name].sandbox, `preset ${name} keeps its sandbox`)
     }
 
+    // The runtime uploads session logs to DeepSeek by default; no OS Optics profile does.
+    assert.equal(isDisabled(row(baseRows, 'session-log-deepseek')), false)
+    assert.equal(isDisabled(row(rows, 'session-log-deepseek')), true)
+
     // Account sign-in is omitted unless opted in; DeepSeek API-key access and the
     // credential store stay either way.
     const account = groups.includes('optionalAccount')
