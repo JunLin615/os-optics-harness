@@ -35,6 +35,16 @@ const CASES: readonly [string, RawFailure, FailureClass, { host?: string; env?: 
   ['discovery 401 text', { code: 'DISCOVERY_FAILED', message: 'http://h/v1/models answered 401; check the API key' }, 'auth'],
   ['HTTP_403', { code: 'HTTP_403' }, 'auth'],
   ['unknown model code', { code: 'UNKNOWN_MODEL' }, 'unknown-model'],
+  ['an address without /v1 (Ollama, vLLM)', { code: 'DISCOVERY_FAILED', message: 'http://127.0.0.1:11434/models answered 404' }, 'wrong-address'],
+  ['a chat address that is not there', { code: 'PI_AI_ERROR', status: 404, message: '404 404 page not found' }, 'wrong-address'],
+  ['a web page', { code: 'DISCOVERY_FAILED', message: 'http://127.0.0.1:3000/v1/models did not answer with JSON', causes: [{ message: 'Unexpected token \'<\', "<!DOCTYPE "... is not valid JSON' }] }, 'wrong-address'],
+  ['LM Studio without /v1', { code: 'DISCOVERY_FAILED', message: 'the endpoint\'s model listing has neither a "data" array nor a "models" object; enter this provider\'s models by hand' }, 'wrong-address'],
+  ['a gateway named proxy that refuses the key', { code: 'DISCOVERY_FAILED', message: 'https://llm-proxy.example/v1/models answered 401; check the API key' }, 'auth'],
+  ['Ollama, a model without tools', { code: 'INVALID_REQUEST', status: 400, message: '400: {"message":"registry.ollama.ai/library/gemma:2b does not support tools","type":"api_error"}' }, 'no-tool-calls'],
+  ['vLLM without a tool parser', { code: 'INVALID_REQUEST', status: 400, message: '400: {"message":"\\"auto\\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}' }, 'no-tool-calls'],
+  ['OpenRouter, a model without tools', { code: 'PI_AI_ERROR', status: 404, message: '404: {"message":"No endpoints found that support tool use."}' }, 'no-tool-calls'],
+  ['a server still loading the model', { code: 'DISCOVERY_FAILED', message: 'http://127.0.0.1:8080/v1/models answered 503' }, 'server'],
+  ['a local server that is not running, on a computer with a proxy', { causes: [{ code: 'ECONNREFUSED' }] }, 'unreachable', { host: '127.0.0.1', env: { HTTPS_PROXY: 'http://proxy:3128' } }],
   ['404 status', { code: 'PI_AI_ERROR', status: 404, message: '404 The model `x` does not exist' }, 'unknown-model'],
   ['refused', { code: 'DISCOVERY_FAILED', message: 'could not reach', causes: [{ message: 'fetch failed' }, { code: 'ECONNREFUSED' }] }, 'unreachable'],
   ['dns', { code: 'TRANSPORT', causes: [{ code: 'ENOTFOUND' }] }, 'unreachable'],
@@ -68,6 +78,9 @@ test('proxy decision follows HTTPS_PROXY and NO_PROXY', () => {
   assert.equal(proxied('b.a.example', { HTTPS_PROXY: 'http://p:1', NO_PROXY: 'a.example' }), false)
   assert.equal(proxied('[::1]', { HTTPS_PROXY: 'http://p:1', NO_PROXY: '::1' }), false)
   assert.equal(proxied('x', { HTTPS_PROXY: 'http://p:1', NO_PROXY: '*' }), false)
+  for (const own of ['localhost', '127.0.0.1', '[::1]']) assert.equal(proxied(own, { HTTPS_PROXY: 'http://p:1' }), false, own)
+  assert.equal(proxied('10.0.0.2', { https_proxy: 'http://p:1' }, true), false, 'an http address does not use HTTPS_PROXY')
+  assert.equal(proxied('10.0.0.2', { http_proxy: 'http://p:1' }, true), true)
   assert.equal(proxied('10.0.0.2', { HTTPS_PROXY: 'http://p:1', NO_PROXY: '10.0.0.2:8000' }), false)
   assert.equal(proxied('[::1]', { HTTPS_PROXY: 'http://p:1', NO_PROXY: '[::1]:8000' }), false)
 })

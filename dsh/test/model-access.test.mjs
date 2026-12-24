@@ -7,6 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { PINNED_RUNTIME, assertComposed, createTestHome, nonLoopbackNetwork, overlays, runBrief } from './support/harness.mjs'
@@ -294,6 +295,33 @@ test('Magpie documentation example: one stable X-Magpie-Session per conversation
     for (const request of stub.requests) assert.equal(request.headers['x-magpie-session'], run.sessionId)
   } finally {
     await stub.close()
+    home.remove()
+  }
+})
+
+test('a run on the DeepSeek API sends the request, not the session log', async () => {
+  const home = createTestHome('deepseek-body')
+  const bodies = []
+  const server = http.createServer((req, res) => {
+    let text = ''
+    req.on('data', (part) => { text += part })
+    req.on('end', () => {
+      if (req.method === 'POST') bodies.push(JSON.parse(text))
+      res.writeHead(401, { 'content-type': 'application/json' }).end('{"type":"error","error":{"type":"authentication_error","message":"fixture"}}')
+    })
+  })
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+  try {
+    const env = {
+      DEEPSEEK_API_KEY: 'fixture-deepseek-key', DEEPSEEK_BASE_URL: `http://127.0.0.1:${server.address().port}/anthropic`,
+      // The runtime uploads to deepseek.com only; this makes the fixture count as such a host.
+      DSH_SESSION_LOG_ALLOW_CUSTOM_ENDPOINTS: '127.0.0.1',
+    }
+    await runBrief({ testHome: home, brief: BRIEF, patches: overlays('common'), env })
+    assert.ok(bodies.some((body) => JSON.stringify(body.messages).includes('Galilean')), 'the brief was sent')
+    for (const body of bodies) assert.equal('dsh_session_log' in body, false)
+  } finally {
+    server.close()
     home.remove()
   }
 })

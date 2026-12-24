@@ -592,6 +592,8 @@ export const PROBES = Object.freeze({
   auth: { http: 401, body: { error: { message: 'Incorrect API key provided: os-opt************mock.', type: 'invalid_request_error', code: 'invalid_api_key' } } },
   nomodel: { models: false, chat: 'model-404' },
   notools: { models: true, chat: 'text' },
+  toolsrefused: { models: true, chat: 'tools-400' },
+  webpage: { page: true },
   ratelimit: { models: true, chat: 'rate-limit' },
   'server-error': { models: true, chat: 'server-error' },
 })
@@ -659,6 +661,7 @@ async function answerProbe(probe, req, res, chunks, n, base, record) {
     await new Promise(resolve => { setTimeout(resolve, spec.delayMs) })
     if (res.destroyed || res.writableEnded) return
   }
+  if (spec.page) { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<!DOCTYPE html><title>Not a model API</title>'); return }
   if (spec.http !== undefined) { sendJson(res, spec.http, spec.body); return }
   if (req.method === 'GET' && /\/models$/.test(probe.rest)) {
     const data = spec.models ? [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'os-optics-mock' }] : [{ id: 'some-other-model', object: 'model', owned_by: 'os-optics-mock' }]
@@ -670,6 +673,9 @@ async function answerProbe(probe, req, res, chunks, n, base, record) {
   switch (spec.chat) {
     case 'model-404':
       sendJson(res, 404, { error: { message: `The model \`${body?.model ?? ''}\` does not exist or you do not have access to it.`, type: 'invalid_request_error', code: 'model_not_found' } })
+      return
+    case 'tools-400':
+      sendJson(res, 400, { error: { message: `registry.ollama.ai/library/${body?.model ?? ''} does not support tools`, type: 'api_error', param: null, code: null } })
       return
     case 'rate-limit':
       sendJson(res, 429, { error: { message: 'Rate limit reached for requests', type: 'requests', code: 'rate_limit_exceeded' } }, { 'retry-after': '1' })

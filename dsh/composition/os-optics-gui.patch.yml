@@ -27,6 +27,17 @@
   config:
     credentialOnboarding: false
 
+# The page talks to its own Host, usually on 127.0.0.1. By default the runtime follows the browser's network
+# report: on a computer with no network up (a laptop in the lab, an air-gapped machine with a local model) the
+# page then stays "Disconnected" and shows no conversation, although Host and model run on the same computer.
+# The row restates the web bundle's config (a patch row replaces the whole config) and turns that off.
+- id: connection
+  name: '@deepseek-ai/dsh-client-connection'
+  config:
+    trustedHosts: !!js ctx.webStartup.trustedHosts
+    recovery:
+      followBrowserNetwork: false
+
 # Desktop product analytics exports to the runtime vendor's collector by default and
 # is not covered by DSH_TELEMETRY_DISABLED (that switch disables only the session
 # telemetry row). OS Optics turns both rows off in the web and desktop profiles, including when the
