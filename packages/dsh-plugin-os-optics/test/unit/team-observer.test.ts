@@ -106,6 +106,8 @@ test('the pwsh tool\'s commands are read as PowerShell, as agents on Windows wri
   }
   assert.deepEqual(['-m first', '--branch $env:B', '--branch b'].map(more => commitsBoundSolution(`${kit} node commit p.json ${more}`, 'pwsh')), [true, false, false])
   assert.equal(targetsVerdict({ command: "$kit = 'os-optics-kit'; & $kit summary 'r\\'", tool: 'pwsh', ok: true, output: '{"requirement_outcome":"FAIL"}' }), 'unmet')
+  // What follows a search may print no document of its own.
+  assert.equal(targetsVerdict({ command: 'os-optics-kit optimize s.json; os-optics-kit summary r', tool: 'pwsh', ok: true, output: '{"status":"FEASIBLE","feasible_count":3}\nr: 4 files' }), 'met')
   assert.ok(isStrategyDecision({ command: `${kit} team ledger add strategy 'I''m alone; no team'`, tool: 'pwsh', ok: true, output: '' }))
 })
 

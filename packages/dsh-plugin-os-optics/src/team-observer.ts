@@ -486,7 +486,8 @@ export function targetsVerdict(call: ShellCall): 'met' | 'unmet' | undefined {
   if (last === undefined) return undefined
   const output = evaluations.length === 1 ? call.output
     : call.output.split(/^(?=\{)/m).findLast(document => [NOT_MET, MET, SEARCH_MET].some(outcome => outcome.test(document))) ?? ''
-  if (OPTIMISE_OR_SWEEP.test(last)) {
+  // (what the last evaluation says may be no document, and the one found that of a search before it)
+  if (OPTIMISE_OR_SWEEP.test(last) || (evaluations.length > 1 && /"feasible_count"\s*:/.test(output))) {
     if (SEARCH_MET.test(output)) return 'met'
     return NOT_MET.test(output) || /"NO_FEASIBLE"/.test(output) ? 'unmet' : undefined
   }
