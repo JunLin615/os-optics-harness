@@ -206,13 +206,16 @@ export type TeamAction = 'enable' | 'disable' | 'leave'
  * @param input.mode - the design mode in force.
  * @param input.preset - the Session's preset.
  * @param input.source - the runtime's creation source (`startup` for a new Session; `resume`, `clear`, `compact`).
+ * @param input.unused - whether no turn ever started in it. After an app restart, New session reuses such a stored blank
+ *   Session by resuming it: it is as new as one just made.
  * @param input.origin - the Session header's origin (`subagent` for a helper).
  * @param input.saved - the Session's own saved Team selection, if any (a selection or task in its log).
  * @returns `enable` only for a new root Session on the lead in Autonomous with nothing saved; else `leave`.
  */
-export function newRootTeamMode(input: { mode: DesignMode; preset: string | undefined; source: string;
+export function newRootTeamMode(input: { mode: DesignMode; preset: string | undefined; source: string; unused?: boolean;
                                          origin: string | undefined; saved: boolean | undefined }): TeamAction {
-  if (input.source !== 'startup' || input.origin === 'subagent' || input.saved !== undefined) return 'leave'
+  const fresh = input.source === 'startup' || (input.source === 'resume' && input.unused === true)
+  if (!fresh || input.origin === 'subagent' || input.saved !== undefined) return 'leave'
   return input.mode === 'autonomous' && input.preset === LEAD_PRESET ? 'enable' : 'leave'
 }
 
