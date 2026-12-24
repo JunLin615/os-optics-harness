@@ -5,7 +5,7 @@
 // unbound: the working directory), keeps the few Kit team journal events the observer reads
 // (`.os-optics/team/journal.jsonl`, or `.os-optics/designs/<id>/team/journal.jsonl` in the bound design's workspace, as
 // the Kit does under DSH_OSO_DESIGN_*),
-// and prints compact Kit-like JSON: an optimisation reports an UNMET target, everything else COMPLETED. A marker file
+// and prints compact Kit-like JSON: an optimisation reports an UNMET target, a run summary a MET one, everything else COMPLETED. A marker file
 // `.oso-shim/refuse-review-start` in the working directory makes `team review start` refuse (stderr JSON, exit 4).
 // `team review start` records the review's basis as the Kit does (`{branch, node, project_hash}`: the bound variant,
 // else null; the node named by a marker file `.oso-shim/head-node` in the working directory or the workspace, else
@@ -75,6 +75,8 @@ if (group === 'mode' && action === 'farema') {
   say({ status: 'COMPLETED', active: Boolean(policy) })
 } else if (group === 'optimize') {
   say({ status: 'COMPLETED', outcome: 'FAIL', targets: [{ target: 'spot_radius', assessment: 'UNMET' }] })
+} else if (group === 'summary') {
+  say({ status: 'PASS', requirement_outcome: 'PASS', targets: [{ target: 'spot_radius', assessment: 'MET' }] })
 } else if (group === 'team' && action === 'init') {
   mkdirSync(teamDir, { recursive: true })
   if (!existsSync(journal)) writeFileSync(journal, '')
