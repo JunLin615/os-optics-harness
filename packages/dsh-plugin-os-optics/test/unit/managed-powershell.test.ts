@@ -20,6 +20,8 @@ const FILES = [
   "[IO.File]::WriteAllText(\"$PWD\\a.txt\", 'x', (New-Object System.Text.UTF8Encoding $false))", '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Content -Encoding UTF8 a.md', "(Get-Content a.txt) -replace 'a b','c' | Set-Content a.txt",
   "$s.Replace('a b','c'); ls", 'Get-ChildItem [a-z]*.json 2>$null', '# python x.py\nls # python y', '<# python x.py\n it\'s #> ls', 'git status --short; git -C sub log -3', "git commit -m \"the lens's edge\"", "git commit -m 'alias: x'",
   'findstr /s edge *.md', 'where.exe python', 'Get-Command python', '1..3 | ForEach-Object { "r$_" }', "Write-Output 'python x.py'", '$env:LC = "C"; ls', 'Rename-Item a b; Get-FileHash b', '"$(Get-Date) done"',
+  'Get-ChildItem | Select-Object Name,\n  Length', 'Copy-Item a, # both\n  b out', "switch ($x) { json { ls } *.md { pwd } 'b' { 'x' } { $_ -gt 1 } { ls } default { ls } }", 'switch($x)\n{\n  a { ls }\n}', '$i += 1; $s += $_.Length; $all += Get-Content a',
+  "Set-Content a.md 'Function: imaging lens'", "Select-String 'function:' a.js", 'ls | Select-Object @{n="KB"; e={ [math]::Round($_.Length / 1KB, 1) }}', "'a,b'.Split(',', [StringSplitOptions]::RemoveEmptyEntries)", 'if (-not(Test-Path a)) { ls }',
 ]
 /** Programs that may compute, wherever the text has them. */
 const PROGRAMS = [
@@ -37,7 +39,10 @@ const PROGRAMS = [
   'Write-Output a$(1)#2; python x.py', "Write-Output (1)#2 it's\npython x.py", "Write-Output a'b;c'; python x.py", "gc 'a''b'; python x.py", '"a""b"; python x.py', '"a`"b"; python x.py', "@'\n'@; python x.py", '"$x\'s"; python x.py', "if ($a) { 'x' } # it's\npython x.py",
   "$h = @{ 'a b' = 1; c = 'd' }; python x.py", "ls -Filter:'a b'; python x.py", '${x y} = 1; python x.py', '"${x y}"; python x.py', 'Write-Output $a[0]; python x.py', "$a.b.c('x)'); python x.py", "git status --% 'x\npython x.py", 'git status --% "a|b" | python -', "ls -Name:$x.y'z; python x.py'; python x.py",
   'if ($a) { ls } python x.py', 'try { ls } catch { ls } python x.py', 'switch ($a) { default { ls } } python x.py', 'rg {} --pre python x', 'ls {} | % { ls } -End { python x.py }', 'sort {} --compress-program=python',
-  "git -c alias.x='!python x' x", 'rg --pre python x', 'os-optics-kit node reproduce HEAD', 'os-optics-kit $command', 'python -m os_optics_kit optimize x',
+  "git -c alias.x='!python x' x", 'rg --pre python x', 'os-optics-kit node reproduce HEAD',
+  '1.exe x.py', "[Math]::'Sin'(1)", '[Math]::$m(1)', '[Math]::Round([Math]::Exp(1))', '[Math]::Sin[int](1)', '$x += python x.py', "$p = 'ls'; $p += 'x'; & $p", "$p = 'ls' | % { 'python' }; & $p x.py", "$p = 'ls'; Set-Content variable:p python; & $p x.py",
+  "Write-Output 'a,'\npython x.py", 'Write-Output a,\n (python x.py)', 'switch ($x) { a { python { ls } } }', 'switch ($x) { { python x } { ls } }', 'switch ($x) { a { ls } }; python { ls }', 'switch ($x) { a { ls } } python x.py',
+ 'os-optics-kit $command', 'python -m os_optics_kit optimize x',
 ]
 
 describe('PowerShell in a managed run', () => {
@@ -59,7 +64,8 @@ describe('PowerShell in a managed run', () => {
     for (const command of [close, `& "C:\\x y\\os-optics-kit.exe" node portfolio close`, '.\\bin\\OS-Optics-Kit.cmd node portfolio close', `cd x; ${close}`, `ls | ForEach-Object { ${close} }`, `$r = ${close}`, `iex "${close}"`, `Invoke-Expression -Command '${close}'`,
       `$c = '${close}'; iex $c`, `'${close}' | iex`, `@'\n${close}\n'@ | powershell -NoProfile -Command -`, `cmd /c ${close}`, `cmd.exe /d /c "${close}"`, `powershell -NoProfile -ExecutionPolicy Bypass -Command "${close}"`, `powershell -NoProfile -Command ${close}`,
       `pwsh -c "iex '${close}'"`, `powershell -EncodedCommand ${Buffer.from(close, 'utf16le').toString('base64')}`, `bash -c "${close}"`, `wsl ${close}`, "Start-Process os-optics-kit -ArgumentList 'node','portfolio','close'", "saps -FilePath os-optics-kit.exe -ArgumentList 'node portfolio close' -Wait",
-      `Invoke-Command { ${close} }`, 'python -m os_optics_kit node portfolio close', "$v = 'close'; os-optics-kit node portfolio $v", 'os-optics-kit node `\n  portfolio close']) {
+      `Invoke-Command { ${close} }`, `powershell -NoProfile -ExecutionPolicy Bypass "${close}"`, "Start-Process -Wait os-optics-kit 'node portfolio close'", "Start-Process os-optics-kit -ArgumentList @('node','portfolio','close')",
+      "$a = 'node','portfolio','close'; Start-Process os-optics-kit -ArgumentList $a", `[scriptblock]::Create('${close}').Invoke()`, `$ExecutionContext.InvokeCommand.InvokeScript('${close}')`, 'python -m os_optics_kit node portfolio close', "$v = 'close'; os-optics-kit node portfolio $v", 'os-optics-kit node `\n  portfolio close']) {
       assert.deepEqual([rule(command, false), rule(command, true)], ['OWNER_ONLY', undefined], command)
       assert.deepEqual(kitUse(command, true), { closes: true }, command)
     }
@@ -82,10 +88,10 @@ describe('PowerShell in a managed run', () => {
     for (const command of ['Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1KB } | Sort-Object Length -Descending | Select-Object -First 5', 'gc p.json -TotalCount 20', '(Get-Content p.json -Raw | ConvertFrom-Json).surfaces.Count',
       '$o = os-optics-kit node log; $o | Select-Object -First 20', 'os-optics-kit node show HEAD', 'Set-Location out; ls | select Name', 'Import-Csv m.csv | Group-Object field | % { "$($_.Name): $($_.Count)" }', 'if (Test-Path a.json) { Get-Content a.json } else { "none" }',
       "Compare-Object (Get-Content a.json) (Get-Content b.json) 2>$null", "foreach ($f in 'a','b') { Get-Content \"$f.json\" -Raw }", '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Content -Encoding UTF8 a.md', 'Get-ChildItem | % { $_.Name.ToUpper() }', 'git log -3 --oneline',
-      "Select-String -Path *.md -Pattern 'mtf' | ForEach-Object { $_.Line }", "Get-Content (Join-Path out 'a.json')"]) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, undefined], command)
+      "Select-String -Path *.md -Pattern 'mtf' | ForEach-Object { $_.Line }", "Get-Content (Join-Path out 'a.json')", 'ls | ft', '$n = 0; $n += 1; $n', "switch ($x) { a { ls } }"]) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, undefined], command)
     for (const command of ['os-optics-kit node commit project.json --message x', "$m = 'pick'; os-optics-kit node commit project.json -m $m", 'os-optics-kit node mark HEAD chosen; os-optics-kit node log']) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, 'EXECUTION_RESERVED'], command)
     assert.equal(rule('os-optics-kit node portfolio close', false), 'OWNER_ONLY')
-    for (const command of [...PROGRAMS, "Set-Content project.json '{}'", "'{}' > project.json", "'{}' | Out-File project.json", 'ls >> a.txt', 'Copy-Item a b', 'cp a b', 'rm a', 'New-Item x', 'ni x', 'md x', 'Tee-Object a', 'ls | % { Remove-Item $_ }', 'ls | % Delete', '(Get-Item a).Delete()', '(Get-Item a).IsReadOnly = $true',
+    for (const command of [...PROGRAMS, "Set-Content project.json '{}'", "'{}' > project.json", "'{}' | Out-File project.json", 'ls >> a.txt', 'Copy-Item a b', 'cp a b', 'rm a', 'New-Item x', 'ni x', 'md x', 'Tee-Object a', 'ls | % { Remove-Item $_ }', 'ls | % Delete', '(Get-Item a).Delete()', "(Get-Item a).'Delete'()", '(Get-Item a).$m()', "(Get-Item a).ForEach('Delete')", "[IO.File]::Replace('a', 'b', 'c')", "[IO.StreamWriter]'a'", 'Git diff --ou=a', '(Get-Item a).IsReadOnly = $true',
       '$env:DSH_OSO_DESIGN_ID = "x"; ls', "[IO.File]::WriteAllText('a', 'b')", 'Export-Csv a.csv', 'os-optics-kit edit project.json', 'os-optics-kit node commit (python x)', 'os-optics-kit node commit $file', 'git checkout -- .', 'git diff --output=a', '$x = Copy-Item a b', '"$(Copy-Item a b)"', 'Compress-Archive a b', 'sort -o a b',
       'echo {} > project.json', "$x = '{}' > project.json", 'git diff {} --output=a', 'ls | % { ls } > a', 'ls | % { ls } -End { rm a }']) {
       for (const owner of [true, false]) assert.equal(rule(command, owner), 'EXECUTION_RESERVED', command)

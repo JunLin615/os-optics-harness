@@ -26,14 +26,14 @@ interface Shape {
   expression: boolean
   /** A word of the language that stands before a statement or a block (`if`, `return`). */
   keyword: boolean
-  /** The .NET types an expression names (`[Math]::Pi`, `[int]$x`), and the methods the command calls (`.Trim()`). */
+  /** The .NET types an expression names (`[Math]::Pi`, `[int]$x`), and the methods the command calls (`.Trim()`, {@link UNKNOWN} for `.$m()`). */
   readonly types: string[]
   readonly methods: string[]
   /** The left side of an assignment that is no plain variable: `$env:X`, `$item.IsReadOnly`. */
   sets?: string
 }
 type Node =
-  | { readonly kind: 'command'; readonly words: Word[]; readonly targets: Word[]; readonly shape: Shape; readonly assign?: string }
+  | { readonly kind: 'command'; readonly words: Word[]; readonly targets: Word[]; readonly shape: Shape; readonly assign?: string; /** `+=` or a pipeline: the value is none that the line shows. */ readonly adds: boolean }
   | { readonly kind: 'loop'; readonly variable: string; readonly values: readonly string[] | undefined; readonly body: readonly Node[] }
 
 const matchAt = (pattern: RegExp, text: string, at: number): RegExpExecArray | null => {
@@ -102,8 +102,12 @@ const FOREACH = /foreach\s*\(\s*\$(\w+)\s+in\s/iy
 /** A key of a hashtable with its `=`. */
 const KEY = /\s*(?:[\w.-]+|'[^']*'|"[^"$`]*"|\$\w+)\s*=\s*/y
 const TYPE = /\[\s*([A-Za-z_][\w.+]*)/y
-/** The start of a value. `7z` and `3dview` are programs. */
-const EXPRESSION = /[$'"([@!,+-]|\.?\d[\d.]*(?:e[+-]?\d+)?(?:[kmgtp]b|u?l|d)?(?![\w\\/:])/iy
+/** The start of a value. `7z`, `3dview` and `1.exe` are programs. */
+const EXPRESSION = /[$'"([@!,+-]|(?!\d+\.[a-z])\.?\d[\d.]*(?:e[+-]?\d+)?(?:[kmgtp]b|u?l|d)?(?![\w\\/:])/iy
+/** A clause of a `switch` with a plain word before its block, which is no command. */
+const CLAUSE = /\s*[^\s{}()'"$;|&#]+\s*(?=\{)/y
+/** The member whose arguments start here, by its name (also `.M[int](`), or by a text or a value (`.'M'(`, `.$m(`). */
+const METHOD = /(?:\.|::)(?:(\w+)(?:\[[\w.,[\] ]*\])?|'[^']*'|"[^"]*"|\$\w+|\$?\{[^{}]*\})$/
 /** Words before a statement or a block of their own. The second kind counts only before a parenthesis. */
 const KEYWORD = /^(?:return|exit|throw|else|do|try|finally|begin|process|end)$/i
 const PAREN_KEYWORD = /^(?:if|elseif|while|until|for|foreach|param)$/i
@@ -137,19 +141,23 @@ function joinedPath(words: readonly Word[]): Part | undefined {
 
 const newShape = (): Shape => ({ called: false, expression: false, keyword: false, types: [], methods: [] })
 /** Stands for commands that are nested too deep to read: a call of something unknown. */
-const unread = (at: number): Node => ({ kind: 'command', words: [{ parts: [UNKNOWN], literal: false, start: at, end: at }], targets: [], shape: { ...newShape(), called: true } })
+const unread = (at: number): Node => ({ kind: 'command', words: [{ parts: [UNKNOWN], literal: false, start: at, end: at }], targets: [], shape: { ...newShape(), called: true }, adds: false })
 
-/** `offset`: where `text` stands in the whole line, so words keep their place in it. `table`: the inside of a hashtable. */
-function parse(text: string, offset: number, depth: number, table = false): Node[] {
+/** `offset`: where `text` stands in the whole line, so words keep their place in it. `within`: a hashtable or a `switch`, whose inside this is. */
+function parse(text: string, offset: number, depth: number, within?: 'table' | 'switch'): Node[] {
   const out: Node[] = []
   let words: Word[] = []
   let targets: Word[] = []
   let shape = newShape()
   let assign: string | undefined
+  let adds = false
+  /** Up to here a comma, and nothing after it, ends the arguments. */
+  let comma = -1
   let word: Word | undefined
   let dropNext = false
-  const nested = (from: number, to: number, inTable = false): Node[] =>
-    depth < MAX_DEPTH ? parse(text.slice(from, to), offset + from, depth + 1, inTable) : [unread(offset + from)]
+  const nested = (from: number, to: number, inside?: 'table' | 'switch'): Node[] =>
+    depth < MAX_DEPTH ? parse(text.slice(from, to), offset + from, depth + 1, inside) : [unread(offset + from)]
+  const isSwitch = (first: Word | undefined): boolean => !shape.called && !shape.expression && first?.parts.length === 1 && /^switch$/i.test(String(first.parts[0]))
   /** Whether the word that ends at `at` is one of the language. */
   const isKeyword = (at: number): boolean => {
     if (word === undefined || words.length > 0 || shape.called || shape.expression || dropNext || word.parts.length !== 1) return false
@@ -174,8 +182,8 @@ function parse(text: string, offset: number, depth: number, table = false): Node
   const flush = (at: number): void => {
     flushWord(at)
     if (words.length === 0) shape.expression = true
-    if (words.length > 0 || targets.length > 0 || assign !== undefined) out.push({ kind: 'command', words, targets, shape, ...(assign === undefined ? {} : { assign }) })
-    words = []; targets = []; shape = newShape(); assign = undefined; dropNext = false
+    if (words.length > 0 || targets.length > 0 || assign !== undefined) out.push({ kind: 'command', words, targets, shape, adds, ...(assign === undefined ? {} : { assign }) })
+    words = []; targets = []; shape = newShape(); assign = undefined; adds = false; dropNext = false; comma = -1
   }
   const current = (at: number): Word => {
     if (word === undefined && words.length === 0 && !dropNext) shape.expression = !shape.called && matchAt(EXPRESSION, text, at) !== null
@@ -227,8 +235,8 @@ function parse(text: string, offset: number, depth: number, table = false): Node
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!
     if (word === undefined && words.length === 0 && !shape.called) {
-      if (table && assign === undefined) {
-        const key = matchAt(KEY, text, i)
+      if (within !== undefined && assign === undefined) {
+        const key = matchAt(within === 'table' ? KEY : CLAUSE, text, i)
         if (key !== null) { i += key[0].length - 1; continue }
       }
       const loop = matchAt(FOREACH, text, i)
@@ -249,7 +257,7 @@ function parse(text: string, offset: number, depth: number, table = false): Node
       const set = assign === undefined ? matchAt(ASSIGN, text, i) : null
       if (set !== null) {
         assign = set[1]!.toLowerCase()
-        if (set[2] !== undefined) words.push({ parts: [UNKNOWN], literal: true, start: offset + i, end: offset + i })
+        adds = set[2] !== undefined
         i += set[0].length - 1
         continue
       }
@@ -270,7 +278,7 @@ function parse(text: string, offset: number, depth: number, table = false): Node
     } else if (c === '@' && text[i + 1] === '{') {
       const end = closing(text, i + 1)
       current(i).parts.push(UNKNOWN)
-      out.push(...nested(i + 2, end, true))
+      out.push(...nested(i + 2, end, 'table'))
       i = end
     } else if (c === "'" || c === '"') {
       const into = current(i)
@@ -297,14 +305,33 @@ function parse(text: string, offset: number, depth: number, table = false): Node
       words.push({ parts: [BLOCK], literal: false, start: offset + i, end: offset + end + 1 })
       out.push(...nested(i + 1, end))
       i = end
+    } else if (c === '{' && within === 'switch') {
+      const end = closing(text, i)
+      flush(i)
+      out.push(...nested(i + 1, end))
+      i = end
+    } else if (c === '\n' && comma >= 0 && /^(?:\s|#[^\n]*(?:\n|$)|<#[^]*?#>)*$/.test(text.slice(comma + 1, i))) {
+      // A list goes on after its comma.
+      flushWord(i)
+      comma = i
     } else if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '{' || c === '}' || c === ')') {
+      // What a pipeline gives is not the value at its start.
+      if (c === '|') adds = true
       flush(i)
       shape.called = c === '&' && text[i + 1] !== '&' && text[i - 1] !== '&'
     } else if (c === '(') {
-      if (isKeyword(i)) flushWord(i)
-      const method = /(?:\.|::)(\w+)$/.exec(text.slice(Math.max(0, i - 80), i))
-      if (word !== undefined && method !== null) shape.methods.push(method[1]!.toLowerCase())
+      if (isKeyword(i) || (words.length === 0 && isSwitch(word))) flushWord(i)
+      const method = word === undefined ? null : METHOD.exec(text.slice(Math.max(0, i - 80), i))
+      // `.ForEach('Delete')` calls the method it names.
+      if (method !== null) shape.methods.push(/^(?:foreach|where)$/i.test(method[1] ?? '') && !/^\(\s*\{/.test(text.slice(i, i + 80)) ? UNKNOWN : method[1]?.toLowerCase() ?? UNKNOWN)
       i = group(i, current(i))
+      const body = isSwitch(words[0]) ? matchAt(/\s*\{/y, text, i + 1) : null
+      if (body !== null) {
+        const open = i + body[0].length
+        flush(i + 1)
+        i = closing(text, open)
+        out.push(...nested(open + 1, i, 'switch'))
+      }
     } else if (c === '=' && shape.expression) {
       // `$env:X = ...`, `$a.b += ...`, `[int]$n = ...`: what follows is a statement of its own.
       const first = words[0] ?? word
@@ -321,6 +348,7 @@ function parse(text: string, offset: number, depth: number, table = false): Node
         const into = current(i)
         const type = c === '[' && shape.expression ? matchAt(TYPE, text, i) : null
         if (type !== null) shape.types.push(type[1]!.toLowerCase())
+        if (c === ',') comma = i
         if (into.parts.length === 0) into.literal = NUMBER.test(text.slice(i, i + 24))
         add(into, c)
       }
@@ -359,9 +387,9 @@ export function powershellCommands(line: string, state: PowerShellState,
         continue
       }
       if (node.assign !== undefined) {
-        const joined = joinedPath(node.words)
+        const joined = node.adds ? undefined : joinedPath(node.words)
         const only = joined !== undefined ? value({ parts: [joined], literal: true, start: 0, end: 0 })
-          : node.words.length === 1 && node.words[0]!.literal ? value(node.words[0]!) : undefined
+          : !node.adds && node.words.length === 1 && node.words[0]!.literal ? value(node.words[0]!) : undefined
         state.variables.set(node.assign, only ?? UNKNOWN)
         if ((only !== undefined || node.words.length === 0) && node.targets.length === 0) continue
       }

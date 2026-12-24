@@ -486,7 +486,7 @@ export function inspectionRefusal(command: string, options: { owner: boolean; pw
   const refusal = shellRefusal(command, { owner, metered: true, pwsh })
   if (refusal !== undefined && refusal.code !== 'NUMERICAL_ROUTE_REQUIRED') return refusal
   const lookup = (text: string): boolean => readOnlyCommand(text, { pwsh, ...(owner ? { alsoKit: selects } : {}) })
-  const commands = pwsh ? readPowerShell(command).map(({ words }) => words) : shellCommands(command)
+  const commands = pwsh ? readPowerShell(command).map(({ words }) => [cmdletOf(words), ...words.slice(1)]) : shellCommands(command)
   if (refusal === undefined && !commands.some(writesUnseen) && (lookup(command) || (pwsh && onlyReads(command, lookup)))) return undefined
   return { code: 'EXECUTION_RESERVED', reason: options.owner
     ? 'In this run you direct and select, and a post does the work. Your shell only reads files and records, and commits, marks or selects designs that a post made, one plain command each. Delegate the rest.'

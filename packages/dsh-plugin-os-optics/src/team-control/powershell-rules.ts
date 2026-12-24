@@ -17,19 +17,19 @@ const FILE_CMDLETS = list(`
   convertfrom-stringdata convertto-xml test-json format-table ft format-list fl format-wide fw format-custom fc format-hex fhx write-output write write-host
   write-error write-warning write-verbose write-information write-debug out-null out-host oh out-string out-default get-date get-command gcm get-help help
   man get-alias gal get-variable gv get-host get-culture new-guid new-temporaryfile start-sleep clear-host cls clear set-strictmode compress-archive
-  expand-archive new-object catch switch default findstr more robocopy xcopy chcp`)
+  expand-archive unblock-file attrib join-string new-object catch switch default findstr more robocopy xcopy chcp`)
 /** Cmdlets that only read, beside those `readOnlyCommand` knows. They take script blocks, whose commands are looked at as well. */
 const READING = list(`
   get-itemproperty gp convert-path cvpa join-path split-path set-location sl chdir push-location pushd pop-location popd get-acl get-psdrive get-psprovider
   select-xml compare-object compare where-object where ? select-object select sort-object sort group-object group measure-object measure
   foreach-object foreach % get-member gm get-unique gu convertfrom-csv convertto-csv import-csv ipcsv convertfrom-stringdata test-json write write-error
   write-warning write-verbose write-information out-null out-host oh out-default get-date gcm get-help help man get-alias gal get-variable gv get-host get-culture
-  new-guid start-sleep sleep clear-host cls clear set-strictmode catch switch default findstr more chcp break continue`)
+  format-table ft format-list fl format-wide fw join-string new-guid start-sleep sleep clear-host cls clear set-strictmode catch switch default findstr more chcp break continue`)
 /** .NET types that hold, convert or store values. Any other could start a program or compute. */
 const TYPES = list(`
   string char bool byte sbyte int int16 int32 int64 long short uint16 uint32 uint64 single double float decimal array object void nullable ref switch datetime
-  datetimeoffset timespan guid regex xml version uri convert console environment hashtable ordered psobject pscustomobject stringcomparison
-  io.file io.path io.directory io.fileinfo io.directoryinfo io.searchoption io.filemode io.streamreader io.streamwriter text.encoding text.utf8encoding
+  datetimeoffset timespan guid regex xml version uri convert console environment hashtable ordered psobject pscustomobject stringcomparison stringcomparer stringsplitoptions cultureinfo
+  io.file io.path io.directory io.fileinfo io.directoryinfo io.searchoption io.filemode io.fileattributes io.streamreader io.streamwriter text.encoding text.utf8encoding
   text.unicodeencoding text.stringbuilder text.regularexpressions.regex collections.arraylist collections.hashtable collections.generic.list
   collections.generic.dictionary collections.generic.hashset globalization.cultureinfo globalization.numberstyles xml.xmldocument
   parameter cmdletbinding validateset validatenotnullorempty management.automation.pscustomobject`)
@@ -37,7 +37,8 @@ const TYPES = list(`
 const READING_METHODS = list(`
   tostring trim trimstart trimend split replace substring startswith endswith contains indexof lastindexof join padleft padright toupper tolower
   toupperinvariant tolowerinvariant format equals compareto gettype where foreach count containskey isnullorempty isnullorwhitespace parse matches match ismatch
-  getfilename getfilenamewithoutextension getextension getdirectoryname combine getfullpath exists readalltext readalllines readlines getenumerator`)
+  getfilename getfilenamewithoutextension getextension getdirectoryname combine getfullpath exists readalltext readalllines readlines getenumerator
+  round floor ceiling truncate abs min max`)
 /** Left sides of an assignment that change a value of this line alone, or how its output is written. */
 const OWN_VALUE = /^(?:(?:\[[\w.[\]]+\])?\$\w+(?:\s*,\s*\$\w+)*|\[(?:system\.)?console\]::\w+|\$outputencoding)$/i
 
@@ -48,6 +49,8 @@ const POSIX_SHELLS = list('bash sh dash zsh ksh wsl env')
 
 /** The name of the program or cmdlet of a command, in lower case. */
 export const cmdletOf = (words: readonly string[]): string => base(words[0] ?? '').replace(/\.(?:exe|cmd|bat|ps1)$/, '')
+/** Rounding a size for display is no computation, which `[Math]` has otherwise. */
+const rounds = (type: string, methods: readonly string[]): boolean => /^(?:system\.)?math$/i.test(type) && methods.every(method => READING_METHODS.has(method))
 const typeKnown = (type: string): boolean => TYPES.has(type.replace(/^system\./i, '').toLowerCase())
 /** Windows takes the name of a program in any case. */
 const program = (word: string): string => /(?:^|[\\/])os-optics(?:-kit|-lens)?(?:\.(?:exe|cmd|bat|ps1))?$/i.test(word) ? word.toLowerCase() : word
@@ -74,12 +77,15 @@ function givenText(words: readonly string[]): string {
     case 'powershell': case 'pwsh': {
       const encoded = option(/^[-/]e(?:c|n\w*)?$/i)
       if (encoded >= 0) return Buffer.from(rest[encoded + 1] ?? '', 'base64').toString('utf16le')
-      return rest.slice(option(/^[-/]c(?:o\w*)?$/i) + 1).join(' ')
+      let at = option(/^[-/]c(?:o\w*)?$/i) + 1
+      // Without `-Command` the command follows the other options, some of which have a value.
+      if (at === 0) while (/^[-/]/.test(rest[at] ?? '')) at += /^[-/](?:no\w*|sta|mta|i|interactive|l|login)$/i.test(rest[at]!) ? 1 : 2
+      return rest.slice(at).join(' ')
     }
     case 'cmd': return rest.slice(option(/^\/[ck]$/i) + 1).join(' ')
     // `Start-Process prog -ArgumentList 'a','b'`
     case 'start-process': case 'saps': case 'start':
-      return rest.filter(word => !/^-(?:filepath|argumentlist|args)$/i.test(word)).join(' ').replaceAll(',', ' ')
+      return rest.filter(word => !/^-(?:filepath|argumentlist|args|wait|nonewwindow|passthru)$/i.test(word)).join(' ').replaceAll(',', ' ')
     default: return rest.join(' ').replace(/^-c\w*\s/i, '')
   }
 }
@@ -105,10 +111,13 @@ export function powershellLines(text: string, posix: Posix, seen = new Set<strin
     const { words } = command
     if (POSIX_SHELLS.has(cmdletOf(words))) { out.push(...posix([base(words[0]!), ...words.slice(1)])); continue }
     out.push(words)
-    if (RUNNERS.has(cmdletOf(words))) out.push(...powershellLines(givenText(words), posix, seen))
+    if (!RUNNERS.has(cmdletOf(words))) continue
+    out.push(...powershellLines(givenText(words), posix, seen))
+    // `Start-Process prog -ArgumentList @('a','b')`, or the list in a variable.
+    if (words.some(word => word.includes(UNKNOWN))) out.push([...words, ...commands.filter(each => each.expression).flatMap(each => each.words.join(' ').split(/[\s,]+/))])
   }
-  // Text that is piped to a shell runs as well.
-  if (commands.some(runs)) {
+  // Text that is piped to a shell, or made a script block, runs as well.
+  if (commands.some(each => runs(each) || each.types.some(type => type.endsWith('scriptblock')) || each.methods.includes('invokescript'))) {
     for (const command of commands.filter(each => !runs(each) && !each.keyword)) {
       out.push(...powershellLines(command.words.slice(command.expression ? 0 : 1).join(' '), posix, seen))
     }
@@ -127,7 +136,7 @@ export function notFileCommand(text: string, known: (words: readonly string[]) =
   for (const command of readPowerShell(text)) {
     if (command.keyword) continue
     const { words } = command
-    const type = command.types.find(name => !typeKnown(name))
+    const type = command.types.find(name => !typeKnown(name) && !rounds(name, command.methods))
     if (type !== undefined) return `[${type}]`
     // `$function:ls = ...` gives a name of a command another meaning.
     if (/\$\{?(?:function|alias):/i.test(command.sets ?? '')) return command.sets
@@ -147,7 +156,9 @@ function keepsNames(words: readonly string[], targets: readonly string[]): boole
     const type = words.slice(1).find(word => !/^-t\w*$/i.test(word)) ?? ''
     return typeKnown(type.replace(/[([][^]*$/, ''))
   }
-  return ![...words, ...targets].some(word => /^(?:-\w+:)?(?:[\w.\\]+::)?(?:alias|function):/i.test(word))
+  // These take text, which may look like it.
+  if (/^(?:select-string|sls|write-\w+|write|echo|rg|grep|findstr)$/.test(cmdletOf(words))) words = []
+  return ![...words, ...targets].some(word => /^(?:-\w+:)?(?:[\w.\\]+::)?(?:alias|function|variable):(?!\s)/i.test(word))
 }
 
 /**
@@ -156,7 +167,9 @@ function keepsNames(words: readonly string[], targets: readonly string[]): boole
  */
 export function onlyReads(text: string, lookup: (command: string) => boolean): boolean {
   return readPowerShell(text).every((command) => {
-    const { words, methods, sets, targets } = command
+    const { words, methods, sets, targets, types } = command
+    // `[IO.File]::Replace(...)` and `[IO.StreamWriter]'a.txt'` write.
+    if (types.some(type => type.endsWith('io.streamwriter') || (type.endsWith('io.file') && methods.includes('replace')))) return false
     if (!targets.every(target => /^(?:nul)?$/i.test(target)) || !methods.every(method => READING_METHODS.has(method))) return false
     if (sets !== undefined && !OWN_VALUE.test(sets)) return false
     if (command.expression || command.keyword) return true
