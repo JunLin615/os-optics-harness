@@ -11,6 +11,7 @@
 import { expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DENIAL_INFO } from '../../src/autonomy-guard.ts'
 import { NOBODY_ASKED, NOBODY_ASKED_TOOL } from '../../src/unattended-refusal.ts'
@@ -122,12 +123,14 @@ test('one submitted brief reaches a terminal answer with zero further human acti
 })
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
+// As in the product, the catalog store is there before the agent's sandboxed command, which cannot write it.
+const ENGINE = { PATH: pathWith(BIN), OPENSCI_CATALOG_DIR: process.env.OPENSCI_CATALOG_DIR ?? join(homedir(), '.opensci', 'catalog'), OPENSCI_CATALOG_CHECK_INTERVAL: '0' }
 const QUESTION = { tool: 'ask_user_question', args: { questions: [{ id: 'glass', question: 'Which glass?', options: [{ label: 'N-BK7' }, { label: 'N-SF11' }] }] } }
 
 test.describe('the product composition', () => {
   let product: Runtime
   test.beforeAll(async () => {
-    product = await startRuntime('unattended-product', { composition: true, ...(BIN === '' ? {} : { env: { PATH: pathWith(BIN) } }) })
+    product = await startRuntime('unattended-product', { composition: true, ...(BIN === '' ? {} : { env: ENGINE }) })
   })
   test.afterAll(async () => { await product?.stop() })
 
