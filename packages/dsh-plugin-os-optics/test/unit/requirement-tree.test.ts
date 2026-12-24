@@ -2629,6 +2629,8 @@ test('read-only on Windows (#52), the real ACL runner: what each refused command
     mkdirSync(folder)
     writeFileSync(join(folder, 'notes.json'), '{}')
     mkdirSync(join(folder, 'sub'))
+    mkdirSync(join(folder, 'full'))
+    writeFileSync(join(folder, 'full', 'a.txt'), 'x')
     writeFileSync(join(folder, 'kit.cjs'), `process.stderr.write(${JSON.stringify(`${kitRefusing(settings)}\n`)}); process.exitCode = 4`)
   }
   const pwsh = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -2639,6 +2641,9 @@ test('read-only on Windows (#52), the real ACL runner: what each refused command
     [ascii, "Move-Item sub sub2; 'after'", 0, 'blocked'],
     [ascii, "Remove-Item sub; 'after'", 0, 'blocked'],
     [ascii, `Move-Item '${join(other, 'notes.json')}' '${join(other, 'moved.json')}'; 'after'`, 0, 'none'],
+    [ascii, "Remove-Item full -Recurse; 'after'", 0, 'blocked'],
+    [ascii, `Remove-Item '${join(other, 'full')}' -Recurse; 'after'`, 0, 'none'],
+    [ascii, `[IO.Directory]::Delete('${join(other, 'full')}', $true); 'after'`, 0, 'none'],
     [ascii, 'node kit.cjs 2>&1; exit $LASTEXITCODE', 4, 'outside'],
     [ascii, `node -e "require('fs').writeFileSync('${settings.replaceAll('\\', '/')}', 'x')"; exit $LASTEXITCODE`, 1, 'outside'],
     [ascii, `node -e "require('fs').writeFileSync('x.json', 'x')"; exit $LASTEXITCODE`, 1, 'blocked'],

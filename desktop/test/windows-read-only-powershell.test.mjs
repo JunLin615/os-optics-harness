@@ -85,6 +85,12 @@ test('a read-only PowerShell keeps its full language and UTF-8 output, and may s
   assert.equal(readFileSync(join(workspace, '说明.txt'), 'utf8'), 'x')
   assert.deepEqual(readdirSync(temp).filter(entry => entry !== 'dsh-acl-locks'), [])
 
+  // Python before the `TMP_MAX` limit looks for a free name for ever in a temp where it may make files but no folders.
+  if (spawnSync('python', ['-c', ''], { timeout: 60_000 }).status === 0) {
+    const python = shell('python -c "import sys, tempfile; print(sys.version); tempfile.mkdtemp()"; exit $LASTEXITCODE')
+    assert.deepEqual([python.status, /No usable temporary directory/.test(python.stderr)], [1, true], `${python.error}`)
+  }
+
   // Another program keeps the ambient temp; workspace-write is as before.
   const command = process.env.ComSpec ?? 'cmd.exe'
   assert.equal(run([command, '/d', '/c', 'echo %TEMP%']).stdout.trim(), temp)
