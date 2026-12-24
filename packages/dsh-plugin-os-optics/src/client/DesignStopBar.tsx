@@ -5,7 +5,7 @@
  *   (or "The lead and N helpers are working") with **Stop all work in this conversation**; after a stop, "All work in
  *   this conversation stopped: N helpers stopped. Send a message to continue." It is a polite live region, so a screen
  *   reader hears it appear.
- * - `pill`: the minimized pill's compact **Stop all** (the full name stays its accessible name and tooltip).
+ * - `pill`: the minimized pill's compact **Stop all** (its accessible name starts with that label and names the whole scope).
  *
  * Nothing shows while no helper works: the runtime's one-click Stop stays the only control then.
  */
@@ -41,7 +41,7 @@ export function DesignStopBar({ controls, t, variant }: {
         data-os-optics-stop-design=""
         aria-busy={view.busy}
         disabled={view.busy}
-        aria-label={view.busy ? t('stop.stopping') : t('stop.whole')}
+        aria-label={view.busy ? t('stop.stopping') : t(variant === 'pill' ? 'stop.wholePill' : 'stop.whole')}
         title={t('stop.wholeHint')}
         onClick={() => { void controls.stop() }}
       >
