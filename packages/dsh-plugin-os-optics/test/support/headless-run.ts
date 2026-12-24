@@ -4,14 +4,14 @@ import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { pathWith, WINDOWS } from './agent-shell.ts'
 import { packagedRoot } from './packaged-kit.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { compositionOverlays, DSH_BIN, listSessionHeaders, PKG_DIR, profilePatch, readJsonl } from '../harness/runtime.mjs'
 // @ts-expect-error -- plain ESM mock
 import { startMockModel } from '../fixtures/mock-model/server.mjs'
 
-const windows = process.platform === 'win32'
 const shim = join(PKG_DIR, 'test/fixtures/kit-shim')
 export type Row = { [key: string]: any }
 type Options = { trial?: string; resume?: string; lan?: boolean; stdin?: boolean; plain?: boolean; legacy?: boolean
@@ -40,10 +40,10 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text,
     OS_OPTICS_DATA_DIR: join(root, 'data'), OS_OPTICS_MOCK_API_KEY: 'test-only',
     DSH_TELEMETRY_DISABLED: '1', DSH_TELEMETRY_MODE: 'DISABLED', TMPDIR: join(root, 'tmp'),
     TEMP: join(root, 'tmp'), TMP: join(root, 'tmp'), TERM: 'dumb', NO_COLOR: '1', LANG: 'C.UTF-8',
-    PATH: [kit ?? shim, dirname(process.execPath), ...(windows ? [process.env.PATH] : ['/usr/local/bin', '/usr/bin', '/bin'])].join(delimiter),
-    ...(windows ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
-      LOCALAPPDATA: join(root, 'local'), APPDATA: join(root, 'appdata') }
-      : { OS_OPTICS_ROOT: kit === undefined ? packagedRoot(join(root, 'packaged'), 'posix') : dirname(kit) }),
+    PATH: pathWith(kit ?? shim),
+    OS_OPTICS_ROOT: kit === undefined ? packagedRoot(join(root, 'packaged')) : dirname(kit),
+    ...(WINDOWS ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
+      LOCALAPPDATA: join(root, 'local'), APPDATA: join(root, 'appdata') } : {}),
   }
   async function run(task: string, { trial, resume, lan, stdin, plain, legacy, manifest, started }: Options = {}) {
     const before = mock.requests().length
