@@ -4,9 +4,12 @@
  *
  * Read: quotes with their doubled and backtick escapes, here-strings, a backtick at the end of a line, comments,
  * redirections (their targets are no words of the command), script blocks, parentheses and hashtables (their commands count
- * too), variables the line sets to a literal, `$PWD`, `(Join-Path A B)`, and `foreach ($x in 'a','b') {...}` or
- * `foreach ($i in 1..3) {...}`, once per value. A word whose value the line does not show holds {@link UNKNOWN}.
+ * too), variables the line sets to a literal, `$PWD`, `(Join-Path A B)`, and `foreach ($x in 'a','b') {...}`,
+ * `foreach ($i in 1..3) {...}` or `for ($i = 1; $i -le 3; $i++) {...}`, once per value. A word whose value the line does not
+ * show holds {@link UNKNOWN}, also when a variable was set only in a branch, a loop or another block that may not have run.
  */
+
+import { posix } from 'node:path'
 
 /** Stands in a word for a value that is not on the line (`$env:X`, `$(...)`, the output of a command). */
 export const UNKNOWN = '\u0000'
@@ -31,10 +34,15 @@ interface Shape {
   readonly methods: string[]
   /** The left side of an assignment that is no plain variable: `$env:X`, `$item.IsReadOnly`. */
   sets?: string
+  /** Where its pipeline starts in the line. Every command of the pipeline has the same number. */
+  pipeline: number
+  /** `&` at the end of the statement sends it to the background. */
+  background: boolean
 }
 type Node =
   | { readonly kind: 'command'; readonly words: Word[]; readonly targets: Word[]; readonly shape: Shape; readonly assign?: string; /** `+=` or a pipeline: the value is none that the line shows. */ readonly adds: boolean }
   | { readonly kind: 'loop'; readonly variable: string; readonly values: readonly string[] | undefined; readonly body: readonly Node[] }
+  | { readonly kind: 'block'; /** It may run more than once. */ readonly repeats: boolean; readonly body: readonly Node[] }
 
 const matchAt = (pattern: RegExp, text: string, at: number): RegExpExecArray | null => {
   pattern.lastIndex = at
@@ -99,6 +107,8 @@ function listValues(text: string): string[] | undefined {
 const VARIABLE = /\$(?:\{([^{}]+)\}|(\w+))/y
 const ASSIGN = /\$(\w+)\s*([-+*/%]|\?\?)?=(?!=)[ \t]*/y
 const FOREACH = /foreach\s*\(\s*\$(\w+)\s+in\s/iy
+/** `for ($i = 0; $i -lt 3; $i++) {`, whose values the line shows. */
+const COUNTED = /for\s*\(\s*\$(\w+)\s*=\s*(\d{1,6})\s*;\s*\$(\w+)\s+-(lt|le)\s+(\d{1,6})\s*;\s*(?:\$(\w+)\s*\+\+|\+\+\s*\$(\w+))\s*\)\s*\{/iy
 /** A key of a hashtable with its `=`. */
 const KEY = /\s*(?:[\w.-]+|'[^']*'|"[^"$`]*"|\$\w+)\s*=\s*/y
 const TYPE = /\[\s*([A-Za-z_][\w.+]*)/y
@@ -139,7 +149,7 @@ function joinedPath(words: readonly Word[]): Part | undefined {
   return paths.length >= 2 ? { join: paths } : UNKNOWN
 }
 
-const newShape = (): Shape => ({ called: false, expression: false, keyword: false, types: [], methods: [] })
+const newShape = (): Shape => ({ called: false, expression: false, keyword: false, types: [], methods: [], pipeline: 0, background: false })
 /** Stands for commands that are nested too deep to read: a call of something unknown. */
 const unread = (at: number): Node => ({ kind: 'command', words: [{ parts: [UNKNOWN], literal: false, start: at, end: at }], targets: [], shape: { ...newShape(), called: true }, adds: false })
 
@@ -155,6 +165,12 @@ function parse(text: string, offset: number, depth: number, within?: 'table' | '
   let comma = -1
   let word: Word | undefined
   let dropNext = false
+  /** The word of the language that stands before the next block. */
+  let before = ''
+  /** The commands of the statement so far, where its last pipeline starts, and whether an operator says that it goes on. */
+  let statement: Shape[] = []
+  let pipeline: number | undefined
+  let goesOn = false
   const nested = (from: number, to: number, inside?: 'table' | 'switch'): Node[] =>
     depth < MAX_DEPTH ? parse(text.slice(from, to), offset + from, depth + 1, inside) : [unread(offset + from)]
   const isSwitch = (first: Word | undefined): boolean => !shape.called && !shape.expression && first?.parts.length === 1 && /^switch$/i.test(String(first.parts[0]))
@@ -172,6 +188,7 @@ function parse(text: string, offset: number, depth: number, within?: 'table' | '
   const flushWord = (at: number): void => {
     if (word === undefined) return
     const keyword = isKeyword(at)
+    if (keyword) before = String(word.parts[0]).toLowerCase()
     word.end = offset + at
     if (dropNext) targets.push(word)
     else words.push(word)
@@ -182,8 +199,19 @@ function parse(text: string, offset: number, depth: number, within?: 'table' | '
   const flush = (at: number): void => {
     flushWord(at)
     if (words.length === 0) shape.expression = true
-    if (words.length > 0 || targets.length > 0 || assign !== undefined) out.push({ kind: 'command', words, targets, shape, adds, ...(assign === undefined ? {} : { assign }) })
+    if (words.length > 0 || targets.length > 0 || assign !== undefined) {
+      shape.pipeline = pipeline ??= words[0]?.start ?? offset + at
+      statement.push(shape)
+      goesOn = false
+      out.push({ kind: 'command', words, targets, shape, adds, ...(assign === undefined ? {} : { assign }) })
+    }
     words = []; targets = []; shape = newShape(); assign = undefined; adds = false; dropNext = false; comma = -1
+  }
+  /** The block at `open`, whose commands may not run. Returns where it closes. */
+  const block = (open: number, repeats: boolean): number => {
+    const end = closing(text, open)
+    out.push({ kind: 'block', repeats, body: nested(open + 1, end) })
+    return end
   }
   const current = (at: number): Word => {
     if (word === undefined && words.length === 0 && !dropNext) shape.expression = !shape.called && matchAt(EXPRESSION, text, at) !== null
@@ -254,6 +282,20 @@ function parse(text: string, offset: number, depth: number, within?: 'table' | '
           continue
         }
       }
+      const count = matchAt(COUNTED, text, i)
+      if (count !== null) {
+        const variable = count[1]!.toLowerCase()
+        const same = [count[3]!, count[6] ?? count[7]!].every(name => name.toLowerCase() === variable)
+        const last = Number(count[5]) - (count[4]!.toLowerCase() === 'lt' ? 1 : 0)
+        if (same && last >= Number(count[2])) {
+          const body = i + count[0].length - 1
+          const end = closing(text, body)
+          flush(i)
+          out.push({ kind: 'loop', variable, values: listValues(`${count[2]!}..${last}`), body: nested(body + 1, end) })
+          i = end
+          continue
+        }
+      }
       const set = assign === undefined ? matchAt(ASSIGN, text, i) : null
       if (set !== null) {
         assign = set[1]!.toLowerCase()
@@ -301,24 +343,34 @@ function parse(text: string, offset: number, depth: number, within?: 'table' | '
       for (const each of raw[1]!.replaceAll('"', '').split(/\s+/).filter(Boolean)) words.push({ parts: [each], literal: false, start: offset + i, end: offset + i + raw[0].length })
       i += raw[0].length - 1
     } else if (c === '{' && takesBlock(i)) {
-      const end = closing(text, i)
-      words.push({ parts: [BLOCK], literal: false, start: offset + i, end: offset + end + 1 })
-      out.push(...nested(i + 1, end))
-      i = end
-    } else if (c === '{' && within === 'switch') {
-      const end = closing(text, i)
+      const from = i
+      i = block(i, true)
+      words.push({ parts: [BLOCK], literal: false, start: offset + from, end: offset + i + 1 })
+    } else if (c === '{') {
       flush(i)
-      out.push(...nested(i + 1, end))
-      i = end
+      // Only `finally` always runs, and once.
+      if (before === 'finally') { const end = closing(text, i); out.push(...nested(i + 1, end)); i = end }
+      else i = block(i, within === 'switch' || !/^(?:if|elseif|else|try)$/.test(before))
+      before = ''
+      pipeline = undefined
+      statement = []
     } else if (c === '\n' && comma >= 0 && /^(?:\s|#[^\n]*(?:\n|$)|<#[^]*?#>)*$/.test(text.slice(comma + 1, i))) {
       // A list goes on after its comma.
       flushWord(i)
       comma = i
-    } else if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '{' || c === '}' || c === ')') {
+    } else if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '}' || c === ')') {
+      const double = c === text[i + 1] || c === text[i - 1]
       // What a pipeline gives is not the value at its start.
       if (c === '|') adds = true
+      const blank = word === undefined && words.length === 0 && targets.length === 0 && assign === undefined
       flush(i)
-      shape.called = c === '&' && text[i + 1] !== '&' && text[i - 1] !== '&'
+      shape.called = c === '&' && !double
+      // `&` before a command calls it, and a line may end after an operator.
+      if (blank && (shape.called || (c === '\n' && goesOn))) continue
+      if (shape.called) for (const each of statement) each.background = true
+      goesOn = c === '|' || (c === '&' && double)
+      if (c !== '|' || double) pipeline = undefined
+      if (!goesOn) statement = []
     } else if (c === '(') {
       if (isKeyword(i) || (words.length === 0 && isSwitch(word))) flushWord(i)
       const method = word === undefined ? null : METHOD.exec(text.slice(Math.max(0, i - 80), i))
@@ -358,11 +410,32 @@ function parse(text: string, offset: number, depth: number, within?: 'table' | '
   return out
 }
 
+/** The variables that a command changes to a value which is not followed: `[string]$p = ...`, `$p, $q = ...`, `$i++`. */
+function unfollowed(node: Extract<Node, { kind: 'command' }>): string[] {
+  const names = [...node.shape.sets?.matchAll(/\$\{?(?:\w+:)?(\w+)/g) ?? []].map(([, name]) => name!.toLowerCase())
+  const parts = node.shape.expression ? node.words[0]?.parts ?? [] : []
+  const variable = parts.find(part => typeof part === 'object' && 'variable' in part) as { readonly variable: string } | undefined
+  return parts.length === 2 && variable !== undefined && parts.some(part => part === '++' || part === '--') ? [...names, variable.variable] : names
+}
+
+/** The variables that the commands of a block may change. */
+function changed(nodes: readonly Node[], into = new Set<string>()): Set<string> {
+  for (const node of nodes) {
+    if (node.kind !== 'command') {
+      if (node.kind === 'loop') into.add(node.variable)
+      changed(node.body, into)
+    } else for (const name of [...node.assign === undefined ? [] : [node.assign], ...unfollowed(node)]) into.add(name)
+  }
+  return into
+}
+
 /** What the line has set so far. `folder`: where it stands (`$PWD`; {@link UNKNOWN} once it cannot be told). */
 export interface PowerShellState { folder: string; readonly variables: Map<string, string> }
 
 /** One command: its words and where they stand in the line, and the files its output is redirected to (`$null` is empty). */
-export interface PowerShellCommand extends Readonly<Shape> { readonly words: string[]; readonly starts: number[]; readonly ends: number[]; readonly targets: string[] }
+export interface PowerShellCommand extends Readonly<Shape> { readonly words: string[]; readonly starts: number[]; readonly ends: number[]; readonly targets: string[]
+  /** A variable takes what it gives. */
+  readonly assigned: boolean }
 
 /** PowerShell also reads typographic quotes as quotes. */
 const straight = (line: string): string => line.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201e]/g, '"')
@@ -379,11 +452,27 @@ export function powershellCommands(line: string, state: PowerShellState,
     if (part.variable === 'null') return ''
     return part.variable === 'pwd' ? state.folder : state.variables.get(part.variable) ?? UNKNOWN
   }).join('')
+  const forget = (names: Iterable<string>): void => { for (const name of names) state.variables.set(name, UNKNOWN) }
   const walk = (nodes: readonly Node[], rounds: number): void => {
     for (const node of nodes) {
-      if (node.kind === 'loop') {
-        const values = node.values !== undefined && rounds * node.values.length <= MAX_ROUNDS ? node.values : [UNKNOWN]
-        for (const each of values) { state.variables.set(node.variable, each); walk(node.body, rounds * values.length) }
+      if (node.kind !== 'command') {
+        const names = changed(node.body)
+        const { folder } = state
+        const known = new Map(state.variables)
+        const values = node.kind === 'loop' && node.values !== undefined && rounds * node.values.length <= MAX_ROUNDS ? node.values : undefined
+        if (values !== undefined && node.kind === 'loop') {
+          for (const each of values) { state.variables.set(node.variable, each); walk(node.body, rounds * values.length) }
+        } else {
+          if (node.kind === 'loop') state.variables.set(node.variable, UNKNOWN)
+          // An earlier round may have changed what the block reads first.
+          if (node.kind === 'loop' || node.repeats) forget(names)
+          walk(node.body, rounds)
+          // The block may not have run.
+          if (posix.normalize(state.folder) !== posix.normalize(folder)) state.folder = UNKNOWN
+        }
+        // `break` may have ended the rounds early.
+        if (node.kind === 'loop') names.add(node.variable)
+        forget([...names].filter(name => state.variables.get(name) !== known.get(name)))
         continue
       }
       if (node.assign !== undefined) {
@@ -393,10 +482,9 @@ export function powershellCommands(line: string, state: PowerShellState,
         state.variables.set(node.assign, only ?? UNKNOWN)
         if ((only !== undefined || node.words.length === 0) && node.targets.length === 0) continue
       }
-      // `[string]$p = ...`, `$p, $q = ...`: the value is not followed.
-      for (const [, name] of node.shape.sets?.matchAll(/\$\{?(?:\w+:)?(\w+)/g) ?? []) state.variables.set(name!.toLowerCase(), UNKNOWN)
+      forget(unfollowed(node))
       visit({ ...node.shape, words: node.words.map(value), starts: node.words.map(word => word.start), ends: node.words.map(word => word.end),
-              targets: node.targets.map(value) })
+              targets: node.targets.map(value), assigned: node.assign !== undefined })
     }
   }
   walk(parse(straight(line), 0, 0), 1)

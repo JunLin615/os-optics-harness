@@ -138,8 +138,12 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, shel
     if (paths.isAbsolute(path)) return paths.resolve(path)
     return state.folder === UNKNOWN ? undefined : paths.resolve(state.folder, path)
   }
+  /** The folders that `pushd` left. */
+  const left: string[] = []
   const visit = ({ words, starts, ends }: Pick<Segment, 'words' | 'starts' | 'ends'>): void => {
     if (words.length === 0) return
+    if (/^(?:popd|pop-location)$/i.test(words[0]!)) { state.folder = left.pop() ?? state.folder; return }
+    if (/^(?:pushd|push-location)$/i.test(words[0]!)) left.push(state.folder)
     const moved = changedDirectory(words)
     if (moved !== undefined) { state.folder = at(moved) ?? UNKNOWN; return }
     const wrapped = depth === 0 ? wrapper(words) : undefined
