@@ -488,13 +488,19 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.() }))
   const treeRunning = (): StopAgent[] => [rootSessionId, ...members.map(m => m.id)]
     .map(id => deps.agents.get(id)).filter((agent): agent is StopAgent => running(agent))
-  const waiting = new Set([...issued.values(), ...(rootIssued ? [root.agent!] : []), ...treeRunning()])
-  if (waiting.size > 0) {
-    await Promise.race([Promise.allSettled([...waiting].map(agent => agent.whenIdle())), sleep(settleMs)])
+  let late = false
+  const deadline = sleep(settleMs).then(() => { late = true })
+  let waiting = new Set([...issued.values(), ...(rootIssued ? [root.agent!] : []), ...treeRunning()])
+  let after: Awaited<ReturnType<typeof membersOf>>
+  for (;;) {
+    if (waiting.size > 0) await Promise.race([Promise.allSettled([...waiting].map(agent => agent.whenIdle())), deadline])
+    // A helper that started while the stop ran (its first step is gated) is reported too.
+    after = await membersOf(deps, rootSessionId)
+    waiting = new Set(treeRunning())
+    if (waiting.size === 0 || late) break
+    // The notice of a command this stop ended woke its agent just after it went idle: that step is gated too.
+    await Promise.race([sleep(20), deadline])
   }
-
-  // A helper that started while the stop ran (its first step is gated) is reported too.
-  const after = await membersOf(deps, rootSessionId)
   const known = new Set(members.map(m => m.id))
   const all = [...members, ...after.filter(m => !known.has(m.id))]
   deps.stops.addMembers(rootSessionId, all.filter(m => !known.has(m.id)).map(m => m.id))
