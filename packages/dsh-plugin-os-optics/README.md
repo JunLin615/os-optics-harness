@@ -96,6 +96,10 @@ The agent the user talks to is asked to write short progress updates while it wo
 
 On Windows every agent but Chat reads one more system-prompt section (`src/windows-shell-note.ts`): what Windows PowerShell 5.1, the shell of a stock Windows, does to redirected files, `2>&1` and a pipe cut with `Select-Object -First`, and how to write, read and shorten output instead. Other platforms get no section.
 
+## Blocked commands
+
+OS Optics never asks for approval, so a request for wider sandbox access is refused without a person seeing it. The runtime's texts assume one: a blocked command invites a retry with `sandbox_permissions`, and the refusal says the user rejected it and tells the agent to stop. While a conversation's approval policy is `never`, the plugin replaces both (`src/unattended-refusal.ts`): nobody can approve wider access, so write inside the working folder or go on without the step and say so.
+
 ## Command-line runtime
 
 The OS Optics launcher loads `os-optics-headless.patch.yml` and the adjacent
