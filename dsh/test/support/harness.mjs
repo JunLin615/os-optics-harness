@@ -3,6 +3,7 @@
 // the --json event stream, the persisted session trace, the stderr diagnostics and
 // an outbound-network log.
 
+import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import fs from 'node:fs'
@@ -136,6 +137,7 @@ export function runDsh({ testHome, args, env = {}, netlog = true, timeoutMs = 12
  * parsed --json events and the persisted session trace.
  */
 export async function runBrief({ testHome, brief, patches = [], env = {}, timeoutMs }) {
+  const composition = await dumpConfig({ testHome, patches, env })
   const run = await runDsh({
     testHome,
     args: ['--profile', 'headless', ...patches.flatMap((file) => ['--patch', file]), '--json', brief],
@@ -146,6 +148,7 @@ export async function runBrief({ testHome, brief, patches = [], env = {}, timeou
   const sessionId = events.find((e) => e.type === 'session')?.sessionId ?? null
   return {
     ...run,
+    composition,
     events,
     sessionId,
     final: events.find((e) => e.type === 'final') ?? null,
@@ -161,13 +164,14 @@ export async function runCatalogProbe({ testHome, profile = 'headless', patches 
   const probeFile = path.join(testHome.root, `catalog-probe-${profile}.json`)
   const probePatch = profile === 'headless' ? PROBE_PATCH : PROBE_PATCH_WEB
   const appArgs = profile === 'web' ? ['--no-open', '--host', '127.0.0.1', '--port', '0'] : []
+  const composition = await dumpConfig({ testHome, profile, patches: [...patches, probePatch], env: { ...env, OSO_PROBE_OUT: probeFile } })
   const run = await runDsh({
     testHome,
     args: ['--profile', profile, ...[...patches, probePatch].flatMap((file) => ['--patch', file]), ...appArgs],
     env: { ...env, OSO_PROBE_OUT: probeFile },
     timeoutMs,
   })
-  return { ...run, probe: fs.existsSync(probeFile) ? JSON.parse(fs.readFileSync(probeFile, 'utf8')) : null }
+  return { ...run, composition, probe: fs.existsSync(probeFile) ? JSON.parse(fs.readFileSync(probeFile, 'utf8')) : null }
 }
 
 /** Compose a profile without booting it (`--dump-config`). */
@@ -202,9 +206,13 @@ function readJsonLines(file) {
   return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
 }
 
-/** Runtime diagnostics that mean an overlay row did not apply as written. */
-export function patchWarnings(stderr) {
-  return stderr.split('\n').filter((line) => /^dsh: \[.*\] patch:/.test(line) || /did not activate|skipping profile bundle/.test(line))
+/**
+ * Fail unless every row of the run's overlays and profile layer applied. The runtime reports a row it skipped only
+ * on `--dump-config`, so `run.composition` is a dump of the same profile, overlays and environment.
+ */
+export function assertComposed(run) {
+  assert.equal(run.composition.code, 0, run.composition.stderr)
+  assert.equal(run.composition.stderr, '', 'composing the same overlays wrote diagnostics')
 }
 
 /** Outbound attempts other than loopback. */

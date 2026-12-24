@@ -4,11 +4,15 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  ADOPT_MODULE, KIT_PYTHON_ENV, MAX_COMMAND_CHARS, MAX_TOKENS, commandKeepsRequirements, installRunPublish, publishRequests,
-  resolveKitPython, shellTokens, type PublishOutcome, type RunPublishOptions,
+  ADOPT_MODULE, KIT_PYTHON_ENV, commandKeepsRequirements, installRunPublish, publishRequests,
+  resolveKitPython, type PublishOutcome, type RunPublishOptions,
 } from '../../src/run-publish.ts'
+import { MAX_COMMAND_CHARS, MAX_TOKENS, shellTokens } from '../../src/command-line.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import { DesignBindings, effectiveFolder, installDesignBinding } from '../../src/design-binding.ts'
+import { scriptRunner } from '../support/script-runner.ts'
+
+const WINDOWS = process.platform === 'win32'
 
 test('the Engine runs a command line wrote: --out-dir and the Project, resolved against the call\'s folder', () => {
   const at = '/w'
@@ -30,7 +34,7 @@ test('the Engine runs a command line wrote: --out-dir and the Project, resolved 
     ['python scripts/evaluate.py p.json --out-dir r', []],
     ['python -m os_optics_kit project run p.json --out-dir r', []],
   ]
-  for (const [command, expected] of cases) assert.deepEqual(publishRequests(command, at), expected, command)
+  for (const [command, expected] of cases) assert.deepEqual(publishRequests(command, at, 'linux'), expected, command)
   // A Windows path keeps its backslashes; a quoted operator is a word.
   assert.deepEqual(shellTokens('os-optics project run C:\\w\\p.json "a;b"'), [
     { word: 'os-optics' }, { word: 'project' }, { word: 'run' }, { word: 'C:\\w\\p.json' }, { word: 'a;b' }])
@@ -87,6 +91,104 @@ test('Windows launchers, quoted paths with spaces, the PowerShell call operator 
   }
 })
 
+test('PowerShell: continued lines, variables, Join-Path, loops and blocks', () => {
+  const W = 'C:\\Work Space'
+  const ps = (command: string) => publishRequests(command, W, 'win32', true)
+  const p = 'C:\\Work Space\\p.json'
+  const run = [{ runDir: 'C:\\Work Space\\run', project: p }]
+  for (const command of [
+    'os-optics project run p.json `\n  --out-dir run',
+    'os-optics project run p.json `\r\n  --out-dir `\r\n  "run"',
+    'os-optics project run "p.json" --out-dir "run\\"',
+    "$out = 'run'\nos-optics project run p.json --out-dir $out",
+    '$name = "run"; os-optics project run p.json --out-dir "${name}" 2>&1 | Select-Object -Last 5',
+    '$out = Join-Path $PWD "run"; os-optics project run p.json --out-dir $out',
+    "$out = (Join-Path $PWD 'run'); os-optics project run p.json --out-dir $out",
+    'os-optics project run p.json --out-dir (Join-Path $PWD run)',
+    'os-optics project run p.json --out-dir (Join-Path -Path . -ChildPath run) > log.txt',
+    'os-optics project run p.json --out-dir "$PWD\\run"',
+    "$py = 'C:\\py\\python.exe'; & $py -m os_optics project run p.json --out-dir run",
+    '$py = (Get-Command python).Source; & $py -m os_optics project run p.json --out-dir run',
+    '& $env:OSO_PY -m os_optics project run p.json --out-dir run',
+    '$o = os-optics project run p.json --out-dir run; $o | Select-Object -First 5',
+    '$o = (os-optics project run p.json --out-dir run) | Out-String',
+    'if (Test-Path p.json) { os-optics project run p.json --out-dir run } else { "no" }',
+    '# a comment; os-optics project run x.json --out-dir y\nos-optics project run p.json --out-dir run # done',
+    'powershell -Command "os-optics project run p.json --out-dir run\\"',
+    'Set-Location "C:\\Work Space\\"; os-optics project run p.json --out-dir run',
+  ]) assert.deepEqual(ps(command), run, command)
+  // One run per value of a loop that is written out.
+  const three = ['a', 'b'].map(n => ({ runDir: `C:\\Work Space\\runs\\${n}`, project: `C:\\Work Space\\${n}.json` }))
+  assert.deepEqual(ps("foreach ($n in 'a','b') { os-optics project run \"$n.json\" --out-dir \"runs\\$n\" }"), three)
+  assert.deepEqual(ps("foreach ($n in @('a', \"b\")) {\n  os-optics project run \"$n.json\" `\n    --out-dir runs/$n\n}"), three)
+  assert.deepEqual(ps('foreach ($i in 1..2) { os-optics project run p.json --out-dir (Join-Path runs "r$i") }'),
+    [1, 2].map(i => ({ runDir: `C:\\Work Space\\runs\\r${i}`, project: p })))
+  // A project the line does not show is left out; the Kit reads it from the run.
+  assert.deepEqual(ps('foreach ($f in Get-ChildItem *.json) { os-optics project run $f.FullName --out-dir run }'), [{ runDir: 'C:\\Work Space\\run' }])
+  // A folder the line does not show names no run.
+  for (const command of [
+    'os-optics project run p.json --out-dir $env:OUT', 'os-optics project run p.json --out-dir $out', 'os-optics project run p.json --out-dir "$(Get-Date)"',
+    '$out = Get-Content dir.txt; os-optics project run p.json --out-dir $out', "$out = 'a'; $out += 'b'; os-optics project run p.json --out-dir $out",
+    'cd $env:TEMP; os-optics project run p.json --out-dir run', "'os-optics project run p.json --out-dir run'",
+    "@'\nos-optics project run p.json --out-dir run\n'@ | Set-Content x.ps1", 'foreach ($i in 1..9999) { os-optics project run p.json --out-dir "r$i" }',
+  ]) assert.deepEqual(ps(command), [], command)
+  // Unclosed quotes and brackets, and deep nesting, end quietly.
+  for (const command of ['"', "os-optics 'x", '(', '{'.repeat(4000), '('.repeat(4000), '$(', '`', '$', '@"\n', 'foreach ($x in']) assert.deepEqual(ps(command), [], command.slice(0, 20))
+})
+
+test('bash: runs behind other words, continued lines, here-documents, comments, variables and loops', () => {
+  const sh = (command: string) => publishRequests(command, '/w', 'linux')
+  const run = [{ runDir: '/w/r', project: '/w/p.json' }]
+  const document = JSON.stringify({ surfaces: Array.from({ length: 400 }, (_, i) => ({ id: `s${i}`, note: "it's; a | b" })) }, null, 1)
+  assert.ok(document.length > MAX_COMMAND_CHARS)
+  for (const command of [
+    'timeout 600 os-optics project run p.json --out-dir r',
+    'MPLBACKEND=Agg timeout -k 5 --signal=INT 10m os-optics project run p.json --out-dir r',
+    'time os-optics project run p.json --out-dir r',
+    'nohup nice -n 5 os-optics project run p.json --out-dir r > r.log 2>&1',
+    'env A=1 B=2 os-optics project run p.json --out-dir r',
+    'uv run os-optics project run p.json --out-dir r',
+    'os-optics project run p.json \\\n  --progress none \\\n  --out-dir r',
+    'timeout 600 os-optics project run p.json \\\r\n  --out-dir \\\r\n  r',
+    `cat > p.json <<'EOF'\n${document}\nEOF\nos-optics project run p.json --out-dir r`,
+    "python3 - <<PY && os-optics project run p.json --out-dir r\nprint('don\\'t')\nPY",
+    "# don't overwrite the earlier run; os-optics project run x.json --out-dir y\nos-optics project run p.json --out-dir r # it's done",
+    '# as before \\\nos-optics project run p.json --out-dir r',
+    'OUT=r; os-optics project run p.json --out-dir "$OUT"',
+    'export BASE=/w OUT=r && os-optics project run ${BASE}/p.json --out-dir "$BASE/$OUT"',
+    'PY=/v/bin/python; $PY -m os_optics project run p.json --out-dir "$PWD/r"',
+    '"$HOME/v/bin/os-optics" project run p.json --out-dir r',
+    'if os-optics project run p.json --out-dir r; then echo ok; else echo no; fi',
+    'if [ -f p.json ]; then os-optics project run p.json --out-dir r; fi',
+    '! os-optics project run p.json --out-dir r',
+    '(cd sub && ls); os-optics project run p.json --out-dir r',
+    '(cd / && cd w && os-optics project run p.json --out-dir r)',
+    'result=$(os-optics project run p.json --out-dir r 2>&1); echo "$result" | tail -3',
+    'echo "$(cd sub; echo ")")" && os-optics project run p.json --out-dir r',
+    "bash -lc 'cd /w && os-optics project run p.json --out-dir r'",
+    "timeout 60 bash -c 'OUT=r; os-optics project run p.json --out-dir $OUT'",
+  ]) assert.deepEqual(sh(command), run, command.slice(0, 200))
+  // One run per value of a loop that is written out.
+  const each = (...names: string[]) => names.map(n => ({ runDir: `/w/runs/${n}`, project: `/w/${n}.json` }))
+  const body = 'os-optics project run "$n.json" --out-dir "runs/${n}"'
+  assert.deepEqual(sh(`for n in a b; do ${body}; done`), each('a', 'b'))
+  assert.deepEqual(sh(`for n in a b\ndo\n  mkdir -p runs\n  if ! ${body}; then\n    break\n  fi\ndone | tail; n=c; ${body}`), each('a', 'b', 'c'))
+  for (const list of ['1 2 3', '{1..3}', '$(seq 3)', '$(seq 1 3)', '{1,2,3}', '$NAMES']) {
+    assert.deepEqual(sh(`NAMES="1 2 3"; for n in ${list}; do ${body}; done`), each('1', '2', '3'), list)
+  }
+  assert.deepEqual(sh('for a in x y; do for b in 1 2; do os-optics project run p.json --out-dir $a$b; done; done; os-optics project run p.json --out-dir z')
+    .map(r => r.runDir), ['/w/x1', '/w/x2', '/w/y1', '/w/y2', '/w/z'])
+  // Many runs on one line.
+  assert.equal(sh(Array.from({ length: 20 }, (_, i) => `os-optics project run p${i}.json --progress none --out-dir r${i} > r${i}.log 2>&1`).join('\n')).length, 20)
+  // A folder the line does not show names no run, nor does text that is no command.
+  for (const command of ['os-optics project run p.json --out-dir $OUT', 'os-optics project run p.json --out-dir "$(mktemp -d)"',
+    'os-optics project run p.json --out-dir "${OUT:-r}"', 'cd "$DIR" && os-optics project run p.json --out-dir r', 'for f in *.json; do os-optics project run $f --out-dir runs/$f; done',
+    "cat > run.sh <<'EOF'\nos-optics project run p.json --out-dir r\nEOF", 'echo "os-optics project run p.json --out-dir r"',
+    'timeout 600', 'env', 'for n in', 'for n in a; do', '$(', '"$(', '`', '${', '$', '((((', '))))']) assert.deepEqual(sh(command), [], command)
+  // PowerShell's here-string is input too.
+  assert.deepEqual(publishRequests(`@'\n${document}\n'@ | Set-Content p.json\nos-optics project run p.json --out-dir r`, '/w', 'linux', true), run)
+})
+
 test('parsing is bounded: a long line gives nothing, a command cut at the token bound is dropped', () => {
   const tail = ' && os-optics project run p.json --out-dir r'
   assert.deepEqual(publishRequests(`echo ${'x'.repeat(MAX_COMMAND_CHARS)}${tail}`, '/w', 'linux'), [])
@@ -95,7 +197,7 @@ test('parsing is bounded: a long line gives nothing, a command cut at the token 
   // `echo` + n words + the 7 tokens of the tail.
   assert.deepEqual(publishRequests(`echo ${words(MAX_TOKENS - 8)}${tail}`, '/w', 'linux'), [{ runDir: '/w/r', project: '/w/p.json' }])
   assert.deepEqual(publishRequests(`echo ${words(MAX_TOKENS - 7)}${tail}`, '/w', 'linux'), [])
-  assert.equal(shellTokens(words(500)).length, MAX_TOKENS)
+  assert.equal(shellTokens(words(MAX_TOKENS + 1)).length, MAX_TOKENS)
 })
 
 test('the status contract variable on the line: only `requirements` keeps the default contract', () => {
@@ -110,7 +212,7 @@ test('the status contract variable on the line: only `requirements` keeps the de
   }
 })
 
-test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s interpreter, the packaged bundle\'s', async () => {
+test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s interpreter, the packaged bundle\'s', { skip: WINDOWS && 'POSIX programs; the next test has the Windows ones' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oso-kitpy-'))
   const exe = (path: string, text = '#!/bin/sh\n') => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, text, { mode: 0o755 }) }
   assert.deepEqual((await resolveKitPython({ env: { [KIT_PYTHON_ENV]: '/x/python', PATH: '' } }))?.file, '/x/python')
@@ -133,6 +235,15 @@ test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s in
   assert.equal(posix?.file, join(root, 'runtime/python/bin/python3'))
   assert.deepEqual(posix?.args, ['-s', '-P'])
   assert.deepEqual(posix?.unsetEnv, ['PYTHONHOME', 'PYTHONPATH'])
+})
+
+test('the Kit\'s Python on Windows: the environment beside the Kit, the packaged bundle\'s', async () => {
+  if (WINDOWS) {
+    const scripts = join(mkdtempSync(join(tmpdir(), 'oso-kitpy-')), 'venv', 'Scripts')
+    mkdirSync(scripts, { recursive: true })
+    for (const name of ['os-optics-kit.exe', 'python.exe']) writeFileSync(join(scripts, name), '')
+    assert.equal((await resolveKitPython({ env: { PATH: scripts } }))?.file.toLowerCase(), join(scripts, 'python.exe').toLowerCase())
+  }
   const win = await resolveKitPython({ env: { OS_OPTICS_ROOT: 'C:\\OS Optics', PATH: '' }, platform: 'win32', exists: async () => true })
   assert.match(win!.file, /python\.exe$/)
   assert.deepEqual(win?.args, ['-s', '-P'])
@@ -164,19 +275,34 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
   const python = fakeKitPython(dir, options.answer, options.delayS)
   let listener: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
   let before: ((exec: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  const runner = scriptRunner()
   const outcomes: PublishOutcome[] = []
   const skipped: { runDir: string; reason: string }[] = []
   const warnings: string[] = []
   const lead = { id: 'S-lead', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }
   const helper = { id: 'S-h', session: { header: { id: 'S-h', origin: 'subagent', parentSession: 'S-lead', agentPreset: 'os-optics-commander' } }, ctx: {} }
   const sessions = new Map<string, unknown>([['S-lead', lead.session], ['S-h', helper.session]])
+  /** The runtime's background jobs: `end` settles one, as `dsh-jobs` tells its subscribers. */
+  const jobs = {
+    views: new Map<string, { id: string; status: string; exitCode?: number }>(),
+    listeners: [] as ((event: any) => void)[],
+    get: (id: string) => jobs.views.get(id) ?? { id, status: 'running' },
+    events: { subscribe: (_filter: unknown, listener: (event: any) => void) => { jobs.listeners.push(listener) } },
+    end: (id: string, status: string, exitCode?: number) => {
+      const job = { id, status, ...(exitCode === undefined ? {} : { exitCode }) }
+      jobs.views.set(id, job)
+      for (const listener of jobs.listeners) listener({ type: 'settled', job })
+    },
+  }
   const publisher = installRunPublish({
+    inject: (_names: string[], callback: (child: any) => void) => { callback({ jobs, effect: (run: () => void) => { run() } }) },
     get: (name: string) => (name === 'sessions' ? { get: (id: string) => sessions.get(id) }
       : name === 'workingDirectory' ? { get: () => ws } : undefined),
     on: (event: string, l: any) => { if (event === 'tools/pre-execute') before = l; else listener = l },
     logger: { warn: (m: string) => { warnings.push(m) }, info: () => {} },
   } as never, {
     env: { [KIT_PYTHON_ENV]: python, PATH: process.env.PATH, DSH_SESSION_ID: 'S-stale', DSH_OSO_DESIGN_ID: 'd-stalestale00' },
+    ...(runner === undefined ? {} : { run: runner }),
     onPublished: (o) => { outcomes.push(o) },
     onSkipped: (skip) => { skipped.push(skip) },
     ...options,
@@ -201,7 +327,7 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
     await publisher.idle()
     return decision
   }
-  return { dir, ws, python, publisher, call, run, outcomes, skipped, warnings, lead, helper }
+  return { dir, ws, python, publisher, call, run, jobs, outcomes, skipped, warnings, lead, helper }
 }
 
 /**
@@ -272,12 +398,9 @@ test('publication never holds the call; one in flight per run directory; a slow 
   await slow.call('os-optics project run p.json --out-dir r')
   await slow.call('os-optics project run p.json --out-dir ./r/')
   assert.ok(Date.now() - started < 400, 'the calls returned before the publisher answered')
-  assert.deepEqual(slow.publisher.running, [join(slow.ws, 'r')])
+  assert.deepEqual(slow.publisher.running, [WINDOWS ? join(slow.ws, 'r').toLowerCase() : join(slow.ws, 'r')])
   await slow.publisher.idle()
-  assert.equal(calls(slow.dir).length, 1, 'at most one publication in flight per run directory')
-  await slow.call('os-optics project run p.json --out-dir r')
-  await slow.publisher.idle()
-  assert.equal(calls(slow.dir).length, 2, 'a later run of the same folder is handed over again (the Kit dedupes)')
+  assert.equal(calls(slow.dir).length, 2, 'the calls that came meanwhile are handed over once more (the Kit dedupes)')
   const late = publisherIn({ delayS: 2, timeoutMs: 200 })
   await late.call('os-optics project run p.json --out-dir r')
   await late.publisher.idle()
@@ -290,6 +413,48 @@ test('publication never holds the call; one in flight per run directory; a slow 
   await none.call('os-optics project run p.json --out-dir r')
   await none.publisher.idle()
   assert.match(String((none.outcomes[0] as { failed?: string }).failed), /no Python of the OS Optics Kit/)
+})
+
+test('the runs of a loop are published one at a time and in order; a folder run again meanwhile is not lost', async () => {
+  let running = 0
+  let most = 0
+  const begun: string[] = []
+  const p = publisherIn({ run: async (_bin, args) => {
+    begun.push(args[2]!.slice(-1))
+    most = Math.max(most, ++running)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    running--
+    return { exit: 0, stdout: '{"status":"PUBLISHED"}', stderr: '' }
+  } })
+  const r = (n: number) => join(p.ws, `r${n}`)
+  await p.run('for n in 5 4 3 2 1; do os-optics project run p.json --out-dir r$n; done', { during: () => { for (let n = 1; n <= 5; n++) writeRun(r(n)) } })
+  assert.deepEqual(begun, ['5', '4', '3', '2', '1'])
+  assert.equal(most, 1)
+  // The folder is written again while its first run is being published.
+  begun.length = 0
+  const again = (id: string) => ({ name: 'bash', callId: id, arguments: { command: 'os-optics project run p.json --out-dir r1' }, agent: p.lead })
+  for (const id of ['a', 'b']) {
+    await p.publisher.beforeCall(again(id))
+    writeRun(r(1))
+    p.publisher.afterCall(again(id), { isError: false, value: { cwd: p.ws, exitCode: 0 } })
+    while (begun.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+  }
+  await p.publisher.idle()
+  assert.deepEqual(begun, ['1', '1'])
+  // Another conversation does not wait.
+  most = 0
+  const other = { id: 'S-other', session: { header: { id: 'S-other' } }, ctx: {} }
+  await Promise.all([p.call('os-optics project run p.json --out-dir r1'), p.call('os-optics project run p.json --out-dir r2', {}, other)])
+  await p.publisher.idle()
+  assert.equal(most, 2)
+})
+
+test('one failed run of a line does not hide the others', async () => {
+  const p = publisherIn()
+  const r = (name: string) => join(p.ws, name)
+  // The last design is refused (65): the line's exit code is that run's alone.
+  await p.run('for n in a b c; do os-optics project run $n.json --out-dir $n; done', { exit: 65, during: () => { writeRun(r('a')); writeRun(r('b'), 'FAILED') } })
+  assert.deepEqual(handed(p.dir), [r('a')])
 })
 
 // ---- which calls are handed over: fresh manifests, exit codes, contracts, cancellation, working folders, bindings
@@ -342,6 +507,32 @@ test('a real error, a stale or reused folder, another status contract and a canc
   await p.call('os-optics project run p.json --out-dir r', { exitCode: 1 })
   await p.publisher.idle()
   assert.deepEqual(calls(p.dir), [])
+})
+
+test('a run that goes on in the background is published when its job ends', async () => {
+  const p = publisherIn()
+  const command = 'os-optics project run p.json --out-dir r'
+  const r = join(p.ws, 'r')
+  // Past its time limit the shell tool hands the command over to a job and answers at once.
+  await p.run(command, { exit: null, value: { kind: 'promoted', jobId: 'bash-1', exitCode: undefined } })
+  assert.deepEqual(handed(p.dir), [])
+  writeRun(r)
+  p.jobs.end('other', 'completed', 0)
+  p.jobs.end('bash-1', 'completed', 1)
+  await p.publisher.idle()
+  assert.deepEqual(handed(p.dir), [r], 'a missed target too')
+  p.jobs.end('bash-1', 'completed', 1)
+  // Started there, and ended before the call's result came.
+  await p.run(command, { value: { kind: 'background', jobId: 'bash-2', exitCode: undefined }, during: () => { writeRun(r); p.jobs.end('bash-2', 'completed', 0) } })
+  assert.equal(handed(p.dir).length, 2)
+  // Stopped, failed, or without a new run: nothing.
+  for (const [id, status, exit, write] of [['bash-3', 'killed', undefined, true], ['bash-4', 'completed', 3, true], ['bash-5', 'completed', 0, false]] as const) {
+    await p.run(command, { value: { kind: 'background', jobId: id, exitCode: undefined } })
+    if (write) writeRun(r)
+    p.jobs.end(id, status, exit)
+    await p.publisher.idle()
+  }
+  assert.equal(handed(p.dir).length, 2)
 })
 
 test('relative folders resolve against the call\'s workdir (itself against the Session\'s folder)', async () => {
@@ -420,7 +611,7 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
       get: (name: string) => (name === 'workingDirectory' ? { get: (session: { header: { cwd: string } }) => session.header.cwd } : undefined),
       on: (event: string, listener: any) => { if (event === 'tools/pre-execute') pre.push(listener); else if (event === 'tools/post-execute') posts.push(listener) },
       inject: (_names: string[], callback: (child: any) => void) => callback({
-        tools: { register: () => () => {} }, connection: { fetch: { register: () => async () => {} } }, effect: (run: () => void) => { run() },
+        jobs: { events: { subscribe: () => {} } }, tools: { register: () => () => {} }, connection: { fetch: { register: () => async () => {} } }, effect: (run: () => void) => { run() },
       }),
     }
     const store = new DesignBindings()
@@ -436,7 +627,7 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
     const chain = (index: number): Promise<unknown> => (index < pre.length ? pre[index]!(exec, () => chain(index + 1)) : Promise.resolve({ kind: 'allow' }))
     assert.deepEqual(await chain(0), { kind: 'allow' })
     const dir = effectiveFolder(store, 'S-lead')!
-    assert.match(dir, /designs\/[^/]+\/s1$/)
+    assert.match(dir, /designs[\\/][^\\/]+[\\/]s1$/)
     writeRun(join(dir, 'r'))
     const result = { isError: false, value: { cwd: dir, exitCode: 0 } }
     const after = (index: number): Promise<unknown> => (index < posts.length ? posts[index]!(exec, result, () => after(index + 1)) : Promise.resolve({ kind: 'accept' }))

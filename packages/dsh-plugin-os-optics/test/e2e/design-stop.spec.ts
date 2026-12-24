@@ -148,12 +148,12 @@ test('Chinese, dark, a compact window and the minimized pill', async ({ browser 
     expect(await barProblems(page)).toEqual([])
     await shot(page, 'zh-dark-900')
 
-    // Minimized: the pill carries the compact control (full name as its accessible name).
+    // Minimized: the pill carries the compact control (its accessible name starts with the visible label).
     await page.locator('[data-os-optics-mode-button="minimized"]').click()
     const pill = page.locator('[data-os-optics-pill] [data-os-optics-stop-design]')
     await expect(pill).toBeVisible()
     await expect(pill).toHaveText(designStopZh['stop.wholeShort'])
-    await expect(pill).toHaveAttribute('aria-label', designStopZh['stop.whole'])
+    await expect(pill).toHaveAttribute('aria-label', designStopZh['stop.wholePill'])
     await expect(bar).toBeHidden()
     await shot(page, 'zh-dark-pill')
     await pill.click()

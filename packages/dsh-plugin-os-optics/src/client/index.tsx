@@ -41,7 +41,7 @@ import { diagnosticsText } from './diagnostics.ts'
 import { layoutStorage, readViewerLayout } from './viewer-layout.ts'
 import {
   OsOpticsBrandMark, OsOpticsBrandName, SESSION_SLOT, WorkbenchPanel, WorkbenchSession,
-  type FocusReport, type RunStatus, type WorkbenchControls,
+  type FocusReport, type WorkbenchControls,
 } from './Workbench.tsx'
 import { bindDesignMode, type DesignMode, type DesignModeView } from './design-mode.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-settings-models/client'
@@ -59,6 +59,7 @@ import { HIDDEN as DESIGN_BINDING_HIDDEN, boundDesignOf, installDesignBindingCli
 import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
 import { DESIGN_BINDING_CSS } from './design-binding-styles.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
+import type { RunStatus } from './run-status.ts'
 import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
 import { startAfterNewSession, watchNewSession } from './new-session.ts'
 

@@ -97,6 +97,15 @@ test('a job is reported as the meter measured it, and what never started costs n
   for (const [i, argv] of [['bash', '-c', 'os-optics project run project.json; python3 measure.py'], ['python3', 'driver.py', 'os-optics', 'project', 'run'],
     ['os-optics', 'project', 'run', 'project.json', '--status-contract', 'execution'], ['./os-optics', 'project', 'run', 'project.json']].entries()) assert.deepEqual(await asked(`w${i}`, argv), [])
 
+  // A job inherits the contract of this process, and another contract gives the codes other meanings.
+  const before = process.env.OS_OPTICS_STATUS_CONTRACT
+  t.after(() => { if (before === undefined) delete process.env.OS_OPTICS_STATUS_CONTRACT; else process.env.OS_OPTICS_STATUS_CONTRACT = before })
+  for (const [contract, exits] of [['execution', []], ['aggregate', []], ['Requirements', [1, 2]], ['', [1, 2]]] as const) {
+    process.env.OS_OPTICS_STATUS_CONTRACT = contract
+    assert.deepEqual(await asked(`c-${contract}`, ['os-optics', 'project', 'run', 'project.json']), exits, contract)
+  }
+  delete process.env.OS_OPTICS_STATUS_CONTRACT
+
   const refused = await run('j3', 'refused')
   assert.deepEqual([refused.receipt.status, refused.receipt.user_us, refused.receipt.system_us, refused.receipt.verified], ['failed', 0, 0, true])
   await assert.rejects(run('j4', 'lost'), { code: 'STATE_CORRUPT' }, 'an unknown charge is never reported as none')

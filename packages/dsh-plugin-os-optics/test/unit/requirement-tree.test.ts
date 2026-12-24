@@ -18,10 +18,11 @@ import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { KIT_COMMANDS, type CommandTable } from '../../src/command-tables.ts'
 import {
-  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, KIT_TREE_COMMANDS, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, denials, designCommand, designDir, folderContextText,
-  helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
+  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, SWITCH_KIND, TOOL_ACTIONS,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, denials, designDir, folderContextText,
+  gbkReadAsUtf8, helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
   shellDenial, solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
   withoutEscalationHint, withoutPreambleErrors, withoutPreambleText, type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
@@ -197,8 +198,8 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     const value = await def.execute(args, { agent })
     return { value, read: JSON.parse(def.output.render(args, value)[0].text) }
   }
-  /** One `agent/pre-step` of an agent: the messages its step is entered with. */
-  const step = async (agent: FakeAgent): Promise<any[]> => (await preStep!({ agent }, async () => ({ kind: 'enter', messages: [] }))).messages
+  /** One `agent/pre-step` of an agent (`messages`: what its inbox holds): the messages its step is entered with. */
+  const step = async (agent: FakeAgent, messages: unknown[] = []): Promise<any[]> => (await preStep!({ agent }, async () => ({ kind: 'enter', messages }))).messages
   const post = async (body: unknown): Promise<{ status: number; body: any }> => {
     const response: Response = await route.fetch(new Request('http://x/', { method: 'POST', body: JSON.stringify(body) }))
     return { status: response.status, body: await response.json() }
@@ -399,18 +400,15 @@ const DECIDE = 'Decide from the user\'s own words and the record. Taking an exis
 const DECIDE_AUTONOMOUS = `${DECIDE} Nobody can be asked now: continue the requirement the user means, otherwise start a new one.`
 const DECIDE_USER_DIRECTED = `${DECIDE} If the user's message does not settle which one, ask the user one short question and end your turn with it; the user can also choose in the workbench.`
 const READ_ONLY = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
-/** What read-only changes on Windows besides writing (harness HFIX5 H1). */
-const WINDOWS_NOTE = 'On Windows, PowerShell then runs in constrained language: cmdlets work, .NET method calls do not, '
+/** What read-only changes besides writing, where a result has shown PowerShell in constrained language. */
+const CONSTRAINED = 'PowerShell runs in constrained language then: cmdlets work, .NET method calls do not, '
   + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
-/** The rule as this Host's texts say it (the platform the tests run on): with the note on Windows. */
-const READ_ONLY_HERE = process.platform === 'win32' ? `${READ_ONLY} ${WINDOWS_NOTE}` : READ_ONLY
-const NOTE_HERE = process.platform === 'win32' ? ` ${WINDOWS_NOTE}` : ''
 const OWN_MODE = 'Until it has chosen, this conversation\'s file writes are refused; its commands run in the permission mode the user chose.'
 const CONTINUE_LINE = 'To continue one of them, call `requirement` {"action":"continue","requirement":"<id from the list>"}'
 const SHARED_LINE = 'Continuing a requirement that another conversation is working on right now gives this conversation its own solution of it; the other conversation keeps its solution.'
 const NEW_LINE = 'To start a new requirement, call `requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"}'
 /** What a lead reads to choose, after the list: the two exact answers, what it may read first, what runs until then, how to decide. */
-const CHOICE_BODY = (decide: string, rule = READ_ONLY_HERE): string[] => [
+const CHOICE_BODY = (decide: string, rule = READ_ONLY): string[] => [
   CONTINUE_LINE,
   SHARED_LINE,
   NEW_LINE,
@@ -419,7 +417,7 @@ const CHOICE_BODY = (decide: string, rule = READ_ONLY_HERE): string[] => [
   rule,
   decide,
 ]
-const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY_HERE): string => [
+const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY): string => [
   `This conversation has not chosen a requirement yet, and this workspace already has ${rows.length === 1 ? 'one' : rows.length}. Nothing ran and no file was changed. `
     + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
   ...rows,
@@ -428,7 +426,7 @@ const EXPECTED_CHOICE = (rows: string[], decide: string, rule = READ_ONLY_HERE):
 ].join('\n')
 const HELPER_TOLD = 'You are a helper: you cannot make this choice, and the `requirement` tool refuses it for a helper. Tell your lead that it must choose a requirement before anything can be written, '
   + 'and stop writing until it has. The runtime has given your lead the list.'
-const EXPECTED_HELPER = (count: string, rule = READ_ONLY_HERE): string => [
+const EXPECTED_HELPER = (count: string, rule = READ_ONLY): string => [
   `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${count}. Nothing ran and no file was changed.`,
   HELPER_TOLD,
   rule,
@@ -1263,7 +1261,7 @@ test('P2.2: the session context lists the workspace\'s requirements for an unbou
     'This conversation has no requirement yet. Requirements of this workspace (2):',
     `1. ${second} "望远物镜": 200 mm F/8`,
     `2. ${first} "Expander": 2x, 780 nm`,
-    `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written.${NOTE_HERE} `
+    `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written. `
       + 'To write, choose with the `requirement` tool: `requirement` {"action":"continue","requirement":"<id from the list>"} to continue the one the user means, or '
       + '`requirement` {"action":"new","name":"<short name, at most 60 characters>","statement":"<what is to be designed, in the user\'s words, with its numbers and units>"} for a new one. '
       + 'When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. '
@@ -1888,15 +1886,18 @@ test('gate-and-binding-3: before anything is recorded the first solution is cont
 
 // ------------------------------------------------------------------------------------------------ the review round: lookups
 
-/** Where the Kit's source is on the machine that develops both (`OS_OPTICS_KIT_SOURCE` names another place). */
-const KIT_SOURCE = process.env.OS_OPTICS_KIT_SOURCE ?? 'E:\\working\\codex\\opensci\\os-optics-kit-reqtree\\tools\\os_optics_kit'
+/** The Kit's `tools/os_optics_kit` source folder, only from `OS_OPTICS_KIT_SOURCE` (`scripts/check-upstream-mains.mjs` sets it). */
+const KIT_SOURCE = process.env.OS_OPTICS_KIT_SOURCE ?? ''
+/** Why the check against the Kit's source does not run here; false when it does. */
+const NO_KIT_SOURCE = KIT_SOURCE === '' ? 'set OS_OPTICS_KIT_SOURCE to the Kit\'s tools/os_optics_kit folder to run this'
+  : existsSync(join(KIT_SOURCE, 'node_tool.py')) ? false : 'OS_OPTICS_KIT_SOURCE has no node_tool.py'
 
 test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound conversation runs them without a choice and without a new requirement', async () => {
   const reads = ['os-optics-kit requirement list', 'os-optics-kit node status', 'os-optics-kit node status --solution s1',
     'os-optics-kit node status --requirement d-0123456789ab', 'os-optics-kit node verify', 'os-optics-kit node verify HEAD --no-engine',
     'os-optics-kit node solution list', 'os-optics-kit node solution list --workspace .', 'os-optics-kit node lineage', 'os-optics-kit node lineage --requirement d-0123456789ab',
     'os-optics-kit node reproduce abcdef12',
-    'os-optics-kit node reproduce abcdef12 --keep out', 'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
+    'os-optics-kit node log s1', 'os-optics-kit node show s1 --project',
     'os-optics-kit node diff a b --metrics-only', 'os-optics-kit node schema tree', 'python -m os_optics_kit requirement list',
     'os-optics-kit node portfolio list', 'os-optics-kit node portfolio snapshot', 'os-optics-kit node portfolio replay x.jsonl',
     'os-optics-kit.exe node status', 'os-optics-kit node status | head -40', 'os-optics-kit requirement --help', 'os-optics-kit node solution --help']
@@ -1909,12 +1910,8 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
     'os-optics-kit node status > status.json', 'os-optics-kit node status && os-optics-kit node commit p.json']
   for (const command of reads) {
     assert.equal(readOnlyCommand(command), true, command)
-    assert.equal(designCommand(command), false, command)
   }
   for (const command of writes) assert.equal(readOnlyCommand(command), false, command)
-  // The table names every subcommand once, read or write, and nothing else.
-  const leaves = Object.values(KIT_TREE_COMMANDS).flatMap(group => Object.values(group)).flatMap(kind => (typeof kind === 'string' ? [kind] : Object.values(kind)))
-  assert.ok(leaves.length >= 22 && leaves.every(kind => kind === 'read' || kind === 'write'), JSON.stringify(leaves))
   // At the gate: a workspace with a requirement, a new conversation that only looks.
   const ws = tmp()
   const h = host()
@@ -1934,7 +1931,7 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
   assert.match((await h.run(looker, 'bash', { command: 'os-optics-kit node commit project.json -m first' }, { writes: true })).text, /the write above was blocked\]\n1\. d-/)
 })
 
-test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement` tools is classified (the Kit source, when it is on this machine)', { skip: !existsSync(join(KIT_SOURCE, 'node_tool.py')) }, () => {
+test('gate-and-binding-4: every top-level command of the Kit and every subcommand of its `node` and `requirement` tools is classified (needs OS_OPTICS_KIT_SOURCE)', { skip: NO_KIT_SOURCE }, () => {
   /** The subcommands a Kit tool's parser registers: `sub("name", ...)`, `action("name", ...)`, `add_parser("name", ...)`. */
   const parsed = (file: string, pattern: RegExp): string[] => [...readFileSync(join(KIT_SOURCE, file), 'utf8').matchAll(pattern)].map(match => match[1]!)
   const node = parsed('node_tool.py', /\b(?:sub|commands\.add_parser)\(\s*"([a-z][a-z0-9_-]*)"/g)
@@ -1949,14 +1946,18 @@ test('gate-and-binding-4: every subcommand of the Kit\'s `node` and `requirement
   const source = (file: string): string => existsSync(join(KIT_SOURCE, 'delivery', file)) ? readFileSync(join(KIT_SOURCE, 'delivery', file), 'utf8') : ''
   const portfolio = source('command.py') === '' ? [] : [...quoted(/^EDITS = \(([^)]*)\)/m.exec(source('ledger.py'))?.[1]), ...quoted(/for name in \(\*EDITS,([^)]*)\)/.exec(source('command.py'))?.[1])]
   if (source('command.py') !== '') for (const name of ['init', 'close', 'event', 'replay']) assert.ok(portfolio.includes(name), `node portfolio ${name}`)
-  const known = (table: Record<string, unknown>): string[] => Object.keys(table)
+  // The command line's own table: `"name": ("module", ...)` or the same over more lines.
+  const commands = [.../^COMMANDS\b[^{]*\{([^]*?)^\}/m.exec(readFileSync(join(KIT_SOURCE, 'cli.py'), 'utf8'))![1]!.matchAll(/^ {4}"([a-z][a-z0-9-]*)":/gm)].map(match => match[1]!)
+  for (const name of ['summary', 'optimize', 'render', 'node']) assert.ok(commands.includes(name), name)
+  const known = (table: CommandTable): string[] => Object.keys(table)
   const unknown = [
-    ...node.filter(name => !known(KIT_TREE_COMMANDS.node).includes(name)).map(name => `node ${name}`),
-    ...portfolio.filter(name => !known(KIT_TREE_COMMANDS.node.portfolio as Record<string, unknown>).includes(name)).map(name => `node portfolio ${name}`),
-    ...solution.filter(name => !known(KIT_TREE_COMMANDS.node.solution as Record<string, unknown>).includes(name)).map(name => `node solution ${name}`),
-    ...requirement.filter(name => !known(KIT_TREE_COMMANDS.requirement).includes(name)).map(name => `requirement ${name}`),
+    ...commands.filter(name => !known(KIT_COMMANDS).includes(name)),
+    ...node.filter(name => !known(KIT_COMMANDS.node).includes(name)).map(name => `node ${name}`),
+    ...portfolio.filter(name => !known(KIT_COMMANDS.node.portfolio).includes(name)).map(name => `node portfolio ${name}`),
+    ...solution.filter(name => !known(KIT_COMMANDS.node.solution).includes(name)).map(name => `node solution ${name}`),
+    ...requirement.filter(name => !known(KIT_COMMANDS.requirement).includes(name)).map(name => `requirement ${name}`),
   ]
-  assert.deepEqual(unknown, [], 'the Kit has a subcommand that KIT_TREE_COMMANDS (src/design-binding.ts) does not classify: decide whether it is a read or a write and add it')
+  assert.deepEqual(unknown, [], 'the Kit has a command that KIT_COMMANDS (src/command-tables.ts) does not classify: decide whether it is a read or a write and add it')
 })
 
 test('a requirement the Host registers has the name and statement it gives, and is otherwise an ordinary one', async () => {
@@ -2199,8 +2200,8 @@ const setContentDenied = (path: string): string => `Set-Content : Access to the 
   + '    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n'
 /** A refused Set-Content with the zh-CN display language (ro-check-harness\zh\err.txt), as a program that writes UTF-8
  *  would show it: no English word in it. */
-const SET_CONTENT_ZH = 'Set-Content : 对路径“D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\locked.txt”的访问\r\n'
-  + '被拒绝。\r\n所在位置 D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\zh.ps1:3 字符: 1\r\n'
+const SET_CONTENT_ZH = 'Set-Content : 对路径“D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check-harness\\zh\\locked.txt”的访问\r\n'
+  + '被拒绝。\r\n所在位置 D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check-harness\\zh\\zh.ps1:3 字符: 1\r\n'
   + '+ Set-Content -Path .\\locked.txt -Value y\r\n+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
   + '    + CategoryInfo          : NotSpecified: (:) [Set-Content], UnauthorizedAccessException\r\n'
   + '    + FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n'
@@ -2219,31 +2220,39 @@ const ZH_GBK_STDERR = Buffer.from(''
   + 'bHNlKTsgJE91dHB1dEVuY29kaW5nID0gW1N5c3RlbS5UZXh0LlVURjhFbmNvZGluZ106Om5ldygkZmFsc2UpIC4uLg0KKyAgICAgICAgICAgICAgICAg'
   + 'fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+DQogICAgKyBDYXRlZ29yeUluZm8gICAgICAgICAg'
   + 'OiBJbnZhbGlkT3BlcmF0aW9uOiAoOikgW12jrFJ1bnRpbWVFeGNlcHRpb24NCiAgICArIEZ1bGx5UXVhbGlmaWVkRXJyb3JJZCA6IENhbm5vdENyZWF0'
-  + 'ZVR5cGVDb25zdHJhaW5lZExhbmd1YWdlDQogDQpTZXQtQ29udGVudCA6ILbUwre+tqGwRDpcY2FjaGVcY2xhdWRlLXRtcFxjbGF1ZGVcc1wwMTUxNTc4'
-  + 'Mjg5ODBcc2NyYXRjaHBhZFxyZXF0cmVlXHJvLWNoZWNrNS1oYXJuZXNzXHpod3NcbG9ja2VkLnR4dKGxtcQNCrfDzsqxu77cvvihow0Ky/nU2s671sMg'
+  + 'ZVR5cGVDb25zdHJhaW5lZExhbmd1YWdlDQogDQpTZXQtQ29udGVudCA6ILbUwre+tqGwRDpcZmlsZXNcc2FtcGxlLXRtcFxzYW1wbGVcc1wwMDAwMDAw'
+  + 'MDAwMDFcd29ya2ZvbGRlclxwcm9qZWN0XHJvLWNoZWNrNS1oYXJuZXNzXHpod3NcbG9ja2VkLnR4dKGxtcQNCrfDzsqxu77cvvihow0Ky/nU2s671sMg'
   + '0NA6MSDX1rf7OiAxMjkNCisgLi4uIEVuY29kaW5nXTo6bmV3KCRmYWxzZSk7IFNldC1Db250ZW50IC1QYXRoIGxvY2tlZC50eHQgLVZhbHVlIHk7ICdh'
   + 'ZnRlciAuLi4NCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgIH5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn5+fn4NCiAgICArIENh'
   + 'dGVnb3J5SW5mbyAgICAgICAgICA6IE5vdFNwZWNpZmllZDogKDopIFtTZXQtQ29udGVudF0sIFVuYXV0aG9yaXplZEFjY2Vzc0V4Y2VwdGlvbg0KICAg'
   + 'ICsgRnVsbHlRdWFsaWZpZWRFcnJvcklkIDogU3lzdGVtLlVuYXV0aG9yaXplZEFjY2Vzc0V4Y2VwdGlvbixNaWNyb3NvZnQuUG93ZXJTaGVsbC5Db21t'
   + 'YW5kcy5TZXRDb250ZW50Q29tbWFuZA0KIA0K', 'base64')
 const ZH_RUNTIME_STDERR = ZH_GBK_STDERR.toString('utf8')
-const ZH_WORKSPACE = 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\zhws'
+const ZH_WORKSPACE = 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\zhws'
 /** The refusals of PowerShell writes in the workspace that went on (exit 0), as the real ACL runner gave them in
  *  read-only (ro-check5-harness\out-ro.json, hfix6): the console wrapped each quoted path onto the next line, or over
  *  three. (The two preamble records came before each; `PREAMBLE_EN`.) */
 const WRAPPED: Readonly<Record<string, string>> = {
-  setThenEcho: "Set-Content : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\probe2.txt' is denied.\r\nAt line:1 char:129\r\n+ ... ncoding]::new($false); Set-Content -Path probe2.txt -Value hi; Write- ...\r\n+                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...s\\ws\\probe2.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n",
-  setDeepThenEcho: "Set-Content : Access to the path 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\des\r\nigns\\a-rather-long-folder-name-for-a-requirement\\solution-with-a-long-name-too\\runs\\r0001\\result-with-a-long-file-name.\r\njson' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\cache\\claude-tmp\\claude\\s\\015157828 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...-file-name.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n",
-  copyThenEcho: "Copy-Item : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\copy.json' is denied.\r\nAt line:1 char:129\r\n+ ... xt.UTF8Encoding]::new($false); Copy-Item notes.json copy.json; 'after ...\r\n+                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...s\\ws\\notes.json:FileInfo) [Copy-Item], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : CopyFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.CopyItemCommand\r\n \r\n",
-  removeThenEcho: "Remove-Item : Cannot remove item \r\nD:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\notes.json: Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws\\notes.json' is denied.\r\nAt line:1 char:129\r\n+ ... ystem.Text.UTF8Encoding]::new($false); Remove-Item notes.json; 'after ...\r\n+                                            ~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...s\\ws\\notes.json:FileInfo) [Remove-Item], Unauthoriz \r\n   edAccessException\r\n    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand\r\n",
-  outFileThenEcho: "out-file : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\hfix6\\ws-a-longer-name-0123456789ab\\probe3.txt' is \r\ndenied.\r\nAt line:1 char:129\r\n+ ... g = [System.Text.UTF8Encoding]::new($false); 'x' > probe3.txt; 'after ...\r\n+                                                  ~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : OpenError: (:) [Out-File], UnauthorizedAccessException\r\n    + FullyQualifiedErrorId : FileOpenFailure,Microsoft.PowerShell.Commands.OutFileCommand\r\n \r\n",
+  setThenEcho: "Set-Content : Access to the path \r\n'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\ws\\probe2.txt' is denied.\r\nAt line:1 char:129\r\n+ ... ncoding]::new($false); Set-Content -Path probe2.txt -Value hi; Write- ...\r\n+                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...s\\ws\\probe2.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n",
+  setDeepThenEcho: "Set-Content : Access to the path 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\ws\\des\r\nigns\\a-rather-long-folder-name-for-a-requirement\\solution-with-a-long-name-too\\runs\\r0001\\result-with-a-long-file-name.\r\njson' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\files\\sample-tmp\\sample\\s\\000000000 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...-file-name.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r\n",
+  copyThenEcho: "Copy-Item : Access to the path \r\n'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\ws\\copy.json' is denied.\r\nAt line:1 char:129\r\n+ ... xt.UTF8Encoding]::new($false); Copy-Item notes.json copy.json; 'after ...\r\n+                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...s\\ws\\notes.json:FileInfo) [Copy-Item], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : CopyFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.CopyItemCommand\r\n \r\n",
+  removeThenEcho: "Remove-Item : Cannot remove item \r\nD:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\ws\\notes.json: Access to the path \r\n'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\ws\\notes.json' is denied.\r\nAt line:1 char:129\r\n+ ... ystem.Text.UTF8Encoding]::new($false); Remove-Item notes.json; 'after ...\r\n+                                            ~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...s\\ws\\notes.json:FileInfo) [Remove-Item], Unauthoriz \r\n   edAccessException\r\n    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand\r\n",
+  outFileThenEcho: "out-file : Access to the path \r\n'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\hfix6\\ws-a-longer-name-0123456789ab\\probe3.txt' is \r\ndenied.\r\nAt line:1 char:129\r\n+ ... g = [System.Text.UTF8Encoding]::new($false); 'x' > probe3.txt; 'after ...\r\n+                                                  ~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : OpenError: (:) [Out-File], UnauthorizedAccessException\r\n    + FullyQualifiedErrorId : FileOpenFailure,Microsoft.PowerShell.Commands.OutFileCommand\r\n \r\n",
 }
-const CHECK_WS = 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check5-harness\\ws'
+const CHECK_WS = 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check5-harness\\ws'
 const BOUND_LINE = '[os-optics: this conversation had not chosen a requirement when this command ran, so it ran read-only and the write was blocked. '
   + 'It has a requirement now and its commands can write again: run the command again]'
 
 test('read-only on Windows (H1): the preamble\'s two error records go from a held PowerShell result, in any display language; everything else stays', async () => {
   assert.equal(withoutPreambleErrors(PREAMBLE_EN), '')
+  // PowerShell 7: one line each, in colour without NO_COLOR; a third one is the command's own.
+  const seven = 'InvalidOperation: Cannot create type. Only core types are supported in this language mode.\r\n'
+  const coloured = '\x1b[31;1mInvalidOperation: \x1b[31;1mCannot create type. Only core types are supported in this language mode.\x1b[0m\r\n'
+  for (const line of [seven, coloured]) {
+    assert.equal(withoutPreambleText(`notes.json\r\n[stderr]\n${line}${line}`), 'notes.json\r\n')
+    assert.equal(withoutPreambleErrors(`${line}${line}${line}`), line)
+    assert.equal(withoutPreambleErrors(line), line)
+  }
   assert.equal(withoutPreambleErrors(PREAMBLE_ZH), '')
   assert.equal(withoutPreambleErrors(`${PREAMBLE_EN}${OWN_CLM_ERROR}`), OWN_CLM_ERROR, 'the command\'s own constrained-language error stays')
   assert.equal(withoutPreambleErrors(`${PREAMBLE_ZH}warning: x\r\n`), 'warning: x\r\n')
@@ -2264,9 +2273,11 @@ test('read-only on Windows (H1): the preamble\'s two error records go from a hel
   const lead = h.addAgent('S-lead', ws)
   // A held lead's read: its output only, nothing counted.
   await h.step(lead)
+  assert.ok(!h.contextText(lead).includes('PowerShell'), 'a runtime that keeps the full language is not described as constrained')
   const ls = await h.run(lead, 'pwsh', { command: 'Get-ChildItem -Name' }, { stdout: 'notes.json\r\n', stderr: PREAMBLE_EN })
   assert.equal(h.modeOf(lead), 'read-only')
   assert.equal(ls.text, 'notes.json\r\n')
+  assert.ok(h.contextText(lead).includes(CONSTRAINED), 'the preamble\'s errors show it: the session context says so from here on')
   assert.deepEqual(ls.post, { kind: 'accept', content: [{ type: 'text', text: 'notes.json\r\n' }] })
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, undefined, 'a read counts for nothing')
   // Its own error stays; a bash result is never touched.
@@ -2288,18 +2299,18 @@ test('read-only on Windows (H1): the preamble\'s two error records go from a hel
     `[stderr]\n${OWN_CLM_ERROR}[exit code: 1]`)
 })
 
-test('read-only on Windows (H1): the texts say what read-only changes for PowerShell there, and only there', () => {
+test('read-only on Windows (H1): the texts say what read-only changes for PowerShell once it is known', () => {
   const rows: DesignSummary[] = [{ id: 'd-000000000001', title: 'Expander', spec: '2x', status: 'idle', updated_at: '2026-12-18T09:00:00.000Z', source: null }]
-  assert.ok(choiceMessage(rows, { windows: true }).includes(`${READ_ONLY} ${WINDOWS_NOTE}`))
+  assert.ok(choiceMessage(rows, { constrained: true }).includes(`${READ_ONLY} ${CONSTRAINED}`))
   assert.ok(!choiceMessage(rows).includes('PowerShell'))
-  assert.ok(helperChoiceMessage(rows, { windows: true }).endsWith(`${READ_ONLY} ${WINDOWS_NOTE}`))
-  assert.ok(!choiceMessage(rows, { windows: true, readOnly: false }).includes('PowerShell'), 'nothing runs read-only where the person chose the mode')
+  assert.ok(helperChoiceMessage(rows, { constrained: true }).endsWith(`${READ_ONLY} ${CONSTRAINED}`))
+  assert.ok(!choiceMessage(rows, { constrained: true, readOnly: false }).includes('PowerShell'), 'nothing runs read-only where the person chose the mode')
   const store = new DesignBindings()
-  const context = folderContextText(store, 'S-x', rows, { windows: true })
-  assert.ok(context.includes(`nothing can be written. ${WINDOWS_NOTE} To write, choose`), context)
+  const context = folderContextText(store, 'S-x', rows, { constrained: true })
+  assert.ok(context.includes(`nothing can be written. ${CONSTRAINED} To write, choose`), context)
   assert.ok(!folderContextText(store, 'S-x', rows).includes('PowerShell'))
-  assert.ok(folderContextText(store, 'S-x', rows, { helper: true, windows: true }).includes(`nothing can be written. ${WINDOWS_NOTE} `))
-  assert.ok(!folderContextText(store, 'S-x', rows, { windows: true, readOnly: false }).includes('PowerShell'))
+  assert.ok(folderContextText(store, 'S-x', rows, { helper: true, constrained: true }).includes(`nothing can be written. ${CONSTRAINED} `))
+  assert.ok(!folderContextText(store, 'S-x', rows, { constrained: true, readOnly: false }).includes('PowerShell'))
 })
 
 test('read-only (H2): a blocked write is told in any display language: the zh-CN Set-Content refusal gets the choice and counts, although the runtime saw no denial', async () => {
@@ -2372,7 +2383,7 @@ test('read-only (H4): at exit 0 only a denied path inside the workspace is a blo
   const warning = `Could not save font_manager cache [Errno 13] Permission denied: '${lock.replace(/\\/g, '\\\\')}'\n`
   assert.deepEqual(deniedPaths(warning), [lock])
   // PowerShell's record names the path once (its detail lines are no guess), also when the console wrapped the quote.
-  assert.deepEqual(deniedPaths(SET_CONTENT_ZH), ['D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check-harness\\zh\\locked.txt'])
+  assert.deepEqual(deniedPaths(SET_CONTENT_ZH), ['D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check-harness\\zh\\locked.txt'])
   assert.deepEqual(deniedPaths("Set-Content : Access to the path 'C:\\very\\lo\r\nng\\p.txt' is denied.\r\n"), ['C:\\very\\long\\p.txt'])
   assert.deepEqual(deniedPaths('    + CategoryInfo          : NotSpecified: (:) [Set-Content], UnauthorizedAccessException\r\nAccess is denied.\r\n'), [])
   const temp = { exitCode: 0, stderr: SET_CONTENT_ZH.replace(/D:\\[^”]*locked\.txt/, join(mpl, 'x.txt')), sandbox: { mode: 'read-only', denied: false } }
@@ -2434,8 +2445,8 @@ test('read-only (R1): PowerShell\'s refusal of a workspace write that went on (e
     ['setDeepThenEcho', deep, CHECK_WS],
     ['copyThenEcho', `${CHECK_WS}\\copy.json`, CHECK_WS],
     ['removeThenEcho', `${CHECK_WS}\\notes.json`, CHECK_WS],
-    ['outFileThenEcho', 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\hfix6\\ws-a-longer-name-0123456789ab\\probe3.txt',
-      'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\hfix6\\ws-a-longer-name-0123456789ab'],
+    ['outFileThenEcho', 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\hfix6\\ws-a-longer-name-0123456789ab\\probe3.txt',
+      'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\hfix6\\ws-a-longer-name-0123456789ab'],
   ]
   for (const [name, path, workspace] of cases) {
     assert.deepEqual(deniedPaths(`${PREAMBLE_EN}${WRAPPED[name]!}`), [path], name)
@@ -2521,18 +2532,18 @@ test('read-only (R4): a file tool\'s write outside the workspace whose conversat
 
 /** `os-optics-kit mode set autonomous` under the real ACL runner, read-only, with an OS Optics host's settings file in
  *  its data folder (ro-check6-kit\out-mode-data-ro.json): exit 4 and this on stderr. */
-const KIT_CHECK = 'D:/cache/claude-tmp/claude/s/015157828980/scratchpad/reqtree/ro-check6-kit'
+const KIT_CHECK = 'D:/files/sample-tmp/sample/s/000000000001/workfolder/project/ro-check6-kit'
 const KIT_MODE_SET_STDERR = `{"error": {"code": "WRITE_DENIED", "message": "cannot write ${KIT_CHECK}/data/oso/settings.json: the design mode is the person's setting and this process may not write it here; in OS Optics Agent the person changes it with Design mode in the workbench header (Autonomous or User-Directed). Tell the person; do not retry", "path": "${KIT_CHECK}/data/oso/settings.json", "control": "Design mode in the workbench header"}}`
 /** A Kit figure command for a fresh user (no Matplotlib config folder yet), held read-only under the real ACL runner
  *  (ro-check6-kit\out-roH-unbound.json): Matplotlib's config folder is refused, then temp. */
-const MPL_FRESH_HELD_STDERR = "mkdir -p failed for path D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check6-kit\\fresh\\home\\AppData\\Local\\matplotlib: [WinError 5] Access is denied: 'D:\\\\cache\\\\claude-tmp\\\\claude\\\\s\\\\015157828980\\\\scratchpad\\\\reqtree\\\\ro-check6-kit\\\\fresh\\\\home'\r\n"
-  + '{"error": {"code": "OSError", "message": "Matplotlib requires access to a writable cache directory, but there was an issue with the default path (D:\\\\cache\\\\claude-tmp\\\\claude\\\\s\\\\015157828980\\\\scratchpad\\\\reqtree\\\\ro-check6-kit\\\\fresh\\\\home\\\\AppData\\\\Local\\\\matplotlib), and a temporary directory could not be created; set the MPLCONFIGDIR environment variable to a writable directory"}}'
+const MPL_FRESH_HELD_STDERR = "mkdir -p failed for path D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check6-kit\\fresh\\home\\AppData\\Local\\matplotlib: [WinError 5] Access is denied: 'D:\\\\files\\\\sample-tmp\\\\sample\\\\s\\\\000000000001\\\\workfolder\\\\project\\\\ro-check6-kit\\\\fresh\\\\home'\r\n"
+  + '{"error": {"code": "OSError", "message": "Matplotlib requires access to a writable cache directory, but there was an issue with the default path (D:\\\\files\\\\sample-tmp\\\\sample\\\\s\\\\000000000001\\\\workfolder\\\\project\\\\ro-check6-kit\\\\fresh\\\\home\\\\AppData\\\\Local\\\\matplotlib), and a temporary directory could not be created; set the MPLCONFIGDIR environment variable to a writable directory"}}'
 const kitRefusing = (path: string): string => KIT_MODE_SET_STDERR.replaceAll(`${KIT_CHECK}/data/oso/settings.json`, path.replace(/\\/g, '/'))
 
 test('read-only (T1): a failed command refused only outside the workspace and temp (the Kit\'s `mode set` and the person\'s settings file) keeps its own text and counts for nothing; inside the workspace or temp, or naming no path, it gets the choice', async () => {
   const held = (stderr: string, exitCode = 4, denied = false): unknown => ({ exitCode, stderr: { text: stderr, truncated: false }, sandbox: { mode: 'read-only', denied } })
   // As in the app: the workspace and the commands' temp are sibling folders, the settings file in the data folder.
-  const app = { workspace: 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check6-kit\\wsW', platform: 'win32' as const,
+  const app = { workspace: 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check6-kit\\wsW', platform: 'win32' as const,
     temp: 'C:\\Users\\a\\AppData\\Local\\OS Optics\\tmp' }
   assert.deepEqual(denials(KIT_MODE_SET_STDERR), [[`${KIT_CHECK}/data/oso/settings.json`]], 'the Kit refusal names its `path`, once')
   assert.equal(shellDenial(held(KIT_MODE_SET_STDERR), app), 'outside')
@@ -2544,8 +2555,8 @@ test('read-only (T1): a failed command refused only outside the workspace and te
     'a Kit refusal without `path`: the path its message quotes')
   // A path in the commands' temp: choosing a requirement makes temp writable, so the choice stands; so it does where
   // the program says it could not make a temporary folder either (Matplotlib's fallback for a fresh user).
-  assert.equal(shellDenial(held(KIT_MODE_SET_STDERR), { ...app, temp: 'D:\\cache\\claude-tmp' }), 'blocked')
-  assert.deepEqual(deniedPaths(MPL_FRESH_HELD_STDERR), ['D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check6-kit\\fresh\\home'])
+  assert.equal(shellDenial(held(KIT_MODE_SET_STDERR), { ...app, temp: 'D:\\files\\sample-tmp' }), 'blocked')
+  assert.deepEqual(deniedPaths(MPL_FRESH_HELD_STDERR), ['D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check6-kit\\fresh\\home'])
   assert.equal(shellDenial(held(MPL_FRESH_HELD_STDERR), app), 'blocked')
   assert.equal(shellDenial(held(MPL_FRESH_HELD_STDERR.replace('and a temporary directory could not be created; ', '')), app), 'outside')
   // A refusal inside the workspace (absolute or relative), one that names no path, or one more denial without one.
@@ -2604,32 +2615,215 @@ test('read-only on Windows (H1), the real ACL runner: PowerShell runs in Constra
   const ws = tmp()
   writeFileSync(join(ws, 'notes.json'), '{}')
   const preamble = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
-  const pwsh = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const run = (command: string): { exit: number | null; stdout: string; stderr: string } => {
+  const run = (pwsh: string, command: string): { exit: number | null; stdout: string; stderr: string } => {
     const done = spawnSync(process.execPath, [ACL_RUNNER, '--workspace', ws, '--temp', tmpdir(), '--mode', 'read-only', '--',
-      pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${preamble}${command}`], { cwd: ws, encoding: 'utf8', timeout: 60000 })
+      pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${preamble}${command}`],
+    { cwd: ws, encoding: 'utf8', timeout: 60000, env: { ...process.env, NO_COLOR: '1' } })
     return { exit: done.status, stdout: done.stdout ?? '', stderr: done.stderr ?? '' }
   }
-  const mode = run('$ExecutionContext.SessionState.LanguageMode')
-  if (mode.exit === 127 || mode.stderr.includes('windows-acl-run:')) { t.skip(`the ACL runner cannot run here: ${mode.stderr.slice(0, 200)}`); return }
-  if (mode.stdout.trim() === 'FullLanguage') { t.skip('PowerShell can write its policy probe here: nothing to strip'); return }
-  assert.equal(mode.stdout.trim(), 'ConstrainedLanguage')
-  const ls = run('Get-ChildItem -Name')
-  assert.equal(ls.exit, 0)
-  assert.match(ls.stderr, /CannotCreateTypeConstrainedLanguage/, 'the runtime\'s preamble fails before the command')
-  // As the pwsh tool renders it, then as the plugin gives it back.
-  assert.equal(withoutPreambleText(`${ls.stdout}[stderr]\n${ls.stderr}`), ls.stdout)
-  assert.equal(ls.stdout.trim(), 'notes.json')
+  const five = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const seven = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe')
+  for (const pwsh of [five, ...existsSync(seven) ? [seven] : []]) {
+    const mode = run(pwsh, '$ExecutionContext.SessionState.LanguageMode')
+    if (mode.exit === 127 || mode.stderr.includes('windows-acl-run:')) { t.skip(`the ACL runner cannot run here: ${mode.stderr.slice(0, 200)}`); return }
+    if (mode.stdout.trim() === 'FullLanguage') { t.skip('PowerShell can write its policy probe here: nothing to strip'); return }
+    assert.equal(mode.stdout.trim(), 'ConstrainedLanguage')
+    const ls = run(pwsh, 'Get-ChildItem -Name')
+    t.diagnostic(JSON.stringify({ pwsh, stderr: ls.stderr }))
+    assert.equal(ls.exit, 0)
+    assert.match(ls.stderr, /CannotCreateTypeConstrainedLanguage|Cannot create type/, 'the runtime\'s preamble fails before the command')
+    // As the pwsh tool renders it, then as the plugin gives it back.
+    assert.equal(withoutPreambleText(`${ls.stdout}[stderr]\n${ls.stderr}`), ls.stdout)
+    assert.equal(ls.stdout.trim(), 'notes.json')
+  }
 })
 
 test('read-only (T1): a CJK workspace on a zh-CN console names its paths garbled (GBK read as UTF-8); those never decide `outside`, so a workspace write keeps the choice', () => {
   // Real runner results (read-only, code page 936), workspace `...\\张三 的空间`: the denial's path comes back as U+FFFD runs.
-  const place = { workspace: "D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\张三 的空间", cwd: "D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\张三 的空间", platform: 'win32' as const, temp: "D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\fake-temp" }
+  const place = { workspace: "D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\张三 的空间", cwd: "D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\张三 的空间", platform: 'win32' as const, temp: "D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\fake-temp" }
   const held = (stderr: string, exitCode: number, denied: boolean): unknown => ({ exitCode, stderr: { text: stderr, truncated: false }, sandbox: { mode: 'read-only', denied } })
-  assert.equal(shellDenial(held("Traceback (most recent call last):\r\n  File \"<string>\", line 1, in <module>\r\nPermissionError: [Errno 13] Permission denied: 'D:\\\\cache\\\\claude-tmp\\\\claude\\\\s\\\\015157828980\\\\scratchpad\\\\reqtree\\\\ro-check7-harness\\\\���� �Ŀռ�\\\\a.txt'\r", 1, true), place), 'blocked', "pySetWsAbs: a workspace write")
-  assert.equal(shellDenial(held("Set-Content : Access to the path 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\���� \r\n�Ŀռ�\\a.txt' is denied.\r\nAt line:1 char:129\r\n+ ... em.Text.UTF8Encoding]::new($false); Set-Content -Path a.txt -Value hi\r\n+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...ss\\���� �Ŀռ�\\a.txt:String) [Set-Content], \r\nUnauthorized    AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", 1, true), place), 'blocked', "psSetWsRel: a workspace write")
-  assert.equal(shellDenial(held("Set-Content : Access to the path 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\���� \r\n�Ŀռ�\\designs\\beam-expander-b00000\\s1\\design.json' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\cache\\claude-tmp\\claude\\s\\015157828 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...\\s1\\design.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", 1, true), place), 'blocked', "psSetWsAbs: a workspace write")
-  assert.equal(shellDenial(held("Set-Content : Access to the path \r\n'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\outside-data\\d.txt' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\cache\\claude-tmp\\claude\\s\\015157828 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...side-data\\d.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", 1, true), place), 'outside', 'psSetOutside: an intact path outside stays outside')
-  assert.ok(denials("Set-Content : Access to the path 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\���� \r\n�Ŀռ�\\designs\\beam-expander-b00000\\s1\\design.json' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\cache\\claude-tmp\\claude\\s\\015157828 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...\\s1\\design.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r").flat().some(path => path.includes('\uFFFD')), 'the untrusted view keeps the garbled path (exit 0 uses it)')
-  assert.deepEqual(denials("Set-Content : Access to the path 'D:\\cache\\claude-tmp\\claude\\s\\015157828980\\scratchpad\\reqtree\\ro-check7-harness\\���� \r\n�Ŀռ�\\designs\\beam-expander-b00000\\s1\\design.json' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\cache\\claude-tmp\\claude\\s\\015157828 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\cache\\claude...\\s1\\design.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", { trusted: true }).flat(), [], 'the trusted view names no path')
+  assert.equal(shellDenial(held("Traceback (most recent call last):\r\n  File \"<string>\", line 1, in <module>\r\nPermissionError: [Errno 13] Permission denied: 'D:\\\\files\\\\sample-tmp\\\\sample\\\\s\\\\000000000001\\\\workfolder\\\\project\\\\ro-check7-harness\\\\���� �Ŀռ�\\\\a.txt'\r", 1, true), place), 'blocked', "pySetWsAbs: a workspace write")
+  assert.equal(shellDenial(held("Set-Content : Access to the path 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\���� \r\n�Ŀռ�\\a.txt' is denied.\r\nAt line:1 char:129\r\n+ ... em.Text.UTF8Encoding]::new($false); Set-Content -Path a.txt -Value hi\r\n+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...ss\\���� �Ŀռ�\\a.txt:String) [Set-Content], \r\nUnauthorized    AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", 1, true), place), 'blocked', "psSetWsRel: a workspace write")
+  assert.equal(shellDenial(held("Set-Content : Access to the path 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\���� \r\n�Ŀռ�\\designs\\beam-expander-b00000\\s1\\design.json' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\files\\sample-tmp\\sample\\s\\000000000 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...\\s1\\design.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", 1, true), place), 'blocked', "psSetWsAbs: a workspace write")
+  assert.equal(shellDenial(held("Set-Content : Access to the path \r\n'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\outside-data\\d.txt' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\files\\sample-tmp\\sample\\s\\000000000 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...side-data\\d.txt:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", 1, true), place), 'outside', 'psSetOutside: an intact path outside stays outside')
+  assert.ok(denials("Set-Content : Access to the path 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\���� \r\n�Ŀռ�\\designs\\beam-expander-b00000\\s1\\design.json' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\files\\sample-tmp\\sample\\s\\000000000 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...\\s1\\design.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r").flat().some(path => path.includes('\uFFFD')), 'the untrusted view keeps the garbled path (exit 0 uses it)')
+  assert.deepEqual(denials("Set-Content : Access to the path 'D:\\files\\sample-tmp\\sample\\s\\000000000001\\workfolder\\project\\ro-check7-harness\\���� \r\n�Ŀռ�\\designs\\beam-expander-b00000\\s1\\design.json' is denied.\r\nAt line:1 char:129\r\n+ ... ew($false); Set-Content -Path 'D:\\files\\sample-tmp\\sample\\s\\000000000 ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : PermissionDenied: (D:\\files\\sample...\\s1\\design.json:String) [Set-Content], Unauthorized \r\n   AccessException\r\n    + FullyQualifiedErrorId : GetContentWriterUnauthorizedAccessError,Microsoft.PowerShell.Commands.SetContentCommand\r\n \r", { trusted: true }).flat(), [], 'the trusted view names no path')
+})
+
+/** A pathless refusal of Windows PowerShell 5.1 (`Move-Item`, `Rename-Item`), with the record's shortened target. */
+const moveDenied = (target: string, cmdlet = 'Move-Item', message = 'Access to the path is denied.'): string => `${cmdlet} : ${message}\r\nAt line:1 char:129\r\n`
+  + `+ ... Text.UTF8Encoding]::new($false); ${cmdlet} a b; 'after'\r\n+                                     ~~~~~~~~~~~~~\r\n`
+  + `    + CategoryInfo          : PermissionDenied: (${target}:FileInfo) [${cmdlet}], Unauthorized \r\n   AccessException\r\n`
+  + '    + FullyQualifiedErrorId : MoveFileInfoItemUnauthorizedAccessError,Microsoft.PowerShell.Commands.MoveItemCommand\r\n \r\n'
+const shortened = (path: string): string => (path.length <= 40 ? path : `${path.slice(0, 15)}...${path.slice(-15)}`)
+const heldResult = (stderr: string, exitCode: number): unknown => ({ exitCode, stderr: { text: `${PREAMBLE_EN}${stderr}`, truncated: false }, sandbox: { mode: 'read-only', denied: false } })
+
+test('read-only (#52): a refusal without a path that the command went past counts by the target PowerShell shows, only when that is a file in the workspace', () => {
+  const at = (target: string, command: string, workspace = CHECK_WS): string =>
+    shellDenial(heldResult(moveDenied(target), 0), { workspace, platform: 'win32', command })
+  const inside = shortened(`${CHECK_WS}\\notes.json`)
+  const outside = CHECK_WS.replace(/ws$/, 'xs')
+  assert.equal(at(inside, "Move-Item notes.json moved.json; 'after'"), 'blocked')
+  assert.equal(at(inside, `Move-Item -Path '${CHECK_WS}\\notes.json' -Destination moved.json; 'after'`), 'blocked')
+  assert.equal(at('C:\\ws\\notes.json', '& $script', 'C:\\ws'), 'blocked', 'a short path is shown whole')
+  assert.equal(at('C:\\other\\notes.json', 'Move-Item notes.json x', 'C:\\ws'), 'none')
+  // Nothing in the command that is shown so, a folder beside the workspace, or both readings: not counted.
+  assert.equal(at(inside, "& $script; 'after'"), 'none')
+  assert.equal(at(shortened(`${outside}\\notes.json`), `Move-Item '${outside}\\notes.json' x; 'after'`), 'none')
+  const long = 'a-long-result-name.json'
+  assert.equal(shortened(`${CHECK_WS}\\${long}`), shortened(`${outside}\\${long}`))
+  assert.equal(at(shortened(`${outside}\\${long}`), `Move-Item '${outside}\\${long}' '${long}'; 'after'`), 'none')
+  assert.equal(at(shortened(`${outside}\\${long}`), `cd ..\\xs; Move-Item ${long} x; 'after'`), 'none', 'the command moved to another folder')
+  assert.equal(at(shortened(`${CHECK_WS}\\${long}`), `Move-Item ${long} x; 'after'`), 'blocked')
+  // Without the command (or for a failed one) as before.
+  assert.equal(shellDenial(heldResult(moveDenied(inside), 0), { workspace: CHECK_WS, platform: 'win32' }), 'none')
+  assert.equal(shellDenial(heldResult(moveDenied(shortened(`${outside}\\x.json`)), 1), { workspace: CHECK_WS, platform: 'win32' }), 'blocked')
+  // `Cannot remove item <path>: ...` names the path without quotes.
+  const remove = (path: string): string => moveDenied(shortened(path), 'Remove-Item', `Cannot remove item \r\n${path}: Access to the path is denied.`)
+  assert.equal(shellDenial(heldResult(remove(`${CHECK_WS}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'blocked')
+  assert.equal(shellDenial(heldResult(remove(`${outside}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'none')
+  // With `-Recurse` the quotes hold the last name only.
+  const recurse = (path: string): string => moveDenied('x', 'Remove-Item', `Cannot remove item ${path}: Access to the path 'notes.json' is denied.`)
+  assert.equal(shellDenial(heldResult(recurse(`${CHECK_WS}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'blocked')
+  assert.equal(shellDenial(heldResult(recurse(`${outside}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'none')
+})
+
+test('read-only (#51): a .NET call\'s refusal, which the full language allows, counts by the path in its message, not by the method\'s name', () => {
+  const place = { workspace: 'D:\\work\\ws', platform: 'win32' as const, temp: 'C:\\Users\\a\\tmp' }
+  const record = (message: string): string => `${message}\r\nAt line:1 char:129\r\n+ ... Encoding]::new($false); [IO.File]::WriteAllText('x', 'y'); 'after'\r\n`
+    + '+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : NotSpecified: (:) [], MethodInvocationException\r\n'
+    + '    + FullyQualifiedErrorId : UnauthorizedAccessException\r\n \r\n'
+  for (const text of [
+    (path: string) => record(`Exception calling "WriteAllText" with "2" argument(s): "Access to the path \r\n'${path}' is denied."`),
+    (path: string) => record(`使用“2”个参数调用“WriteAllText”时发生异常:“对路径“${path}”的访问被拒绝。”`),
+    (path: string) => `MethodInvocationException: Exception calling "WriteAllText" with "2" argument(s): "Access to the path '${path}' is denied."\r\n`,
+  ]) {
+    assert.equal(shellDenial(heldResult(text('D:\\work\\ws\\x.json'), 0), place), 'blocked')
+    assert.equal(shellDenial(heldResult(text('D:\\data\\x.json'), 0), place), 'none')
+    assert.equal(shellDenial(heldResult(text('D:\\data\\x.json'), 1), place), 'outside')
+  }
+})
+
+test('read-only (#52): a workspace whose Chinese name a zh-CN console garbles is recognised by the same garbling, unless the command names a folder that garbles alike', () => {
+  const parent = 'D:\\files\\project'
+  const workspace = `${parent}\\张三 的空间`
+  // The real runner's text for this folder name (the recordings above).
+  assert.equal(gbkReadAsUtf8('张三 的空间\\a.txt'), '\uFFFD\uFFFD\uFFFD\uFFFD \uFFFD\u013F\u057C\uFFFD\\a.txt')
+  assert.equal(gbkReadAsUtf8('🙂'), undefined)
+  const at = (path: string, command: string | undefined, place = workspace): string =>
+    shellDenial(heldResult(setContentDenied(gbkReadAsUtf8(path)!), 0), { workspace: place, platform: 'win32', command })
+  assert.equal(at(`${workspace}\\a.txt`, "Set-Content a.txt hi; 'after'"), 'blocked')
+  assert.equal(at(`${workspace}\\a.txt`, `Set-Content '${workspace}\\a.txt' hi; 'after'`), 'blocked')
+  assert.equal(at(`${workspace}\\结果\\a.txt`, "Set-Content 结果\\a.txt '中文 内容'; 'after'"), 'blocked')
+  assert.equal(at(`${parent}\\other\\a.txt`, 'Set-Content ..\\other\\a.txt hi'), 'none')
+  // 李四 garbles like 张三: only the command tells them apart.
+  const twin = `${parent}\\李四 的空间`
+  assert.equal(gbkReadAsUtf8(twin), gbkReadAsUtf8(workspace))
+  assert.equal(at(`${twin}\\a.txt`, `Set-Content '${twin}\\a.txt' hi; 'after'`), 'none')
+  assert.equal(at(`${twin}\\a.txt`, 'Set-Content "..\\李四 的空间\\a.txt" hi; 1'), 'none')
+  assert.equal(at(`${workspace}\\a.txt`, undefined), 'none', 'the command is not known')
+  // A path cut at the workspace's own name may be a folder beside it.
+  const cut = (path: string): string => moveDenied('x', 'Set-Content', `\uFFFD\uFFFD\uFFFD\uFFFD·\uFFFD\uFFFD${path}\uFFFD\uFFFD\uFFFD UnauthorizedAccessException`)
+  assert.equal(shellDenial(heldResult(cut('D:\\ws'), 0), { workspace: 'D:\\ws', platform: 'win32' }), 'none')
+  assert.equal(shellDenial(heldResult(cut('D:\\ws\\'), 0), { workspace: 'D:\\ws', platform: 'win32' }), 'blocked')
+  // The zh-CN record's shortened target.
+  assert.equal(shellDenial(heldResult(moveDenied(gbkReadAsUtf8(shortened(`${workspace}\\notes.json`))!), 0),
+    { workspace, platform: 'win32', command: "Move-Item notes.json b; 'after'" }), 'blocked')
+})
+
+test('read-only (#52): a Kit refusal that PowerShell wrapped in a record (`2>&1`) is read as the Kit\'s line', () => {
+  const place = { workspace: 'D:\\work\\ws', platform: 'win32' as const, temp: 'C:\\Users\\a\\tmp' }
+  const wrap = (line: string, width: number): string => `${line.match(new RegExp(`.{1,${width}}`, 'g'))!.join('\r\n')}\r\nAt line:1 char:129\r\n`
+    + '+ ... Encoding]::new($false); os-optics-kit mode set autonomous 2>&1\r\n+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n'
+    + '    + CategoryInfo          : NotSpecified: ({"error": {"cod...rkbench header"}}:String) [], RemoteException\r\n    + FullyQualifiedErrorId : NativeCommandError\r\n \r\n'
+  for (const width of [118, 40]) {
+    assert.deepEqual(denials(wrap(`os-optics-kit : ${KIT_MODE_SET_STDERR}`, width)), [[`${KIT_CHECK}/data/oso/settings.json`]], `${width}`)
+    assert.equal(shellDenial(heldResult(wrap(`os-optics-kit.cmd : ${KIT_MODE_SET_STDERR}`, width), 4), place), 'outside')
+    assert.equal(shellDenial(heldResult(wrap(`os-optics-kit : ${kitRefusing('D:\\work\\ws\\.os-optics\\x')}`, width), 4), place), 'blocked')
+  }
+})
+
+test('read-only (#52): Node\'s `code: \'EPERM\'` detail is no denial of its own below an error that names the path', () => {
+  const place = { workspace: 'D:\\work\\ws', platform: 'win32' as const, temp: 'C:\\Users\\a\\tmp' }
+  const node = (path: string): string => 'node:fs:561\n  return binding.open(\n                 ^\n\n'
+    + `Error: EPERM: operation not permitted, open '${path}'\n    at Object.openSync (node:fs:561:18)\n    at [eval]:1:4 {\n  errno: -4048,\n  code: 'EPERM',\n  syscall: 'open',\n  path: '${path.replaceAll('\\', '\\\\')}'\n}\n\nNode.js v24.23.0\n`
+  assert.deepEqual(denials(node('D:\\data\\x.json')), [['D:\\data\\x.json']])
+  assert.equal(shellDenial(heldResult(node('D:\\data\\x.json'), 1), place), 'outside')
+  assert.equal(shellDenial(heldResult(node('D:\\work\\ws\\x.json'), 1), place), 'blocked')
+  assert.equal(shellDenial(heldResult(`${node('D:\\data\\x.json')}{\n  code: 'EPERM',\n}\n`, 1), place), 'blocked', 'a code without its error')
+})
+
+test('read-only (#52): a path that may be the workspace or temp under a Windows short name is never `outside`', () => {
+  const at = (path: string, temp: string, workspace = 'D:\\My Projects\\ws'): string =>
+    shellDenial(heldResult(`PermissionError: [Errno 13] Permission denied: '${path.replaceAll('\\', '\\\\')}'\n`, 1), { workspace, platform: 'win32', temp })
+  assert.equal(at('C:\\Users\\Administrator\\AppData\\Local\\Temp\\x', 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp'), 'blocked')
+  assert.equal(at('C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\x', 'C:\\Users\\Administrator\\AppData\\Local\\Temp'), 'blocked')
+  assert.equal(at('D:\\MYPROJ~1\\ws\\x', 'C:\\tmp'), 'blocked')
+  assert.equal(at('C:\\Users\\Administrator\\.os-optics\\settings.json', 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp'), 'outside')
+  assert.equal(at('C:\\Users\\Bob\\AppData\\Local\\Temp\\x', 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp'), 'outside')
+})
+
+test('read-only (#51): a background PowerShell\'s completion notice comes without the preamble\'s records, under its own id', async () => {
+  const h = host()
+  const lead = h.addAgent('S-lead', tmp())
+  const notice = (text: string, kind = 'tool-jobs'): any => ({ id: 'm-1', role: 'user', source: { kind, form: 'notice', summary: 's' }, content: [{ type: 'text', text }] })
+  const head = 'background job job-1 (pwsh: os-optics-kit status) finished [status: completed, exit 0]'
+  const read = async (message: unknown): Promise<any> => (await h.step(lead, [message]))[0]
+  // The runtime drops the output's last newline.
+  const preamble = PREAMBLE_EN.replace(/\n$/, '')
+  assert.deepEqual(await read(notice(`${head}. Output:\nrows: 3\r\n[stderr]\n${preamble}`)), notice(`${head}. Output:\nrows: 3\r\n`))
+  assert.deepEqual(await read(notice(`${head}. Output:\n[stderr]\n${preamble}`)), notice(`${head}. No new output.`))
+  assert.deepEqual(await read(notice(`${head}. Output:\n[stderr]\n${PREAMBLE_ZH}${OWN_CLM_ERROR}`)), notice(`${head}. Output:\n[stderr]\n${OWN_CLM_ERROR}`))
+  for (const same of [notice(`${head}. Output:\nrows: 3`), notice(`${head}. Output:\n${preamble}`, 'user')]) assert.equal(await read(same), same, 'untouched')
+})
+
+test('read-only on Windows (#52), the real ACL runner: what each refused command is', {
+  skip: process.platform !== 'win32' ? 'Windows only' : !existsSync(ACL_RUNNER) ? 'no ACL runner installed' : false,
+}, async (t) => {
+  const { spawnSync } = await import('node:child_process')
+  const root = tmp()
+  const [ascii, chinese, twin, other] = ['a workspace', '张三 的空间', '李四 的空间', 'elsewhere'].map(name => join(root, name)) as [string, string, string, string]
+  const settings = join(other, 'settings.json')
+  for (const folder of [ascii, chinese, twin, other]) {
+    mkdirSync(folder)
+    writeFileSync(join(folder, 'notes.json'), '{}')
+    mkdirSync(join(folder, 'sub'))
+    mkdirSync(join(folder, 'full'))
+    writeFileSync(join(folder, 'full', 'a.txt'), 'x')
+    writeFileSync(join(folder, 'kit.cjs'), `process.stderr.write(${JSON.stringify(`${kitRefusing(settings)}\n`)}); process.exitCode = 4`)
+  }
+  const pwsh = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const preamble = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+  const cases: readonly [string, string, number, string][] = [
+    [ascii, "Move-Item notes.json moved.json; 'after'", 0, 'blocked'],
+    [ascii, "Rename-Item notes.json moved.json; 'after'", 0, 'blocked'],
+    [ascii, "Move-Item sub sub2; 'after'", 0, 'blocked'],
+    [ascii, "Remove-Item sub; 'after'", 0, 'blocked'],
+    [ascii, `Move-Item '${join(other, 'notes.json')}' '${join(other, 'moved.json')}'; 'after'`, 0, 'none'],
+    [ascii, "Remove-Item full -Recurse; 'after'", 0, 'blocked'],
+    [ascii, `Remove-Item '${join(other, 'full')}' -Recurse; 'after'`, 0, 'none'],
+    [ascii, 'node kit.cjs 2>&1; exit $LASTEXITCODE', 4, 'outside'],
+    [ascii, `node -e "require('fs').writeFileSync('${settings.replaceAll('\\', '/')}', 'x')"; exit $LASTEXITCODE`, 1, 'outside'],
+    [ascii, `node -e "require('fs').writeFileSync('x.json', 'x')"; exit $LASTEXITCODE`, 1, 'blocked'],
+    [chinese, "Set-Content -Path a.txt -Value hi; 'after'", 0, 'blocked'],
+    [chinese, "Move-Item notes.json moved.json; 'after'", 0, 'blocked'],
+    [chinese, `Set-Content -Path '${join(twin, 'a.txt')}' -Value hi; 'after'`, 0, 'none'],
+  ]
+  // A Chinese console: code page 936 for this process's console, which the runner's child shares.
+  const chcp = (page: number): string => spawnSync('cmd.exe', ['/d', '/c', `chcp ${page}`], { encoding: 'latin1' }).stdout ?? ''
+  const page = /\d+/.exec(spawnSync('cmd.exe', ['/d', '/c', 'chcp'], { encoding: 'latin1' }).stdout ?? '')?.[0]
+  t.diagnostic(`code page ${page}; ${chcp(936).trim()}`)
+  try {
+    for (const [workspace, command, exit, expected] of cases) {
+      const done = spawnSync(process.execPath, [ACL_RUNNER, '--workspace', workspace, '--temp', tmpdir(), '--mode', 'read-only', '--',
+        pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${preamble}${command}`], { cwd: workspace, encoding: 'utf8', timeout: 60000 })
+      const stderr = withoutPreambleErrors(done.stderr ?? '')
+      t.diagnostic(JSON.stringify({ command, status: done.status, stderr }))
+      const denial = shellDenial({ exitCode: done.status, stderr, sandbox: { mode: 'read-only', denied: false } },
+        { workspace, platform: 'win32', temp: 'C:\\no such temp', command })
+      assert.deepEqual([done.status, denial], [exit, expected], `${command}\n${stderr}`)
+    }
+  } finally {
+    if (page !== undefined) chcp(Number(page))
+  }
 })

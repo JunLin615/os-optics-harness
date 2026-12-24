@@ -8,7 +8,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createTestHome, nonLoopbackNetwork, overlays, patchWarnings, runCatalogProbe } from './support/harness.mjs'
+import { assertComposed, createTestHome, nonLoopbackNetwork, overlays, runCatalogProbe } from './support/harness.mjs'
 import { builtinCatalog, exampleSelection, providerExample } from './support/fixtures.mjs'
 
 const WEB_TOOLS = ['web_fetch', 'web_search']
@@ -33,7 +33,7 @@ function assertWebToolsFollowReadiness(record, composesWeb, label) {
 
 function assertCleanBoot(run) {
   assert.equal(run.code, 0, run.stderr)
-  assert.deepEqual(patchWarnings(run.stderr), [])
+  assertComposed(run)
   assert.ok(run.probe && !run.probe.error, run.probe?.error ?? 'probe wrote no snapshot')
   assert.deepEqual(nonLoopbackNetwork(run.netlog), [], 'booting reached the network')
 }
@@ -104,40 +104,24 @@ for (const example of ['providers/vllm.patch.yml', 'providers/ollama.patch.yml',
     const home = createTestHome('catalog-example')
     try {
       const yaml = providerExample(example, UNUSED_LOOPBACK)
-      const { provider, model, modelConfig } = exampleSelection(yaml)
+      const { provider, model, modelConfig, route } = exampleSelection(yaml)
       home.writeProfileLayer('headless', yaml)
-      const run = await runCatalogProbe({ testHome: home, patches: overlays('common', 'lanOnly') })
+      const run = await runCatalogProbe({ testHome: home, patches: overlays('common', 'lanOnly'), env: { [route.apiKeyEnv]: 'fixture-lan-key' } })
       assertCleanBoot(run)
       assert.deepEqual(run.probe.providers.map((p) => p.id), [provider], 'only the configured LAN route is registered')
-      // The route lists no model while its credential is missing; capacity resolves regardless.
-      const resolved = run.probe.models[provider]
-      assert.ok(Array.isArray(resolved))
+      const entry = run.probe.models[provider].find((m) => m.id === model)
+      assert.ok(entry, `${model} listed once its credential is present`)
+      assert.ok(modelConfig.contextWindow > 0 && modelConfig.maxTokens > 0, `${model} declares contextWindow and maxTokens`)
+      assert.equal(entry.contextWindow, modelConfig.contextWindow)
+      assert.equal(entry.defaultMaxTokens, modelConfig.maxTokens)
+      assert.deepEqual(entry.inputModalities, ['text'])
       for (const tool of WEB_TOOLS) assert.ok(!run.probe.tools.includes(tool), `${tool} absent`)
       assert.equal(run.probe.agent.web, null, 'no web service in LAN-only')
-      assert.ok(modelConfig.contextWindow > 0 && modelConfig.maxTokens > 0, `${model} declares contextWindow and maxTokens`)
     } finally {
       home.remove()
     }
   })
 }
-
-test('headless + LAN-only: a configured LAN route reports its declared capacity', async () => {
-  const home = createTestHome('catalog-capacity')
-  try {
-    const yaml = providerExample('providers/vllm.patch.yml', UNUSED_LOOPBACK)
-    const { provider, model, modelConfig } = exampleSelection(yaml)
-    home.writeProfileLayer('headless', yaml)
-    const run = await runCatalogProbe({ testHome: home, patches: overlays('common', 'lanOnly'), env: { [exampleSelection(yaml).route.apiKeyEnv]: 'fixture-lan-key' } })
-    assertCleanBoot(run)
-    const entry = run.probe.models[provider].find((m) => m.id === model)
-    assert.ok(entry, `${model} listed once its credential is present`)
-    assert.equal(entry.contextWindow, modelConfig.contextWindow)
-    assert.equal(entry.defaultMaxTokens, modelConfig.maxTokens)
-    assert.deepEqual(entry.inputModalities, ['text'])
-  } finally {
-    home.remove()
-  }
-})
 
 // The design-team presets (os-optics-team-gui.patch.yml) mount with their own tools:
 // staff get only the tools below (read, search, the shell, skills, todo, web and the

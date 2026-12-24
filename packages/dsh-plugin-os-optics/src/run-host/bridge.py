@@ -179,7 +179,8 @@ FREE_TEXT = ("display_name", "basis", "source_edition", "note", "notes", "descri
 
 def quiet(project):
     """An anonymous project for a blind reader: numbers and fixed words, no sentence, web address or text that the team chose.
-    The Kit keeps such text for the attribution of a material and leaves it to a person's release review."""
+    The Kit keeps such text for the attribution of a material and leaves it to a person's release review. The catalog's name of a
+    copied material is left out too, because any word can stand there."""
     names = {material.get("material_id"): f"material-{index}" for index, material in enumerate(project.get("model_materials") or [])}
 
     def shown(key, value):
@@ -189,7 +190,7 @@ def quiet(project):
 
     def walk(value, key=None):
         if isinstance(value, dict):
-            return {k: walk(v, k) for k, v in value.items() if shown(k, v)}
+            return {k: walk(v, k) for k, v in value.items() if shown(k, v) and (key, k) != ("copied_from", "material_id")}
         if isinstance(value, list):
             return [walk(v, key) for v in value if shown(key, v)]
         return names.get(value, value) if isinstance(value, str) else value

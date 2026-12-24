@@ -19,7 +19,8 @@
  * TMPDIR, npm user config and package store is a fresh temporary folder, and every command runs with --offline.
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -147,7 +148,7 @@ function setup(t, kind) {
   writeFileSync(join(root, 'workspace', 'design.json'), '{"lens": 1}\n')
   const manifest = () => JSON.parse(readFileSync(join(profile, 'package.json'), 'utf8'))
   const keep = () => ({
-    other: snapshot(join(profile, 'node_modules', ...OTHER.split('/'))),
+    other: existsSync(join(profile, 'node_modules', ...OTHER.split('/'))) ? snapshot(join(profile, 'node_modules', ...OTHER.split('/'))) : undefined,
     otherSpec: manifest().dependencies?.[OTHER],
     bundles: manifest().dsh?.profile?.bundles,
     overlay: sha256(readFileSync(join(profile, 'cordis.patch.yml'))),
@@ -160,7 +161,17 @@ function setup(t, kind) {
     const result = cli('add', `file:${otherTarball}`, '--offline', '--ignore-scripts')
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
   }
-  return { root, profile, tarballPath, options, cli, runs, packageDirectory, marker, keep, addOther }
+  /** The other plugin's `add` or `remove` as a separate operation that runs beside the caller; resolves to its exit code and output. */
+  const startOther = async (command) => {
+    const args = command === 'add' ? ['add', `file:${otherTarball}`, '--offline', '--ignore-scripts'] : ['remove', OTHER, '--config.offline=true']
+    const child = spawn(process.execPath, ['--expose-internals', cliFixture, 'plugin', '--profile', 'desktop', ...args],
+      { cwd: profile, env: { ...cliEnvironment, ELECTRON_RUN_AS_NODE: '1' } })
+    let output = ''
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => { output += String(chunk) })
+    const [code] = await once(child, 'close')
+    return { code, output }
+  }
+  return { root, profile, tarballPath, options, cli, runs, packageDirectory, marker, keep, addOther, startOther }
 }
 
 /** The installed package equals the tarball, and so do the host code and client bundle the Host loads from it. */
@@ -304,3 +315,46 @@ for (const kind of ['pnpm', 'host']) {
     await assertHealthyStart(t, module, s, 'start after recovering')
   })
 }
+
+test('host: replacements overlapped with the real plugin manager adding and removing another plugin lose neither change',
+  { skip: hostSkip, timeout: 240_000 }, async (t) => {
+    const module = await treeSupervisor()
+    const s = setup(t, 'host')
+    const builds = workbenchBuilds()
+    writeFileSync(s.tarballPath, builds.earlier)
+    await module.installOsoPlugin(s.options)
+    const duration = async (run) => { const started = performance.now(); await run(); return performance.now() - started }
+    const { otherSpec: _, other: __, ...kept } = (s.addOther(), s.keep())
+    const alone = await duration(async () => {
+      const { code, output } = await s.startOther('remove')
+      assert.equal(code, 0, output)
+    })
+    // The other operation starts first, at the same time and at points through the replacement.
+    const offsets = [-0.6, -0.3, 0, 0.3, 0.6, 1]
+    for (const [index, share] of offsets.entries()) {
+      const label = `other operation ${String(Math.round(share * alone))} ms after the replacement`
+      const archive = index % 2 === 0 ? builds.next : builds.earlier
+      const command = index % 2 === 0 ? 'add' : 'remove'
+      writeFileSync(s.tarballPath, archive)
+      const after = milliseconds => new Promise(resolve => { setTimeout(resolve, Math.max(0, milliseconds)) })
+      const [install, other] = await Promise.allSettled([
+        after(-share * alone).then(() => module.installOsoPlugin(s.options)),
+        after(share * alone).then(() => s.startOther(command)),
+      ])
+      assert.equal(install.status, 'fulfilled', `${label}: ${String(install.reason)}`)
+      assert.equal(other.value?.code, 0, `${label}: ${other.value?.output ?? String(other.reason)}`)
+      assertInstalled(module, s, archive, label)
+      const { otherSpec, other: files, ...rest } = s.keep()
+      assert.equal(otherSpec !== undefined, command === 'add', `${label}: the other plugin's registration`)
+      assert.equal(files !== undefined && 'package.json' in files, command === 'add', `${label}: the other plugin's files`)
+      // The plugin manager lists and unlists the other plugin in the bundle order; the rest is as it was.
+      const own = bundles => bundles?.filter(name => name !== OTHER)
+      assert.deepEqual({ ...rest, bundles: own(rest.bundles) }, { ...kept, bundles: own(kept.bundles) }, `${label}: other state kept`)
+      assert.deepEqual(readdirSync(s.profile).filter(name => name.includes('.lock')), [], `${label}: no lock left`)
+    }
+    await assertHealthyStart(t, module, s, 'start after the overlaps')
+    // The runtime reads this module's lock record: one left by a start that is gone holds nothing up.
+    const gone = spawnSync(process.execPath, ['-e', '']).pid
+    writeFileSync(join(s.profile, 'package.json.lock'), `${String(gone).padStart(12, '0')}\n`)
+    s.addOther()
+  })

@@ -12,7 +12,7 @@ Owner-authorized Developers can [manage issues within their assignment](../AGENT
 
 No automatic suite starts on a pull request. Select the workflow and topic branch in Actions. For example, `gh workflow run workbench.yml --ref my-branch` requests plugin checks.
 
-- `workbench.yml` covers build, types, unit and integration tests, runtime pins and all browser specs.
+- `workbench.yml` covers build, types, unit and integration tests, runtime pins and all browser specs on Linux. With `-f platform=windows` it runs the build, unit, desktop and integration tests on Windows instead, and a project Viewer and a Kit study with the current Engine, Kit and launcher; with `-f platform=all` both.
 - `model-access.yml` exercises the pinned runtime against a loopback model stub.
 - `desktop.yml` checks the desktop patches against the upstream tag.
 
@@ -28,7 +28,7 @@ No second run starts. Inspectors and Publishers can reuse applicable observation
 
 ## What hosted CI does not run
 
-- **Tests against a real Kit.** Hosted CI has no Kit, so those tests skip. A change to a file that speaks to the Kit (design binding, run publication, team observer, delivery review, FAREMA, headless runs, the run host, run observation, team control, project Viewers, Viewer protocol) can be exercised with `node scripts/check-upstream-mains.mjs` against clean checkouts of the current mains ([how](../packages/dsh-plugin-os-optics/README.md#kit-integration-tests)). The resulting `sources.json` identifies the revisions used.
+- **Tests against a real Kit.** Apart from the two Windows tests above, hosted CI has no Kit, so those tests skip. A change to a file that speaks to the Kit (design binding, run publication, team observer, delivery review, FAREMA, headless runs, the run host, run observation, team control, project Viewers, Viewer protocol) can be exercised with `node scripts/check-upstream-mains.mjs` against clean checkouts of the current mains ([how](../packages/dsh-plugin-os-optics/README.md#kit-integration-tests)). The resulting `sources.json` identifies the revisions used.
 - **The desktop app itself.** It is built and smoke-tested where it is packaged ([desktop](../desktop/README.md#tests-ci-and-the-smoke)).
 
 ## Budget

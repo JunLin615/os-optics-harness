@@ -15,6 +15,7 @@ import type { HostReport } from '../../src/run-host/index.ts'
 import { KitMeter } from '../../src/run-host/numerical.ts'
 import { sha256 } from '../../src/team-control/canonical.ts'
 import type { LedgerSummary } from '../../src/run-host/ledger.ts'
+import { sh } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -48,7 +49,6 @@ print(json.dumps({"measurements": [{"quantity": "mtf", "unit": "1", "value": sou
                   "conditions": {"cutoff_lp_mm": 50}}))
 `
 const job = (seconds: number | string) => ({ tool: 'numerical_job', args: { kind: 'optics', command: ['python3', 'measure.py', 'project.json', String(seconds)] } })
-const sh = (command: string) => ({ tool: 'bash', args: { command, description: 'Use the Kit' } })
 const KIT = 'os-optics-kit node portfolio'
 const PREPARE = sh(`cat > measure.py <<'EOF'\n${PROGRAM}EOF\n`)
 
@@ -341,13 +341,15 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const design = seed(root, 'achromatic-imaging')
   const [first] = design.model_materials
-  Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass' })
+  Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass',
+    copied_from: { catalog_version: '2026-12-03.1', material_id: 'THE_BEST_GLASS', source_edition: 'datasheet' } })
   design.observations[0].medium = 'the-second-one-is-better'
   writeFileSync(join(root, 'design.json'), JSON.stringify(design))
   const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
   t.after(() => bridge.close())
   const shown = await bridge.call<Row>('neutral', { files: [join(root, 'design.json')] })
-  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one/)
+  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one|THE_BEST_GLASS/)
+  assert.deepEqual(shown.model_materials[0].copied_from, { catalog_version: '2026-12-03.1' })
   assert.deepEqual(shown.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
   assert.deepEqual(shown.model_materials[0].dispersion, first.dispersion)
   const media: string[] = shown.optical_models.flatMap((model: Row) => model.model.media ?? [])

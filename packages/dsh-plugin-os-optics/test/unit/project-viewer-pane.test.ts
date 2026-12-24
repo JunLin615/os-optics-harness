@@ -16,8 +16,13 @@ test('a project the launcher serves says its Viewer is starting, or why it canno
   assert.equal(projectViewerPane('no-endpoint', s('refused', { code: 'PROJECT_PRIVATE' }), '/p/w1')!.text, 'project.private')
   assert.equal(projectViewerPane('no-endpoint', s('refused', { code: 'PROJECT_MISSING' }), '/p/w1')!.text, 'project.missing')
   assert.equal(projectViewerPane('no-endpoint', s('off', { code: 'EMBED_ENDPOINT_UNPROTECTED' }), '/p/w1')!.text, 'project.unprotected')
+  assert.deepEqual(projectViewerPane('no-endpoint', s('starting', { code: 'VIEWER_FAILED', reason: 'r' }), '/p/w1'), { text: 'project.startingAgain', code: 'VIEWER_FAILED', reason: 'r' })
+  // Another try is offered where it can help, not for a folder that never gets a Viewer.
+  const retry = (state: 'failed' | 'off' | 'refused', code?: string) => projectViewerPane('no-endpoint', s(state, code === undefined ? {} : { code }), '/p/w1')!.retry
+  assert.deepEqual([retry('failed'), retry('off'), retry('refused', 'PROJECT_MISSING'), retry('refused', 'PROJECT_TOO_WIDE'), retry('refused', 'PROJECT_PRIVATE')],
+    [true, true, true, undefined, undefined])
   assert.equal(projectViewerPane('no-endpoint', s('off', { code: 'EMBED_OTHER' }), '/p/w1')!.text, 'project.off')
-  assert.deepEqual(projectViewerPane('no-endpoint', s('failed', { code: 'VIEWER_FAILED' }), '/p/w1'), { text: 'project.failed', code: 'VIEWER_FAILED' })
+  assert.deepEqual(projectViewerPane('no-endpoint', s('failed', { code: 'VIEWER_FAILED' }), '/p/w1'), { text: 'project.failed', code: 'VIEWER_FAILED', retry: true })
   })
 
 test('the launcher\'s view does not apply to another workspace, the OS Optics workspace or a Viewer the pool explains', () => {
