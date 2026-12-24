@@ -2,6 +2,7 @@
 import z from '@deepseek-ai/schemastery'
 import { designBindings } from './design-binding.ts'
 import { installRuntime, type RuntimeContext } from './runtime.ts'
+import { installMemory, type MemoryHostContext } from './memory.ts'
 import { MODES } from './policy.ts'
 import { installPolicy, type PolicyHostContext } from './policy-host.ts'
 import { installRunPublish, type RunPublishContext } from './run-publish.ts'
@@ -60,6 +61,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   installImport(ctx as unknown as ImportHostContext, process.env)
   // Product identity (name, version, runtime, default workspace) for the client's brand surfaces.
   installProductInfo(ctx as unknown as ProductInfoHostContext, process.env)
+  // The system's memory, for the workbench's low-memory notice.
+  installMemory(ctx as unknown as MemoryHostContext)
   // Project Viewers: the projects workbench windows show, listed for the OS Optics launcher (workspace-viewer.ts).
   installWorkspaceViewer(ctx as unknown as WorkspaceViewerHostContext, process.env)
   // The one OS Optics policy: design-mode route, default preset, Agent Teams mode for new Autonomous lead sessions.

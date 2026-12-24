@@ -28,6 +28,8 @@ export interface TeamHost {
   send(from: string, to: string, text: string, signal: AbortSignal): Promise<void>
   /** Stop an instance for good and wait until it does nothing any more. */
   retire(instance: string): Promise<void>
+  /** Stop these instances. It resolves once each has ended and the lead has the notice of it. */
+  dismiss(instances: readonly string[]): Promise<void>
   /** Stop every agent of the run. */
   stopAll(reason: string): void
 }
@@ -77,7 +79,7 @@ interface Instance {
   decided?: { readonly step: string | undefined; readonly basis: readonly string[] }
 }
 interface Post { instance: string | null; dissolved: boolean }
-interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
+interface Task { readonly id: string; post: DesignPost; readonly brief: string; /** What the lead added to it since. */ readonly followUps: string[]; done: boolean; event: string }
 interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number
   /** Whether the provider has reported anything of it. Until then it may still wait for a free place. */
   started: boolean
@@ -181,6 +183,8 @@ export class RunController {
   private delivered = false
   /** Set while a call that closes the delivery runs. */
   private closing: Promise<void> | undefined
+  /** Resolve at the next end of a model call. */
+  private waiting: (() => void)[] = []
   /** Why a connected plugin does not let this run start. */
   private refusal: Error | undefined
   private route: Pick<Route, 'provider' | 'model' | 'effort'> | undefined
@@ -404,14 +408,16 @@ export class RunController {
   async enterDelivery(actor: string, closes: boolean, signal: AbortSignal): Promise<() => Promise<void>> {
     const provider = this.delivery
     if (provider === undefined) return async () => {}
+    const stop = AbortSignal.any([signal, this.stopped.signal])
     let closed = (): void => {}
     if (closes) {
       const closing = new Promise<void>((resolve) => { closed = resolve }).then(() => { if (this.closing === closing) this.closing = undefined })
       this.closing = closing
+      // The Kit closes nothing while a call is open. Those in flight end by themselves, and no other one starts now.
+      await within(this.callsOfOthers(actor), stop, 0, () => denied('RUN_ENDED', 'This run has ended.')).catch(() => {})
       this.emit('run-state', { fatal: false, hard: false, pending: this.busy, authority_ended: false, waiting: false, returned: false, reason: 'delivery-close' },
         { causes: [this.instances.get(actor)?.lastEvent] })
     }
-    const stop = AbortSignal.any([signal, this.stopped.signal])
     const wait = <T>(work: () => Promise<T>): Promise<T | undefined> => within(Promise.resolve().then(work), stop, PROVIDER_GRACE_MS,
       () => denied('PROVIDER_UNRESPONSIVE', 'the delivery provider did not answer in time')).catch(() => { this.missing.add(LEDGER); return undefined })
     let gone = false
@@ -434,7 +440,24 @@ export class RunController {
         const owner = this.posts.get(this.rights.owner)!.instance!
         this.emit('close', {}, { actor: owner, causes: [this.instances.get(owner)?.lastEvent] })
       } finally { closed() }
+      await this.dismiss(stop)
     }
+  }
+
+  private async callsOfOthers(actor: string): Promise<void> {
+    while ([...this.calls.values()].some(call => call.instance !== actor)) await new Promise<void>((resolve) => { this.waiting.push(resolve) })
+  }
+
+  /**
+   * After the closing nothing that the others do counts. Left alone, a long command would hold up the end of the run, and the
+   * failure of its post would wake the lead after its closing answer, for one more answer in its place.
+   */
+  private async dismiss(signal: AbortSignal): Promise<void> {
+    // A change of the team that is under way comes first. Every later one is refused.
+    await within(this.change(async () => {
+      const others = [...this.instances.values()].filter(({ id, live }) => live && !this.isOwner(id)).map(({ id }) => id)
+      if (others.length > 0) await this.host.dismiss(others)
+    }), signal, 0, () => denied('RUN_ENDED', 'This run has ended.')).catch(() => {})
   }
 
   private coverage(): Coverage {
@@ -580,6 +603,7 @@ export class RunController {
     const instance = this.instances.get(call.instance)
     if (instance !== undefined) instance.lastEvent = end
     call.admission.release()
+    for (const resolve of this.waiting.splice(0)) resolve()
   }
 
   // ---- questions
@@ -676,11 +700,12 @@ export class RunController {
         this.record(this.rights.owner, `follow-up on ${known.id} for ${input.post}`, input.brief)
         const holder = post.instance === null ? undefined : this.instances.get(post.instance)
         // A fresh instance has not seen the task itself.
-        await this.dispatch(actor, input.post, post, known, holder?.live === true ? text : `${taskText(known)}\n\nFollow-up:\n${input.brief}`, cause, signal)
+        await this.dispatch(actor, input.post, post, known, holder?.live === true ? text : taskText(known, input.brief), cause, signal)
+        known.followUps.push(input.brief)
         return `Sent to ${input.post} as a follow-up on ${known.id}.`
       }
       const event = this.emit('delegate', { task_id: input.task_id, post: input.post }, { actor, causes: [cause] })
-      const task: Task = { id: input.task_id, post: input.post, brief: input.brief, done: false, event }
+      const task: Task = { id: input.task_id, post: input.post, brief: input.brief, followUps: [], done: false, event }
       this.tasks.set(task.id, task)
       this.record(this.rights.owner, `task ${task.id} for ${input.post}`, input.brief)
       await this.dispatch(actor, input.post, post, task, text, event, signal)
@@ -848,14 +873,26 @@ export class RunController {
     }
   }
 
+  /** The entries after a seq, as many as one tool result holds. {@link historyLength} tells whether more follow. */
   readHistory(actor: string, after = 0): readonly HistoryEntry[] {
     const instance = this.member(actor, 'history')
     if (!this.rights.sharedHistory) throw this.refuse(actor, 'history', 'CAPABILITY_ABSENT', 'This run has a single designer.')
-    const entries = this.history.filter(entry => entry.seq > after)
-    for (const { seq } of entries) this.gave(instance, this.receipts.get(seq))
-    // A tool result has a size limit, so an agent gets long texts shortened. A reviewer reads the whole record.
-    return entries.map(entry => ({ ...entry, text: fit(entry.text) }))
+    const page: HistoryEntry[] = []
+    let size = 0
+    for (const entry of this.history) {
+      if (entry.seq <= after) continue
+      // An agent gets long texts shortened. A reviewer reads the whole record.
+      const shown = { ...entry, text: fit(entry.text) }
+      size += JSON.stringify(shown).length + 1
+      if (page.length > 0 && size > TOOL_RESULT_MAX) break
+      page.push(shown)
+      this.gave(instance, this.receipts.get(entry.seq))
+    }
+    return page
   }
+
+  /** The seq of the last entry. */
+  get historyLength(): number { return this.history.length }
 
   // ---- numerical work
 
@@ -937,7 +974,7 @@ export class RunController {
     const withdrawn = job.withdrawn.signal
     const stop = AbortSignal.any([signal, this.stopped.signal, withdrawn])
     const cancel = (): void => {
-      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined && !withdrawn.aborted ? actor : HOST_ACTOR, causes: [event] })
+      if (!job.terminal) this.emit('cancel', { job: id }, { actor: this.closed === undefined && !this.delivered && !withdrawn.aborted ? actor : HOST_ACTOR, causes: [event] })
     }
     stop.addEventListener('abort', cancel, { once: true })
     if (stop.aborted) cancel()
@@ -1197,8 +1234,8 @@ export class RunController {
   }
 
   private checkDisclosure(actor: string, kind: ReviewKind, { disclosure = '' }: Review['packets']): void {
-    if (disclosure.length <= DISCLOSURE_MAX) return
-    throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${disclosure.length} of at most ${DISCLOSURE_MAX} characters.`, kind)
+    if (disclosure.length <= TOOL_RESULT_MAX) return
+    throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${disclosure.length} of at most ${TOOL_RESULT_MAX} characters.`, kind)
   }
 
   /** Identifiers that would tell a blind reviewer who worked on the evidence. */
@@ -1288,14 +1325,16 @@ const written = ({ initial, disclosure }: Packets): Review['packets'] =>
 const LEDGER = 'reconciled delivery ledger'
 const DELIVERY_FINISH_MS = 30_000
 
-const taskText = (task: Task): string => `Task ${task.id}:\n${task.brief}`
+/** A task as somebody who has not seen it needs it. */
+const taskText = (task: Task, ...more: string[]): string =>
+  [`Task ${task.id}:\n${task.brief}`, ...[...task.followUps, ...more].map(text => `Follow-up:\n${text}`)].join('\n\n')
 
 /** The whole system instruction of a reviewer. */
 export const REVIEWER_PERSONA = 'You are an independent reviewer. You judge the material you are given and you change nothing.'
 /** The line the runtime puts before a message from another agent. */
 const SENDER = /^Agent \S+ sent a message: /
-/** The runtime cuts a longer tool result (12 500 tokens of 4 characters), and a disclosure is one. */
-const DISCLOSURE_MAX = 48_000
+/** The runtime cuts the middle out of a longer tool result (12 500 tokens of 4 characters). A disclosure is one, and so is a page of the history. */
+const TOOL_RESULT_MAX = 48_000
 const DISCLOSURE_OPENING = 'Your first judgment is sealed.'
 /** First line of every reviewer's first message. */
 export const REVIEW_OPENING = 'Independent review. Judge only the material in this message.'
