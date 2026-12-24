@@ -2,6 +2,7 @@
 import type { PoolRefusal, ViewerState } from './viewer-pool.ts'
 import { headerEn, headerZh } from './workbench-locales.ts'
 import { designStopEn, designStopZh } from './design-stop-locales.ts'
+import { memoryNoticeEn, memoryNoticeZh } from './memory-notice-locales.ts'
 import { projectViewerEn, projectViewerZh } from './project-viewer-locales.ts'
 import { designBindingEn, designBindingZh } from './design-binding-locales.ts'
 
@@ -12,6 +13,7 @@ export const en = {
   ...designStopEn,
   ...projectViewerEn,
   ...designBindingEn,
+  ...memoryNoticeEn,
   'product.name': 'OS Optics',
   'product.workbench': 'Optical design workbench',
   'chat.title': 'OS Optics assistant',
@@ -208,6 +210,7 @@ export const zh: WorkbenchDict = {
   ...designStopZh,
   ...projectViewerZh,
   ...designBindingZh,
+  ...memoryNoticeZh,
   'product.name': 'OS Optics',
   'product.workbench': '光学设计工作台',
   'chat.title': 'OS Optics 助手',

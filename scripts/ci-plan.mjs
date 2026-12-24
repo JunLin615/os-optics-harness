@@ -26,6 +26,7 @@ const SPEC_DIR = `${PLUGIN}test/e2e`
 const SECONDS = {
   attribution: 28, boundary: 133, 'capability-error': 13, 'design-binding': 141, 'design-mode': 25, 'design-stop': 45,
   'header-brand': 150, 'header-popovers': 17, import: 51, 'import-undo-conversations': 17, 'import-undo-model': 37,
+  'low-memory': 30,
   'multi-session': 78, navigation: 58, 'negative-control': 45, onboarding: 37, presentation: 30,
   'progress-updates': 66, 'project-skills': 10, 'requirement-tree': 59, 'start-view': 43, 'transcript-default': 26,
   unattended: 12, 'viewer-pane': 121, 'viewer-project': 17, viewer: 40, views: 53,
@@ -99,6 +100,7 @@ const RULES = [
     match: new RegExp(`${src('client/brand\\.tsx|client/(?:brand-locales|brand-logic|mark|about|product-client|diagnostics)\\.ts').source}|${pkg('icon\\.svg').source}`) },
   { area: 'design header', specs: DESIGN,
     match: src('client/DesignBindingControl\\.tsx|client/design-binding(?:-locales|-styles)?\\.ts') },
+  { area: 'low-memory notice', specs: ['low-memory'], match: src('memory(?:-contract)?\\.ts|client/MemoryNotice\\.tsx|client/memory-notice(?:-locales)?\\.ts') },
   { area: 'stop bar', specs: ['design-stop'], match: src('client/DesignStopBar\\.tsx|client/design-stop(?:-locales|-styles)?\\.ts') },
   { area: 'design mode', specs: ['design-mode'], match: src('client/design-mode\\.ts') },
   { area: 'Viewer pane, pool and boundary', specs: VIEWER,
