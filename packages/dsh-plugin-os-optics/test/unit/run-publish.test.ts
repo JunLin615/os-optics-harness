@@ -4,9 +4,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  ADOPT_MODULE, KIT_PYTHON_ENV, MAX_COMMAND_CHARS, MAX_TOKENS, commandKeepsRequirements, installRunPublish, publishRequests,
-  resolveKitPython, shellTokens, type PublishOutcome, type RunPublishOptions,
+  ADOPT_MODULE, KIT_PYTHON_ENV, commandKeepsRequirements, installRunPublish, publishRequests,
+  resolveKitPython, type PublishOutcome, type RunPublishOptions,
 } from '../../src/run-publish.ts'
+import { MAX_COMMAND_CHARS, MAX_TOKENS, shellTokens } from '../../src/command-line.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import { DesignBindings, effectiveFolder, installDesignBinding } from '../../src/design-binding.ts'
 
