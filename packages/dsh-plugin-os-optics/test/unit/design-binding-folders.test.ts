@@ -493,9 +493,20 @@ test('read-only lookups: the conservative allowlist (Codex cases A-E are writes)
   ]) assert.equal(readOnlyCommand(command), true, command)
   for (const command of ['Get-ChildItem -Recurse | Where-Object { $_.Length -gt 1 } | Sort-Object Length', 'gc project.json',
     'GET-CONTENT project.json | ConvertFrom-Json', 'get-childitem', 'Select-String -Path *.json -Pattern focal', 'Test-Path p.json',
-    'Get-Content p.json >$null', 'dir > NUL', 'Format-Table', 'LS', 'Get-FileHash p.json']) {
+    'Get-Content p.json >$null', 'dir > NUL', 'Format-Table', 'LS', 'Get-FileHash p.json',
+    "$ErrorActionPreference='Continue'; os-optics doctor; os-optics-kit doctor", "$base = 'C:\\Work Space'; Get-ChildItem $base -Recurse",
+    'Get-ChildItem | ForEach-Object { $_.FullName }', 'os-optics doctor 2>&1 | Out-String', '$n = 5; gc p.json | Select-Object -First $n',
+    'os-optics-lens info', "os-optics-lens.cmd search --where 'performance.efl > 10' | Out-String"]) {
     assert.equal(readOnlyCommand(command, { pwsh: true }), true, command)
   }
+  for (const command of ["$env:PATH = 'C:\\x'; rg focal", '$x = os-optics project run p.json --out-dir r', '$x = (Remove-Item a)', '$x.Name = 1',
+    '$x = "$(Remove-Item a)"', 'Get-ChildItem | ForEach-Object Delete', 'Get-ChildItem | ForEach-Object { $_.Delete() }',
+    'Get-ChildItem | % { ri $_ }', 'Get-ChildItem | ForEach-Object -Process { $_.Name } -End { ri a }', "$p = 'x.exe'; & $p",
+    'os-optics-lens project r1 --out p.json', 'os-optics-lens index build', 'os-optics-lens']) {
+    assert.equal(readOnlyCommand(command, { pwsh: true }), false, command)
+  }
+  assert.equal(readOnlyCommand('os-optics-lens search --limit 5'), true)
+  assert.equal(readOnlyCommand("$x='a'"), false, 'an assignment is read as one in PowerShell only')
   assert.equal(readOnlyCommand('Set-Content -Path project.json -Value "{}"', { pwsh: true }), false)
   assert.equal(readOnlyCommand('SET-CONTENT p.json x', { pwsh: true }), false)
   assert.equal(readOnlyCommand('New-Item -ItemType Directory runs', { pwsh: true }), false)
