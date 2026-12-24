@@ -5,9 +5,10 @@
  * still call its own checks "reviews". This module watches what the agents actually do and keeps three promises,
  * without step, time or agent-count thresholds:
  *
- * 1. **One organisation checkpoint per conversation.** Successful shell calls are classified into design signals
- *    (`classify`): a second solution or a Kit route, an evaluation criterion or an optimisation/study run, an
- *    optimisation whose requirement is still unmet, manufacturing work (tolerance, sensitivity, DFX, CAD export), and
+ * 1. **One organisation checkpoint per conversation.** Shell calls that did their work (exit 0, or a finished
+ *    calculation that missed its requirement) are classified into design signals (`classify`): a second solution or
+ *    a Kit route, an evaluation criterion or an optimisation/study run, an optimisation whose requirement is still
+ *    unmet, manufacturing work (tolerance, sensitivity, DFX, CAD export), and
  *    the terminal `outcome.py write`. A help request and a catalog or lens lookup (`candidates`, `os-optics-lens`)
  *    are no signal: a quick catalog check is made of them (kit#216). At the root lead's first non-terminal
  *    signal, in Autonomous mode, the lead gets ONE notice (source kind `os-optics-team-checkpoint`) naming the signal
@@ -82,6 +83,7 @@ import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
+import { verdictOf } from './verdict-exit.ts'
 import { BINDING_ENV, DESIGNS_DIR, DESIGN_ID_PATTERN, DESIGN_STORE_DIR, NODE_ID_PATTERN, solutionOf, type DesignBinding } from './design-binding-contract.ts'
 
 export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
@@ -136,7 +138,14 @@ export interface Signal {
 const article = (word: string): string => (/^[aeiou]/i.test(word) ? `an ${word}` : `a ${word}`)
 
 /** One finished shell call, as the classifier sees it. */
-export interface ShellCall { readonly command: string; readonly ok: boolean; readonly output: string }
+export interface ShellCall {
+  readonly command: string
+  /** It exited 0. A finished calculation that missed its requirement did not: `classify` alone tells it from a failure. */
+  readonly ok: boolean
+  /** Its exit code, when it ran to its end. */
+  readonly exit?: number
+  readonly output: string
+}
 
 const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
@@ -144,7 +153,7 @@ const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
 /** Work that sets an evaluation function; `study status` and `study budget` only read a study's records. */
 const OPTIMISE_OR_STUDY = new RegExp(`${KIT}(architecture|optimize|study(?!\\s+(?:status|budget)\\b))\\b`)
 const OPTIMISE_OR_SWEEP = new RegExp(`${KIT}(optimize|sweep)\\b`)
-const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF_MODEL)"|"(?:assessment|status)"\s*:\s*"UNMET"|"UNMET"/
+const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF_MODEL)"|"(?:assessment|status)"\s*:\s*"UNMET"|"UNMET"|"status"\s*:\s*"NO_FEASIBLE"/
 /** Manufacturing work. A catalog `candidates` query or an `os-optics-lens` search is a lookup (a quick catalog check is
  * made of them), so it is no signal (kit#216); neither are `dfx`'s rule, profile and metric lookups. */
 const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx(?!\\s+(?:rules|profile|metrics)\\b)|cad\\s+export)\\b`)
@@ -161,13 +170,15 @@ export function shellCall(args: unknown, result: { isError: boolean; value?: unk
   const value = result.value as { exitCode?: unknown; stdout?: { text?: unknown } } | undefined
   const exit = value?.exitCode
   const stdout = typeof value?.stdout?.text === 'string' ? value.stdout.text : contentText(result.content)
-  return { command, ok: !result.isError && (exit === undefined || exit === 0), output: stdout }
+  return { command, ok: !result.isError && (exit === undefined || exit === 0), output: stdout,
+           ...(!result.isError && typeof exit === 'number' ? { exit } : {}) }
 }
 
 /**
  * The shell calls a Session's stored events record, in order: each `tool/call` with a `command` argument paired with
  * its appended `tool/result`. A stored result keeps only the tool's text, so a non-zero exit is read from the bash
- * tool's `[exit code: N]` marker. Used to rebuild a conversation's design signals after an app restart.
+ * tool's `[exit code: N]` marker (a killed call has its own). Used to rebuild a conversation's design signals after an app
+ * restart.
  */
 export function storedShellCalls(events: readonly { readonly type: string; readonly data?: unknown; readonly surfaceOp?: unknown }[]): ShellCall[] {
   const commands = new Map<string, string>()
@@ -186,7 +197,10 @@ export function storedShellCalls(events: readonly { readonly type: string; reado
       if (command === undefined) continue
       commands.delete(id as string)
       const output = contentText(message?.content)
-      out.push({ command, ok: message?.isError !== true && !/\[exit code: (?!0\])-?\d+\]/.test(output), output })
+      const isError = message?.isError === true
+      const ok = !isError && !/\[exit code: (?!0\])-?\d+\]|\n\[killed by signal: [^\]\n]+\]/.test(output)
+      const exit = [...output.matchAll(/(?:^|\n)\[exit code: (-?\d+)\]/g)].at(-1)?.[1]
+      out.push({ command, ok, output, ...(isError || exit === undefined ? {} : { exit: Number(exit) }) })
     }
   }
   return out
@@ -240,13 +254,17 @@ export function commitsBoundSolution(command: string): boolean {
 }
 
 /**
- * The design signal of one successful shell call, given the solutions seen before in this conversation. Failed calls
- * give none. Returns the solutions the call wrote (those it names, and `bound`), so the caller can remember them.
+ * The design signal of one shell call that did its work, given the solutions seen before in this conversation: it exited
+ * 0, or it is a finished calculation that missed its requirement (`verdict-exit.ts`). Failed calls give none. Returns
+ * the solutions the call wrote (those it names, and `bound`), so the caller can remember them.
  * @param bound - the solution the call wrote without naming it (a commit of an agent bound to it), if any.
  */
 export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bound: readonly string[] = []): { signal?: Signal; branches: string[] } {
-  if (!call.ok) return { branches: [] }
-  const branches = [...branchesOf(call.command), ...bound]
+  const verdict = call.ok ? undefined : verdictOf(call.command, call.exit, call.output)
+  if (!call.ok && verdict === undefined) return { branches: [] }
+  // Without a feasible design `--commit-best --branch B` writes no solution B.
+  const named = branchesOf(call.command).filter(name => verdict === undefined || name === verdict.committed)
+  const branches = [...named, ...bound]
   const signal = classifyCommand(call, branches, branchesSeen)
   return signal === undefined ? { branches } : { signal, branches }
 }
