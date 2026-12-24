@@ -125,8 +125,11 @@ test('Agent Teams mode at creation: only a new root Session on the lead in Auton
                  saved: undefined as boolean | undefined }
   assert.equal(newRootTeamMode(base), 'enable')
   assert.equal(newRootTeamMode({ ...base, origin: 'side' }), 'enable', 'a branch is its own new conversation')
+  assert.equal(newRootTeamMode({ ...base, source: 'resume', unused: true } as typeof base), 'enable', 'a stored blank Session, reused')
   for (const [change, why] of [
     [{ mode: 'user-directed' }, 'User-Directed starts no team'],
+    [{ source: 'resume', unused: true, saved: false }, 'a stored blank Session the user turned it off in'],
+    [{ source: 'clear', unused: true }, 'only a resumed one is reused'],
     [{ preset: 'standard' }, 'another preset'],
     [{ preset: 'chat' }, 'Chat'],
     [{ preset: undefined }, 'no preset'],
