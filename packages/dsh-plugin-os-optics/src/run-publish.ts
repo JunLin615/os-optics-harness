@@ -30,7 +30,7 @@ import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix, win32 } from 'node:path'
 import { bashCommands } from './bash-line.ts'
-import { MAX_COMMAND_CHARS, MAX_TOKENS, base, commandStart, commandText, programArgs, segments, tokenize, type Segment } from './command-line.ts'
+import { MAX_COMMAND_CHARS, MAX_TOKENS, base, changedDirectory, commandStart, commandText, programArgs, segments, tokenize, type Segment } from './command-line.ts'
 import { hostCallEnv, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import type { DesignBinding } from './design-binding-contract.ts'
 import { UNKNOWN, powershellCommands } from './powershell-line.ts'
@@ -73,13 +73,6 @@ const PWSH_VALUE_OPTIONS: ReadonlySet<string> = new Set(['-executionpolicy', '-e
 function engineRunArgs(words: readonly string[]): string[] | undefined {
   const args = programArgs(words, 'os_optics')
   return args?.[0] === 'project' && args[1] === 'run' ? args.slice(2) : undefined
-}
-
-/** The folder a `cd` / `pushd` / `Set-Location` command moves to (also `cd /d X`, `Set-Location -Path X`). */
-function changedDirectory(words: readonly string[]): string | undefined {
-  if (!['cd', 'chdir', 'pushd', 'set-location', 'sl'].includes(words[0]!.toLowerCase())) return undefined
-  const rest = words.slice(1).filter(word => !/^\/d$/i.test(word) && !/^-(literal)?path$/i.test(word))
-  return rest.length === 1 ? rest[0] : undefined
 }
 
 /**

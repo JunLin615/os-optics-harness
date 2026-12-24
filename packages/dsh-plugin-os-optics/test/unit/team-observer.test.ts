@@ -314,7 +314,7 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   const messages = await f.first('S-r', BARE)
   assert.equal(messages.length, 2)
   assert.equal(messages[1].source.kind, 'os-optics-review-view')
-  assert.ok(messages[1].content[0].text.includes(`read ${view}/brief-initial.md`))
+  assert.ok(messages[1].content[0].text.includes(`read ${view.replaceAll('\\', '/')}/brief-initial.md`))
   assert.equal((await f.first('S-r', BARE)).length, 1, 'told once')
   assert.equal(await f.folder('S-r'), inbox)
   assert.ok(existsSync(inbox))
@@ -364,6 +364,29 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   assert.equal(await f.folder('S-r'), '/live')
 })
 
+test('the reviewer of a frozen view is held to it in PowerShell too, with the paths as Windows writes them', async () => {
+  const f = viewRuntime()
+  const view = join(f.workspace, f.open('R1'))
+  await f.dispatch(BARE)
+  await f.first('S-r', BARE)
+  const live = join(f.workspace, 'designs/lens/main')
+  const pwsh = async (command: string) => { const d = await f.pre('S-r', 'pwsh', { command }); return d.info?.code ?? d.kind }
+  const back = (path: string) => path.replace(/\//g, '\\')
+  for (const command of [`Get-Content ${back(view)}\\inputs\\p.json -Raw | ConvertFrom-Json`, 'Get-ChildItem; $PWD', `Set-Location "${view}/inputs"; Get-ChildItem ..`, 'gci ..\\initial-tmpR1\\inputs',
+    "Get-Content initial.md, a.txt | Where-Object { $_ -match 'a/b' }", '$n = 1..3; Get-Content "$PWD\\initial.md"', '$o = os-optics-kit team role show; $o | Select-Object -First 5',
+    "('a.b' -split '\\.')[0]", "$s.Replace('\\', '/'); $x / 2", "Select-String -Path initial.md -Pattern '\\.'",
+    'mkdir work -Force; cd work; python ..\\calc.py', `@'\nI read only ${view}. The project ${live} was not consulted.\n'@ | Set-Content initial.md; Get-Content initial.md`,
+    `os-optics project run (Join-Path '${view}' 'inputs\\p.json') --out-dir run`, `@'\nThe limits ... leave ../margins and "a / b" open.\n'@ | Set-Content initial.md\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
+    assert.equal(await pwsh(command), 'allow', command)
+  }
+  for (const command of [`Get-Content ${back(live)}\\p.json`, `gc '${live}/p.json' | Select-Object -First 3`, 'Get-Content ..\\..\\..\\journal.jsonl', 'dir ..', 'dir \\', 'Set-Location ..; ls', 'Set-Location work; gc ..\\..\\initial.md', `@'\ngc ${live}/p.json\n'@ > a.ps1; .\\a.ps1`, `cd ${view}/inputs; ls ..\\..\\..`, 'Get-Content initial.md,..\\..\\x.md',
+    `foreach ($f in Get-ChildItem ${live}) { Get-Content $f }`, `Get-ChildItem ${view} | ForEach-Object { Get-Content '../../../journal.jsonl' }`, `$p = '${back(live)}'; Get-Content "$p\\p.json"`, "$up = '..'; ls $up", 'Get-Content (Join-Path .. journal.jsonl)',
+    'Get-Content "$PWD\\..\\x.md"', "'x' > ..\\x.md", `python -c "open('../../../journal.jsonl')"`, `powershell -Command "Get-Content ${live}/p.json"`, 'Get-Content $env:DSH_OSO_DESIGN_DIR\\p.json', 'Git.exe log', '& { git show HEAD }', '$r = os-optics-kit node log',
+    'iex "os-optics-kit node show HEAD"', '& "C:\\x y\\OS-Optics-Kit.exe" requirement list', 'os-optics-kit team status | Out-String']) {
+    assert.equal(await pwsh(command), 'REVIEW_VIEW_ONLY', command)
+  }
+})
+
 test('after a restart the reviewer of a frozen view is found again by the notice in its Session', async () => {
   const f = viewRuntime()
   const view = f.open('R1')
@@ -399,7 +422,7 @@ test('before its first judgement a review helper cannot open the team record, bu
     'show s1 --workspace "a;b" --project', 'verify --help']) {
     assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${own}` }, r), undefined, own)
   }
-  for (const command of ['os-optics-kit.exe team status', 'python -m os_optics_kit node log', 'type .os-optics\\team\\ledger.md']) assert.ok(isolationDenial('pwsh', { command }, r), command)
+  for (const command of ['os-optics-kit.exe team status', 'python -m os_optics_kit node log', 'type .os-optics\\team\\ledger.md', "@'\nit's\n'@ | Set-Content a.md\nos-optics-kit team status"]) assert.ok(isolationDenial('pwsh', { command }, r), command)
   assert.equal(isolationDenial('pwsh', { command: 'type .os-optics\\team\\reviews\\R1\\brief-initial.md' }, r), undefined)
   assert.equal(isolationDenial('bash', { command: 'os-optics-kit node log' }, { ...r, kind: 'optical' }), undefined)
 })

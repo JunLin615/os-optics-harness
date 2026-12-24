@@ -11,6 +11,9 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { insideFolder, realExisting } from './design-binding.ts'
 import { DESIGN_TOOL, REQUIREMENT_TOOL } from './design-binding-contract.ts'
+import { changedDirectory, commandText } from './command-line.ts'
+import { UNKNOWN } from './powershell-line.ts'
+import { cmdletOf, readPowerShell } from './team-control/powershell-rules.ts'
 import { kitArguments, parse, programOf, textLines } from './team-control/shell-rules.ts'
 
 /** The source kind of the notice that tells a reviewer where its view is. */
@@ -85,6 +88,8 @@ export function viewText(mount: ReviewMount): string {
 const PATH_KEYS = ['file_path', 'path', 'root'] as const
 /** Programs that take a here-document as data, not as code. */
 const DATA_PROGRAMS: ReadonlySet<string> = new Set(['cat', 'tee', 'cd', 'echo', 'printf', 'ls', 'mkdir', 'test', 'wc', 'os-optics-kit'])
+const DATA_CMDLETS: ReadonlySet<string> = new Set([...DATA_PROGRAMS, 'set-content', 'add-content', 'out-file', 'tee-object', 'get-content', 'gc', 'type', 'get-childitem', 'gci', 'dir',
+  'new-item', 'ni', 'md', 'test-path', 'set-location', 'sl', 'write-output', 'write-host', 'out-null', 'measure-object', 'select-object'])
 const END = String.raw`[^\s'"\x60;|&()<>,]*`
 const PARENT = new RegExp(String.raw`(?:^|[\s'"=(,:[{])(\.\.(?:/${END})?)(?![.\w])`, 'g')
 
@@ -108,20 +113,27 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
   }
   if (typeof record.command !== 'string') return undefined
   if (typeof record.workdir === 'string' && !['', '.'].includes(record.workdir.trim())) return refuse('leave the workdir out')
-  const command = process.platform === 'win32' ? record.command.replace(/\\/g, '/') : record.command
+  const pwsh = tool === 'pwsh'
+  const command = pwsh || process.platform === 'win32' ? record.command.replace(/\\/g, '/').replace(/\$(?:env:(?:HOME|USERPROFILE)\b|\{env:(?:HOME|USERPROFILE)\})/gi, () => '$HOME') : record.command
   if (/\bDSH_OSO_DESIGN_|\bOLDPWD\b/.test(command)) return refuse('the command asks for the project\'s own folder')
 
-  const lines = [...textLines(command)]
+  // PowerShell's paths also stand in values (`'../a' | Get-Content`) and redirections.
+  const read = pwsh ? readPowerShell(command, mount.inbox, { home: homedir() }) : []
+  // A lone slash in a value or a search pattern is a division, a separator or an escape (`-split '\.'`, `.Replace('\', '/')`), no folder.
+  const paths = (words: readonly string[], value: boolean): string[] => words.flatMap(word => word.replaceAll(UNKNOWN, '$').split(','))
+    .filter(word => !((value || /^(?:select-string|sls)$/.test(cmdletOf(words))) && /^\/[/.]*$/.test(word)))
+  const lines = pwsh ? [...[...textLines(command, true)].map(words => paths(words, false)),
+    ...read.flatMap(({ words, targets, expression }) => [paths(words, expression), paths(['>', ...targets], false)])] : [...textLines(command)]
   const bases = [mount.inbox]
   const open = (path: string): boolean => bases.some(base => !live(path, base))
   const expand = (word: string): string => word.replace(/^~(?=\/|$)|\$HOME\b|\$\{HOME\}/g, () => homedir()).replace(/\$PWD\b|\$\{PWD\}/g, () => mount.inbox)
   for (const words of lines) {
-    if (programOf(words[0] ?? '') === 'git') return refuse('git shows the project\'s history')
+    if ((pwsh ? cmdletOf(words) : programOf(words[0] ?? '')) === 'git') return refuse('git shows the project\'s history')
     const kit = kitArguments(words)
     if (kit !== undefined && !kitAllowed(kit, mount)) return refuse(`\`os-optics-kit ${kit.slice(0, 3).join(' ')}\` reads the project's or the team's records`)
     for (const [at, word] of words.entries()) {
       const path = expand(word.replace(/^(?:--?[\w-]+=|\d*(?:>>?|<))/, ''))
-      const enters = at === 1 && words[0] === 'cd'
+      const enters = pwsh ? word === changedDirectory(words) : at === 1 && words[0] === 'cd'
       if (/[\s'"()]/.test(path) || !(enters || /^\.\.?$|\//.test(path))) continue
       if (!open(path)) return refuse(`${path} is outside it`)
       if (enters) bases.push(resolve(bases.at(-1)!, path))
@@ -129,8 +141,9 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
   }
   // Paths inside quoted code, loops and here-documents. The text of a document that is only written to a file, such as
   // the judgement, may name any path.
-  const { commands, bodies } = parse(command)
-  const code = commands.every(words => DATA_PROGRAMS.has(programOf(words[0]!))) ? bodies.reduce((rest, body) => rest.replace(body, () => ''), command) : command
+  const { commands, bodies } = pwsh ? { commands: [], bodies: [] } : parse(command)
+  const code = pwsh ? read.every(each => each.expression || each.keyword || DATA_CMDLETS.has(cmdletOf(each.words))) ? commandText(command, true) : command
+    : commands.every(words => DATA_PROGRAMS.has(programOf(words[0]!))) ? bodies.reduce((rest, body) => rest.replace(body, () => ''), command) : command
   const root = mount.workspace.replace(/\\/g, '/')
   for (let at = code.indexOf(root); at >= 0; at = code.indexOf(root, at + 1)) {
     const path = new RegExp(`^${END}`).exec(code.slice(at))![0]

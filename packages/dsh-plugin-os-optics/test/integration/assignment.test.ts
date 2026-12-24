@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROSTERS, type Assignment, type RunEvent, type RunReport } from '../../src/team-control/contract.ts'
-import { sh, SHELL } from '../support/agent-shell.ts'
+import { either, sh, SHELL } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -67,12 +67,14 @@ test('a lead without execution cannot do the executor\'s work by any path, and s
     [sh('os-optics-kit dfx project.json'), sh('cp a.json project.json'), { tool: 'subagent', args: { name: 'x', description: 'x', prompt: 'x' } }, delegate('helper', 't0', 'x'),
       { tool: 'document_convert', args: { input: 'a' } }, write('notes.md', 'The plan.')],
     [delegate('executor', 't1', executor)], [wait],
+    [sh(either('cat notes.md | head -3', '$n = Get-Content notes.md -Raw; $n.Trim()')), sh(either('os-optics-kit node log | head -5', '$o = os-optics-kit node log; $o | Select-Object -First 5')),
+      sh(either('for f in *.md; do cp "$f" project.json; done', 'Get-ChildItem *.md | ForEach-Object { Copy-Item $_ project.json }'))],
     [sh('os-optics-kit node show HEAD'), sh('os-optics-kit node commit project.json --message pick'), sh('os-optics-kit node portfolio list')],
   ], 'Selected.'))
   const denied = run.denied()
   assert.deepEqual(denied.filter(line => line.startsWith('lead')), ['tool:write', 'tool:write', 'tool:edit', 'tool:apply_patch', 'tool:numerical_job', ...Array<string>(4).fill(`tool:${SHELL}`)]
-    .map(name => `lead ${name} EXECUTION_RESERVED`).concat(['lead tool:subagent TOOL_DISABLED', 'lead delegate POST_UNKNOWN', 'lead tool:document_convert EXECUTION_RESERVED']))
-  assert.equal(denied.length, 12, 'the executor was refused nothing')
+    .map(name => `lead ${name} EXECUTION_RESERVED`).concat(['lead tool:subagent TOOL_DISABLED', 'lead delegate POST_UNKNOWN', 'lead tool:document_convert EXECUTION_RESERVED', `lead tool:${SHELL} EXECUTION_RESERVED`]))
+  assert.equal(denied.length, 13, 'the executor was refused nothing')
   assert.ok(!toolsOf(run).includes('numerical_job') && !toolsOf(run).includes('team_review') && !toolsOf(run).includes('team_reorganize'))
   assert.equal(run.children.length, 1)
   assert.deepEqual(files(run.workspace).map(name => name.split(/[\\/]/).at(-1)).sort(), ['notes.md', 'project.json', 'run.py'])
@@ -81,7 +83,7 @@ test('a lead without execution cannot do the executor\'s work by any path, and s
   const [first, second] = run.of('job-source').map(event => event.args)
   assert.ok(first.designs.length === 1 && second.designs.length === 1 && first.designs[0] !== second.designs[0], 'the same file name, another design')
   assert.ok(first.call !== null && first.call !== second.call)
-  assert.deepEqual(run.of('kit-command').map(event => event.args.launched.slice(1)), [['node', 'show'], ['node', 'commit'], ['node', 'portfolio', 'list']])
+  assert.deepEqual(run.of('kit-command').map(event => event.args.launched.slice(1)), [['node', 'log'], ['node', 'show'], ['node', 'commit'], ['node', 'portfolio', 'list']])
 })
 
 test('reviews and secretary are there when they are assigned, and nobody has to use them', async t => {

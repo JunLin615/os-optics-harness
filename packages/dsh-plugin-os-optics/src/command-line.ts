@@ -163,6 +163,12 @@ export function segments(tokens: readonly Placed[], truncated: boolean): Segment
 
 /** A program's file name, lower case (either path separator). */
 export const base = (word: string): string => word.replace(/\\/g, '/').split('/').at(-1)!.toLowerCase()
+/** The folder a `cd` / `pushd` / `Set-Location` command moves to (also `cd /d X`, `Set-Location -Path X`). */
+export function changedDirectory(words: readonly string[]): string | undefined {
+  if (!['cd', 'chdir', 'pushd', 'push-location', 'set-location', 'sl'].includes((words[0] ?? '').toLowerCase())) return undefined
+  const rest = words.slice(1).filter(word => !/^\/d$/i.test(word) && !/^-(literal)?path$/i.test(word))
+  return rest.length === 1 ? rest[0] : undefined
+}
 /** A `VAR=value` prefix. */
 export const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 
