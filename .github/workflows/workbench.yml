@@ -115,10 +115,14 @@ jobs:
 
   windows:
     # What starts a process behaves differently on Windows: folder names, `.cmd` wrappers, line endings, file locks.
-    name: windows build, unit, integration
+    name: windows build, unit, integration (${{ matrix.shard }}/2)
     if: inputs.platform != 'linux'
     runs-on: windows-2025
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     defaults:
       run:
         working-directory: packages/dsh-plugin-os-optics
@@ -147,14 +151,15 @@ jobs:
           "OS_OPTICS_WB_TARBALL=$(node scripts/pack.mjs | Select-Object -Last 1)" >> $env:GITHUB_ENV
 
       - name: Unit tests
+        if: matrix.shard == 1
         run: npm run test:unit
 
-      - name: Integration tests (Kit parts skip)
+      - name: Integration tests, half of the files (Kit parts skip)
         if: success() || failure()
-        run: npm run test:integration
+        run: node --test --test-shard=${{ matrix.shard }}/2 "test/integration/*.test.ts"
 
       - name: Desktop tests (those that need the patched upstream tree skip)
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 2
         working-directory: desktop
         run: npm test
 
