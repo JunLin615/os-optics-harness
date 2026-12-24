@@ -8,8 +8,8 @@ Subject: [PATCH 05/13] Desktop supervisor: the OS Optics launcher prepares the
  apps/desktop-host/src/index.ts                |  18 +-
  .../scripts/electron-builder-config.mjs       |  14 +
  apps/desktop/src/main.ts                      | 101 +-
- apps/desktop/src/oso-supervisor.ts            | 894 ++++++++++++++++++
- 4 files changed, 1018 insertions(+), 9 deletions(-)
+ apps/desktop/src/oso-supervisor.ts            | 1071 ++++++++++++++++++
+ 4 files changed, 1195 insertions(+), 9 deletions(-)
  create mode 100644 apps/desktop/src/oso-supervisor.ts
 
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
@@ -237,10 +237,10 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
    if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
 diff --git a/apps/desktop/src/oso-supervisor.ts b/apps/desktop/src/oso-supervisor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa9518b075
+index 0000000000000000000000000000000000000000..5e9990bd650eb7eeabf884441f7d8aa4841b6f3f
 --- /dev/null
 +++ b/apps/desktop/src/oso-supervisor.ts
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,1071 @@
 +/**
 + * OS Optics desktop supervisor (OS Optics patch series, see os-optics-harness desktop/README.md).
 + *
@@ -268,7 +268,7 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 + */
 +import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 +import { createHash, randomUUID } from 'node:crypto'
-+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
++import { createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
 +import { readFile } from 'node:fs/promises'
 +import { isAbsolute, join, resolve } from 'node:path'
 +import { gunzipSync } from 'node:zlib'
@@ -791,7 +791,10 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 +
 +/** The profile file that records the digest of the package tarball last verified in place (a record, never a reason to skip). */
 +export const OSO_PLUGIN_MARKER = '.os-optics-plugin.sha256'
-+/** Prefix of the profile folder that holds the previous package files while a replacement runs. */
++/**
++ * Prefix of the profile folder that holds the previous package files while a replacement runs; the installing process's
++ * PID and a random part follow, so another start can tell a backup in use from one a stopped start left.
++ */
 +export const OSO_PLUGIN_ASIDE_PREFIX = '.os-optics-plugin-replaced-'
 +/** How the workbench package is in the profile after {@link installOsoPlugin}. */
 +export type OsoPluginInstall = 'unchanged' | 'installed' | 'replaced'
@@ -974,6 +977,141 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 +  }
 +}
 +
++/** Longest wait for the profile's write lock: the plugin manager's own bound for a running package operation. */
++const PROFILE_LOCK_WAIT_MS = 120_000
++/** A lock no living process can own any more is removed once it has stayed the same this long. */
++const PROFILE_LOCK_STUCK_MS = 30_000
++/** This module's lock record: the PID padded with zeros, which the plugin manager reads as the same PID. */
++const OSO_LOCK_RECORD = /^0\d{11}\n$/u
++/** Any complete record. */
++const LOCK_RECORD = /^\d+\n$/u
++
++/** @returns False only when no process has this PID (another user's process counts as running). */
++function processExists(pid: number): boolean {
++  try {
++    process.kill(pid, 0)
++    return true
++  } catch (error) {
++    return (error as NodeJS.ErrnoException).code === 'EPERM'
++  }
++}
++
++/** The lock file's record and identity, or undefined while it is absent or cannot be read. */
++function readProfileLock(lock: string): { record: string; key: string } | undefined {
++  try {
++    const { ino, mtimeMs } = lstatSync(lock)
++    const record = readFileSync(lock, 'utf8')
++    return { record, key: `${String(ino)} ${String(mtimeMs)} ${record}` }
++  } catch {
++    return undefined
++  }
++}
++
++/**
++ * Remove an abandoned lock under the claim file the plugin manager uses for the same record, so only one contender
++ * removes it and never a lock taken after it.
++ */
++function removeAbandonedLock(lock: string, held: { record: string; key: string }, stuck: boolean): void {
++  const claim = `${lock}.takeover-${sha256(Buffer.from(held.record)).slice(0, 16)}`
++  try {
++    // A contender that stopped while it held the claim.
++    if (stuck) rmSync(claim, { force: true })
++    writeFileSync(claim, `${String(process.pid)}\n`, { mode: 0o600, flag: 'wx' })
++  } catch {
++    return
++  }
++  try {
++    if (readProfileLock(lock)?.key === held.key) rmSync(lock, { force: true })
++  } catch {
++    // Windows can refuse while other software holds the file; the next attempt retries.
++  } finally {
++    try { rmSync(claim, { force: true }) } catch { /* removed as a stuck claim if it is ever in the way */ }
++  }
++}
++
++/**
++ * Run one short step while holding the profile's write lock, `package.json.lock`: the lock the plugin manager
++ * (`dsh plugin`, the Host, the settings editor) holds around a whole package operation. The step therefore never sees
++ * or changes a profile in the middle of such an operation, and none starts during the step.
++ *
++ * The protocol is the runtime's `withFileLock` (packages/util/atomic-write): an exclusively created file with the
++ * holder's PID, taken over when that process is gone. The PID of a holder that crashed can belong to an unrelated
++ * process by the next start, which the runtime would wait for in vain. Steps here take far less than
++ * {@link PROFILE_LOCK_STUCK_MS}, so a lock with this module's own record that outlasts it is a crashed start's and is
++ * removed; so is one whose holder stopped before it wrote its PID.
++ * @param profile - Profile folder.
++ * @param step - The work; the lock is released when it returns or throws.
++ * @param waitMs - Longest wait.
++ * @param stuckMs - {@link PROFILE_LOCK_STUCK_MS}, shorter in tests.
++ * @returns The step's result.
++ */
++async function withOsoProfileLock<T>(profile: string, step: () => T | Promise<T>, waitMs = PROFILE_LOCK_WAIT_MS,
++  stuckMs = PROFILE_LOCK_STUCK_MS): Promise<T> {
++  const lock = join(profile, 'package.json.lock')
++  const deadline = performance.now() + waitMs
++  let seen: { key: string; since: number } | undefined
++  let refused = 0
++  for (let pause = 20; ; pause = Math.min(pause * 2, 200)) {
++    try {
++      writeFileSync(lock, `${String(process.pid).padStart(12, '0')}\n`, { mode: 0o600, flag: 'wx' })
++      break
++    } catch (error) {
++      // Windows answers EPERM or EACCES while a released lock is being deleted; without a lock that soon ends.
++      const code = (error as NodeJS.ErrnoException).code
++      const deleting = process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES') && (existsSync(lock) || ++refused <= 10)
++      if (code !== 'EEXIST' && !deleting) throw error
++      if (performance.now() >= deadline) throw new Error(`another plugin operation still holds ${lock}`, { cause: error })
++    }
++    const held = readProfileLock(lock)
++    if (held === undefined) seen = undefined
++    else {
++      if (seen?.key !== held.key) seen = { key: held.key, since: performance.now() }
++      const stuck = performance.now() - seen.since >= stuckMs
++      const complete = LOCK_RECORD.test(held.record)
++      const pid = complete ? Number(held.record) : 0
++      const gone = pid > 0 && pid <= 0x7fffffff && !processExists(pid)
++      if (gone || (stuck && (!complete || OSO_LOCK_RECORD.test(held.record)))) {
++        removeAbandonedLock(lock, held, stuck)
++        if (!existsSync(lock)) continue
++      }
++    }
++    await delay(pause)
++  }
++  try {
++    return await step()
++  } finally {
++    for (let attempt = 1; ; attempt++) {
++      try {
++        rmSync(lock, { force: true })
++        break
++      } catch (error) {
++        // Windows, while other software has the file open.
++        if (attempt === 20) throw error
++        await delay(50)
++      }
++    }
++  }
++}
++
++/** Backups of replacements running in this process. */
++const asideInUse = new Set<string>()
++
++/** Remove the backups of replacements that an earlier start did not finish; one in use, or whose owner may still run, stays. */
++function removeAbandonedAsides(profile: string): void {
++  try {
++    for (const name of readdirSync(profile)) {
++      // Earlier versions wrote no PID.
++      const match = /^\.os-optics-plugin-replaced-(?:(\d{1,10})-)?[0-9a-f]{8}$/u.exec(name)
++      if (match === null || asideInUse.has(name)) continue
++      const pid = Number(match[1] ?? 0)
++      if (pid > 0 && pid <= 0x7fffffff && pid !== process.pid && processExists(pid)) continue
++      rmSync(join(profile, name), { recursive: true, force: true, maxRetries: 5 })
++    }
++  } catch {
++    // Only clean-up: a folder that cannot be removed now is removed at a later start.
++  }
++}
++
 +/** Write the marker through a temporary file, so it is either the old record or the new one. */
 +function writeOsoPluginMarker(marker: string, digest: string): void {
 +  const temporary = `${marker}.${String(process.pid)}.tmp`
@@ -993,7 +1131,13 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 + * upgrade over an earlier build) would keep the earlier files while the command succeeds. A package folder that
 + * differs from the tarball is therefore moved aside before the command, which then places the tarball's files; on any
 + * failure the earlier folder is put back, the marker stays absent and the error says PLUGIN_INSTALL.
-+ * @param options - Profile, package, Electron executable, Host CLI entry, Host environment, log folder.
++ *
++ * Another package operation may run on the same profile (`dsh plugin` in a terminal, a Host that is still finishing
++ * one). The command takes the profile's write lock itself, so it cannot run inside one step with the moves and checks
++ * around it; those hold the lock on their own ({@link withOsoProfileLock}), each looks at the profile afresh, and the
++ * replacement is repeated when an operation that ran in between put the earlier files back.
++ * @param options - Profile, package, Electron executable, Host CLI entry, Host environment, log folder, and (for
++ * tests) the lock's waits.
 + * @returns `unchanged` (nothing ran), `installed` (the command ran) or `replaced` (an earlier package folder was
 + * replaced by the tarball's files).
 + */
@@ -1004,20 +1148,15 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 +  readonly cli: string
 +  readonly environment: NodeJS.ProcessEnv
 +  readonly logDirectory: string
++  readonly lockWaitMs?: number
++  readonly lockStuckMs?: number
 +}): Promise<OsoPluginInstall> {
 +  const logPath = join(options.logDirectory, 'plugin-install.log')
 +  const marker = join(options.profile, OSO_PLUGIN_MARKER)
 +  const packageDirectory = join(options.profile, 'node_modules', ...OSO_PLUGIN_PACKAGE.split('/'))
 +  const failure = (what: string): OsoSupervisorError =>
 +    new OsoSupervisorError(`OS Optics desktop: installing the workbench plugin failed (${what}); see ${logPath}`, 'PLUGIN_INSTALL')
-+  // A replacement that an earlier start did not finish leaves its moved-aside folder; it is never needed again.
-+  try {
-+    for (const name of readdirSync(options.profile)) {
-+      if (/^\.os-optics-plugin-replaced-[0-9a-f]{8}$/u.test(name)) rmSync(join(options.profile, name), { recursive: true, force: true, maxRetries: 5 })
-+    }
-+  } catch {
-+    // Only clean-up: a folder that cannot be removed now is removed at a later start.
-+  }
++  removeAbandonedAsides(options.profile)
 +  let archive: Buffer | undefined
 +  let expected: Map<string, string> | undefined
 +  let unreadable: unknown
@@ -1028,9 +1167,9 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 +    unreadable = error
 +  }
 +  const digest = archive === undefined ? undefined : sha256(archive)
-+  const before = expected === undefined ? [] : osoPackageDifferences(expected, packageDirectory)
-+  const recorded = archive !== undefined && osoProfileRecordsTarball(options.profile, options.tarball, archive)
-+  if (archive !== undefined && digest !== undefined && expected !== undefined && before.length === 0 && recorded) {
++  if (archive !== undefined && digest !== undefined && expected !== undefined
++    && osoPackageDifferences(expected, packageDirectory).length === 0
++    && osoProfileRecordsTarball(options.profile, options.tarball, archive)) {
 +    if (!existsSync(marker) || readFileSync(marker, 'utf8').trim() !== digest) writeOsoPluginMarker(marker, digest)
 +    return 'unchanged'
 +  }
@@ -1043,53 +1182,91 @@ index 0000000000000000000000000000000000000000..42142bb3f86beb5d09289fe0e53b01fa
 +      log.write(`the package cannot be read: ${String(unreadable)}\n`)
 +      throw failure('the package cannot be read')
 +    }
-+    log.write(before.length === 0 ? 'installed files match; the profile does not name this package\n'
-+      : `installed files differ: ${before.slice(0, 20).join(', ')}${before.length > 20 ? ', …' : ''}\n`)
-+    const aside = before.length > 0 && existsSync(packageDirectory)
-+      ? join(options.profile, `${OSO_PLUGIN_ASIDE_PREFIX}${randomUUID().slice(0, 8)}`)
-+      : undefined
-+    if (aside !== undefined) {
-+      log.write(`moving the installed package folder aside to ${aside}\n`)
++    const listed = (items: readonly string[]): string => `${items.slice(0, 20).join(', ')}${items.length > 20 ? ', …' : ''}`
++    const locked = async <T>(step: () => T | Promise<T>): Promise<T> => {
 +      try {
-+        await renameRetrying(packageDirectory, aside)
++        return await withOsoProfileLock(options.profile, step, options.lockWaitMs, options.lockStuckMs)
 +      } catch (error) {
++        if (error instanceof OsoSupervisorError) throw error
++        log.write(`the plugin profile cannot be changed: ${String(error)}\n`)
++        throw failure(error instanceof Error ? error.message : String(error))
++      }
++    }
++    let aside: string | undefined
++    let ran = false
++    /** Look again under the lock: true when nothing is left to do, else the folder is out of the command's way. */
++    const prepare = async (): Promise<boolean> => {
++      const before = osoPackageDifferences(expected, packageDirectory)
++      if (before.length === 0 && osoProfileRecordsTarball(options.profile, options.tarball, archive)) {
++        log.write('another operation has installed this package\n')
++        writeOsoPluginMarker(marker, digest)
++        return true
++      }
++      log.write(before.length === 0 ? 'installed files match; the profile does not name this package\n'
++        : `installed files differ: ${listed(before)}\n`)
++      if (before.length === 0 || !existsSync(packageDirectory)) return false
++      const name = `${OSO_PLUGIN_ASIDE_PREFIX}${String(process.pid)}-${randomUUID().slice(0, 8)}`
++      try {
++        // A repeat: the earlier folder is aside already, and what another operation placed since is not needed.
++        if (aside !== undefined) rmSync(packageDirectory, { recursive: true, force: true, maxRetries: 5 })
++        else {
++          log.write(`moving the installed package folder aside to ${join(options.profile, name)}\n`)
++          asideInUse.add(name)
++          await renameRetrying(packageDirectory, join(options.profile, name))
++          aside = name
++        }
++      } catch (error) {
++        asideInUse.delete(name)
 +        log.write(`the installed package folder cannot be moved: ${String(error)}\n`)
 +        throw failure(`the installed package folder cannot be moved (${String((error as NodeJS.ErrnoException).code ?? error)})`)
 +      }
++      return false
 +    }
 +    try {
-+      await runOsoPluginAdd(options, log, failure)
-+      const after = osoPackageDifferences(expected, packageDirectory)
-+      if (after.length > 0) {
-+        log.write(`after the install the files still differ: ${after.slice(0, 20).join(', ')}${after.length > 20 ? ', …' : ''}\n`)
-+        throw failure('the installed files differ from the package')
++      for (let attempt = 1; ; attempt++) {
++        if (await locked(prepare)) break
++        ran = true
++        await runOsoPluginAdd(options, log, failure)
++        const after = await locked(() => {
++          const differences = osoPackageDifferences(expected, packageDirectory)
++          if (differences.length === 0) writeOsoPluginMarker(marker, digest)
++          return differences
++        })
++        if (after.length === 0) break
++        log.write(`after the install the files still differ: ${listed(after)}\n`)
++        if (attempt === 3) throw failure('the installed files differ from the package')
 +      }
 +    } catch (error) {
 +      if (aside !== undefined) {
-+        log.write(`restoring the earlier package folder from ${aside}\n`)
++        const backup = join(options.profile, aside)
++        log.write(`restoring the earlier package folder from ${backup}\n`)
 +        try {
-+          rmSync(packageDirectory, { recursive: true, force: true, maxRetries: 5 })
-+          await renameRetrying(aside, packageDirectory)
++          await locked(async () => {
++            rmSync(packageDirectory, { recursive: true, force: true, maxRetries: 5 })
++            await renameRetrying(backup, packageDirectory)
++          })
 +        } catch (restoreError) {
 +          // The start fails either way; the next start installs again and removes what is left aside.
 +          log.write(`the earlier package folder could not be put back: ${String(restoreError)}\n`)
 +        }
++        asideInUse.delete(aside)
 +      }
 +      throw error
 +    }
 +    if (aside !== undefined) {
 +      try {
-+        rmSync(aside, { recursive: true, force: true, maxRetries: 5 })
++        rmSync(join(options.profile, aside), { recursive: true, force: true, maxRetries: 5 })
 +      } catch (error) {
-+        log.write(`the earlier package folder stays at ${aside} until the next start: ${String(error)}\n`)
++        log.write(`the earlier package folder stays at ${aside} until a later start: ${String(error)}\n`)
 +      }
++      asideInUse.delete(aside)
 +    }
-+    writeOsoPluginMarker(marker, digest)
 +    if (!osoProfileRecordsTarball(options.profile, options.tarball, archive)) {
 +      log.write('note: the profile manifest or lockfile does not name this package after the install\n')
 +    }
 +    log.write(`verified: the installed files equal the package (${String(expected.size)} files)\n`)
-+    return aside === undefined ? 'installed' : 'replaced'
++    if (aside !== undefined) return 'replaced'
++    return ran ? 'installed' : 'unchanged'
 +  } finally {
 +    await new Promise<void>(resolve => { log.end(resolve) })
 +  }
