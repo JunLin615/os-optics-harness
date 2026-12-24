@@ -41,6 +41,8 @@ function fakeHost(initial: { design?: Design; variant?: string; designs?: Design
   let variant: string | undefined = initial.variant
   let origin = 'user'
   let busy = false
+  /** The runtime's last resort registers this requirement just before the next action arrives. */
+  let settling: Design | undefined
   /** The assistant is refused every write until a requirement is chosen (the Host's `choice`). */
   let choice: { refusals: number; limit: number } | undefined
   const requests: Record<string, unknown>[] = []
@@ -60,6 +62,13 @@ function fakeHost(initial: { design?: Design; variant?: string; designs?: Design
     const json = (status: number, body: unknown) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
     if (busy && request.action !== 'status' && request.action !== 'list') {
       return json(409, { ...SCHEMA, error: { code: 'DESIGN_BUSY', message: 'busy' } })
+    }
+    if (settling !== undefined && request.action !== 'status' && request.action !== 'list') {
+      designs.push(bound = settling)
+      settling = undefined
+      variant = 's1'
+      origin = 'auto'
+      return json(409, { ...state('continue', root), error: { code: 'CHOICE_SETTLED', message: 'settled' } })
     }
     switch (request.action) {
       case 'status': return json(200, state('status', root))
@@ -93,6 +102,7 @@ function fakeHost(initial: { design?: Design; variant?: string; designs?: Design
   return {
     handler, requests, designs,
     setBusy: (on: boolean) => { busy = on },
+    settleNext: (design: Design) => { settling = design },
     actions: () => requests.filter(r => r.action !== 'status'),
     /** The conversation has no requirement and its assistant is refused until one is chosen (or not: `undefined`). */
     ask: (pending: { refusals: number; limit: number } | undefined) => {
@@ -195,6 +205,13 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   await menu.locator('[data-os-optics-design-action="new"]').click()
   await page.keyboard.type('Wide-field eyepiece')
   await menu.locator('[data-os-optics-design-input="spec"]').fill('60° apparent field\n20 mm eye relief')
+  // Refused while the assistant works: the reason is shown and what was typed stays, to send again.
+  host.setBusy(true)
+  await menu.locator('[data-os-optics-design-create]').click()
+  await expect(menu.locator('[data-os-optics-design-error]')).toHaveText(designBindingEn['binding.error.DESIGN_BUSY'])
+  await expect(menu.locator('[data-os-optics-design-input="title"]')).toHaveValue('Wide-field eyepiece')
+  await expect(menu.locator('[data-os-optics-design-input="spec"]')).toHaveValue('60° apparent field\n20 mm eye relief')
+  host.setBusy(false)
   await menu.locator('[data-os-optics-design-create]').click()
   await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('Wide-field eyepiece')
   // New solution from this one: the header names the solution.
@@ -218,7 +235,7 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   await expect(menu).toHaveCount(0)
   await expect(control(page)).toBeFocused()
 
-  expect(host.actions().map(r => r.action)).toEqual(['list', 'continue', 'continue', 'new', 'solution', 'rename'])
+  expect(host.actions().map(r => r.action)).toEqual(['list', 'continue', 'continue', 'new', 'new', 'solution', 'rename'])
   expect(host.actions().every(r => r.rootSessionId === session)).toBe(true)
   expect(host.actions().find(r => r.action === 'new')).toEqual({ action: 'new', name: 'Wide-field eyepiece', statement: '60° apparent field\n20 mm eye relief', rootSessionId: session, locale: 'en' })
   expect(host.actions().find(r => r.action === 'solution')).toEqual({ action: 'solution', from: 'current', rootSessionId: session, locale: 'en' })
@@ -284,6 +301,29 @@ test('a requirement the runtime started is said over the chat (not in the minimi
   await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('50 mm portrait lens')
 })
 
+test('a form left open does not follow the user to another conversation; what was typed is there again', async ({ page }) => {
+  const host = fakeHost({ design: { id: D1, title: '50 mm portrait lens', spec: '', status: 'idle' } })
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const first = await openWorkbench(page, rt)
+  await submitBrief(page, 'hello')
+  await expect(page.locator('[data-os-optics-chat-header] [data-os-optics-run-status]')).toHaveAttribute('data-os-optics-run-status', 'finished', { timeout: 60_000 })
+  await control(page).click()
+  const menu = page.locator('[data-os-optics-design-menu]')
+  await menu.locator('[data-os-optics-design-action="new"]').click()
+  await menu.locator('[data-os-optics-design-input="title"]').fill('Wide-field eyepiece')
+  await menu.locator('[data-os-optics-design-input="spec"]').fill('60° apparent field')
+  // Another conversation: the form would have moved that one to the new requirement.
+  await page.locator('button', { hasText: 'New Session' }).first().click()
+  await expect(page.locator('[data-os-optics-workbench]')).not.toHaveAttribute('data-session-id', first)
+  await expect(control(page)).toBeVisible()
+  await expect(menu).toHaveCount(0)
+  await control(page).click()
+  await menu.locator('[data-os-optics-design-action="new"]').click()
+  await expect(menu.locator('[data-os-optics-design-input="title"]')).toHaveValue('Wide-field eyepiece')
+  await expect(menu.locator('[data-os-optics-design-input="spec"]')).toHaveValue('60° apparent field')
+  expect(host.actions()).toEqual([])
+})
+
 test('a pending choice is offered to the person in the line over the chat: a requirement by name, more, or a new one; one click binds the conversation', async ({ page }) => {
   const names = ['50 mm portrait lens', 'Relay for the bench', '780 nm 2x beam expander', 'Telescope objective, 200 mm F/8', 'Wide-field eyepiece with a very long name that does not fit a button']
   const ids = [D1, D2, 'd-00000000aa01', 'd-00000000aa02', 'd-00000000aa03']
@@ -336,6 +376,17 @@ test('a pending choice is offered to the person in the line over the chat: a req
   await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('Named from the first message')
   await expect(line).toHaveCount(0)
   expect(host.actions().filter(r => r.action === 'new')).toEqual([{ action: 'new', rootSessionId: session, locale: 'en' }])
+
+  // The click that comes too late: the runtime started a requirement in the same moment. The line says so at once, in
+  // place of a refusal.
+  host.ask({ refusals: 6, limit: 6 })
+  await expect(line).toBeVisible({ timeout: 40_000 })
+  host.settleNext({ id: 'd-00000000aa08', title: 'Started just now', spec: '', status: 'active' })
+  await option(1).click()
+  const late = page.locator('[data-os-optics-requirement-switch="unanswered"]')
+  await expect(late.locator('.osw-switch-text')).toHaveText(designBindingEn['binding.switched.unanswered'].replace('{name}', 'Started just now').replace('{solution}', 's1'))
+  await expect(late.locator('[data-os-optics-requirement-choice-error]')).toHaveCount(0)
+  await expect(line).toHaveCount(0)
 
   // The last resort: nobody chose, and the runtime started a requirement itself. The line says so and offers the
   // existing requirements: "This belongs to ... instead" continues that one.

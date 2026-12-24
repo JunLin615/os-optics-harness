@@ -794,6 +794,7 @@ export async function startMockModel({ logFile } = {}) {
             const answer = { tag: /\[task ([a-z0-9-]+)\]/i.exec(c.text ?? '')?.[1], done }
             const timer = setTimeout(done, c.delayMs)
             waiting.add(answer)
+            res.once('close', done) // nobody waits for the answer any more
           })
         }
         if (res.destroyed || res.writableEnded) return

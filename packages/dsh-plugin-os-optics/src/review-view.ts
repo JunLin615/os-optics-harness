@@ -45,7 +45,8 @@ export function viewOf(prompt: string, reviews: ReadonlyMap<string, RecordedRevi
   if (path === null && !SUPPLIED.test(prompt)) return undefined
   const open = new Map([...reviews].filter(([, review]) => review.views.length > 0 && !review.stages.has('final')))
   const mine = [...open.keys()].filter(own)
-  const named = path !== null ? [path[1]!] : [...new Set(prompt.match(/\bR\d+\b/g))].filter(id => reviews.has(id))
+  // Only "review R1" names a review: a bare R1 may be a lens radius.
+  const named = path !== null ? [path[1]!] : [...new Set([...prompt.matchAll(/\breview\s+(R\d+)\b/gi)].map(match => match[1]!))].filter(id => reviews.has(id))
   const [id, ...others] = named.length > 0 ? named : mine
   const view = id === undefined || others.length > 0 ? undefined : open.get(id)?.views[0]
   if (view !== undefined && (path === null || path[0] === view)) return { id: id!, brief: `${view}/${BRIEF}` }
@@ -132,18 +133,20 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
     if (kit !== undefined && !kitAllowed(kit, mount)) return refuse(`\`os-optics-kit ${kit.slice(0, 3).join(' ')}\` reads the project's or the team's records`)
     for (const [at, word] of words.entries()) {
       const path = expand(word.replace(/^(?:--?[\w-]+=|\d*(?:>>?|<))/, ''))
-      if (/[\s'"()]/.test(path) || !/^\.\.?$|\//.test(path)) continue
+      const enters = pwsh ? word === changedDirectory(words) : at === 1 && words[0] === 'cd'
+      if (/[\s'"()]/.test(path) || !(enters || /^\.\.?$|\//.test(path))) continue
       if (!open(path)) return refuse(`${path} is outside it`)
-      if (pwsh ? word === changedDirectory(words) : at === 1 && words[0] === 'cd') bases.push(resolve(bases.at(-1)!, path))
+      if (enters) bases.push(resolve(bases.at(-1)!, path))
     }
   }
-  // Paths inside quoted code, loops and here-documents. The text of a document that is only written to a file may hold `..`.
+  // Paths inside quoted code, loops and here-documents. The text of a document that is only written to a file, such as
+  // the judgement, may name any path.
   const { commands, bodies } = pwsh ? { commands: [], bodies: [] } : parse(command)
   const code = pwsh ? read.every(each => each.expression || each.keyword || DATA_CMDLETS.has(cmdletOf(each.words))) ? commandText(command, true) : command
     : commands.every(words => DATA_PROGRAMS.has(programOf(words[0]!))) ? bodies.reduce((rest, body) => rest.replace(body, () => ''), command) : command
   const root = mount.workspace.replace(/\\/g, '/')
-  for (let at = command.indexOf(root); at >= 0; at = command.indexOf(root, at + 1)) {
-    const path = new RegExp(`^${END}`).exec(command.slice(at))![0]
+  for (let at = code.indexOf(root); at >= 0; at = code.indexOf(root, at + 1)) {
+    const path = new RegExp(`^${END}`).exec(code.slice(at))![0]
     if (live(path)) return refuse(`${path} is outside it`)
   }
   for (const [, path] of code.matchAll(PARENT)) if (!open(path!)) return refuse(`${path} is outside it`)

@@ -296,14 +296,16 @@ test('a frozen view goes to the review the record names; two open reviews are ne
   const offered = [...unclear.reason.matchAll(/`(Read [^`]+)`/g)].map(m => m[1]!)
   assert.deepEqual(offered.map(prompt => prompt.includes(two) ? 'R2' : prompt.includes(three) ? 'R3' : prompt), ['R2', 'R3'])
   assert.equal((await f.dispatch(offered[1]!)).code, 'allow')
-  assert.equal((await f.dispatch(`${BARE} It is R2.`)).code, 'ALREADY_DISPATCHED')
+  assert.equal((await f.dispatch(`${BARE} This is review R2.`)).code, 'ALREADY_DISPATCHED')
+  assert.equal((await f.dispatch(`${BARE} Check the radius R3 = 41 mm.`)).code, 'REVIEW_VIEW_AMBIGUOUS', 'a lens radius names no review')
   // A view the record does not hold (an interrupted start leaves one), and a finished review.
   assert.equal((await f.dispatch(`Read ${three}x/brief-initial.md and follow it.`)).code, 'REVIEW_VIEW_UNKNOWN')
   f.record({ type: 'review', action: 'submit', id: 'R3', stage: 'final' })
   assert.equal((await f.dispatch(offered[1]!)).code, 'REVIEW_VIEW_UNKNOWN')
 })
 
-test('the reviewer of a frozen view works beside it and sees nothing else of the workspace until its final judgement', async () => {
+test('the reviewer of a frozen view works beside it and sees nothing else of the workspace until its final judgement',
+  { skip: process.platform === 'win32' && 'POSIX commands and links' }, async () => {
   const f = viewRuntime()
   const view = join(f.workspace, f.open('R1'))
   const inbox = join(f.workspace, f.team, 'reviews/R1/inbox')
@@ -324,29 +326,17 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   const live = join(f.workspace, 'designs/lens/main')
   for (const command of [`cat ${view}/inputs/p.json`, 'ls; pwd', `cd ${view}/inputs && ls ..`, 'ls ../initial-tmpR1/inputs', 'sed -n 1,5p initial.md | grep a/b',
     `os-optics project run ${view}/inputs/p.json --out-dir run`, `python3 -c "print(open('${view}/inputs/p.json').read())"`,
+    'mkdir -p work && cd work && python3 ../calc.py',
+    `cat > initial.md <<'EOF'\nI read only ${view}. The project ${live} was not consulted.\nEOF\nwc -w initial.md`,
     `cat > initial.md <<'EOF'\nThe limits ... leave ../margins and "a / b" open.\nEOF\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
     assert.equal(await shell(command), 'allow', command)
   }
-  for (const command of [`cat ${live}/p.json`, `cat ${f.workspace}/${f.team}/journal.jsonl`, 'cat ../../../journal.jsonl', 'ls ..', 'cd .. && ls', `cd ${view}/inputs && ls ../../..`,
+  for (const command of [`cat ${live}/p.json`, `cat ${f.workspace}/${f.team}/journal.jsonl`, 'cat ../../../journal.jsonl', 'ls ..', 'cd work && cat ../../initial.md',
+    `cat > a.sh <<'EOF'\ncat ${live}/p.json\nEOF\nbash a.sh`, 'cd .. && ls', `cd ${view}/inputs && ls ../../..`,
     `for f in ${live}/*; do cat "$f"; done`, `python3 - <<'EOF'\nprint(open('../../../journal.jsonl').read())\nEOF`, `python3 -c "open('${live}/p.json')"`, `bash -c "cat ${live}/p.json"`,
     `grep -r spot ${join(f.workspace, '..')}`, 'cat "$DSH_OSO_DESIGN_DIR/p.json"', 'git log', 'os-optics-kit node log', 'bash -c "os-optics-kit node show HEAD --project"', 'python3 -m os_optics_kit requirement list',
     'os-optics-kit team status', 'os-optics-kit team review submit R2 --stage initial initial.md', 'os-optics-kit team review history R1']) {
     assert.equal(await shell(command), 'REVIEW_VIEW_ONLY', command)
-  }
-  // The same in PowerShell, with the paths as Windows writes them.
-  const pwsh = (command: string) => code('pwsh', { command })
-  const back = (path: string) => path.replace(/\//g, '\\')
-  for (const command of [`Get-Content ${back(view)}\\inputs\\p.json -Raw | ConvertFrom-Json`, 'Get-ChildItem; $PWD', `Set-Location "${view}/inputs"; Get-ChildItem ..`, 'gci ..\\initial-tmpR1\\inputs',
-    "Get-Content initial.md, a.txt | Where-Object { $_ -match 'a/b' }", '$n = 1..3; Get-Content "$PWD\\initial.md"', '$o = os-optics-kit team role show; $o | Select-Object -First 5',
-    "('a.b' -split '\\.')[0]", "$s.Replace('\\', '/'); $x / 2", "Select-String -Path initial.md -Pattern '\\.'",
-    `os-optics project run (Join-Path '${view}' 'inputs\\p.json') --out-dir run`, `@'\nThe limits ... leave ../margins and "a / b" open.\n'@ | Set-Content initial.md\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
-    assert.equal(await pwsh(command), 'allow', command)
-  }
-  for (const command of [`Get-Content ${back(live)}\\p.json`, `gc '${live}/p.json' | Select-Object -First 3`, 'Get-Content ..\\..\\..\\journal.jsonl', 'dir ..', 'dir \\', 'Set-Location ..; ls', `cd ${view}/inputs; ls ..\\..\\..`, 'Get-Content initial.md,..\\..\\x.md',
-    `foreach ($f in Get-ChildItem ${live}) { Get-Content $f }`, `Get-ChildItem ${view} | ForEach-Object { Get-Content '../../../journal.jsonl' }`, `$p = '${back(live)}'; Get-Content "$p\\p.json"`, "$up = '..'; ls $up", 'Get-Content (Join-Path .. journal.jsonl)',
-    'Get-Content "$PWD\\..\\x.md"', "'x' > ..\\x.md", `python -c "open('../../../journal.jsonl')"`, `powershell -Command "Get-Content ${live}/p.json"`, 'Get-Content $env:DSH_OSO_DESIGN_DIR\\p.json', 'Git.exe log', '& { git show HEAD }', '$r = os-optics-kit node log',
-    'iex "os-optics-kit node show HEAD"', '& "C:\\x y\\OS-Optics-Kit.exe" requirement list', 'os-optics-kit team status | Out-String']) {
-    assert.equal(await pwsh(command), 'REVIEW_VIEW_ONLY', command)
   }
   assert.equal(await code('bash', { command: 'ls', workdir: live }), 'REVIEW_VIEW_ONLY')
   assert.equal(await code('read', { file_path: `${view}/brief-initial.md` }), 'allow')
@@ -372,6 +362,29 @@ test('the reviewer of a frozen view works beside it and sees nothing else of the
   f.record({ type: 'review', action: 'submit', id: 'R1', stage: 'final' })
   assert.equal(await shell(`cat ${live}/p.json`), 'allow')
   assert.equal(await f.folder('S-r'), '/live')
+})
+
+test('the reviewer of a frozen view is held to it in PowerShell too, with the paths as Windows writes them', async () => {
+  const f = viewRuntime()
+  const view = join(f.workspace, f.open('R1'))
+  await f.dispatch(BARE)
+  await f.first('S-r', BARE)
+  const live = join(f.workspace, 'designs/lens/main')
+  const pwsh = async (command: string) => { const d = await f.pre('S-r', 'pwsh', { command }); return d.info?.code ?? d.kind }
+  const back = (path: string) => path.replace(/\//g, '\\')
+  for (const command of [`Get-Content ${back(view)}\\inputs\\p.json -Raw | ConvertFrom-Json`, 'Get-ChildItem; $PWD', `Set-Location "${view}/inputs"; Get-ChildItem ..`, 'gci ..\\initial-tmpR1\\inputs',
+    "Get-Content initial.md, a.txt | Where-Object { $_ -match 'a/b' }", '$n = 1..3; Get-Content "$PWD\\initial.md"', '$o = os-optics-kit team role show; $o | Select-Object -First 5',
+    "('a.b' -split '\\.')[0]", "$s.Replace('\\', '/'); $x / 2", "Select-String -Path initial.md -Pattern '\\.'",
+    'mkdir work -Force; cd work; python ..\\calc.py', `@'\nI read only ${view}. The project ${live} was not consulted.\n'@ | Set-Content initial.md; Get-Content initial.md`,
+    `os-optics project run (Join-Path '${view}' 'inputs\\p.json') --out-dir run`, `@'\nThe limits ... leave ../margins and "a / b" open.\n'@ | Set-Content initial.md\nos-optics-kit team review submit R1 --stage initial initial.md`]) {
+    assert.equal(await pwsh(command), 'allow', command)
+  }
+  for (const command of [`Get-Content ${back(live)}\\p.json`, `gc '${live}/p.json' | Select-Object -First 3`, 'Get-Content ..\\..\\..\\journal.jsonl', 'dir ..', 'dir \\', 'Set-Location ..; ls', 'Set-Location work; gc ..\\..\\initial.md', `@'\ngc ${live}/p.json\n'@ > a.ps1; .\\a.ps1`, `cd ${view}/inputs; ls ..\\..\\..`, 'Get-Content initial.md,..\\..\\x.md',
+    `foreach ($f in Get-ChildItem ${live}) { Get-Content $f }`, `Get-ChildItem ${view} | ForEach-Object { Get-Content '../../../journal.jsonl' }`, `$p = '${back(live)}'; Get-Content "$p\\p.json"`, "$up = '..'; ls $up", 'Get-Content (Join-Path .. journal.jsonl)',
+    'Get-Content "$PWD\\..\\x.md"', "'x' > ..\\x.md", `python -c "open('../../../journal.jsonl')"`, `powershell -Command "Get-Content ${live}/p.json"`, 'Get-Content $env:DSH_OSO_DESIGN_DIR\\p.json', 'Git.exe log', '& { git show HEAD }', '$r = os-optics-kit node log',
+    'iex "os-optics-kit node show HEAD"', '& "C:\\x y\\OS-Optics-Kit.exe" requirement list', 'os-optics-kit team status | Out-String']) {
+    assert.equal(await pwsh(command), 'REVIEW_VIEW_ONLY', command)
+  }
 })
 
 test('after a restart the reviewer of a frozen view is found again by the notice in its Session', async () => {
