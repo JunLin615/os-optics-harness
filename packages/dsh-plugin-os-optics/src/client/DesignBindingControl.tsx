@@ -121,6 +121,15 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
   useEffect(() => {
     if (!open) { setPanel('menu'); controls.dismiss() }
   }, [open, controls])
+  // The menu belongs to the conversation it was opened in: another one closes it, so a form or a list never acts on a
+  // conversation the user did not open it for.
+  const root = view.state === 'ready' ? view.rootSessionId : undefined
+  const shownRoot = useRef(root)
+  useEffect(() => {
+    if (root === undefined || root === shownRoot.current) return
+    if (shownRoot.current !== undefined && open) setOpen(false)
+    shownRoot.current = root
+  }, [root, open, setOpen])
   useEffect(() => {
     if (listRequest === undefined || listRequest === 0) return
     setPanel('list')
@@ -142,15 +151,20 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
   const solutionLabel = solution === undefined ? undefined : `${t('binding.solution')} ${solution}`
   const statement = view.design?.statement ?? view.design?.spec ?? ''
   const close = (): void => { setOpen(false); buttonRef.current?.focus() }
-  const done = async (action: Promise<void>): Promise<void> => {
+  /** Close after an action that was carried out; a refused one keeps the panel, with the reason. */
+  const done = async (action: Promise<void>): Promise<boolean> => {
     await action
     const after = controls.view.getSnapshot()
-    if (after.state === 'ready' && after.error === undefined) close()
+    const carriedOut = after.state === 'ready' && after.error === undefined
+    if (carriedOut) close()
+    return carriedOut
   }
   const onCreate = (event: FormEvent): void => {
     event.preventDefault()
     if (title.trim() === '') return
-    void done(panel === 'rename' ? controls.rename(title, spec, renaming) : controls.create(title, spec)).then(() => { setTitle(''); setSpec('') })
+    // A refusal (the assistant is still working, for one) keeps what was typed, to send again.
+    void done(panel === 'rename' ? controls.rename(title, spec, renaming) : controls.create(title, spec))
+      .then((carriedOut) => { if (carriedOut) { setTitle(''); setSpec('') } })
   }
   const others = otherDesigns(view.designs, bound?.design)
   const item = (key: string, text: string, hint: string, onClick: () => void, disabled = false): ReactNode => (
@@ -189,7 +203,8 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
             aria-label={t('binding.menu')}
             data-os-optics-design-menu={panel}
             onKeyDown={(event) => {
-              if (event.key !== 'Escape') return
+              // Escape while an input method composes ends the composition only.
+              if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
               event.preventDefault()
               event.stopPropagation()
               if (panel === 'menu') close()
@@ -211,7 +226,11 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
                     )
                     : null}
                   {item('continue', t('binding.continue'), t('binding.continueHint'), () => { setPanel('list'); void controls.list() })}
-                  {item('new', t('binding.new'), t('binding.newHint'), () => { setTitle(''); setSpec(''); setPanel('new') })}
+                  {item('new', t('binding.new'), t('binding.newHint'), () => {
+                    // A name and statement typed for a new requirement stay until it is created, also when the menu closed.
+                    if (renaming !== undefined) { setTitle(''); setSpec(''); setRenaming(undefined) }
+                    setPanel('new')
+                  })}
                   {bound === undefined ? null : item('solution', t('binding.copy'), t('binding.copyHint'), () => { void done(controls.solution()) })}
                   {bound === undefined || view.design === undefined
                     ? null

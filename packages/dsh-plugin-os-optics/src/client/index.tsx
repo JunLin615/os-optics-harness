@@ -62,7 +62,7 @@ import { bindMemoryNotice, type MemoryNoticeControls } from './memory-notice.ts'
 import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.ts'
 import type { RunStatus } from './run-status.ts'
 import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
-import { startAfterNewSession, watchNewSession } from './new-session.ts'
+import { startAfterNewSession, watchNewSession, watchPickedSession } from './new-session.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -311,6 +311,10 @@ export function apply(ctx: Context): void {
     child.effect(() => () => { workspaceNavigation = undefined }, 'os-optics: workspace navigation')
     // An explicit New session shows that conversation in the chosen view, also when Start covered it (new-session.ts).
     child.effect(() => watchNewSession(child.uiWorkspace, () => { newSessionRequested() }), 'os-optics: new session')
+    // So does a conversation picked in the sidebar: under a covering Start view the click would change nothing in sight.
+    child.effect(() => watchPickedSession(child.uiWorkspace, () => {
+      if (startVisible(onboarding.start.getSnapshot())) onboarding.setOpen(false)
+    }), 'os-optics: picked conversation')
   })
   const newSessionRequested = (): void => {
     const now = onboarding.start.getSnapshot()

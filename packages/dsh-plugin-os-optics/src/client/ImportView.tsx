@@ -5,7 +5,7 @@
  * Undo import). The import itself runs in the launcher at the next start; nothing here touches the older folder.
  */
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
-import type { ReactNode } from 'react'
+import type { KeyboardEvent, ReactNode } from 'react'
 import type {
   ByOutcome, ContinuationState, ImportStatusView, LatestImport, ModelRef, PreflightResult, RequestAnswer,
   ReportSummary, UndoModelRepair,
@@ -25,7 +25,10 @@ function useObservable<V>(source: Observable<V>): V {
   return useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
 }
 
-
+/** Enter pressed to go on, not to accept what an input method (Chinese, Japanese) is composing. */
+export function enterPressed(event: KeyboardEvent): boolean {
+  return event.key === 'Enter' && !event.nativeEvent.isComposing
+}
 
 /** A modal confirmation: focus moves into it, Escape cancels, focus returns to the opener. */
 function Confirm({ title, children, go, cancel, onGo, onCancel, busy }: {
@@ -71,12 +74,13 @@ function Found({ preflight, t }: { preflight: PreflightResult; t: StartT }): Rea
   )
 }
 
-function Pending({ view, controls }: { view: ImportStatusView; controls: OnboardingControls }): ReactNode {
+function Pending({ view, controls, failed, onWithdraw }: {
+  view: ImportStatusView; controls: OnboardingControls; failed: boolean; onWithdraw: () => void
+}): ReactNode {
   const { t } = controls
   const pending = view.pending!
   const desktop = view.shell === 'desktop'
   const rollback = pending.action === 'rollback'
-  const [withdrawn, setWithdrawn] = useState(false)
   const deferred = pending.deferred === true
   const text = deferred
     ? t(rollback ? 'imp.deferredRollback' : 'imp.err.IMPORT_DEFERRED')
@@ -97,9 +101,9 @@ function Pending({ view, controls }: { view: ImportStatusView; controls: Onboard
         : desktop ? <p className="oss-note">{t('imp.pendingDesktopHint')}</p> : null}
       {pending.source !== undefined ? <p className="oss-path">{fill(t('imp.pendingFrom'), { source: pending.source })}</p> : null}
       <div className="oss-row">
-        <button type="button" className="osw-reset" data-os-optics-import-withdraw="" onClick={() => { void controls.imports.withdraw().then(setWithdrawn) }}>{t('imp.withdraw')}</button>
+        <button type="button" className="osw-reset" data-os-optics-import-withdraw="" onClick={onWithdraw}>{t('imp.withdraw')}</button>
       </div>
-      {withdrawn ? <p className="oss-note">{t('imp.withdrawn')}</p> : null}
+      {failed ? <p className="oss-warn" role="alert" data-os-optics-import-withdraw-failed="">{t('imp.withdrawFailed')}</p> : null}
     </div>
   )
 }
@@ -115,6 +119,10 @@ export function ImportPanel({ controls }: { controls: OnboardingControls }): Rea
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [noChooser, setNoChooser] = useState(false)
+  // Kept here: the pending notice itself is gone once the request is withdrawn.
+  const [withdrawal, setWithdrawal] = useState<'done' | 'failed' | undefined>(undefined)
+  const latestCheck = useRef(0)
   const inputId = useId()
   const view = status.state === 'ready' ? status.view : undefined
   useEffect(() => { void controls.imports.refresh() }, [controls])
@@ -122,23 +130,34 @@ export function ImportPanel({ controls }: { controls: OnboardingControls }): Rea
   if (view !== undefined && !view.available) {
     return <p className="oss-note" data-os-optics-import-unavailable="">{t('imp.unavailable')}</p>
   }
-  if (view?.pending !== undefined) return <Pending view={view} controls={controls} />
+  if (view?.pending !== undefined) {
+    const withdraw = (): void => {
+      setWithdrawal(undefined)
+      void controls.imports.withdraw().then((ok) => { setWithdrawal(ok ? 'done' : 'failed') })
+    }
+    return <Pending view={view} controls={controls} failed={withdrawal === 'failed'} onWithdraw={withdraw} />
+  }
 
   const check = async (source: string): Promise<void> => {
+    const mine = ++latestCheck.current
     setChecking(true)
     setAnswer(undefined)
     setFailed(false)
-    try {
-      setAnswer(await controls.imports.preflight(source) ?? 'error')
-    } finally {
-      setChecking(false)
-    }
+    setNoChooser(false)
+    setWithdrawal(undefined)
+    const found = await controls.imports.preflight(source) ?? 'error'
+    // The path was changed or checked again meanwhile: this answer is about another folder.
+    if (mine !== latestCheck.current) return
+    setAnswer(found)
+    setChecking(false)
   }
   const choose = async (): Promise<void> => {
     const picked = await controls.pickFolder()
     if (typeof picked === 'string' && picked !== 'unavailable') {
       setPath(picked)
       await check(picked)
+    } else {
+      setNoChooser(picked === 'unavailable')
     }
   }
   const go = async (): Promise<void> => {
@@ -169,12 +188,14 @@ export function ImportPanel({ controls }: { controls: OnboardingControls }): Rea
             spellCheck={false}
             placeholder={t('imp.pathPlaceholder')}
             data-os-optics-import-path=""
-            onChange={(e) => { setPath(e.currentTarget.value); setAnswer(undefined) }}
-            onKeyDown={(e) => { if (e.key === 'Enter' && path.trim() !== '') void check(path) }}
+            onChange={(e) => { setPath(e.currentTarget.value); setAnswer(undefined); latestCheck.current += 1; setChecking(false) }}
+            onKeyDown={(e) => { if (enterPressed(e) && path.trim() !== '') void check(path) }}
           />
         </label>
         <button type="button" className="osw-reset" data-os-optics-import-check="" disabled={checking || path.trim() === ''} onClick={() => { void check(path) }}>{t('imp.check')}</button>
       </div>
+      {withdrawal === 'done' ? <p className="oss-note" role="status" data-os-optics-import-withdrawn="">{t('imp.withdrawn')}</p> : null}
+      {noChooser ? <p className="oss-warn" role="alert" data-os-optics-no-chooser="">{t('projects.noChooser')}</p> : null}
       {checking ? <p className="oss-note" role="status">{t('imp.checking')}</p> : null}
       {answer === 'error' || failed ? <p className="oss-warn" role="alert" data-os-optics-import-error="request">{t('imp.requestFailed')}</p> : null}
       {preflight !== undefined && !preflight.ok
@@ -225,6 +246,7 @@ function ConversationRow({ session, state, controls, importId, elsewhere }: {
 }): ReactNode {
   const { t } = controls
   const [busy, setBusy] = useState(false)
+  const [refused, setRefused] = useState(false)
   const s = state ?? { state: 'not-requested' as const }
   const stateText = s.state === 'continued' ? t('res.convContinued')
     : s.state === 'pending' ? t('res.convPending')
@@ -244,12 +266,17 @@ function ConversationRow({ session, state, controls, importId, elsewhere }: {
               className="osw-reset"
               disabled={busy}
               data-os-optics-conversation-continue={session.id}
-              onClick={() => { setBusy(true); void controls.imports.continueSession(importId, session.id).finally(() => { setBusy(false) }) }}
+              onClick={() => {
+                setBusy(true)
+                setRefused(false)
+                void controls.imports.continueSession(importId, session.id).then((ok) => { setRefused(!ok) }).finally(() => { setBusy(false) })
+              }}
             >
               {t('res.convContinue')}
             </button>
           )
           : null}
+      {refused && s.state === 'not-requested' ? <span className="oss-warn" role="alert" data-os-optics-conversation-refused="">{t('res.convFailed')}</span> : null}
       {s.state === 'failed' ? <details className="oss-details"><summary>{t('imp.details')}</summary><code>{s.code}</code></details> : null}
       {elsewhere === true
         ? <span className="oss-path oss-conv-line">{session.cwd === undefined ? t('res.elsewhereNoFolder') : fill(t('res.elsewhereFolder'), { path: session.cwd })}</span>
