@@ -217,7 +217,7 @@ jobs:
   workbench:
     # The one result of this workflow, under the name its single job used to have. It runs whatever happened before it.
     name: workbench plugin (build, unit, smoke, e2e)
-    needs: [plan, checks, browser]
+    needs: [plan, checks, windows, browser]
     if: always() && inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
