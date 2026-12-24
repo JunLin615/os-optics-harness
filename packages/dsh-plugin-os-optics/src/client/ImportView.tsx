@@ -4,11 +4,11 @@
  * (conversations carried over, model and provider conflicts, keys and sign-ins by name, design tree, Live history,
  * Undo import). The import itself runs in the launcher at the next start; nothing here touches the older folder.
  */
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type {
   ByOutcome, ContinuationState, ImportStatusView, LatestImport, ModelRef, PreflightResult, RequestAnswer,
-  ReportSummary,
+  ReportSummary, UndoModelRepair,
 } from '../import-contract.ts'
 import {
   HELPER_FAULT_STATUSES, localizeOlderTitle, refusalKey, rejectedKey, resultKey,
@@ -544,37 +544,75 @@ function UndoModel({ latest, controls }: { latest: LatestImport; controls: Onboa
 }
 
 /**
- * After an undo: the kept continued conversations whose model was on a route the undo removed, and what the plugin
- * Host did (set to the model for new chats, or the user chooses one in each), with a way to open each.
+ * After an undo: the kept continued conversations whose model was on a route the undo removed. The user gives each one
+ * a model again: the one for new chats with a click here, or any other in its own chat box. What each one uses now is
+ * read from the conversation, so one that was already dealt with (here or there) says so. (`set`: an earlier version
+ * of the plugin set them itself.)
  */
 function UndoConversationModels({ latest, controls }: { latest: LatestImport; controls: OnboardingControls }): ReactNode {
   const { t } = controls
   const names = useObservable(controls.routeNames)
-  const undo = latest.undoModels
-  if (undo?.state !== 'done' || undo.conversations.length === 0) return null
+  const groups = useObservable(controls.groups)
+  const { route } = useObservable(controls.start)
+  const [now, setNow] = useState<Readonly<Record<string, ModelRef | undefined>>>({})
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState<string | undefined>(undefined)
+  const conversations = latest.undoModels?.state === 'done' ? latest.undoModels.conversations : NO_REPAIRS
+  const read = useCallback(async (): Promise<void> => {
+    const rows = conversations.filter(c => c.state === 'choose')
+    const found = await Promise.all(rows.map(async r => [r.child, await controls.usableModelOf(r.child)] as const))
+    setNow(Object.fromEntries(found))
+  }, [conversations, controls])
+  // Again when the routes change: a model that could serve may be gone, or back.
+  useEffect(() => { void read() }, [read, groups])
+  if (conversations.length === 0) return null
+  const use = async (child: string): Promise<void> => {
+    setBusy(true)
+    setFailed(undefined)
+    try {
+      if (!await controls.useDefaultIn(child)) setFailed(child)
+      await read()
+    } finally {
+      setBusy(false)
+    }
+  }
   const titleOf = (original: string): string => [...latest.report?.sessions ?? [], ...latest.report?.elsewhere ?? []]
     .find(s => s.id === original)?.title ?? t('res.convUntitled')
-  const groups = (['set', 'choose'] as const)
-    .map(state => ({ state, rows: undo.conversations.filter(c => c.state === state) }))
+  const byState = (['set', 'choose'] as const)
+    .map(state => ({ state, rows: conversations.filter(c => c.state === state) }))
     .filter(g => g.rows.length > 0)
   return (
     <>
-      {groups.map(({ state, rows }) => {
+      {byState.map(({ state, rows }) => {
         const routes = list([...new Set(rows.map(r => names[r.from.provider] ?? r.from.provider))])
         const to = rows.find(r => r.to !== undefined)?.to
+        const done = state === 'set' || rows.every(r => now[r.child] !== undefined)
         const text = state === 'set'
           ? fill(t('res.undoConvModelSet'), { routes, label: to === undefined ? '—' : label(names, to) })
-          : fill(t('res.undoConvModelChoose'), { routes })
+          : fill(t(done ? 'res.undoConvModelDone' : route.state === 'ready' ? 'res.undoConvModelChooseHere' : 'res.undoConvModelChoose'), { routes })
         return (
-          <div key={state} className={state === 'set' ? 'oss-note' : 'oss-warn'} role="status" data-os-optics-undo-conv-models={state}>
+          <div key={state} className={done ? 'oss-note' : 'oss-warn'} role="status" data-os-optics-undo-conv-models={state}>
             <p>{text}</p>
             <ul className="oss-convs">
-              {rows.map(r => (
-                <li key={r.child} className="oss-conv" data-os-optics-undo-conv-model={r.child}>
-                  <span className="oss-conv-title">{titleOf(r.original)}</span>
-                  <button type="button" className="osw-reset" data-os-optics-undo-conv-open={r.child} onClick={() => { controls.openConversation(r.child) }}>{t('res.convOpen')}</button>
-                </li>
-              ))}
+              {rows.map((r) => {
+                const uses = now[r.child]
+                return (
+                  <li key={r.child} className="oss-conv" data-os-optics-undo-conv-model={r.child}>
+                    <span className="oss-conv-title">{titleOf(r.original)}</span>
+                    {state === 'choose' && uses !== undefined
+                      ? <span data-os-optics-undo-conv-now="">{fill(t('res.undoConvNow'), { label: label(names, uses) })}</span>
+                      : state === 'choose' && route.state === 'ready'
+                        ? (
+                          <button type="button" className="osw-reset" data-os-optics-undo-conv-use={r.child} disabled={busy} onClick={() => { void use(r.child) }}>
+                            {fill(t('res.undoConvUse'), { label: label(names, route) })}
+                          </button>
+                        )
+                        : null}
+                    <button type="button" className="osw-reset" data-os-optics-undo-conv-open={r.child} onClick={() => { controls.openConversation(r.child) }}>{t('res.convOpen')}</button>
+                    {failed === r.child && uses === undefined ? <span role="alert" data-os-optics-undo-conv-failed="">{t('res.undoConvUseFailed')}</span> : null}
+                  </li>
+                )
+              })}
             </ul>
           </div>
         )
@@ -582,6 +620,7 @@ function UndoConversationModels({ latest, controls }: { latest: LatestImport; co
     </>
   )
 }
+const NO_REPAIRS: readonly UndoModelRepair[] = []
 
 /** The result of the latest import (or of its undo). */
 export function ImportResult({ latest, view, controls, onClose }: {

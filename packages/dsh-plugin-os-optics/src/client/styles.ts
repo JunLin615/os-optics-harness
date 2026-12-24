@@ -375,6 +375,10 @@ export const WORKBENCH_CSS = `
 .osw-copy { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .osw-copy .osw-reset { padding: 1px 8px; }
 .osw-start-models { margin-top: 4px; border-top: 1px solid var(--osw-border); padding-top: 8px; }
+/* The runtime's Models page in this narrow column: the two ways to add a provider share the width and wrap, where the
+   page's own one-line tabs were wider than the card and the second one was cut. */
+.osw-start-models [role="tablist"] { max-width: 100%; }
+.osw-start-models [role="tab"] { min-width: 0; height: auto; min-height: 28px; padding: 4px 8px; white-space: normal; overflow-wrap: break-word; }
 .osw-start-change { margin-top: 12px; }
 .osw-start-change > summary { cursor: pointer; color: var(--osw-label-2); }
 .osw-start-workspace { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12px; }
