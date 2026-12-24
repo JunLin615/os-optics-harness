@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { ProjectLeases, leaseRequest } from '../../src/workspace-viewer.ts'
 import {
   LEASE_TTL_MS, VIEWER_REQUEST_MAX, VIEWER_REQUESTS_REL, VIEWER_REQUESTS_SCHEMA, VIEWER_STATUS_REL, VIEWER_STATUS_SCHEMA, samePlace,
@@ -82,6 +82,52 @@ test('the answer says what the running launcher reports, and "none" without one'
   } finally { f.done() }
 })
 
+test('a retry keeps a project the launcher gave up on off the list until the launcher dropped it', () => {
+  const f = fixture()
+  const launcher = (...workspaces: unknown[]) => { f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: null, workspaces }) }
+  const failed = { path: '/p/one', state: 'failed', code: 'VIEWER_FAILED' }
+  try {
+    launcher()
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    f.leases.want('w1', '/p/one', 'holderBBBB') // a second window shows it too
+    f.leases.want('w2', '/p/two', 'holderAAAA')
+    launcher({ path: '/p/one', state: 'starting' }, { path: '/p/two', state: 'running' })
+    f.leases.retry('w1', '/p/one', 'holderAAAA') // still being tried: nothing changes
+    assert.equal(f.leases.listed('/p/one'), true)
+    launcher(failed, { path: '/p/two', state: 'running' })
+    f.leases.want('w1', '/p/one', 'holderAAAA') // a renewal is not a retry
+    assert.equal(f.leases.answer('/p/one').state, 'failed')
+    f.leases.retry('w1', '/p/one', 'holderAAAA')
+    assert.deepEqual(f.requests()!.workspaces.map(w => w.path), ['/p/two'])
+    assert.deepEqual(f.leases.answer('/p/one'), { service: 'running', state: 'requested' })
+    f.leases.want('w1', '/p/one', 'holderBBBB') // the launcher has not looked yet, whoever renews
+    assert.equal(f.leases.listed('/p/one'), false)
+    launcher({ path: '/p/two', state: 'running' })
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    assert.deepEqual(f.requests()!.workspaces.map(w => w.path).sort(), ['/p/one', '/p/two'])
+    assert.equal(f.leases.answer('/p/one').state, 'requested')
+  } finally { f.done() }
+})
+
+test('Chat Only and back at once does not return to the launcher\'s old failure; a lease given back meanwhile ends', () => {
+  const f = fixture()
+  const launcher = (...workspaces: unknown[]) => { f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: null, workspaces }) }
+  try {
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    launcher({ path: '/p/one', state: 'failed' })
+    f.leases.release('/p/one', 'holderAAAA')
+    f.leases.want('w1', '/p/one', 'holderAAAA') // the launcher has not looked in between
+    assert.equal(f.requests(), undefined)
+    assert.equal(f.leases.answer('/p/one').state, 'requested')
+    f.leases.release('/p/one', 'holderAAAA')
+    launcher()
+    f.leases.sweep()
+    assert.equal(f.requests(), undefined)
+    f.leases.want('w1', '/p/one', 'holderAAAA')
+    assert.equal(f.leases.listed('/p/one'), true)
+  } finally { f.done() }
+})
+
 test('a refreshed Host adopts the list, and its adopted leases end unless renewed', () => {
   const f = fixture()
   try {
@@ -115,14 +161,14 @@ test('a Host that adopted an earlier start\'s list writes it again once the new 
 test('the OS Optics workspace never takes a project slot: it keeps the launcher\'s own Viewer', async () => {
   const f = fixture()
   try {
-    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: '/data/workspace', workspaces: [] })
-    const registry = { get: () => undefined, resolveByPath: async (path: string) => ({ id: path === '/data/workspace' ? 'w0' : 'w1', path }) }
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: resolve('/data/workspace'), workspaces: [] })
+    const registry = { get: () => undefined, resolveByPath: async (path: string) => ({ id: path === resolve('/data/workspace') ? 'w0' : 'w1', path }) }
     const post = (path: string) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: JSON.stringify({ workspace_path: path, holder: 'holderAAAA', want: true }) })
-    const response = await leaseRequest(f.leases, registry, post('/data/workspace'))
+    const response = await leaseRequest(f.leases, registry, post(resolve('/data/workspace')))
     assert.deepEqual(await response.json(), { service: 'running', state: 'startup' })
     assert.equal(f.requests(), undefined)
-    await leaseRequest(f.leases, registry, post('/p/one'))
-    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+    await leaseRequest(f.leases, registry, post(resolve('/p/one')))
+    assert.deepEqual(f.requests()!.workspaces, [{ path: resolve('/p/one'), workspace_id: 'w1' }])
   } finally { f.done() }
 })
 
@@ -140,15 +186,15 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
     const registry = {
       get: () => undefined,
       resolveByPath: async (path: string) => {
-        if (path === '/p/missing') throw new Error('ENOENT')
-        return path === '/p/one/' || path === '/p/one' ? { id: 'w1', path: '/p/one' } : undefined
+        if (path === resolve('/p/missing')) throw new Error('ENOENT')
+        return resolve(path) === resolve('/p/one') ? { id: 'w1', path: resolve('/p/one') } : undefined
       },
     }
     const post = (body: unknown) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })
     let response = await leaseRequest(f.leases, registry, post({ workspace_path: '/p/one/', holder: 'holderAAAA', want: true, workspace_id: 'other' }))
     assert.equal(response.status, 200)
     assert.deepEqual((await response.json() as { service: string }).service, 'none')
-    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }]) // the record's spelling and id
+    assert.deepEqual(f.requests()!.workspaces, [{ path: resolve('/p/one'), workspace_id: 'w1' }]) // the record's spelling and id
     for (const unknown of ['/etc', '/p/missing']) {
       response = await leaseRequest(f.leases, registry, post({ workspace_path: unknown, holder: 'holderAAAA', want: true }))
       assert.equal(response.status, 404)
@@ -158,7 +204,7 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
       assert.equal((await leaseRequest(f.leases, registry, post(bad))).status, 400)
     }
     assert.equal((await leaseRequest(f.leases, undefined, post({ workspace_path: '/p/one', holder: 'holderAAAA', want: true }))).status, 409)
-    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+    assert.deepEqual(f.requests()!.workspaces, [{ path: resolve('/p/one'), workspace_id: 'w1' }])
     response = await leaseRequest(f.leases, registry, post({ workspace_path: '/p/one', holder: 'holderAAAA', want: false }))
     assert.equal(response.status, 200)
     assert.equal(f.requests(), undefined)

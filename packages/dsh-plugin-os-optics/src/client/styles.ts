@@ -223,9 +223,9 @@ export const WORKBENCH_CSS = `
 .osw-overlay-text { max-width: 520px; }
 .osw-overlay-status { max-width: 520px; font-size: 12px; color: var(--osw-label-2); }
 .osw-overlay-hint { max-width: 520px; font-size: 12px; color: var(--osw-label-3); }
-.osw-overlay-details { font-size: 11px; color: var(--osw-label-3); }
+.osw-overlay-details { max-width: 520px; font-size: 12px; color: var(--osw-label-2); }
 .osw-overlay-details summary { cursor: pointer; }
-.osw-overlay-code { font-size: 11px; color: var(--osw-label-3); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.osw-overlay-code { display: block; margin-top: 4px; font-size: 12px; color: var(--osw-label-2); overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 /* A save from the Viewer that was not made (C8): said briefly over the top of the pane, never covering the controls. */
 .osw-save-notice {
   position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 3; box-sizing: border-box;

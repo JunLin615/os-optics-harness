@@ -21,7 +21,7 @@ export interface Runtime {
   readonly endpointFile: string
   readonly logsDir: string
   readonly registration: { workspace: { workspaceId: string; path: string } }
-  readonly mock: { requests(): MockRequest[]; readonly origin: string }
+  readonly mock: { requests(): MockRequest[]; release(tag: string): void; readonly origin: string }
   readonly viewer: ViewerHandle
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   /** Restart the Viewer stub on 127.0.0.1: a new OS-assigned port by default, or `port` for a deliberate same-port restart. */

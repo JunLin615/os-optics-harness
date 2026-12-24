@@ -1,13 +1,13 @@
 // Isolated real `dsh web` runtime for the OS Optics workbench tests, wired to the mock model and the Viewer stub.
 // See README.md beside this file for the API and the observed traces.
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startMockModel } from '../fixtures/mock-model/server.mjs'
 import { startViewerStub } from '../fixtures/viewer-stub/server.mjs'
@@ -16,6 +16,7 @@ export const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const requireFromPkg = createRequire(join(PKG_DIR, 'package.json'))
 export const DSH_BIN = join(dirname(requireFromPkg.resolve('@deepseek-ai/dsh/package.json')), 'lib/bin.js')
 const NODE_BIN_DIR = dirname(process.execPath)
+const WINDOWS = process.platform === 'win32'
 const MOCK_PROVIDER = 'os-optics-mock'
 const MOCK_MODEL = 'os-optics-mock-model'
 const MOCK_KEY_ENV = 'OS_OPTICS_MOCK_API_KEY'
@@ -188,9 +189,29 @@ export function listSessionHeaders(sessionsRoot) {
   return out
 }
 
+/** What Windows programs need to start at all, with the user's own folders inside `root`. */
+function windowsEnv(root) {
+  const kept = ['SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramData', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE']
+  return {
+    ...Object.fromEntries(kept.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])),
+    USERPROFILE: join(root, 'userhome'),
+    APPDATA: join(root, 'userhome', 'AppData', 'Roaming'),
+    LOCALAPPDATA: join(root, 'userhome', 'AppData', 'Local'),
+    TEMP: join(root, 'tmp'),
+    TMP: join(root, 'tmp'),
+  }
+}
+
+/** End `dsh web` and what it started: its process group, or on Windows (no groups, no SIGTERM) its process tree. */
+function endTree(pid, signal) {
+  if (WINDOWS) { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); return }
+  try { process.kill(-pid, signal) } catch { /* gone */ }
+}
+
 function baseEnv(root, dshHome) {
   return {
-    PATH: [NODE_BIN_DIR, join(PKG_DIR, 'node_modules/.bin'), '/usr/local/bin', '/usr/bin', '/bin'].join(':'),
+    PATH: [NODE_BIN_DIR, join(PKG_DIR, 'node_modules/.bin'), ...(WINDOWS ? [process.env.PATH] : ['/usr/local/bin', '/usr/bin', '/bin'])].join(delimiter),
+    ...(WINDOWS ? windowsEnv(root) : {}),
     HOME: join(root, 'userhome'),
     DSH_HOME: dshHome,
     DSH_AGENTS_HOME: join(root, 'agents'),
@@ -245,7 +266,7 @@ export async function startWorkbenchRuntime({
   let child
   let exitHook
   const cleanupPartial = async () => {
-    if (child && child.exitCode === null) { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }
+    if (child && child.exitCode === null) endTree(child.pid, 'SIGKILL')
     if (exitHook) process.off('exit', exitHook)
     await mock?.stop()
     await viewer?.stop()
@@ -326,11 +347,11 @@ export async function startWorkbenchRuntime({
         cwd: workspace,
         env: { ...env, ...extraEnv, [MOCK_KEY_ENV]: 'mock-not-a-secret' },
         stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true, // own process group, so stop() also reaps tool subprocesses
+        detached: !WINDOWS, // own process group, so stop() also reaps tool subprocesses
       })
       child = proc
       if (exitHook) process.off('exit', exitHook)
-      exitHook = () => { try { process.kill(-proc.pid, 'SIGKILL') } catch { /* gone */ } }
+      exitHook = () => { endTree(proc.pid, 'SIGKILL') }
       process.on('exit', exitHook)
       let out = ''
       proc.stdout.setEncoding('utf8')
@@ -356,16 +377,16 @@ export async function startWorkbenchRuntime({
       if (exchange.status !== 303 || cookies.length === 0) throw new Error(`token exchange: expected 303 + dsh-auth cookie, got ${exchange.status}`)
       cookie = cookies.join('; ')
     }
-    /** Stop `dsh web` (SIGTERM to its group, SIGKILL after the grace period) and reap the group. */
-    const halt = async () => {
+    /** Stop `dsh web` (SIGTERM to its group, SIGKILL after the grace period; `crash`: SIGKILL at once) and reap the group. */
+    const halt = async ({ crash = false } = {}) => {
       if (child.exitCode === null && child.signalCode === null) {
-        try { process.kill(-child.pid, 'SIGTERM') } catch { /* gone */ }
-        const t = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }, STOP_GRACE_MS)
+        endTree(child.pid, crash ? 'SIGKILL' : 'SIGTERM')
+        const t = setTimeout(() => { endTree(child.pid, 'SIGKILL') }, STOP_GRACE_MS)
         await exited
         clearTimeout(t)
       }
       // Reap anything left in the group (tool subprocesses) even after a clean dsh exit.
-      try { process.kill(-child.pid, 'SIGKILL') } catch { /* group empty */ }
+      if (!WINDOWS) endTree(child.pid, 'SIGKILL')
     }
     await launch()
 
@@ -508,11 +529,11 @@ export async function startWorkbenchRuntime({
       dshLog: () => redactToken(`${stdoutText}${stderrText}`),
       /**
        * Stop `dsh web` and start it again on the same home, workspace, mock model and Viewer stub (a new port and
-       * auth cookie; `api` follows them). Sessions persist on disk, as after an app restart.
+       * auth cookie; `api` follows them). Sessions persist on disk, as after an app restart. `crash`: it is killed.
        */
-      async restart() {
+      async restart({ crash = false } = {}) {
         if (stopping !== undefined) throw new Error('restart: the runtime was stopped')
-        await halt()
+        await halt({ crash })
         await launch()
       },
       stop() {

@@ -4,12 +4,15 @@
  */
 export const projectViewerEn = {
   'project.starting': 'Starting the 3D Viewer for this project…',
+  'project.startingAgain': 'The 3D Viewer did not start for this project yet. OS Optics is trying again…',
+  'project.slow': 'This is taking longer than usual. OS Optics is still trying.',
+  'project.retry': 'Try again',
   'project.tooWide': 'The 3D Viewer does not run for a whole drive or your home folder. Add a project folder inside it as a workspace and start the conversation there.',
   'project.private': 'This folder belongs to OS Optics itself, so no 3D Viewer runs for it. Add your own project folder as a workspace.',
   'project.missing': 'This project folder is not there any more, so its 3D Viewer cannot start. Add the folder from its new place as a workspace.',
   'project.unprotected': 'The 3D Viewer cannot run for this project: a folder above it can be changed by other users, so the Viewer\'s private address would not stay private. Move the project into a folder only you can change and add it from there.',
   'project.off': 'The 3D Viewer cannot run for this project. The details below say why.',
-  'project.failed': 'The 3D Viewer did not start for this project. To try again, switch to Chat Only and back to this view; if it still does not start, quit OS Optics and start it again.',
+  'project.failed': 'The 3D Viewer did not start for this project. Try again; if it still does not start, quit OS Optics and start it again.',
   'project.reason': 'Reason',
 }
 
@@ -17,11 +20,14 @@ export type ProjectViewerKey = keyof typeof projectViewerEn
 
 export const projectViewerZh: Record<ProjectViewerKey, string> = {
   'project.starting': '正在为此项目启动 3D 查看器…',
+  'project.startingAgain': '3D 查看器尚未为此项目启动。OS Optics 正在重试…',
+  'project.slow': '启动时间比平时更长。OS Optics 仍在尝试。',
+  'project.retry': '重试',
   'project.tooWide': '3D 查看器不会为整个磁盘或你的主文件夹运行。请把其中的一个项目文件夹添加为工作区，并在那里开始对话。',
   'project.private': '此文件夹属于 OS Optics 自身，因此不会为它运行 3D 查看器。请添加你自己的项目文件夹作为工作区。',
   'project.missing': '此项目文件夹已不存在，因此无法启动它的 3D 查看器。请从文件夹的新位置把它添加为工作区。',
   'project.unprotected': '3D 查看器无法为此项目运行：它上层的某个文件夹可被其他用户更改，查看器的私有地址将无法保持私有。请把项目移到只有你能更改的文件夹中，再从那里添加。',
   'project.off': '3D 查看器无法为此项目运行。下方的详情说明了原因。',
-  'project.failed': '3D 查看器未能为此项目启动。如需重试，请切换到纯对话，再切回此视图；如果仍无法启动，请退出 OS Optics 并重新启动。',
+  'project.failed': '3D 查看器未能为此项目启动。请重试；如果仍无法启动，请退出 OS Optics 并重新启动。',
   'project.reason': '原因',
 }

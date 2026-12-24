@@ -22,8 +22,11 @@ const missingBuild = REQUIRED_BUILD.filter(f => !existsSync(join(PKG_DIR, f)))
 if (missingBuild.length > 0) fail(`build output missing (${missingBuild.join(', ')}); run \`npm run build\` first`)
 
 mkdirSync(DIST, { recursive: true })
-// Under `npm run`, npm_execpath is npm's own CLI script; otherwise use npm from PATH.
-const npmCli = process.env.npm_execpath && /npm-cli\.c?js$/.test(process.env.npm_execpath) ? process.env.npm_execpath : undefined
+// Under `npm run`, npm_execpath is npm's own CLI script; otherwise use npm from PATH, and on Windows, where that is a
+// `.cmd` file Node does not start, the npm that is installed beside Node.
+const besideNode = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+const npmCli = process.env.npm_execpath && /npm-cli\.c?js$/.test(process.env.npm_execpath) ? process.env.npm_execpath
+  : process.platform === 'win32' && existsSync(besideNode) ? besideNode : undefined
 const [cmd, prefix] = npmCli ? [process.execPath, [npmCli]] : ['npm', []]
 let raw
 try {

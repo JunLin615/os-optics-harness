@@ -559,7 +559,7 @@ test('the Kit answer is the last JSON object line; a refusal is read the same wa
   assert.equal(kitAnswer('[1,2]'), undefined)
 })
 
-test('the Kit is found on PATH only as an executable file', async () => {
+test('the Kit is found on PATH only as an executable file', { skip: process.platform === 'win32' && 'Windows files have no execute bit' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oso-path-'))
   writeFileSync(join(dir, 'os-optics-kit'), '#!/bin/sh\n', { mode: 0o644 })
   assert.equal(await findOnPath('os-optics-kit', dir, 'linux'), undefined, 'not executable')

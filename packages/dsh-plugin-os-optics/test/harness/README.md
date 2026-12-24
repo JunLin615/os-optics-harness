@@ -132,7 +132,7 @@ Scripted runs: a user message containing `[os-optics-mock-team:<name>]` runs the
 
 Two optional markers apply to any scenario:
 
-- `[os-optics-mock-delay:<ms>]` delays the final answer by up to 60 s, so tasks overlap.
+- `[os-optics-mock-delay:<ms>]` delays the final answer by up to 60 s, so tasks overlap; `mock.release(tag)` gives the answer of a tagged task at once.
 - `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text, so overlapping tasks can be told apart.
 
 Per-agent scripts: `[os-optics-mock-script:<base64url JSON>]` (build it with `scriptMarker(script)` from the mock server module) replaces the scenario with `{ steps: [[{ tool, args }, ...], ...], final }`. The last user message that carries a marker selects the script, so a later prompt of the same conversation starts a new one (`test/integration/requirement-tree.test.ts`); the lines the Host writes into a conversation itself (the requirement list and the requirement line of its session context, its switch marker) are never read for a marker of any kind: a requirement named from a first message may quote that message's marker. Step N (N = assistant tool-call messages since that message) answers all its calls in one response, so one agent step can make several parallel tool calls; after the last step the model answers `final`. A step's prompt to a helper may carry the helper's own script marker, so nested delegation is scripted per agent (`test/integration/policy-runtime.test.ts`). Such requests are logged with `toolCalls` (the names of the calls answered).
