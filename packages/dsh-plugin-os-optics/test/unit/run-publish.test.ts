@@ -448,6 +448,14 @@ test('the runs of a loop are published one at a time and in order; a folder run 
   assert.equal(most, 2)
 })
 
+test('one failed run of a line does not hide the others', async () => {
+  const p = publisherIn()
+  const r = (name: string) => join(p.ws, name)
+  // The last design is refused (65): the line's exit code is that run's alone.
+  await p.run('for n in a b c; do os-optics project run $n.json --out-dir $n; done', { exit: 65, during: () => { writeRun(r('a')); writeRun(r('b'), 'FAILED') } })
+  assert.deepEqual(handed(p.dir), [r('a')])
+})
+
 // ---- which calls are handed over: fresh manifests, exit codes, contracts, cancellation, working folders, bindings
 
 test('a target missed (exit 1) or undetermined (exit 2) by a completed calculation is published; the run is fresh', async () => {

@@ -414,6 +414,8 @@ const MAX_CAPTURES = 256
  * - exit 1 or 2: only under the `requirements` status contract (no other `--status-contract`, no other
  *   `OS_OPTICS_STATUS_CONTRACT` on the line or in the Host environment), when the fresh manifest's execution is
  *   `COMPLETED`: a completed calculation whose target was missed (1) or is undetermined (2);
+ * - another exit code of a line that names several runs, which is the last command's alone: as with 1 and 2, the runs
+ *   whose own manifest says `COMPLETED`;
  * - anything else (a real error, a cancelled or killed call): nothing.
  * A call that goes on in the background (started there, or moved there when its time limit passed) is judged the same way
  * when its job ends (`jobEnded`).
@@ -541,7 +543,7 @@ export class RunPublisher {
   }
 
   private async settle(agent: AgentLike, exit: unknown, capture: Capture): Promise<void> {
-    if (exit !== 0 && exit !== 1 && exit !== 2) return
+    if (exit !== 0 && exit !== 1 && exit !== 2 && (typeof exit !== 'number' || capture.requests.length < 2)) return
     const hostContract = (this.options.env ?? process.env)[STATUS_CONTRACT_ENV]?.trim().toLowerCase() ?? ''
     for (const request of capture.requests) {
       const after = await manifestSnapshot(request.runDir)
