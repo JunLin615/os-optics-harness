@@ -29,11 +29,14 @@ function launcher(file: string, prefix: readonly string[]): void {
   chmodSync(file, 0o755)
 }
 
-/** A real Python in `folder` whose `os_optics_kit` module is the stand-in: Windows starts no script named `python.exe`. */
-function windowsPython(folder: string): void {
-  execFileSync(PYTHON, ['-m', 'venv', '--without-pip', folder])
-  copyFileSync(join(folder, 'Scripts', 'python.exe'), join(folder, 'python.exe'))
-  const kit = join(folder, 'Lib', 'site-packages', 'os_optics_kit')
+/**
+ * A real `python/python.exe` in `runtime` whose `os_optics_kit` module is the stand-in: Windows starts no script of that
+ * name. The virtual environment is one level up, where Python looks for it from a folder such as `Scripts`.
+ */
+function windowsPython(runtime: string): void {
+  execFileSync(PYTHON, ['-m', 'venv', '--without-pip', runtime])
+  copyFileSync(join(runtime, 'Scripts', 'python.exe'), join(runtime, 'python', 'python.exe'))
+  const kit = join(runtime, 'Lib', 'site-packages', 'os_optics_kit')
   mkdirSync(kit, { recursive: true })
   writeFileSync(join(kit, '__main__.py'), `import subprocess, sys
 stub = ${JSON.stringify([process.execPath, STUB, KIT_SHIM, JSON.stringify(PACKAGED_KIT_PREFIX)])}
@@ -53,7 +56,7 @@ export function packagedRoot(root: string, platform: 'win32' | 'posix' = WINDOWS
     const python = join(root, 'runtime', 'python')
     mkdirSync(python, { recursive: true })
     if (options.python === false) return root
-    if (WINDOWS) windowsPython(python)
+    if (WINDOWS) windowsPython(join(root, 'runtime'))
     else launcher(join(python, 'python.exe'), PACKAGED_KIT_PREFIX)
   } else {
     launcher(join(root, 'bin', 'os-optics-kit'), [])

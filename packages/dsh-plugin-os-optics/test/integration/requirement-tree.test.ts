@@ -187,8 +187,8 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     // B's command ran read-only: the sandbox blocked the Kit's write (the runtime's own denial), and the result carries
     // the list and the two calls instead of the escalation hint.
     const refusal = results(b.trace, SHELL)[0] ?? ''
-    // The backend's own words: bwrap's read-only bind gives EROFS, other Linux backends (the CI runner's) EACCES.
-    assert.ok(/Read-only file system|Permission denied/.test(refusal) && refusal.includes('[sandbox: file access denied under read-only mode]'), refusal)
+    // The backend's own words: bwrap's read-only bind gives EROFS, other Linux backends (the CI runner's) EACCES, Windows EPERM.
+    assert.ok(/EROFS|EACCES|EPERM/.test(refusal) && refusal.includes('[sandbox: file access denied under read-only mode]'), refusal)
     assert.ok(refusal.includes(`\n${BLOCKED}\n1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4, full frame [`), refusal)
     assert.ok(refusal.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}') && refusal.includes('`requirement` {"action":"new","name":"<short name, at most 60 characters>"'), refusal)
     assert.ok(refusal.includes('Nobody can be asked now: continue the requirement the user means, otherwise start a new one.'), refusal)

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROSTERS, type Assignment, type RunEvent, type RunReport } from '../../src/team-control/contract.ts'
-import { either, sh, SHELL } from '../support/agent-shell.ts'
+import { sh, SHELL } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -59,7 +59,7 @@ test('a single designer edits and computes, in parallel', async t => {
 })
 
 test('a lead without execution cannot do the executor\'s work by any path, and selects its result', async t => {
-  const executor = marker([[write('project.json'), write('run.py', 'print(1)')], [job('project.json'), sh(either("sed -i 's/\\[\\]/[1]/' project.json", "Set-Content project.json '{\"components\": [1]}'"))],
+  const executor = marker([[write('project.json'), write('run.py', 'print(1)')], [job('project.json'), sh(`echo '{"components": [1]}' > project.json`)],
     [job('project.json')], [{ tool: 'team_finish_task', args: { task_id: 't1', result: 'Two results.' } }]], 'The work is done.')
   const run = await start(t, {}, marker([
     [write('project.json'), write('lead.py', 'x'), { tool: 'edit', args: { file_path: 'project.json', old_string: 'a', new_string: 'b' } },

@@ -20,7 +20,7 @@ export const program = (file: string): string => either(`"${file}"`, `& "${file}
 /** Write `text` to `file`, then print `say` (which both shells expand) if that worked. */
 export const writeText = (file: string, text: string, say?: string): string => either(
   `printf '%s' '${text}' > '${file}'${say === undefined ? '' : ` && echo "${say}"`}`,
-  `Set-Content -ErrorAction Stop -NoNewline '${file}' '${text}'${say === undefined ? '' : `; echo "${say}"`}`)
+  `Set-Content -ErrorAction Stop -Path '${file}' -Value '${text}' -NoNewline${say === undefined ? '' : `; echo "${say}"`}`)
 
 /** One call of the shell tool. */
 export const sh = (command: string, extra: Record<string, unknown> = {}): { tool: string; args: Record<string, unknown> } =>
