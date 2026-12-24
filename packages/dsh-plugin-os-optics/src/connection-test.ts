@@ -8,7 +8,7 @@
  * request with the stored credential; the browser never sees the key.
  */
 import {
-  CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, classifyFailure, endpointOrigin, failureDetail, parseRequest,
+  CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, DEFAULT_COMPLETION_TIMEOUT_MS, classifyFailure, endpointOrigin, failureDetail, parseRequest,
   rawFailureOf, stepTimeout, type ConnectionFailure, type ConnectionTestRequest, type ConnectionTestResult,
   type FailureClass, type RawFailure, type StepResult,
 } from './connection-check.ts'
@@ -222,7 +222,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   const t1 = now()
   let toolCalled = false
   let finishReason: { kind: string; failure?: { code: string; message: string; status?: number } } | undefined
-  const completed = await withTimeout(stepTimeout(request.timeoutMs, env), async (signal) => {
+  const completed = await withTimeout(stepTimeout(request.timeoutMs, env, DEFAULT_COMPLETION_TIMEOUT_MS), async (signal) => {
     const stream = deps.llm.stream({
       provider, model: model!, system: SYSTEM,
       messages: [{ role: 'user', content: [{ type: 'text', text: PROMPT }] }],

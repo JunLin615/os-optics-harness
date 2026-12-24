@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runConnectionTest, installConnectionTest, type LlmFace, type StreamChunkFace } from '../../src/connection-test.ts'
 import { CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, MIN_STEP_TIMEOUT_MS, parseResult } from '../../src/connection-check.ts'
@@ -134,6 +134,21 @@ test('a step that does not answer in time is a timeout, within the step limit', 
     const result = await runConnectionTest({ llm: fake(hang).llm, settings }, { timeoutMs: MIN_STEP_TIMEOUT_MS })
     assert.equal(result.failure?.class, 'timeout', JSON.stringify(hang))
     assert.ok(Date.now() - started < MIN_STEP_TIMEOUT_MS * 4)
+  }
+})
+
+test('a local model that needs a minute to load passes', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { llm } = fake()
+    const answer = llm.stream.bind(llm)
+    const slow: LlmFace = { ...llm, stream: options => (async function* () {
+      await new Promise<void>((resolve) => { setTimeout(resolve, 60_000); setImmediate(() => { mock.timers.tick(60_000) }) })
+      yield* answer(options)
+    })() }
+    assert.equal((await runConnectionTest({ llm: slow, settings }, {})).ok, true)
+  } finally {
+    mock.timers.reset()
   }
 })
 

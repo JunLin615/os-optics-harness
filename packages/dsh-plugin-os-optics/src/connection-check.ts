@@ -30,6 +30,8 @@ export const CHECK_TOOL = 'os_optics_connection_check'
 
 /** Per-step time limit when the request names none (each network step gets its own). */
 export const DEFAULT_STEP_TIMEOUT_MS = 30_000
+/** The model request may first load a large local model; a server that is not there fails long before. */
+export const DEFAULT_COMPLETION_TIMEOUT_MS = 120_000
 export const MIN_STEP_TIMEOUT_MS = 500
 export const MAX_STEP_TIMEOUT_MS = 120_000
 /** Host environment override of the default step limit (diagnostics and tests). */
@@ -125,11 +127,14 @@ export function parseRequest(body: unknown): { ok: true; request: ConnectionTest
  * The time limit of one network step.
  * @param requested - the request's `timeoutMs`, if any.
  * @param env - the Host environment (for {@link TIMEOUT_ENV}).
+ * @param standard - the step's own limit when neither names one.
  * @returns milliseconds, clamped to the allowed range.
  */
-export function stepTimeout(requested: number | undefined, env: Readonly<Record<string, string | undefined>> = {}): number {
+export function stepTimeout(
+  requested: number | undefined, env: Readonly<Record<string, string | undefined>> = {}, standard = DEFAULT_STEP_TIMEOUT_MS,
+): number {
   const fromEnv = Number(env[TIMEOUT_ENV])
-  const base = requested ?? (Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : DEFAULT_STEP_TIMEOUT_MS)
+  const base = requested ?? (Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : standard)
   return Math.min(MAX_STEP_TIMEOUT_MS, Math.max(MIN_STEP_TIMEOUT_MS, Math.round(base)))
 }
 
