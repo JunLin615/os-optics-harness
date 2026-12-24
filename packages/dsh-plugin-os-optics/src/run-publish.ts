@@ -17,7 +17,8 @@
  * call, compared after it), after exit 0, or after exit 1 / 2 under the `requirements` status contract when the
  * calculation completed (a target missed or undetermined, shown as such); never a real error, a cancelled or killed
  * call, an Engine call without `--out-dir`, an earlier run left in a reused folder, or a bound call's run outside its
- * working folder. A call that goes on in the background is handed over when its job ends.
+ * working folder. A call that goes on in the background is handed over when its job ends, and when it is stopped, the
+ * runs it had completed by then.
  *
  * The call is never delayed or changed beyond reading the run's manifest before it: publication is fire-and-forget
  * after the result, bounded by a timeout, one after another within a conversation. Any failure here is logged only.
@@ -341,9 +342,10 @@ interface ResultLike { readonly isError: boolean; readonly value?: unknown }
 
 /** A background job as the runtime shows it (`dsh-jobs` `JobView`). */
 interface JobLike { readonly id: string; readonly status: string; readonly exitCode?: number }
+interface JobEventLike { readonly type: string; readonly job?: JobLike; readonly cause?: string }
 export interface JobsLike {
   get(id: string, caller?: string): JobLike
-  readonly events: { subscribe(filter: { owners: 'all' }, listener: (event: { readonly type: string; readonly job?: JobLike }) => void): unknown }
+  readonly events: { subscribe(filter: { owners: 'all' }, listener: (event: JobEventLike) => void): unknown }
 }
 
 /** What one publication answered (the Kit's one JSON line), or why it did not run. */
@@ -391,6 +393,9 @@ interface Capture {
 /** A call that goes on as a background job: what its end needs. */
 interface Background { readonly agent: AgentLike; readonly capture: Capture }
 
+/** Instead of an exit code: the job was stopped. */
+const KILLED = 'killed'
+
 /** Calls captured at once at most (a call another gate denies never reaches post-execute; the oldest are dropped). */
 const MAX_CAPTURES = 256
 
@@ -409,7 +414,8 @@ const MAX_CAPTURES = 256
  *   whose own manifest says `COMPLETED`;
  * - anything else (a real error, a cancelled or killed call): nothing.
  * A call that goes on in the background (started there, or moved there when its time limit passed) is judged the same way
- * when its job ends (`jobEnded`).
+ * when its job ends (`jobEnded`). Of a stopped job, which has no exit code to judge by, the runs whose own manifest says
+ * `COMPLETED`.
  * A bound call's run outside its working folder (the captured binding's `dir`) is foreign and never handed over. The
  * publication runs under the captured binding even when the conversation's binding changed since.
  */
@@ -498,7 +504,7 @@ export class RunPublisher {
   /** Hear when background jobs end. Returns the function that stops it. */
   watchJobs(jobs: JobsLike): () => void {
     this.jobs = jobs
-    jobs.events.subscribe({ owners: 'all' }, ({ type, job }) => { if (type === 'settled' && job !== undefined) this.jobEnded(job) })
+    jobs.events.subscribe({ owners: 'all' }, ({ type, job, cause }) => { if (type === 'settled' && job !== undefined) this.jobEnded(job, cause) })
     return () => { if (this.jobs === jobs) { this.jobs = undefined; this.background.clear() } }
   }
 
@@ -510,10 +516,13 @@ export class RunPublisher {
     if (job.status !== 'running' && job.status !== 'stopping') this.jobEnded(job)
   }
 
-  private jobEnded(job: JobLike): void {
+  private jobEnded(job: JobLike, cause?: string): void {
     const call = this.background.get(job.id)
     this.background.delete(job.id)
-    if (call !== undefined && job.status === 'completed') this.settleLater(this.settle(call.agent, job.exitCode, call.capture))
+    if (call === undefined) return
+    if (job.status === 'completed') this.settleLater(this.settle(call.agent, job.exitCode, call.capture))
+    // Not while the app or the conversation closes (`teardown`): no moment to start a program.
+    else if (job.status === 'killed' && cause !== 'teardown') this.settleLater(this.settle(call.agent, KILLED, call.capture))
   }
 
   private settleLater(work: Promise<void>): void {
@@ -534,7 +543,7 @@ export class RunPublisher {
   }
 
   private async settle(agent: AgentLike, exit: unknown, capture: Capture): Promise<void> {
-    if (exit !== 0 && exit !== 1 && exit !== 2 && (typeof exit !== 'number' || capture.requests.length < 2)) return
+    if (exit !== 0 && exit !== 1 && exit !== 2 && exit !== KILLED && (typeof exit !== 'number' || capture.requests.length < 2)) return
     const hostContract = (this.options.env ?? process.env)[STATUS_CONTRACT_ENV]?.trim().toLowerCase() ?? ''
     for (const request of capture.requests) {
       const after = await manifestSnapshot(request.runDir)
@@ -544,7 +553,8 @@ export class RunPublisher {
       }
       if (exit !== 0) {
         const contract = (request.statusContract ?? REQUIREMENTS_CONTRACT).trim().toLowerCase()
-        if (contract !== REQUIREMENTS_CONTRACT || !capture.keepsRequirements || (hostContract !== '' && hostContract !== REQUIREMENTS_CONTRACT)) {
+        const otherContract = contract !== REQUIREMENTS_CONTRACT || !capture.keepsRequirements || (hostContract !== '' && hostContract !== REQUIREMENTS_CONTRACT)
+        if (exit !== KILLED && otherContract) {
           this.skip(request.runDir, `exit ${exit} under a status contract other than ${REQUIREMENTS_CONTRACT}`)
           continue
         }

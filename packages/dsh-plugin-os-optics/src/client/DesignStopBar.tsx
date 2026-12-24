@@ -3,8 +3,8 @@
  *
  * - `banner`: in the chat card, right under its header (docked, floating, Chat Only): "N helpers are still working"
  *   (or "The lead and N helpers are working") with **Stop all work in this conversation**; after a stop, "All work in
- *   this conversation stopped: N helpers stopped. Send a message to continue." It is a polite live region, so a screen
- *   reader hears it appear.
+ *   this conversation stopped: N helpers stopped. Send a message to continue.", and how many background jobs still run.
+ *   It is a polite live region, so a screen reader hears it appear.
  * - `pill`: the minimized pill's compact **Stop all** (its accessible name starts with that label and names the whole scope).
  *
  * Nothing shows while no helper works: the runtime's one-click Stop stays the only control then.
@@ -57,7 +57,7 @@ export function DesignStopBar({ controls, t, variant }: {
   }
   const note = view.state === 'working'
     ? (view.error ? t('stop.failed') : view.notStopped > 0 ? plural(t, 'stop.notStopped', view.notStopped) : undefined)
-    : undefined
+    : view.backgroundJobs === undefined ? undefined : plural(t, 'stop.background', view.backgroundJobs)
   return (
     <div
       className="osw-stopbar"
