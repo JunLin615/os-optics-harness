@@ -112,6 +112,9 @@ describe('a bound requirement with the real Kit and Engine', { timeout: 300_000,
     const derived = await act({ action: 'derive', source, name: 'smaller', statement: 'The same focus, smaller.' })
     assert.equal(derived.ok, true, JSON.stringify(derived))
     assert.ok(existsSync(join(binding().dir!, 'project.json')))
+    // Its first solution has no commit, so the Kit does not know that name: it is not given out a second time.
+    const again = await act({ action: 'solution', solution: 's1', from: 'requirement' })
+    assert.deepEqual([again.solution?.name, again.solution?.via], ['s1-2', 'kit'], JSON.stringify(again))
     assert.deepEqual(warnings, [])
   })
 })

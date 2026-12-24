@@ -2659,7 +2659,7 @@ async function runningElsewhere(deps: ActionDeps, caller: Caller, workspace: str
   return undefined
 }
 
-/** Solution names the Host is registering itself right now (`<workspace>\n<requirement>\n<name>`). */
+/** Solution names being started right now (`<workspace>\n<requirement>\n<name>`), until they are bound or given up. */
 const startingSolutions = new Set<string>()
 
 /** The next unused generated solution name: `s2`, `s3`, ... */
@@ -2669,28 +2669,52 @@ function nextSolutionName(taken: ReadonlySet<string>): string {
 }
 
 /**
- * Register a new solution of the caller's requirement: through the Kit (`node solution start`, which gives a taken
- * name a suffix), else by the Host itself (a Kit without that command, or no Kit: the first free of `NAME`, `NAME-2`,
- * `NAME-3`, ..., reserved in this process until `release` is called).
+ * Whether the Host holds a solution name that the Kit may not know (the Kit sees its records and branches only): the
+ * solution's working folder exists (made before its first commit, or with a Kit that could not register it), a
+ * conversation is bound to it, or it is being started now.
+ */
+function heldByHost(deps: ActionDeps, workspace: string, design: string, name: string): boolean {
+  if (startingSolutions.has(`${workspace}\n${design}\n${name}`)) return true
+  for (const [, bound] of deps.store.entries()) {
+    if (bound.workspace === workspace && bound.design === design && solutionOf(bound) === name) return true
+  }
+  const workdir = readDesign(workspace, design)?.workdir
+  return workdir !== undefined && [solutionRel(workdir, name), workingCopyRel(workdir, name)].some(rel => occupied(join(workspace, ...rel.split('/'))))
+}
+
+/**
+ * Register a new solution of the caller's requirement under the first free of `NAME`, `NAME-2`, `NAME-3`, ...: neither
+ * in the tree nor held by the Host ({@link heldByHost}), so no two conversations get one folder. The Kit registers it
+ * (`node solution start`, which gives a name taken meanwhile a suffix); without a Kit that can, the Host's own folder
+ * does. The name is reserved in this process until `release` is called.
  */
 async function startSolution(deps: ActionDeps, caller: Caller, current: DesignBinding, requested: string, from: string | undefined,
                              taken: ReadonlySet<string>): Promise<{ name: string; via: 'kit' | 'host'; release(): void } | { refused: string }> {
-  let answer: KitSolutionAnswer | undefined
   // A caller bound to a solution whose name the Kit refuses (a binding made before the name rule) could never leave
   // it through the Kit: the Kit is then asked under the requirement alone.
   const context = solutionRule(solutionOf(current)) === undefined ? current : requirementOnly(current)
-  try { answer = await deps.kitSolution?.(context, requested, from, caller) } catch { answer = undefined }
-  if (answer !== undefined && 'refused' in answer) {
-    return { refused: `the Kit refused to start solution ${requested}: ${answer.refused.code === undefined ? '' : `${answer.refused.code}: `}${answer.refused.message}` }
+  const held = (name: string): boolean => heldByHost(deps, current.workspace, current.design, name)
+  const reserve = (name: string): (() => void) => {
+    const slot = `${current.workspace}\n${current.design}\n${name}`
+    startingSolutions.add(slot)
+    return () => { startingSolutions.delete(slot) }
   }
-  if (answer !== undefined && solutionNameProblem(answer.solution) === undefined) return { name: answer.solution, via: 'kit', release: () => undefined }
-  const slot = (name: string): string => `${current.workspace}\n${current.design}\n${name}`
   for (let n = 1; n < 1000; n++) {
-    const candidate = n === 1 ? requested : `${requested}-${n}`
-    if (taken.has(candidate) || startingSolutions.has(slot(candidate))) continue
-    if (solutionNameProblem(candidate) !== undefined) break
-    startingSolutions.add(slot(candidate))
-    return { name: candidate, via: 'host', release: () => { startingSolutions.delete(slot(candidate)) } }
+    // The stem is cut, as the Kit does, so that a long name still gets a suffix.
+    const suffix = n === 1 ? '' : `-${n}`
+    const candidate = n === 1 ? requested : `${requested.slice(0, 63 - suffix.length).replace(/[._-]+$/, '')}${suffix}`
+    if (taken.has(candidate) || held(candidate) || solutionNameProblem(candidate) !== undefined) continue
+    const release = reserve(candidate)
+    let answer: KitSolutionAnswer | undefined
+    try { answer = await deps.kitSolution?.(context, candidate, from, caller) } catch { answer = undefined }
+    if (answer !== undefined && 'refused' in answer) {
+      release()
+      return { refused: `the Kit refused to start solution ${candidate}: ${answer.refused.code === undefined ? '' : `${answer.refused.code}: `}${answer.refused.message}` }
+    }
+    if (answer === undefined || solutionNameProblem(answer.solution) !== undefined) return { name: candidate, via: 'host', release }
+    if (answer.solution === candidate) return { name: candidate, via: 'kit', release }
+    release()
+    if (!held(answer.solution)) return { name: answer.solution, via: 'kit', release: reserve(answer.solution) }
   }
   return { refused: `no free name for solution ${requested}; choose a shorter or another name` }
 }
@@ -2851,9 +2875,12 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       plan = { kind: 'empty' }
     }
     // The same start asked again for a solution that was registered and got no folder (its working folder could not
-    // be made the first time): it is entered, not registered a second time under NAME-2.
+    // be made the first time): it is entered, not registered a second time under NAME-2. Not one that somebody else is
+    // starting at this moment.
     const unfinished = asked === undefined ? undefined : rows.find(row => row.name === asked && row.registered === true && row.head === undefined && row.dir === undefined)
-    const again = unfinished !== undefined && start !== undefined && plan?.kind !== 'copy' && solutionStart(current.workspace, current.design, unfinished.name) === base
+    const again = unfinished !== undefined && start !== undefined && plan?.kind !== 'copy'
+      && (unfinished.name === mine || !heldByHost(deps, current.workspace, current.design, unfinished.name))
+      && solutionStart(current.workspace, current.design, unfinished.name) === base
     // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over).
     if (asked !== undefined && (start === undefined || again) && taken.has(asked)) {
       const own = deps.store.ownBinding(caller.id)

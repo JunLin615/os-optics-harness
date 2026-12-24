@@ -1382,6 +1382,67 @@ test('P3.2: a Kit without `node solution start` (the installed one) falls back t
   assert.deepEqual(kitSolutionAnswer(answer), { refused: { code: 'NODE_NOT_FOUND', message: 'no node fedcba98 in this tree' } })
 })
 
+test('a solution folder the Kit does not know keeps its name: a new solution of that name gets another one, whatever the Kit answers', async () => {
+  const ws = tmp()
+  const data = tmp()
+  let kitKnows = false
+  let root = ''
+  // A Kit that sees its own records and branches only, as the real one does; first one without the command.
+  const kit = ({ args }: KitCall) => {
+    if (!kitKnows) return { exit: 'KIT_NOT_FOUND', stdout: '', stderr: '' }
+    mkdirSync(join(root, 'solutions'), { recursive: true })
+    if (args[3] === 'late') {
+      mkdirSync(join(root, 'refs', 'heads'), { recursive: true })
+      writeFileSync(join(root, 'refs', 'heads', 'late'), 'abcdef12\n')
+    }
+    let name = String(args[3])
+    for (let n = 2; existsSync(join(root, 'solutions', `${name}.json`)) || existsSync(join(root, 'refs', 'heads', name)); n++) name = `${String(args[3])}-${n}`
+    writeFileSync(join(root, 'solutions', `${name}.json`), '{"from":null}')
+    return kitOk(name, String(args[3]))
+  }
+  const h = host({ kit, data })
+  const a = h.addAgent('S-a', ws)
+  const id: string = (await h.tool(a, { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
+  root = designDir(ws, id)
+  const wide = (await h.tool(a, { action: 'solution', solution: 'wide' })).value
+  assert.deepEqual([wide.binding.variant, wide.solution.via], ['wide', 'host'])
+  writeFileSync(join(wide.binding.dir, 'project.json'), '{"a":1}\n')
+  kitKnows = true
+  // The app restarts with a newer Kit, and other conversations start solutions under names only the Host knows: the
+  // one above and the first solution of the requirement (its first commit would register it).
+  const again = host({ kit, data })
+  again.addAgent('S-a', ws)
+  const started = async (session: string, solution: string, from = 'requirement'): Promise<any> => {
+    const agent = again.agents.get(session) ?? again.addAgent(session, ws)
+    if (again.store.bindingFor(session) === undefined) await again.tool(agent, { action: 'continue', requirement: id, solution: 's1' })
+    const value = (await again.tool(agent, { action: 'solution', solution, from })).value
+    assert.equal(value.ok, true, JSON.stringify(value))
+    return value
+  }
+  const second = await started('S-b', 'wide')
+  assert.deepEqual([second.binding.variant, second.solution], ['wide-2', { name: 'wide-2', started: true, via: 'kit', requested: 'wide' }])
+  assert.match(second.note, /the name wide was taken, so this solution is wide-2; wide is untouched/)
+  assert.equal(again.store.bindingFor('S-a')?.variant, 'wide')
+  assert.equal(readFileSync(join(wide.binding.dir, 'project.json'), 'utf8'), '{"a":1}\n')
+  assert.deepEqual(readdirSync(second.binding.dir), [])
+  assert.equal((await started('S-c', 's1')).binding.variant, 's1-2')
+  // A solution whose folder is gone is still the one a conversation is bound to.
+  rmSync(wide.binding.dir, { recursive: true })
+  assert.equal((await started('S-d', 'wide')).binding.variant, 'wide-3')
+  // The longest name there is still gets its suffix.
+  const long = 'w'.repeat(63)
+  assert.equal((await started('S-b', long)).binding.variant, long)
+  assert.equal((await started('S-c', long)).binding.variant, `${'w'.repeat(61)}-2`)
+  // Two conversations that ask for one name at the same moment.
+  const both = await Promise.all([started('S-b', 'twin'), started('S-c', 'twin')])
+  assert.deepEqual(both.map(value => value.binding.variant).sort(), ['twin', 'twin-2'])
+  // Another writer takes the name in the tree after the Host looked, and the Kit's suffix meets a folder it does not
+  // know: asked again.
+  mkdirSync(join(second.binding.dir, '..', 'late-2'))
+  assert.equal((await started('S-d', 'late')).binding.variant, 'late-3')
+  assert.deepEqual(again.kitCalls.slice(-2).map(call => call.args[3]), ['late', 'late-3'])
+})
+
 test('P3.6: folders made before solutions keep working: main is the solution main, variants/<name> the solution <name>; no file is moved', async () => {
   const ws = tmp()
   const data = tmp()
