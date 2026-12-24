@@ -52,7 +52,6 @@ const ALLOWED: Readonly<Record<string, string>> = {
   'design.autonomous': 'the name of a design mode (zh: 自主设计)',
   'design.autonomousHint': 'the agent leads the design: the work, not a container',
   'model.unusable': 'a design session: a conversation in which designing happens',
-  'local.context': 'long designs: long design work in one conversation',
   'begin.newHint': 'zh: 由助手完成设计 (the assistant does the designing)',
   'act.newHint': 'zh: 由助手完成设计 (the assistant does the designing)',
   'mdl.none': 'zh: 进行设计 (designing needs a model)',

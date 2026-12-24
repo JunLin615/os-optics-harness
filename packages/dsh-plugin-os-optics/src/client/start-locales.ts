@@ -92,6 +92,7 @@ export const startEn = {
   'adv.summary': 'Advanced model settings (all providers, keys and endpoints)',
   'test.plainHint.tls': 'Check the https address. A company gateway with its own certificate needs that certificate to be trusted on this computer.',
   'test.plainHint.proxy': 'Check the proxy this computer uses, and whether local and LAN addresses bypass it.',
+  'test.plainHint.context': 'The first message of a conversation alone takes about {min} tokens. Set the context length to at least {n}: in Ollama with the slider in its settings, in LM Studio with Context Length when you load the model, in vLLM with its maximum model length. Then enter the same number in the provider card.',
   'test.technical': 'Technical hint',
 
   'imp.heading': 'Import from an older OS Optics folder',
@@ -373,6 +374,7 @@ export const startZh: StartDict = {
   'adv.summary': '高级模型设置（所有提供商、密钥和接口）',
   'test.plainHint.tls': '请检查 https 地址。如果公司网关使用自己的证书，需要让本机信任该证书。',
   'test.plainHint.proxy': '请检查本机使用的代理，以及本机和局域网地址是否绕过代理。',
+  'test.plainHint.context': '对话的第一条消息就需要约 {min} 个 token。请把上下文长度设为至少 {n}：Ollama 在其设置中用滑块调整，LM Studio 在加载模型时设置 Context Length，vLLM 设置最大模型长度。然后在提供商卡片中填写同样的数值。',
   'test.technical': '技术提示',
 
   'imp.heading': '从旧版 OS Optics 文件夹导入',
@@ -568,7 +570,7 @@ export const startZh: StartDict = {
  * Test connection failures whose workbench hint names settings by their environment variable: the Start view shows
  * this plain hint instead and keeps the exact names behind the details disclosure.
  */
-export const PLAIN_TEST_HINT: Readonly<Partial<Record<string, keyof StartDict>>> = { tls: 'test.plainHint.tls', proxy: 'test.plainHint.proxy' }
+export const PLAIN_TEST_HINT: Readonly<Partial<Record<string, keyof StartDict>>> = { tls: 'test.plainHint.tls', proxy: 'test.plainHint.proxy', context: 'test.plainHint.context' }
 
 /**
  * Fill `{name}` placeholders.

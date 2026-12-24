@@ -24,7 +24,7 @@ const SPEC_DIR = `${PLUGIN}test/e2e`
  * as DEFAULT_SECONDS.
  */
 const SECONDS = {
-  attribution: 28, boundary: 133, 'capability-error': 13, 'design-binding': 141, 'design-mode': 25, 'design-stop': 45,
+  attribution: 28, boundary: 133, 'capability-error': 13, 'chat-errors': 75, 'design-binding': 141, 'design-mode': 25, 'design-stop': 45,
   'header-brand': 150, 'header-popovers': 17, import: 51, 'import-undo-conversations': 17, 'import-undo-model': 37,
   'low-memory': 30,
   'multi-session': 78, navigation: 58, 'negative-control': 45, onboarding: 37, presentation: 30,
@@ -87,7 +87,7 @@ const RULES = [
   { area: 'run status', specs: ['run-status', 'design-stop'], match: src('run-outcome\\.ts|client/run-status\\.ts') },
   { area: 'policy', specs: ['design-mode', 'progress-updates', 'negative-control'], match: src('policy(?:-contract|-host)?\\.ts') },
   { area: 'run publication', specs: ['attribution', 'viewer-pane'], match: src('run-publish\\.ts') },
-  { area: 'model connection', specs: [...START, 'import-undo-model'], match: src('connection-(?:check|test)\\.ts|default-model\\.ts') },
+  { area: 'model connection', specs: [...START, 'chat-errors', 'import-undo-model'], match: src('connection-(?:check|test)\\.ts|server-context\\.ts|default-model\\.ts') },
   { area: 'import', specs: IMPORT, match: src('import-(?:continue|contract|files|routes)\\.ts') },
   { area: 'product identity', specs: HEADER, match: src('product-(?:contract|info)\\.ts') },
   { area: 'project Viewers', specs: ['viewer-project', 'viewer-pane', 'start-view'], match: src('workspace-viewer(?:-contract)?\\.ts') },
@@ -95,6 +95,7 @@ const RULES = [
   // ---- browser client
   { area: 'Start view', specs: START,
     match: src('client/(?:StartView|OpticsPreview|TestResult)\\.tsx|client/(?:onboarding(?:-controller)?|start-locales|start-styles|local-presets)\\.ts') },
+  { area: 'failed turns', specs: ['chat-errors'], match: src('client/TurnError\\.tsx|client/turn-error\\.ts') },
   { area: 'import view', specs: IMPORT, match: src('client/ImportView\\.tsx|client/(?:import-client|undo-words)\\.ts') },
   { area: 'header and brand', specs: HEADER,
     match: new RegExp(`${src('client/brand\\.tsx|client/(?:brand-locales|brand-logic|mark|about|product-client|diagnostics)\\.ts').source}|${pkg('icon\\.svg').source}`) },

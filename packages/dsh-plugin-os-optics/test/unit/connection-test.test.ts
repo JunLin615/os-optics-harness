@@ -1,7 +1,7 @@
 import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runConnectionTest, installConnectionTest, type LlmFace, type StreamChunkFace } from '../../src/connection-test.ts'
-import { CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, MIN_STEP_TIMEOUT_MS, parseResult } from '../../src/connection-check.ts'
+import { CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, MIN_CONTEXT_TOKENS, MIN_STEP_TIMEOUT_MS, parseResult } from '../../src/connection-check.ts'
 
 type Finish = { kind: string; failure?: { code: string; message: string; status?: number } }
 
@@ -11,6 +11,8 @@ interface FakeOptions {
   listed?: string[] | Error | 'hang'
   chunks?: StreamChunkFace[] | Error | 'hang'
   finish?: Finish
+  /** The provider card's context length. */
+  contextWindow?: number
 }
 
 const BASE = 'http://10.0.0.9:8000/v1'
@@ -28,6 +30,7 @@ function fake(o: FakeOptions = {}): { llm: LlmFace; calls: { stream: unknown[]; 
       if (o.listed instanceof Error) throw o.listed
       return (o.listed ?? ['m1']).map(id => ({ id }))
     },
+    ...(o.contextWindow === undefined ? {} : { resolveModelInfo: async () => ({ context: { contextWindow: o.contextWindow! } }) }),
     stream: (options) => {
       calls.stream.push(options)
       return (async function* (): AsyncGenerator<StreamChunkFace> {
@@ -58,6 +61,24 @@ test('a route that lists its model and calls the tool passes every step', async 
   const offered = (calls.stream[0] as { tools: { name: string }[] }).tools.map(t => t.name)
   assert.deepEqual(offered, [CHECK_TOOL], 'exactly one harmless tool is offered')
   assert.deepEqual(parseResult(JSON.parse(JSON.stringify(result))), JSON.parse(JSON.stringify(result)))
+})
+
+test('a context length too small for a first message fails the test; a server with less than the card says is named', async () => {
+  const enough = MIN_CONTEXT_TOKENS * 2
+  const check = (contextWindow: number, served: number | undefined, declared = true) =>
+    runConnectionTest({ llm: fake({ contextWindow, declared }).llm, settings, servedContext: async () => served }, {})
+  for (const small of [await check(MIN_CONTEXT_TOKENS - 1, undefined), await check(enough, MIN_CONTEXT_TOKENS - 1)]) {
+    assert.equal(small.ok, false)
+    assert.equal(small.failure?.class, 'context')
+    assert.equal(small.context?.tokens, MIN_CONTEXT_TOKENS - 1)
+    assert.ok(small.steps.every(s => s.status === 'pass'), 'the connection itself works')
+  }
+  const less = await check(enough * 2, enough)
+  assert.equal(less.ok, true)
+  assert.deepEqual(less.context, { tokens: enough, declared: enough * 2 })
+  assert.deepEqual((await check(enough, enough * 2)).context, { tokens: enough }, 'a server with more than the card says is fine')
+  assert.deepEqual((await check(enough, undefined)).context, { tokens: enough })
+  assert.deepEqual((await check(enough, MIN_CONTEXT_TOKENS - 1, false)).context, { tokens: enough }, 'a catalog provider is not asked')
 })
 
 test('a catalog route is not listed over the network', async () => {

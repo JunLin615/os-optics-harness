@@ -360,6 +360,14 @@ export const WORKBENCH_CSS = `
 .osw-test-steps li { display: flex; justify-content: space-between; gap: 12px; }
 .osw-test-steps li[data-status="fail"] span:last-child { color: var(--dsw-alias-state-error-primary, #d64545); }
 .osw-test-steps li[data-status="pass"] span:last-child { color: var(--dsw-alias-state-success-primary, #2e9d5b); }
+/* A failed turn in the chat. It is drawn outside the workbench's own scope, so it sets the variables it uses. */
+.osw-turn-error { --osw-border: var(--dsw-alias-border-l2, rgba(127,127,127,.25)); --osw-label: var(--dsw-alias-label-primary, #1b1d21); --osw-label-2: var(--dsw-alias-label-secondary, #555b66);
+  margin: 2px 0; padding: 2px 0 2px 12px; border-left: 2px solid var(--dsw-alias-state-error-primary, #d64545); font-size: var(--dsh-content-font-size-secondary, 13px); line-height: 1.55; color: var(--osw-label); overflow-wrap: anywhere; }
+.osw-turn-error p { margin: 0; }
+.osw-turn-error strong { margin-right: 6px; font-weight: 600; color: var(--dsw-alias-state-error-primary, #d64545); }
+.osw-turn-error-hint { color: var(--osw-label-2); }
+.osw-turn-error p.osw-turn-error-hint { margin-top: 4px; }
+.osw-turn-error-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .osw-choices, .osw-entries { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
 .osw-choice, .osw-entry {
   font: inherit; text-align: left; display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 10px 12px;
