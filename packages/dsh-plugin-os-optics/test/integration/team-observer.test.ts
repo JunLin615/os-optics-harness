@@ -22,9 +22,9 @@
  *
  * In Autonomous mode the runtime runs as the packaged app does: `OS_OPTICS_ROOT` names a representative POSIX bundle
  * folder (spaces, parentheses and Unicode in its path) whose `bin/os-optics-kit` stand-in records what the host gave it
- * and runs the shim, so the host-started review goes through the packaged Kit and never through PATH; the stubborn
- * lead's first message carries every character a shell would read. (The Windows layout, the bundle's Python started
- * directly, is executed in test/unit/team-observer.test.ts.) User-Directed mode and the real-Kit run keep the
+ * and runs the shim (on Windows the bundle's Python, started directly), so the host-started review goes through the
+ * packaged Kit and never through PATH; the stubborn lead's first message carries every character a shell would read.
+ * User-Directed mode and the real-Kit run keep the
  * standalone PATH lookup.
  *
  * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it. With
@@ -37,13 +37,15 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
+import { pathWith, SHELL, WINDOWS } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
-import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
+import { scriptRunner } from '../support/script-runner.ts'
+import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, PACKAGED_KIT_PREFIX, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
 import { REVIEW_VIEW_KIND } from '../../src/review-view.ts'
 import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
@@ -78,7 +80,7 @@ function teamRel(wsPath: string, writer?: string): string {
   }
   return designs.length === 1 ? `.os-optics/designs/${designs[0]}/team` : '.os-optics/team'
 }
-const PATH = [SHIM_DIR, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':')
+const PATH = pathWith(SHIM_DIR)
 
 function tarball(): string {
   return pluginTarball()
@@ -126,11 +128,15 @@ async function prompt(rt: Runtime, sessionId: string, script: string, text = bri
   })
 }
 
-/** What the packaged Kit stand-in (`<OS_OPTICS_ROOT>/bin/os-optics-kit`) was given in this workspace. */
+/** What the packaged Kit stand-in was given in this workspace, without the Python options the Windows start needs. */
 function packagedLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<string, string> }[] {
   const file = join(ws.path, '.oso-shim/packaged.jsonl')
   if (!existsSync(file)) return []
-  return readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const prefix = WINDOWS ? PACKAGED_KIT_PREFIX : []
+  return readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).map(entry => {
+    assert.deepEqual(entry.argv.slice(0, prefix.length), prefix)
+    return { ...entry, argv: entry.argv.slice(prefix.length) }
+  })
 }
 
 /** Wait until the conversation's root said `final` and every helper's turn ended. */
@@ -200,7 +206,7 @@ function results(trace: Rec[], tool: string): { ok: boolean; code?: string; text
  * once, never again after a denial).
  */
 function noScopeDenial(trace: Rec[]): void {
-  const denied = results(trace, 'bash').filter(r => r.code === 'DESIGN_SCOPE' || r.code === 'DESIGN_UNAVAILABLE')
+  const denied = results(trace, SHELL).filter(r => r.code === 'DESIGN_SCOPE' || r.code === 'DESIGN_UNAVAILABLE')
   assert.deepEqual(denied, [], 'a design write ran once, in its working folder')
 }
 
@@ -223,7 +229,7 @@ async function audit(rt: Runtime, sessionId: string): Promise<string[]> {
 describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
   let rt: Runtime
   // The packaged app's folder: the host must start its Kit, never the one the lead's shell finds on PATH.
-  const packaged = packagedRoot(join(mkdtempSync(join(tmpdir(), 'oso-packaged-')), 'OS Optics 光学 (1)'), 'posix')
+  const packaged = packagedRoot(join(mkdtempSync(join(tmpdir(), 'oso-packaged-')), 'OS Optics 光学 (1)'))
   before(async () => {
     // The data folder keeps the bindings across a restart, as the app's does.
     rt = await startWorkbenchRuntime({
@@ -240,7 +246,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const checkpoints = notices(trace, CHECKPOINT_KIND)
     assert.equal(checkpoints.length, 1, 'exactly one checkpoint')
     noScopeDenial(trace)
-    const bash = results(trace, 'bash')
+    const bash = results(trace, SHELL)
     assert.equal(bash.length, 12)
     assert.ok(bash.every(r => r.ok), JSON.stringify(bash))
     // Delivered right after the second branch's result, before the next call's result.
@@ -363,7 +369,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(notices(trace, CORRECTIVE_KIND).length, 1, 'no second corrective notice')
     assert.deepEqual(rt.childTraces(id).map(c => c.sessionId), [reviewer.sessionId], 'still the one reviewer')
     assert.equal(shimLog(ws).filter(entry => entry.argv.slice(0, 3).join(' ') === 'team review start').length, 1)
-    assert.ok(results(trace, 'bash').length >= 14, 'the lead kept working after the restart')
+    assert.ok(results(trace, SHELL).length >= 14, 'the lead kept working after the restart')
   })
 
   test('a second stubborn conversation in the same workspace gets its own reviewer: another conversation\'s review is not its help', async () => {
@@ -421,7 +427,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(delivery.length, 1, 'exactly one delivery check, also after the turns the reviewers woke')
     // At the answer: after the last design step's result and the lead's first final text.
     noScopeDenial(trace)
-    const bash = results(trace, 'bash')
+    const bash = results(trace, SHELL)
     assert.equal(bash.length, 5)
     const firstFinal = trace.find(r => r.type === 'assistant/message' && JSON.stringify(r.data).includes('the delegated design is delivered'))
       ?? trace.find(r => JSON.stringify(r.data ?? '').includes('the delegated design is delivered'))
@@ -501,7 +507,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const ws = await workspace(rt, 'delegate-cancel')
     const id = await start(rt, ws, 'team-delegate-cancel')
     // The commander is done and the optimisation ran; the last step is slow: cancel then.
-    await rt.waitForTrace(id, r => results(r, 'bash').length >= 3, { timeoutMs: 120_000 })
+    await rt.waitForTrace(id, r => results(r, SHELL).length >= 3, { timeoutMs: 120_000 })
     await rt.waitForTrace(rt.childTraces(id)[0]?.sessionId ?? id, closed, { timeoutMs: 60_000 })
     await rt.api('session', 'cancel', { sessionId: id })
     const trace = await rt.waitForTrace(id, r => r.some(x => x.type === 'turn/end' && x.data?.reason?.kind === 'aborted'), { timeoutMs: 60_000 })
@@ -665,9 +671,8 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
   let rt: Runtime
   before(async () => {
     // The real Kit first on PATH, no shim: the lead's design steps are stand-in evaluate.py branches.
-    const path = [KIT_BIN_DIR, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':')
     rt = await startWorkbenchRuntime({ label: 'team-observer-real-kit', pluginTarball: tarball(), composition: true,
-                                       env: { PATH: path, OS_OPTICS_DATA_DIR: mkdtempSync(join(tmpdir(), 'oso-team-observer-data-')) } })
+                                       env: { PATH: pathWith(KIT_BIN_DIR), OS_OPTICS_DATA_DIR: mkdtempSync(join(tmpdir(), 'oso-team-observer-data-')) } })
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
 
@@ -879,7 +884,7 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     }
     const kitCalls: string[][] = []
     const env: NodeJS.ProcessEnv = { ...kitEnv(join(ws, '..', 'home'), lead()),
-                                     PATH: [...(opts.kitDir === undefined ? [] : [opts.kitDir]), KIT_BIN_DIR, process.env.PATH ?? ''].join(':') }
+                                     PATH: [...(opts.kitDir === undefined ? [] : [opts.kitDir]), KIT_BIN_DIR, process.env.PATH ?? ''].join(delimiter) }
     for (const key of Object.keys(env)) if (key.startsWith('DSH_')) delete env[key]
     installTeamObserver({ get: (name: string) => services[name], on: ((event: string, listener: any) => { listeners.set(event, listener) }) as any }, {
       modeInForce: async () => 'autonomous', env,
@@ -1097,7 +1102,7 @@ describe('team observer, review scope of a bound working copy (Kit shim)', { tim
     const kitCalls: { args: string[]; env: NodeJS.ProcessEnv }[] = []
     installTeamObserver({ get: (name: string) => services[name], on: ((event: string, listener: any) => { listeners.set(event, listener) }) as any }, {
       modeInForce: async () => 'autonomous', env: { PATH, HOME: join(ws, '..') },
-      runKit: async (bin, args, options) => { kitCalls.push({ args: [...args], env: options.env }); return runKitProcess(bin, args, options) },
+      runKit: async (bin, args, options) => { kitCalls.push({ args: [...args], env: options.env }); return (scriptRunner() ?? runKitProcess)(bin, args, options) },
       bindings: { bindingFor: (id: string) => (id === root ? { workspace: ws, design: DESIGN, origin: 'user' as const, bound_at: 'x', dir, ...(variant === undefined ? {} : { variant }) } : undefined) },
     })
     const call = async (command: string) => {

@@ -22,14 +22,15 @@
  */
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
-import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { either, sh, SHELL, writeText } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
+import { workspaceKit } from '../support/workspace-kit.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
@@ -59,32 +60,6 @@ function tarball(): string {
 const requirement = (args: Record<string, string>) => ({ tool: 'requirement', args })
 const ended = (trace: Rec[]) => trace.filter(r => r.type === 'turn/start').length > 0
   && trace.filter(r => r.type === 'turn/start').length === trace.filter(r => r.type === 'turn/end').length
-
-/** One call of the stand-in Kit, as it recorded it. */
-interface KitCall { id: string; solution: string; workspace: string; cwd: string; args: string }
-
-/**
- * A stand-in Kit in the workspace: prints the binding it was given, the folder it ran in and its argv (`KITCALL|...`);
- * a write (anything but the Kit's read commands) also records them in `kit-calls.log` and fails when it cannot.
- */
-function kitShim(ws: Workspace): { bin: string; calls(): KitCall[] } {
-  const bin = join(ws.path, 'bin')
-  mkdirSync(bin, { recursive: true })
-  const file = join(bin, 'os-optics-kit')
-  writeFileSync(file, '#!/bin/sh\nline=$(printf \'%s|%s|%s|%s|%s\' "$DSH_OSO_DESIGN_ID" "$DSH_OSO_DESIGN_VARIANT" "$DSH_OSO_DESIGN_WORKSPACE" "$PWD" "$*")\n'
-    + 'echo "KITCALL|$line"\n'
-    + 'case "$*" in "node status"*|"node log"*|"node show"*|"requirement list"*) ;; *) echo "$line" >> "$(dirname "$0")/kit-calls.log" || exit 1 ;; esac\n'
-    + 'echo \'{"status":"COMPLETED"}\'\n')
-  chmodSync(file, 0o755)
-  const log = join(bin, 'kit-calls.log')
-  return {
-    bin: file,
-    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(line => line !== '') : []).map((line) => {
-      const [id = '', solution = '', workspace = '', cwd = '', ...rest] = line.split('|')
-      return { id, solution, workspace, cwd, args: rest.join('|') }
-    }),
-  }
-}
 
 function requirementsOf(ws: Workspace): any[] {
   const dir = join(ws.path, '.os-optics', 'designs')
@@ -151,16 +126,15 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
    */
   const contextAtEnd = (final: string): unknown => rt.mock.requests().find(r => r.text === final)?.requirementContext
   const contextAtStart = (from: number): unknown => rt.mock.requests().slice(from).find(r => r.classification === 'tool-call' && r.lastRole === 'user')?.requirementContext
-  const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
 
   test('scenario 1: one conversation, one requirement: the first write creates it; the assistant names it and records the statement', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-1' })
-    const kit = kitShim(ws)
+    const kit = workspaceKit(ws.path)
     const from = rt.mock.requests().length
     const one = await converse(ws, 'Design a 2x beam expander for 780 nm with a 3 mm input beam, as short as possible.', [
-      [sh(`"${kit.bin}" node commit project.json -m s1-first`)],
+      [sh(`${kit.run} node commit project.json -m s1-first`)],
       [requirement({ action: 'rename', name: '780 nm 2x beam expander', statement: '2x beam expander for 780 nm.\n3 mm input beam.\nShortest overall length.' })],
-      [sh(`"${kit.bin}" node commit project.json -m s1-second`)],
+      [sh(`${kit.run} node commit project.json -m s1-second`)],
       [requirement({ action: 'current' })],
     ], 'S1 DONE.')
     const all = requirementsOf(ws)
@@ -172,7 +146,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       { id: record.id, solution: 's1', workspace: ws.path, cwd: folder, args: 'node commit project.json -m s1-first' },
       { id: record.id, solution: 's1', workspace: ws.path, cwd: folder, args: 'node commit project.json -m s1-second' },
     ])
-    assert.ok(results(one.trace, 'bash').every(text => !/has not chosen a requirement|did not run|nothing ran/i.test(text)), JSON.stringify(results(one.trace, 'bash')))
+    assert.ok(results(one.trace, SHELL).every(text => !/has not chosen a requirement|did not run|nothing ran/i.test(text)), JSON.stringify(results(one.trace, SHELL)))
     // The record: the assistant's name and statement; the fallback statement (the first message) is kept as a revision.
     assert.deepEqual([record.name, record.title, record.requirement], ['780 nm 2x beam expander', '780 nm 2x beam expander', '2x beam expander for 780 nm.\n3 mm input beam.\nShortest overall length.'])
     assert.equal(record.spec, '2x beam expander for 780 nm. 3 mm input beam. Shortest overall length.')
@@ -193,10 +167,10 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
 
   test('scenarios 2 and 3: a new conversation in a workspace with requirements is refused with the list until it chooses; it continues one on its own solution, or starts a new one', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-2' })
-    const kit = kitShim(ws)
+    const kit = workspaceKit(ws.path)
     const a = await converse(ws, 'Design a 50 mm F/1.4 portrait lens.', [
       [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4, full frame', solution: 'a' })],
-      [sh(`"${kit.bin}" node commit project.json -m a-first`)],
+      [sh(`${kit.run} node commit project.json -m a-first`)],
     ], 'A DONE.')
     const [first] = requirementsOf(ws)
     const folder = join(ws.path, ...first.workdir.split('/'))
@@ -205,16 +179,16 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     // ---- scenario 2: several conversations, one requirement ----
     const fromB = rt.mock.requests().length
     const b = await converse(ws, 'Continue the portrait lens with an aspheric front element.', [
-      [sh(`"${kit.bin}" node commit project.json -m b-refused`)],
+      [sh(`${kit.run} node commit project.json -m b-refused`)],
       [requirement({ action: 'continue', requirement: first.id })],
       [requirement({ action: 'solution', solution: 'b', from: 'requirement' })],
-      [sh(`"${kit.bin}" node commit project.json -m b-first`)],
+      [sh(`${kit.run} node commit project.json -m b-first`)],
     ], 'B DONE.')
     // B's command ran read-only: the sandbox blocked the Kit's write (the runtime's own denial), and the result carries
     // the list and the two calls instead of the escalation hint.
-    const refusal = results(b.trace, 'bash')[0] ?? ''
-    // The backend's own words: bwrap's read-only bind gives EROFS, other Linux backends (the CI runner's) EACCES.
-    assert.ok(/Read-only file system|Permission denied/.test(refusal) && refusal.includes('[sandbox: file access denied under read-only mode]'), refusal)
+    const refusal = results(b.trace, SHELL)[0] ?? ''
+    // The backend's own words: bwrap's read-only bind gives EROFS, other Linux backends (the CI runner's) EACCES, Windows EPERM.
+    assert.ok(/EROFS|EACCES|EPERM/.test(refusal) && refusal.includes('[sandbox: file access denied under read-only mode]'), refusal)
     assert.ok(refusal.includes(`\n${BLOCKED}\n1. ${first.id} "50 mm portrait lens": f = 50 mm, F/1.4, full frame [`), refusal)
     assert.ok(refusal.includes('`requirement` {"action":"continue","requirement":"<id from the list>"}') && refusal.includes('`requirement` {"action":"new","name":"<short name, at most 60 characters>"'), refusal)
     assert.ok(refusal.includes('Nobody can be asked now: continue the requirement the user means, otherwise start a new one.'), refusal)
@@ -231,9 +205,9 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       'the first binding is no switch; the move to its own solution is')
     // Two conversations on one requirement at once, each on its own solution: A writes again, B writes again; no one
     // is refused (B held A's solution only until it started its own; one solution has one writer at a time).
-    const again = await prompt(a.id, 'Go on with the first solution.', [[sh(`"${kit.bin}" node commit project.json -m a-second`)]], 'A AGAIN DONE.')
-    assert.ok(results(again, 'bash').every(text => !/took over|has not chosen|did not run/.test(text)), JSON.stringify(results(again, 'bash')))
-    await prompt(b.id, 'Go on with yours.', [[sh(`"${kit.bin}" node commit project.json -m b-second`)]], 'B AGAIN DONE.')
+    const again = await prompt(a.id, 'Go on with the first solution.', [[sh(`${kit.run} node commit project.json -m a-second`)]], 'A AGAIN DONE.')
+    assert.ok(results(again, SHELL).every(text => !/took over|has not chosen|did not run/.test(text)), JSON.stringify(results(again, SHELL)))
+    await prompt(b.id, 'Go on with yours.', [[sh(`${kit.run} node commit project.json -m b-second`)]], 'B AGAIN DONE.')
     assert.deepEqual(kit.calls().slice(-2).map(c => [c.id, c.solution, c.args]),
       [[first.id, 'a', 'node commit project.json -m a-second'], [first.id, 'b', 'node commit project.json -m b-second']])
     assert.deepEqual([(await status(a.id)).binding.variant, (await status(b.id)).binding.variant], ['a', 'b'])
@@ -256,14 +230,14 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     // Autonomous mode), each time with the same text and with reads free in between; only then does the runtime start
     // a requirement for it, and say so ----
     const d = await converse(ws, 'Sketch a relay lens for the bench.', [
-      [sh(`"${kit.bin}" node commit project.json -m d-first`)],
-      [sh(`"${kit.bin}" requirement list`)],
-      [sh(`"${kit.bin}" node commit project.json -m d-second`), sh(`"${kit.bin}" node commit project.json -m d-second-b`)],
-      [sh(`"${kit.bin}" node commit project.json -m d-third`)],
-      [sh(`"${kit.bin}" node commit project.json -m d-fourth`)],
-      [sh(`"${kit.bin}" node commit project.json -m d-fifth`)],
+      [sh(`${kit.run} node commit project.json -m d-first`)],
+      [sh(`${kit.run} requirement list`)],
+      [sh(`${kit.run} node commit project.json -m d-second`), sh(`${kit.run} node commit project.json -m d-second-b`)],
+      [sh(`${kit.run} node commit project.json -m d-third`)],
+      [sh(`${kit.run} node commit project.json -m d-fourth`)],
+      [sh(`${kit.run} node commit project.json -m d-fifth`)],
     ], 'D DONE.')
-    const ran = results(d.trace, 'bash')
+    const ran = results(d.trace, SHELL)
     assert.equal(ran.length, 7)
     const refusedD = ran.filter(text => text.includes(BLOCKED))
     assert.equal(refusedD.length, 4, 'three steps were refused (one of them with two calls)')
@@ -291,15 +265,16 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
 
   test('two conversations at work on one requirement at the same moment: a lookup asks nothing, continue gives the second its own solution, and neither is ever refused the other\'s', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-2-at-once' })
-    const kit = kitShim(ws)
+    const kit = workspaceKit(ws.path)
     const release = join(ws.path, 'release-a')
     // Conversation A starts the requirement and stays inside its turn (it waits for the test to let it go on).
     const { sessionId: a } = await rt.api('session', 'create', { workspaceId: ws.workspaceId, agentPreset: LEAD_PRESET })
     const scriptA = scriptMarker({ steps: [
       [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4' })],
-      [sh(`"${kit.bin}" node commit project.json -m a-first`)],
-      [sh(`i=0; while [ ! -f "${release}" ] && [ $i -lt 400 ]; do sleep 0.2; i=$((i+1)); done; echo A-WAITED`)],
-      [sh(`"${kit.bin}" node commit project.json -m a-second`)],
+      [sh(`${kit.run} node commit project.json -m a-first`)],
+      [sh(either(`i=0; while [ ! -f "${release}" ] && [ $i -lt 400 ]; do sleep 0.2; i=$((i+1)); done; echo A-WAITED`,
+        `$i = 0; while (-not (Test-Path "${release}") -and $i++ -lt 400) { sleep -Milliseconds 200 }; echo A-WAITED`))],
+      [sh(`${kit.run} node commit project.json -m a-second`)],
     ], final: 'A AT ONCE DONE.' })
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: a, mode: 'queue', content: [{ type: 'text', text: `Design a 50 mm F/1.4 portrait lens. ${scriptA}` }] })
     await rt.waitForTrace(a, t => t.some(r => r.type === 'tool/call' && JSON.stringify(r.data ?? {}).includes('A-WAITED')), { timeoutMs: 120_000 })
@@ -309,15 +284,15 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
       // Conversation B, while A works: it looks first (no question, no new requirement), is refused at its first
       // write with the choice, and continues the requirement.
       const b = await converse(ws, 'Continue the portrait lens with an aspheric front element.', [
-        [sh(`"${kit.bin}" node status`)],
-        [sh(`"${kit.bin}" requirement list`)],
-        [sh(`"${kit.bin}" node commit project.json -m b-refused`)],
+        [sh(`${kit.run} node status`)],
+        [sh(`${kit.run} requirement list`)],
+        [sh(`${kit.run} node commit project.json -m b-refused`)],
         [requirement({ action: 'continue', requirement: first.id })],
-        [sh(`"${kit.bin}" node commit project.json -m b-first`)],
+        [sh(`${kit.run} node commit project.json -m b-first`)],
         [sh('ls')],
       ], 'B AT ONCE DONE.')
       // Five shell calls: two lookups, the refused write, the write after the choice, one more lookup.
-      const ran = results(b.trace, 'bash')
+      const ran = results(b.trace, SHELL)
       assert.equal(ran.length, 5)
       assert.ok(ran[0]!.includes('COMPLETED') && ran[1]!.includes('COMPLETED'), JSON.stringify(ran.slice(0, 2)))
       assert.match(ran[0]!, /^KITCALL\|\|\|\|[^|\n]*\|node status$/m, 'the lookups ran without a requirement')
@@ -342,7 +317,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     }
     // A goes on where it was: its next command is not refused, and it still writes its own solution.
     const done = await rt.waitForTrace(a, t => ended(t) && JSON.stringify(t).includes('A AT ONCE DONE.'), { timeoutMs: 180_000 })
-    const ranA = results(done, 'bash')
+    const ranA = results(done, SHELL)
     assert.ok(ranA.some(text => text.includes('A-WAITED')), JSON.stringify(ranA))
     assert.ok(ranA.every(text => !/took over|did not run|nothing ran/i.test(text)), JSON.stringify(ranA))
     assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's1', workspace: ws.path, cwd: join(folder, 's1'), args: 'node commit project.json -m a-second' })
@@ -352,10 +327,10 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
 
   test('the choice is the lead\'s: a helper\'s write in a conversation without a requirement is refused and starts nothing; the lead is sent the choice, chooses, and its helpers write there', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-helpers' })
-    const kit = kitShim(ws)
+    const kit = workspaceKit(ws.path)
     await converse(ws, 'Design a 50 mm F/1.4 portrait lens.', [
       [requirement({ action: 'new', name: '50 mm portrait lens', statement: 'f = 50 mm, F/1.4' })],
-      [sh(`"${kit.bin}" node commit project.json -m first`)],
+      [sh(`${kit.run} node commit project.json -m first`)],
     ], 'FIRST DONE.')
     const [first] = requirementsOf(ws)
     const folder = join(ws.path, ...first.workdir.split('/'))
@@ -364,12 +339,12 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     // runs beside its lead, so the lead looks at the list meanwhile (its answer comes a few seconds later: the first
     // helper has stopped by then) and chooses in the step after, the one that brings it the Host's notice.
     const stopped = scriptMarker({ steps: [
-      [sh(`"${kit.bin}" node status`)],
-      [sh(`"${kit.bin}" node commit project.json -m helper-first`)],
+      [sh(`${kit.run} node status`)],
+      [sh(`${kit.run} node commit project.json -m helper-first`)],
       [requirement({ action: 'continue', requirement: first.id })],
-      [sh(`"${kit.bin}" node commit project.json -m helper-second`), { tool: 'write', args: { file_path: 'notes.md', content: 'x' } }],
+      [sh(`${kit.run} node commit project.json -m helper-second`), { tool: 'write', args: { file_path: 'notes.md', content: 'x' } }],
     ], final: 'HELPER STOPPED: the lead must choose a requirement.' })
-    const working = scriptMarker({ steps: [[sh(`"${kit.bin}" node commit project.json -m helper-after`)]], final: 'HELPER WORKED.' })
+    const working = scriptMarker({ steps: [[sh(`${kit.run} node commit project.json -m helper-after`)]], final: 'HELPER WORKED.' })
     const helper = (name: string, script: string) => ({ tool: 'subagent', args: { description: `Team helper ${name}`, name, agent_preset: 'os-optics-commander', prompt: `Work on the portrait lens. ${script}` } })
     const lead = await converse(ws, 'Continue the portrait lens: try an aspheric front element.', [
       [helper('asphere', stopped)],
@@ -384,7 +359,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     const two = children.find(c => JSON.stringify(c.trace).includes('HELPER WORKED'))!
     // The first helper: its lookup ran; its commands' writes were blocked by the read-only sandbox (it copied the lead's
     // mode at its start) and its file write was refused, each with the helper's text, which holds no call.
-    const helperRan = results(one.trace, 'bash')
+    const helperRan = results(one.trace, SHELL)
     assert.equal(helperRan.length, 3)
     assert.ok(helperRan[0]!.includes('COMPLETED') && !helperRan[0]!.includes('[os-optics:'), helperRan[0])
     const fileRefusal = results(one.trace, 'write')[0] ?? ''
@@ -416,7 +391,7 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.deepEqual([listed.ok, listed.binding, listed.requirements.length], [true, null, 1])
     assert.deepEqual([continued.ok, continued.binding.requirement, continued.binding.solution, continued.binding.bound_by], [true, first.id, 's1', 'agent'])
     assert.deepEqual([current.binding.requirement, current.binding.solution], [first.id, 's1'])
-    assert.ok(results(two.trace, 'bash').every(text => !/has not chosen|did not run|nothing ran|\[os-optics:/i.test(text)), JSON.stringify(results(two.trace, 'bash')))
+    assert.ok(results(two.trace, SHELL).every(text => !/has not chosen|did not run|nothing ran|\[os-optics:/i.test(text)), JSON.stringify(results(two.trace, SHELL)))
     assert.ok(!modesOf(two.trace).includes('read-only'), 'a helper started after the choice copies Workspace Write')
     assert.deepEqual(kit.calls().at(-1), { id: first.id, solution: 's1', workspace: ws.path, cwd: join(folder, 's1'), args: 'node commit project.json -m helper-after' })
     assert.equal(requirementsOf(ws).length, 1)
@@ -429,16 +404,16 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     ], 'RO FIRST DONE.')
     const [first] = requirementsOf(ws)
     const folder = join(ws.path, ...first.workdir.split('/'), 's1')
-    const write = sh('printf \'probe\\n\' > probe.txt && echo WROTE-PROBE')
+    const write = sh(writeText('probe.txt', 'probe\n', 'WROTE-PROBE'))
     const lead = await converse(ws, 'Continue the portrait lens.', [
-      [sh('ls -a')],
+      [sh(either('ls -a', 'ls -Force'))],
       [sh(`cat .os-optics/designs/${first.id}/design.json`)],
       [write],
-      [{ tool: 'bash', args: { description: 'OS Optics design step', command: 'printf x > escalated.txt', sandbox_permissions: 'workspace-write', justification: 'write the project file' } }],
+      [sh(writeText('escalated.txt', 'x'), { sandbox_permissions: 'workspace-write', justification: 'write the project file' })],
       [requirement({ action: 'continue', requirement: first.id })],
       [write],
     ], 'RO DONE.')
-    const ran = results(lead.trace, 'bash')
+    const ran = results(lead.trace, SHELL)
     assert.equal(ran.length, 5, JSON.stringify(ran))
     // Reads work as usual.
     assert.ok(ran[0]!.includes('.os-optics') && !ran[0]!.includes('[os-optics:') && !ran[0]!.includes('[sandbox:'), ran[0])
@@ -457,10 +432,10 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     assert.equal(readFileSync(join(folder, 'probe.txt'), 'utf8'), 'probe\n')
     const switched = modesOf(lead.trace)
     assert.deepEqual(switched.slice(-2), ['read-only', 'workspace-write'], JSON.stringify(switched))
-    const order = lead.trace.filter(r => r.type === 'sandbox/mode' || (r.type === 'tool/call' && (r.data?.name === 'bash' || r.data?.name === 'requirement')))
+    const order = lead.trace.filter(r => r.type === 'sandbox/mode' || (r.type === 'tool/call' && (r.data?.name === SHELL || r.data?.name === 'requirement')))
       .map(r => (r.type === 'sandbox/mode' ? r.data.mode : r.data.name))
     // Switched before the first write ran, and back between the choice and the write after it.
-    const bashAt = order.flatMap((name, index) => (name === 'bash' ? [index] : []))
+    const bashAt = order.flatMap((name, index) => (name === SHELL ? [index] : []))
     assert.ok(order.lastIndexOf('read-only') < bashAt[2]!, JSON.stringify(order))
     assert.ok(order.lastIndexOf('requirement') < order.lastIndexOf('workspace-write') && order.lastIndexOf('workspace-write') < bashAt[4]!, JSON.stringify(order))
     assert.equal((await status(lead.id)).binding.design, first.id)
@@ -468,10 +443,10 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
 
   test('scenario 4: one conversation, several requirements: the assistant switches, the chat shows it and the binding the Viewer follows changes', async () => {
     const ws = await rt.addWorkspace({ name: 'scenario-4' })
-    const kit = kitShim(ws)
+    const kit = workspaceKit(ws.path)
     const one = await converse(ws, 'Design a 2x beam expander for 780 nm.', [
       [requirement({ action: 'new', name: '780 nm 2x beam expander', statement: '2x, 780 nm, 3 mm input' })],
-      [sh(`"${kit.bin}" node commit project.json -m e-a1`)],
+      [sh(`${kit.run} node commit project.json -m e-a1`)],
     ], 'E1 DONE.')
     const [a] = requirementsOf(ws)
     assert.deepEqual(markers(one.trace), [])
@@ -479,9 +454,9 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     // The user raises a different requirement in the same conversation: a new one, then back to the first.
     const trace = await prompt(one.id, 'Now something else: a telescope objective, 200 mm F/8. Then go back to the expander.', [
       [requirement({ action: 'new', name: '200 mm F/8 objective', statement: 'Achromatic objective, f = 200 mm, F/8' })],
-      [sh(`"${kit.bin}" node commit project.json -m e-b1`)],
+      [sh(`${kit.run} node commit project.json -m e-b1`)],
       [requirement({ action: 'continue', requirement: a.id })],
-      [sh(`"${kit.bin}" node commit project.json -m e-a2`)],
+      [sh(`${kit.run} node commit project.json -m e-a2`)],
     ], 'E2 DONE.')
     const [, b] = requirementsOf(ws)
     assert.deepEqual([a.name, b.name], ['780 nm 2x beam expander', '200 mm F/8 objective'])
@@ -497,9 +472,9 @@ describe('the requirement tree in the product composition', { timeout: TIMEOUT }
     ])
     assert.ok(shown[0]!.text.includes(`this conversation now works on requirement ${b.id} ("200 mm F/8 objective"), solution s1.`)
       && shown[0]!.text.includes(`Before, it worked on requirement ${a.id} ("780 nm 2x beam expander"), solution s1, which stays as it is.`), shown[0]!.text)
-    const order = trace.filter(r => (r.type === 'tool/call' && (r.data?.name === 'requirement' || r.data?.name === 'bash')) || (r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND))
+    const order = trace.filter(r => (r.type === 'tool/call' && (r.data?.name === 'requirement' || r.data?.name === SHELL)) || (r.type === 'user/message' && r.data?.source?.kind === SWITCH_KIND))
       .map(r => (r.type === 'tool/call' ? r.data.name : 'marker'))
-    assert.deepEqual(order.slice(-6), ['requirement', 'marker', 'bash', 'requirement', 'marker', 'bash'])
+    assert.deepEqual(order.slice(-6), ['requirement', 'marker', SHELL, 'requirement', 'marker', SHELL])
     // The route (which the workbench reads to tell the Viewer the conversation's requirement) answers the last one.
     const end = await status(one.id)
     assert.deepEqual([end.binding.design, end.binding.variant, end.design.title], [a.id, 's1', '780 nm 2x beam expander'])

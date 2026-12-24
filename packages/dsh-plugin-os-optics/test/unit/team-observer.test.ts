@@ -304,7 +304,8 @@ test('a frozen view goes to the review the record names; two open reviews are ne
   assert.equal((await f.dispatch(offered[1]!)).code, 'REVIEW_VIEW_UNKNOWN')
 })
 
-test('the reviewer of a frozen view works beside it and sees nothing else of the workspace until its final judgement', async () => {
+test('the reviewer of a frozen view works beside it and sees nothing else of the workspace until its final judgement',
+  { skip: process.platform === 'win32' && 'POSIX commands and links' }, async () => {
   const f = viewRuntime()
   const view = join(f.workspace, f.open('R1'))
   const inbox = join(f.workspace, f.team, 'reviews/R1/inbox')
@@ -1056,7 +1057,7 @@ test('standalone Harness (no OS_OPTICS_ROOT): the Kit on PATH as before; on Wind
   assert.equal(await findOnPath('os-optics-kit', wrappers, 'win32', pathExt), undefined)
 })
 
-test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', POSIX_HOST, async () => {
+test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', async () => {
   // The real launch path (resolveKitCommand, kitProcessEnv, runKitProcess through execFile without a shell) with the
   // Windows layout forced; the stand-in python.exe records what it got and answers through the Kit shim.
   const root = packagedRoot(hardFolder(), 'win32')

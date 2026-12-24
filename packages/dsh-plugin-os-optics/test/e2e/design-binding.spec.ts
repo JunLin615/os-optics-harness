@@ -195,6 +195,13 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   await menu.locator('[data-os-optics-design-action="new"]').click()
   await page.keyboard.type('Wide-field eyepiece')
   await menu.locator('[data-os-optics-design-input="spec"]').fill('60° apparent field\n20 mm eye relief')
+  // Refused while the assistant works: the reason is shown and what was typed stays, to send again.
+  host.setBusy(true)
+  await menu.locator('[data-os-optics-design-create]').click()
+  await expect(menu.locator('[data-os-optics-design-error]')).toHaveText(designBindingEn['binding.error.DESIGN_BUSY'])
+  await expect(menu.locator('[data-os-optics-design-input="title"]')).toHaveValue('Wide-field eyepiece')
+  await expect(menu.locator('[data-os-optics-design-input="spec"]')).toHaveValue('60° apparent field\n20 mm eye relief')
+  host.setBusy(false)
   await menu.locator('[data-os-optics-design-create]').click()
   await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('Wide-field eyepiece')
   // New solution from this one: the header names the solution.
@@ -218,7 +225,7 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   await expect(menu).toHaveCount(0)
   await expect(control(page)).toBeFocused()
 
-  expect(host.actions().map(r => r.action)).toEqual(['list', 'continue', 'continue', 'new', 'solution', 'rename'])
+  expect(host.actions().map(r => r.action)).toEqual(['list', 'continue', 'continue', 'new', 'new', 'solution', 'rename'])
   expect(host.actions().every(r => r.rootSessionId === session)).toBe(true)
   expect(host.actions().find(r => r.action === 'new')).toEqual({ action: 'new', name: 'Wide-field eyepiece', statement: '60° apparent field\n20 mm eye relief', rootSessionId: session, locale: 'en' })
   expect(host.actions().find(r => r.action === 'solution')).toEqual({ action: 'solution', from: 'current', rootSessionId: session, locale: 'en' })
@@ -282,6 +289,29 @@ test('a requirement the runtime started is said over the chat (not in the minimi
     { action: 'rename', design: D3, name: 'Aspheric beam expander', statement: auto.spec, rootSessionId: session, locale: 'en' }])
   expect(host.designs.map(d => [d.id, d.title])).toEqual([[D1, '50 mm portrait lens'], [D2, 'Relay for the bench'], [D3, 'Aspheric beam expander']])
   await expect(control(page).locator('[data-os-optics-design-title]')).toHaveText('50 mm portrait lens')
+})
+
+test('a form left open does not follow the user to another conversation; what was typed is there again', async ({ page }) => {
+  const host = fakeHost({ design: { id: D1, title: '50 mm portrait lens', spec: '', status: 'idle' } })
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const first = await openWorkbench(page, rt)
+  await submitBrief(page, 'hello')
+  await expect(page.locator('[data-os-optics-chat-header] [data-os-optics-run-status]')).toHaveAttribute('data-os-optics-run-status', 'finished', { timeout: 60_000 })
+  await control(page).click()
+  const menu = page.locator('[data-os-optics-design-menu]')
+  await menu.locator('[data-os-optics-design-action="new"]').click()
+  await menu.locator('[data-os-optics-design-input="title"]').fill('Wide-field eyepiece')
+  await menu.locator('[data-os-optics-design-input="spec"]').fill('60° apparent field')
+  // Another conversation: the form would have moved that one to the new requirement.
+  await page.locator('button', { hasText: 'New Session' }).first().click()
+  await expect(page.locator('[data-os-optics-workbench]')).not.toHaveAttribute('data-session-id', first)
+  await expect(control(page)).toBeVisible()
+  await expect(menu).toHaveCount(0)
+  await control(page).click()
+  await menu.locator('[data-os-optics-design-action="new"]').click()
+  await expect(menu.locator('[data-os-optics-design-input="title"]')).toHaveValue('Wide-field eyepiece')
+  await expect(menu.locator('[data-os-optics-design-input="spec"]')).toHaveValue('60° apparent field')
+  expect(host.actions()).toEqual([])
 })
 
 test('a pending choice is offered to the person in the line over the chat: a requirement by name, more, or a new one; one click binds the conversation', async ({ page }) => {

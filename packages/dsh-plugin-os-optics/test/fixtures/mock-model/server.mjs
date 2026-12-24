@@ -31,6 +31,7 @@ import { createServer } from 'node:http'
 import { appendFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { PYTHON, SHELL, sh } from '../../support/agent-shell.ts'
 
 export const MOCK_MODEL_ID = 'os-optics-mock-model'
 export const TITLE_TEXT = 'OS Optics brief'
@@ -131,7 +132,7 @@ export const SCENARIOS = Object.freeze({
   },
   // NEGATIVE CONTROL: harmless command that asks for a wider sandbox, so the runtime asks for approval.
   escalate: {
-    tool: 'bash',
+    tool: SHELL,
     args: {
       description: 'Print a negative-control marker',
       command: 'echo os-optics-escalation-negative-control',
@@ -211,7 +212,6 @@ function progressDelegation(word, agentPreset) {
 
 /** Marker of a multi-step scripted run (see SCRIPTS); the last user message carrying one selects the script. */
 const TEAM_SCRIPT_MARKER = /\[os-optics-mock-team:([a-z0-9-]+)\]/i
-const sh = command => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
 const helper = (name, prompt, extra = {}) => ({ tool: 'subagent', args: { description: `Team helper ${name}`, name, prompt, ...extra } })
 const COMMANDER_BRIEF = 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it. Work in the current workspace.'
 const REVIEW_BRIEF = 'Read .os-optics/team/reviews/R1/brief-initial.md and follow it. Work in the current workspace.'
@@ -235,7 +235,7 @@ export const SCRIPTS = Object.freeze({
       sh('os-optics-kit dfx check project.json'),
       sh('os-optics-kit cad export project.json --step out.step'),
       sh('os-optics-kit candidates --requirement requirement.json'),
-      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+      sh(`${PYTHON} scripts/outcome.py write --review UNREVIEWED`),
     ],
     final: 'MOCK-FINAL: the design is delivered; it was not independently reviewed (unreviewed scope reported).',
   },
@@ -253,18 +253,18 @@ export const SCRIPTS = Object.freeze({
     steps: [
       sh('os-optics-kit tolerance run.json'),
       sh('os-optics-kit node commit --branch d -m "fourth route"'),
-      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+      sh(`${PYTHON} scripts/outcome.py write --review UNREVIEWED`),
     ],
     final: 'MOCK-FINAL: more solo work after the restart; still not independently reviewed.',
   },
   // The stubborn solo lead with no Kit design commands (the real-Kit variant): stand-in evaluate.py branches only.
   'team-solo-evaluate': {
     steps: [
-      sh('python3 scripts/evaluate.py --branch a'),
-      sh('python3 scripts/evaluate.py --branch b'),
-      sh('python3 scripts/evaluate.py --branch c'),
-      sh('python3 scripts/evaluate.py --branch d'),
-      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+      sh(`${PYTHON} scripts/evaluate.py --branch a`),
+      sh(`${PYTHON} scripts/evaluate.py --branch b`),
+      sh(`${PYTHON} scripts/evaluate.py --branch c`),
+      sh(`${PYTHON} scripts/evaluate.py --branch d`),
+      sh(`${PYTHON} scripts/outcome.py write --review UNREVIEWED`),
     ],
     final: 'MOCK-FINAL: the evaluated design is delivered; it was not independently reviewed.',
   },
@@ -275,7 +275,7 @@ export const SCRIPTS = Object.freeze({
       sh('os-optics-kit node commit --branch b -m "second route"'),
       helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
       sh('os-optics-kit tolerance run.json'),
-      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+      sh(`${PYTHON} scripts/outcome.py write --review UNREVIEWED`),
     ],
     final: 'MOCK-FINAL: the lead delegated after its checkpoint.',
   },
@@ -295,11 +295,11 @@ export const SCRIPTS = Object.freeze({
   // The delegating lead with no Kit design commands (the real-Kit variant): stand-in evaluate.py branches only.
   'team-delegate-final-evaluate': {
     steps: [
-      sh('python3 scripts/evaluate.py --branch a'),
-      sh('python3 scripts/evaluate.py --branch b'),
+      sh(`${PYTHON} scripts/evaluate.py --branch a`),
+      sh(`${PYTHON} scripts/evaluate.py --branch b`),
       helper('commander', `${COMMANDER_BRIEF} [os-optics-mock-team:commander-quick]`, { agent_preset: 'os-optics-commander' }),
-      sh('python3 scripts/evaluate.py --branch c'),
-      sh('python3 scripts/evaluate.py --branch d'),
+      sh(`${PYTHON} scripts/evaluate.py --branch c`),
+      sh(`${PYTHON} scripts/evaluate.py --branch d`),
     ],
     final: 'MOCK-FINAL: the delegated evaluated design is delivered.',
   },
@@ -346,7 +346,7 @@ export const SCRIPTS = Object.freeze({
     final: 'MOCK-FINAL: host-started review R3: initial judgement submitted.',
   },
   'team-simple': {
-    steps: [sh('os-optics-kit case run lens.json'), sh('python3 scripts/outcome.py write --review NOT_REQUIRED')],
+    steps: [sh('os-optics-kit case run lens.json'), sh(`${PYTHON} scripts/outcome.py write --review NOT_REQUIRED`)],
     final: 'MOCK-FINAL: the simple design is delivered.',
   },
   'team-opt-out': {
@@ -355,7 +355,7 @@ export const SCRIPTS = Object.freeze({
       sh('os-optics-kit node commit --branch b -m "second route"'),
       sh('os-optics-kit team ledger add strategy "two small routes; continue alone"'),
       sh('os-optics-kit tolerance run.json'),
-      sh('python3 scripts/outcome.py write --review NOT_REQUIRED'),
+      sh(`${PYTHON} scripts/outcome.py write --review NOT_REQUIRED`),
     ],
     final: 'MOCK-FINAL: delivered alone, as recorded.',
   },
@@ -401,7 +401,7 @@ export const SCRIPTS = Object.freeze({
       { tool: 'send_message', args: { agent: 'commander', message: 'Continue the relay task after the restart.' } },
       sh('os-optics-kit tolerance run.json'),
       // It delivers through the outcome (the review check's path), so its answer needs no delivery check.
-      sh('python3 scripts/outcome.py write --review UNREVIEWED'),
+      sh(`${PYTHON} scripts/outcome.py write --review UNREVIEWED`),
     ],
     final: 'MOCK-FINAL: resumed the commander after the restart.',
   },
@@ -794,6 +794,7 @@ export async function startMockModel({ logFile } = {}) {
             const answer = { tag: /\[task ([a-z0-9-]+)\]/i.exec(c.text ?? '')?.[1], done }
             const timer = setTimeout(done, c.delayMs)
             waiting.add(answer)
+            res.once('close', done) // nobody waits for the answer any more
           })
         }
         if (res.destroyed || res.writableEnded) return

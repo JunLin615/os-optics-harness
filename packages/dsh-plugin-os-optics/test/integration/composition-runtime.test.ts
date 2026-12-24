@@ -17,6 +17,8 @@ import { pluginTarball } from '../support/plugin-tarball.ts'
 
 type Rec = { seq: number; type: string; data?: any }
 interface Runtime {
+  readonly origin: string
+  readonly cookie: string
   api(namespace: string, method: string, request?: unknown): Promise<any>
   registration: { workspace: { workspaceId: string } }
   waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number }): Promise<Rec[]>
@@ -61,5 +63,13 @@ describe('runtime with the product composition', { timeout: TIMEOUT }, () => {
     const trace = await rt.waitForTrace(sessionId, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 90_000 })
     const end = trace.find(r => r.type === 'turn/end')
     assert.equal(end?.data?.kind ?? end?.data?.reason?.kind ?? 'completed', 'completed', JSON.stringify(end))
+  })
+
+  test('the Host reads the memory left on this system (the low-memory notice)', async (t) => {
+    if (process.platform !== 'win32' && process.platform !== 'linux') { t.skip('no readings on this system'); return }
+    const { memory } = await (await fetch(`${rt.origin}/api/os-optics.memory`, { headers: { cookie: rt.cookie } })).json() as { memory?: { available: number; total: number } }
+    assert.ok(memory !== undefined && memory !== null, 'the runtime\'s Koffi (Windows) or /proc/meminfo (Linux) gives a reading')
+    assert.ok(memory.available > 0 && memory.available <= memory.total, JSON.stringify(memory))
+    assert.equal((await fetch(`${rt.origin}/api/os-optics.memory`)).status, 401)
   })
 })
