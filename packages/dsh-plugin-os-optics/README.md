@@ -511,7 +511,7 @@ npm run test:e2e       # real `dsh web` (the pinned runtime) + mock model + View
 
 Point it at a Kit with `OS_OPTICS_KIT_PYTHON` (default `python3`), `OS_OPTICS_KIT_PYTHONPATH` (for a checkout: `<kit>/tools`) and optionally `OS_OPTICS_KIT_PROJECT` (default: the checkout's `cases/detector-measurements/project.json`). Each test skips, with the reason, when that Kit cannot run it: no `view --embed` before kit#162, or no `node layout`.
 
-With `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`), `real-kit.test.ts` drives a bound requirement (run publication, nodes, solutions, a derived requirement) and compares FAREMA assignments with the Kit, `run-publish.test.ts` publishes ordinary runs, and `team-observer.test.ts` runs reviews. With `OSO_AGENT_REPO` and `OS_OPTICS_KIT_VENV`, `workspace-viewer.test.ts` and `viewer-project.spec.ts` use the launcher's project Viewers. `OS_OPTICS_KIT_SOURCE` (`<kit>/tools/os_optics_kit`) lets a unit test compare the command table with the Kit's parsers.
+With `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`), `real-kit.test.ts` drives a bound requirement (run publication, nodes, solutions, a derived requirement) and compares FAREMA assignments with the Kit, `run-publish.test.ts` publishes ordinary runs, and `team-observer.test.ts` runs reviews. With `OSO_AGENT_REPO` and `OS_OPTICS_KIT_VENV`, `workspace-viewer.test.ts` and `viewer-project.spec.ts` use the launcher's project Viewers. `OS_OPTICS_KIT_SOURCE` (`<kit>/tools/os_optics_kit`) lets a unit test compare the command table with the Kit's parsers. `OS_OPTICS_KIT_DELIVERY` (the `os-optics-kit` command) lets another replay the recorded delivery ledger with that Kit.
 
 Hosted CI sets none of these, so it skips all of these tests. To check the Harness with the current Engine, Kit and Lens library, use clean checkouts of their `main` and the repository's
 
@@ -520,6 +520,24 @@ node scripts/check-upstream-mains.mjs --engine <os-optics> --kit <os-optics-kit>
 ```
 
 It builds a wheel of each, installs them into a new environment, verifies that environment with the Kit's `mains_provenance.py`, runs the checks above with every variable set, and fails if a Kit test skips. `sources.json` and `summary.json` in its output folder record the commits, wheel hashes and results. It changes no pin.
+
+`--sources <file>` takes the commits from a file instead, such as the `mains-report.json` of os-optics-agent:
+
+```json
+{"commits": {"os-optics": {"repo": "https://github.com/JunLin615/os-optics.git", "commit": "<40 hex>", "path": "<optional checkout that has it>"},
+             "os-optics-kit": {"commit": "<40 hex>"}, "os-optics-lens": {"commit": "<40 hex>"}},
+ "builds": {"os-optics": {"commit": "<40 hex>", "path": "<wheel>", "sha256": "<64 hex>"}}}
+```
+
+Each commit is checked out into the output folder, so a checkout named by `path` may be dirty or on another branch. A wheel in `builds` (optional) is verified and installed instead of a new build. `--engine`, `--kit` or `--lens` replaces one entry with a clean checkout.
+
+| Option | Use |
+| --- | --- |
+| `--plan` | Print the inputs and steps and write `plan.json`; nothing is fetched, built or installed |
+| `--checks install` | Stop once the environment is installed and verified |
+| `--checks typecheck,unit` | Build the plugin and run only these; also `build`, `smoke`, `integration`, `e2e` |
+
+An uncommitted edit, a missing component or a wheel with another hash is refused; nothing falls back to a published package. If the Kit's `os-optics` range excludes the selected Engine, `install` fails and says so: give the check wheels that agree through `builds`.
 
 ### End-to-end tests
 

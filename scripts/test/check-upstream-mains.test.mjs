@@ -1,17 +1,119 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { cleanCommit, kitEnvironment, parse, Refused, unexpectedBrowserSkips, unexpectedSkips } from '../check-upstream-mains.mjs'
+import { cleanCommit, kitEnvironment, parse, rangeConflict, Refused, resolveInputs, unexpectedBrowserSkips, unexpectedSkips } from '../check-upstream-mains.mjs'
+import { describeCheckout, materialise, selectSource, sha256 } from '../source-set.mjs'
+
+/** A repository with one commit of `file.py`; `git` runs in it. */
+function repo(t) {
+  const folder = mkdtempSync(join(tmpdir(), 'oso-source-'))
+  t.after(() => { rmSync(folder, { recursive: true, force: true }) })
+  const git = (...args) => execFileSync('git', ['-C', folder, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q')
+  const commit = (text) => {
+    writeFileSync(join(folder, 'file.py'), text)
+    git('add', '-A')
+    git('commit', '-q', '-m', text)
+    return git('rev-parse', 'HEAD')
+  }
+  return { folder, git, commit }
+}
 
 test('the three source checkouts are required, and an unknown or valueless argument is refused', () => {
   assert.throws(() => parse(['--engine', 'e', '--kit', 'k']), /missing --lens/)
   assert.throws(() => parse(['--engine', 'e', '--kit', '--lens', 'l']), /--kit needs a value/)
   assert.throws(() => parse(['--version', '0.18.0']), Refused)
   const options = parse(['--engine', 'e', '--kit', 'k', '--lens', 'l', '--e2e'])
-  assert.deepEqual([options.engine, options.python, options.e2e, options.agent], [resolve('e'), 'python3', true, undefined])
+  assert.deepEqual([options.engine, options.python, options.checks.includes('e2e'), options.agent], [resolve('e'), 'python3', true, undefined])
+  assert.ok(!parse(['--sources', 's.json']).checks.includes('e2e'))
+})
+
+test('--checks stops at the environment or runs the named checks on a built plugin', () => {
+  const checks = (...args) => parse(['--sources', 's.json', ...args]).checks
+  assert.deepEqual(checks('--checks', 'install'), [])
+  assert.deepEqual(checks('--checks', 'unit'), ['build', 'unit'])
+  assert.deepEqual(checks('--checks', 'install', '--e2e'), ['build', 'e2e'])
+  assert.throws(() => checks('--checks', 'unit,lint'), /no lint/)
+})
+
+test('a selected commit is checked out clean from a checkout that has moved on and is dirty, else from its repository', (t) => {
+  const { folder, git, commit } = repo(t)
+  const selected = commit('one')
+  commit('two')
+  writeFileSync(join(folder, 'file.py'), 'edited')
+  const source = { component: 'os-optics', commit: selected, repo: join(folder, 'none'), path: folder }
+  const out = join(folder, '.git', 'out')
+  assert.equal(materialise(source, join(out, 'a')), folder)
+  assert.equal(cleanCommit('engine', join(out, 'a')), selected)
+  assert.equal(readFileSync(join(out, 'a', 'file.py'), 'utf8'), 'one')
+  assert.equal(materialise({ ...source, repo: folder, path: join(folder, 'none') }, join(out, 'b')), folder)
+  assert.throws(() => materialise({ ...source, commit: '0'.repeat(40) }, join(out, 'c')), /os-optics 0{40} could not be read/)
+  assert.equal(git('status', '--porcelain'), 'M file.py')
+})
+
+test('a missing component, local edits, a partial commit and a wheel that is not the recorded one are refused', (t) => {
+  const { folder } = repo(t)
+  const wheel = join(folder, 'os_optics-1.0+git.1111111-py3-none-any.whl')
+  writeFileSync(wheel, 'wheel')
+  const commit = '1'.repeat(40)
+  const select = (entry, build) => selectSource({ commits: { 'os-optics': entry }, builds: { 'os-optics': build } }, 'os-optics', join(folder, 's.json'))
+  const build = { commit, version: '1.0+git.1111111', path: wheel, sha256: sha256(wheel) }
+  assert.equal(select(commit).commit, commit)
+  assert.equal(select({ commit }, build).wheel.path, wheel)
+  assert.throws(() => select(undefined), /no commit of os-optics/)
+  assert.throws(() => select({ commit: '1111111' }), /no full commit id/)
+  assert.throws(() => select({ commit, path: folder, local_edits: ['a.py'] }), /local edits \(a\.py\)/)
+  assert.throws(() => select({ commit }, { ...build, commit: '2'.repeat(40) }), /wheel was built from 2{40}/)
+  assert.throws(() => select({ commit }, { ...build, path: `${wheel}.none` }), /no wheel at/)
+  writeFileSync(wheel, 'tampered')
+  assert.throws(() => select({ commit }, build), /does not have the recorded SHA-256/)
+})
+
+test('a checkout given for a role takes the place of its entry and wheel; the agent of the file is optional', (t) => {
+  const { folder, commit } = repo(t)
+  const head = commit('one')
+  const other = '1'.repeat(40)
+  const set = { commits: { 'os-optics': other, 'os-optics-kit': other, 'os-optics-lens': other }, builds: { 'os-optics': { commit: other, path: 'none.whl' } } }
+  const inputs = resolveInputs({ sources: 's.json', engine: folder }, set)
+  assert.deepEqual(inputs.engine, { component: 'os-optics', commit: head, checkout: folder })
+  assert.deepEqual([inputs.kit.commit, inputs.agent], [other, undefined])
+  assert.throws(() => resolveInputs({ sources: 's.json' }, set), /no wheel at/)
+})
+
+test('a requirement that excludes the selected Engine is named; another install failure is not explained that way', () => {
+  const log = [
+    'ERROR: Cannot install os-optics-kit==0.18.0 and os-optics 0.19.0 (from /w/os_optics-0.19.0-py3-none-any.whl) because these package versions have conflicting dependencies.',
+    'The conflict is caused by:', '    The user requested os-optics 0.19.0 (from /w/os_optics-0.19.0-py3-none-any.whl)',
+    '    os-optics-kit 0.18.0 depends on os-optics<0.19 and >=0.18',
+  ].join('\n')
+  assert.match(rangeConflict(log), /^os-optics-kit 0\.18\.0 depends on os-optics<0\.19 and >=0\.18,/)
+  assert.equal(rangeConflict('ERROR: No matching distribution found for ezdxf'), undefined)
+})
+
+test('the present contents of a checkout are described, untracked files included, without changing its index', (t) => {
+  const { folder, git, commit } = repo(t)
+  const head = commit('one')
+  const clean = describeCheckout('os-optics-harness', folder)
+  assert.deepEqual([clean.commit, clean.tree, clean.local_edits], [head, git('rev-parse', 'HEAD^{tree}'), undefined])
+  mkdirSync(join(folder, 'new'))
+  writeFileSync(join(folder, 'new', 'a.py'), '')
+  writeFileSync(join(folder, 'file.py'), 'edited')
+  const edited = describeCheckout('os-optics-harness', folder)
+  assert.deepEqual(edited.local_edits, ['file.py', 'new/a.py'])
+  assert.equal(git('status', '--porcelain'), 'M file.py\n?? new/')
+  git('add', '-A')
+  assert.equal(edited.tree, git('write-tree'))
+  commit('two')
+  writeFileSync(join(folder, '.gitignore'), '*.out\n')
+  commit('three')
+  writeFileSync(join(folder, 'b.out'), '')
+  assert.equal(describeCheckout('os-optics-harness', folder).local_edits, undefined)
+  git('add', '--force', 'b.out')
+  const staged = describeCheckout('os-optics-harness', folder)
+  assert.deepEqual([staged.local_edits, staged.tree], [['b.out'], git('write-tree')])
 })
 
 test('a checkout that its commit does not describe is refused', (t) => {
