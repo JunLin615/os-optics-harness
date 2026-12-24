@@ -11,7 +11,6 @@ import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
 // @ts-expect-error -- plain ESM mock
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 
-const windows = process.platform === 'win32'
 const shim = join(PKG_DIR, 'test/fixtures/kit-shim')
 const solo = '[os-optics-mock:harmless-tool]'
 const delegate = (role?: string) => scriptMarker({
@@ -108,11 +107,8 @@ test('a previous generic CLI session can continue outside trials, with clean tex
   assert.match(text.stdout.trim(), /^MOCK-FINAL: [^\n]+$/)
 })
 
-// The established Kit shim runs under /bin/sh. The command-line driver and
-// model tests above run on both platforms.
 for (const guard of [true, false]) {
-  test('headless guard ' + guard + ' controls real corrective staff starts and Kit calls',
-    { skip: windows && 'POSIX Kit shim' }, async t => {
+  test('headless guard ' + guard + ' controls real corrective staff starts and Kit calls', async t => {
       const { run, workspace } = await fixture(t)
       mkdirSync(join(workspace, 'scripts'))
       writeFileSync(join(workspace, 'scripts/_common.py'), '# managed workspace marker\n')
@@ -139,8 +135,7 @@ for (const guard of [true, false]) {
     })
 }
 
-test('a different Kit assignment blocks corrective dispatch before review creation',
-  { skip: windows && 'POSIX Kit shim' }, async t => {
+test('a different Kit assignment blocks corrective dispatch before review creation', async t => {
     const { run, workspace } = await fixture(t)
     mkdirSync(join(workspace, '.oso-shim'))
     writeFileSync(join(workspace, '.oso-shim/wrong-assignment'), 'mismatch')
