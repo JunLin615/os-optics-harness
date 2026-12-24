@@ -237,7 +237,7 @@ test('two branch Sessions of one workspace, made with the host New session and N
   await expectVisibleViewer(page, repo)
   await markFrame(page, repo, 'repo-frame')
   const repoLoads = loads(repo)
-  await submitBrief(page, 'Review the main branch design. [os-optics-mock-delay:20000] [os-optics-mock-tag:main]')
+  await submitBrief(page, 'Review the main branch design. [os-optics-mock-delay:60000] [os-optics-mock-tag:main]')
   await rt.waitForTrace(main, r => r.some(x => x.type === 'turn/start'))
   await page.locator('[data-os-optics-chat] [data-composer-input]').click()
   await page.keyboard.type('Main draft: compare the field curvature')
@@ -248,7 +248,7 @@ test('two branch Sessions of one workspace, made with the host New session and N
   await expect(worktreeToggle).toBeVisible()
   await worktreeToggle.check()
   await expect(workbench.locator('[data-forge-worktree] button[aria-haspopup="menu"]')).toContainText('main')
-  await submitBrief(page, 'Try a cemented doublet on a branch. [os-optics-mock-delay:9000] [os-optics-mock-tag:feature]')
+  await submitBrief(page, 'Try a cemented doublet on a branch. [os-optics-mock-delay:60000] [os-optics-mock-tag:feature]')
   const featureStart = await rt.waitForTrace(feature, r => r.some(x => x.type === 'turn/start'), { timeoutMs: 30_000 })
   const created = featureStart.find(r => r.type === 'plugin:worktree/created')
   const branch = String(created?.data?.branch ?? '')
@@ -298,8 +298,10 @@ test('two branch Sessions of one workspace, made with the host New session and N
   await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['stale-context'] ?? 0).toBe((before.rejected['stale-context'] ?? 0) + 2)
   expect((await workbenchProbe(page)).viewer?.selection).toBe('lens/L2')
 
-  // Both tasks finish on their own, neither interrupted by the focus changes, and they overlapped.
+  // Both tasks finish, neither interrupted by the focus changes, and they overlapped.
+  rt.mock.release('feature')
   const featureTrace = await rt.waitForTrace(feature, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  rt.mock.release('main')
   const mainTrace = await rt.waitForTrace(main, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
   for (const t of [mainTrace, featureTrace]) {
     expect(t.filter(r => r.type === 'turn/end').map(r => r.data?.reason?.kind)).toEqual(['completed'])
