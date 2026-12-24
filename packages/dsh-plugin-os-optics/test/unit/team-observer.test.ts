@@ -52,6 +52,16 @@ test('the classifier maps design work to signal classes', () => {
     [ok('os-optics-kit study -h && os-optics-kit help tolerance'), none, undefined],
     [ok('os-optics-kit optimize --help; os-optics-kit tolerance run.json'), none, 'manufacturing'],
     [ok('os-optics-kit team ledger add criterion "help the user align it"'), none, 'criteria'],
+    [ok('os-optics-kit optimize spec.json --out o --branch b2 --help'), new Set(['s1']), undefined],
+    [ok('os-optics-kit help optimize; os-optics-kit node commit p.json -m "then os-optics-kit optimize it"'), none, undefined],
+    // Every launcher, and a command that goes on in the next line.
+    [ok('os-optics-kit.exe optimize spec.json'), none, 'criteria'],
+    [ok('.\\venv\\Scripts\\os-optics-kit.cmd tolerance run.json'), none, 'manufacturing'],
+    [ok('& "C:\\OS Optics\\bin\\os-optics-kit.ps1" study run st'), none, 'criteria'],
+    [ok('os-optics.cmd project run p.json'), none, 'engine'],
+    [ok('bash -c "os-optics-kit sweep spec.json"', '{"outcome":"FAIL"}'), none, 'unmet-after-optimisation'],
+    [ok('os-optics-kit optimize spec.json \\\n  --out o --branch b2'), new Set(['s1']), 'routes'],
+    [ok('os-optics-kit.exe optimize spec.json `\r\n  --branch b2'), new Set(['s1']), 'routes'],
     [ok('python scripts/outcome.py write --status DELIVERED', '{"status":"WRITTEN","review":"UNREVIEWED"}'), none, 'terminal'],
     // Plain work is no signal.
     [ok('os-optics-kit node commit -m "first"'), none, undefined],
@@ -90,6 +100,11 @@ test('words-and-client-7: a second solution is the signal, however it is named: 
     assert.equal(commitsBoundSolution(chained), true, chained)
     assert.deepEqual(branchesOf(chained), ['b2'], chained)
   }
+  const next = 'os-optics-kit node commit p.json -m "a; b" \\\n  --solution b2'
+  assert.deepEqual([commitsBoundSolution(next), branchesOf(next)], [false, ['b2']], 'the option may stand in the next line')
+  const told = 'os-optics-kit node commit p.json -m "not --solution b2"'
+  assert.deepEqual([commitsBoundSolution(told), branchesOf(told)], [true, []], 'a message names no solution')
+  assert.equal(commitsBoundSolution('os-optics-kit node commit --help'), false)
   assert.equal(commitsBoundSolution('os-optics-kit node log'), false)
   assert.equal(commitsBoundSolution('os-optics project run p.json --out-dir r'), false)
   assert.deepEqual(classify(ok('os-optics-kit node commit project.json'), none, ['s1']), { branches: ['s1'] })
@@ -262,13 +277,17 @@ test('before its first judgement a review helper cannot open the team record, bu
   assert.equal(isolationDenial('bash', { command: 'cat .os-optics/team/reviews/R1/brief-initial.md' }, r), undefined)
   assert.ok(isolationDenial('bash', { command: 'os-optics-kit node log' }, r))
   // The Kit's mission brief leaves one `node` lookup for the first stage, a node's Project alone; it exempts no other command.
-  for (const read of ['lineage', 'status --solution s1', 'diff a b --metrics-only', 'solution list', 'show s1', 'show s1 --project && os-optics-kit node lineage']) {
+  for (const read of ['lineage', 'status --solution s1', 'diff a b --metrics-only', 'solution list', 'show s1', 'show s1 --project && os-optics-kit node lineage',
+    'verify', 'checkout s1 --out p.json', 'reproduce s1', 'ref list s1']) {
     assert.ok(isolationDenial('bash', { command: `os-optics-kit node ${read}` }, r), read)
     assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${read}` }, { ...r, kind: 'optical' }), undefined, read)
   }
-  for (const own of ['show s1 --project > lens.json', 'show s1 2>&1 --project', 'show s1 \\\n  --project']) {
+  for (const own of ['show s1 --project > lens.json', 'show s1 2>&1 --project', 'show s1 \\\n  --project', 'show s1 &> f --project',
+    'show s1 --workspace "a;b" --project', 'verify --help']) {
     assert.equal(isolationDenial('bash', { command: `os-optics-kit node ${own}` }, r), undefined, own)
   }
+  for (const command of ['os-optics-kit.exe team status', 'python -m os_optics_kit node log', 'type .os-optics\\team\\ledger.md']) assert.ok(isolationDenial('pwsh', { command }, r), command)
+  assert.equal(isolationDenial('pwsh', { command: 'type .os-optics\\team\\reviews\\R1\\brief-initial.md' }, r), undefined)
   assert.equal(isolationDenial('bash', { command: 'os-optics-kit node log' }, { ...r, kind: 'optical' }), undefined)
 })
 
@@ -548,7 +567,7 @@ test('the Kit answer is the last JSON object line; a refusal is read the same wa
   assert.equal(kitAnswer('[1,2]'), undefined)
 })
 
-test('the Kit is found on PATH only as an executable file', async () => {
+test('the Kit is found on PATH only as an executable file', { skip: process.platform === 'win32' && 'Windows files have no execute bit' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oso-path-'))
   writeFileSync(join(dir, 'os-optics-kit'), '#!/bin/sh\n', { mode: 0o644 })
   assert.equal(await findOnPath('os-optics-kit', dir, 'linux'), undefined, 'not executable')

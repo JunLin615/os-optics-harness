@@ -6,7 +6,7 @@
 //       (default `harmless-tool`)
 //   (c) last message role "tool"  -> final text for the scenario, finish_reason "stop"
 //       otherwise                 -> one tool call for the scenario, finish_reason "tool_calls"
-//   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap;
+//   optional `[os-optics-mock-delay:<ms>]` delays the FINAL answer (max 60 s) so runs overlap; `release(tag)` ends it;
 //   optional `[os-optics-mock-tag:<word>]` appends ` [task <word>]` to the final text.
 //   (d) scripted team runs: the LAST user message with `[os-optics-mock-team:<name>]` runs SCRIPTS[name] step by step.
 //   A scenario may instead answer an HTTP error (`http`) or a final text at once with its own
@@ -693,7 +693,7 @@ function redactAuthorization(value) {
 /**
  * Start the mock on 127.0.0.1 with an OS-assigned port.
  * @param {{ logFile?: string }} [options] - JSONL request log (one line per request); omitted = memory only.
- * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[], bodies(): object[], script(scripts: object): void }>}
+ * @returns {Promise<{ origin: string, port: number, baseURL: string, stop(): Promise<void>, requests(): object[], bodies(): object[], release(tag: string): void, script(scripts: object): void }>}
  */
 export async function startMockModel({ logFile } = {}) {
   if (logFile) mkdirSync(dirname(logFile), { recursive: true })
@@ -708,6 +708,8 @@ export async function startMockModel({ logFile } = {}) {
   let held
   let failures = 0
   const bodies = []
+  /** The delayed answers that are not given yet. */
+  const waiting = new Set()
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', d => chunks.push(d))
@@ -786,7 +788,14 @@ export async function startMockModel({ logFile } = {}) {
             usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }))
           return
         }
-        if (c.delayMs > 0) await new Promise(resolve => { setTimeout(resolve, c.delayMs) })
+        if (c.delayMs > 0) {
+          await new Promise(resolve => {
+            const done = () => { clearTimeout(timer); waiting.delete(answer); resolve() }
+            const answer = { tag: /\[task ([a-z0-9-]+)\]/i.exec(c.text ?? '')?.[1], done }
+            const timer = setTimeout(done, c.delayMs)
+            waiting.add(answer)
+          })
+        }
         if (res.destroyed || res.writableEnded) return
         writeSse(res, frames)
         return
@@ -812,6 +821,8 @@ export async function startMockModel({ logFile } = {}) {
     requests: () => entries.slice(),
     /** Every chat request body, as it arrived. */
     bodies: () => bodies.slice(),
+    /** Give the delayed final answers tagged `tag` now, so a test need not guess how long its checks take. */
+    release(tag) { for (const answer of [...waiting]) if (answer.tag === tag) answer.done() },
     /** Scripts by conversation (`heldScript`). `reviewerFailures`: how many requests of reviewers fail first. */
     script({ reviewerFailures = 0, ...scripts }) { held = scripts; failures = reviewerFailures },
     stop() {

@@ -74,8 +74,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, readFile, readdir, stat } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
+import { asksForHelp } from './command-tables.ts'
 import { LEAD_PRESET, type DesignMode } from './policy.ts'
 import { DEFAULT_POLICY, FAREMA_ENV, SHELL_TRIAL, earlyHistory, readTrial, reviewEnabled, type Policy, type Trial } from './farema.ts'
+import { kitArguments, programOf, textLines } from './team-control/shell-rules.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
@@ -138,13 +140,6 @@ const article = (word: string): string => (/^[aeiou]/i.test(word) ? `an ${word}`
 export interface ShellCall { readonly command: string; readonly ok: boolean; readonly output: string }
 
 const KIT = String.raw`(?:\bos-optics-kit|\bos_optics_kit)\s+`
-/** The solution a command names: `--branch B`, or the Kit's newer spelling `--solution B`. */
-const BRANCH = String.raw`[^;&|\n]*?--(?:branch|solution)(?:=|\s+)(['"]?)([^\s'";&|]+)\1`
-/** The Kit commands that commit to the solution they name: `node commit`, and a study that records its result. */
-const COMMIT_BRANCH = new RegExp(`${KIT}(?:node\\s+commit|architecture|optimize)\\b${BRANCH}`, 'g')
-/** A `node commit` that names no solution itself, whatever the other commands of its line name. */
-const NODE_COMMIT_BOUND = new RegExp(`${KIT}node\\s+commit\\b(?!${BRANCH})`)
-const EVALUATE_BRANCH = new RegExp(String.raw`\bevaluate\.py\b${BRANCH}`, 'g')
 const ROUTE_OPEN = new RegExp(`${KIT}team\\s+route\\s+open\\b`)
 const CRITERION = new RegExp(`${KIT}team\\s+ledger\\s+add\\s+criterion\\b`)
 /** Work that sets an evaluation function; `study status` and `study budget` only read a study's records. */
@@ -154,10 +149,6 @@ const NOT_MET = /"(?:outcome|requirement_outcome)"\s*:\s*"(?:FAIL|UNKNOWN|OUT_OF
 /** Manufacturing work. A catalog `candidates` query or an `os-optics-lens` search is a lookup (a quick catalog check is
  * made of them), so it is no signal (kit#216); neither are `dfx`'s rule, profile and metric lookups. */
 const MANUFACTURING = new RegExp(`${KIT}(tolerance|sensitivity|dfx(?!\\s+(?:rules|profile|metrics)\\b)|cad\\s+export)\\b`)
-/** A help request (`--help`, `-h`, or the Kit's `help` command) asks how a command works and runs nothing. */
-const HELP = new RegExp(String.raw`(?:^|\s)(?:--help|-h)(?=\s|$)|${KIT}help\b`)
-/** A command line's commands, split at the shell's separators (`;`, `&&`, `||`, `|`, newlines). */
-const SEPARATORS = /;|&&|\|\||\||\n/
 const OUTCOME_WRITE = /\boutcome\.py\s+write\b/
 /** The Engine itself on a Project: `os-optics project run|evaluate` or `python -m os_optics project run|evaluate`. */
 const ENGINE_RUN = /(?:(?:^|[\s;&|(/\\'"])os-optics(?:\.exe)?|\s-m\s+os_optics)\s+project\s+(run|evaluate)\b/
@@ -208,19 +199,45 @@ function contentText(content: unknown): string {
     .join('\n')
 }
 
+/**
+ * The commands a shell text runs, as words, without its help requests: quoted text is one word, a line that goes on is one
+ * command, and the text that `bash -c` runs counts too. The tool is not known here, so PowerShell's folders (`.\bin\x.exe`)
+ * and its line continuation are put into the POSIX form first.
+ */
+function commandsIn(text: string): (readonly string[])[] {
+  const posix = text.replace(/\r\n/g, '\n').replace(/(\s)`\n/g, '$1').replace(/\\(?=[\w.-])/g, '/')
+  return [...textLines(posix)].filter((words) => {
+    const kit = kitArguments(words)
+    return kit?.[0] !== 'help' && !asksForHelp(kit ?? words)
+  })
+}
+
+/** The solution a command writes to by name: `--branch B`, or the Kit's newer spelling `--solution B`. */
+function namedSolution(words: readonly string[]): string | undefined {
+  const at = words.findIndex(word => /^--(?:branch|solution)(?:=|$)/.test(word))
+  return at < 0 ? undefined : words[at]!.split('=', 2)[1] ?? words[at + 1]
+}
+
+/** Whether the Kit command `kit` is `node commit`. */
+const nodeCommit = (kit: readonly string[] | undefined): kit is readonly string[] => kit?.[0] === 'node' && kit[1] === 'commit'
+
 /** The solutions a command names (`node commit --branch B` or `--solution B`, `architecture` or `optimize` with
  * `--branch B`, `evaluate.py --branch B`). */
 export function branchesOf(command: string): string[] {
-  const out: string[] = []
-  for (const pattern of [COMMIT_BRANCH, EVALUATE_BRANCH]) {
-    for (const match of command.matchAll(pattern)) if (match[2] !== undefined) out.push(match[2])
-  }
-  return out
+  return [...new Set(commandsIn(command).flatMap((words) => {
+    const kit = kitArguments(words)
+    const commits = nodeCommit(kit) || kit?.[0] === 'architecture' || kit?.[0] === 'optimize'
+    const name = commits || words.some(word => programOf(word) === 'evaluate.py') ? namedSolution(words) : undefined
+    return name === undefined || name === '' ? [] : [name]
+  }))]
 }
 
 /** Whether a command is a Kit commit that names no solution: it writes the solution its agent is bound to. */
 export function commitsBoundSolution(command: string): boolean {
-  return NODE_COMMIT_BOUND.test(command)
+  return commandsIn(command).some((words) => {
+    const kit = kitArguments(words)
+    return nodeCommit(kit) && namedSolution(kit) === undefined
+  })
 }
 
 /**
@@ -236,9 +253,14 @@ export function classify(call: ShellCall, branchesSeen: ReadonlySet<string>, bou
 }
 
 /** A command line without its help requests: `os-optics-kit optimize --help; os-optics-kit candidates --help` is
- * reading, not an optimisation or a catalog query (kit#216: help calls set off the checkpoint). */
+ * reading, not an optimisation or a catalog query (kit#216: help calls set off the checkpoint). Every command has one
+ * spelling: the Kit is `os-optics-kit` however it was started, and a word holds no blank or separator. */
 export function withoutHelp(command: string): string {
-  return command.split(SEPARATORS).filter(part => !HELP.test(part)).join(' ; ')
+  const plain = (word: string): string => programOf(word) === 'os-optics' ? 'os-optics' : word.replace(/[\s;&|'"]+/g, '_')
+  return commandsIn(command).map((words) => {
+    const kit = kitArguments(words)
+    return (kit === undefined ? words : ['os-optics-kit', ...kit]).map(plain).join(' ')
+  }).join(' ; ')
 }
 
 function classifyCommand(call: ShellCall, branches: readonly string[], seen: ReadonlySet<string>): Signal | undefined {
@@ -381,7 +403,7 @@ export const FIRST_MESSAGE_SOURCE = "the user's first message (recorded by the O
 
 /** Whether a successful command records the lead's own organisation decision (its explicit opt-out). */
 export function isStrategyDecision(call: ShellCall): boolean {
-  return call.ok && STRATEGY.test(call.command)
+  return call.ok && STRATEGY.test(withoutHelp(call.command))
 }
 
 /** What the corrective decision depends on; every fact is read before the call. */
@@ -906,9 +928,12 @@ export function recordedEnd(binding: Binding, helper: { id: string; name: string
 
 const TEAM_DIR = new RegExp(TEAM_STORE)
 const FILE_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'glob', 'read_image'])
-const TEAM_COMMAND = new RegExp(`${TEAM_STORE}\\b|${KIT}team\\s+(status|ledger|brief|route|task|review\\s+history)\\b`)
-/** `node` output that carries the team's wording. The Kit's mission brief leaves only `node show NODE --project`. */
-const NODE_HISTORY = new RegExp(`${KIT}node\\s+(?:log|lineage|status|diff|solution\\s+list|show\\b(?!(?:\\\\\\r?\\n|>&|[^;&|\\n])*--project\\b))\\b`)
+/** Whether a Kit command shows the team's records: a `team` lookup, or for a mission review any `node` command but the one the
+ * Kit's brief leaves it, `node show NODE --project`. */
+function showsTeam([group, name, ...rest]: readonly string[], kind: string): boolean {
+  if (group === 'team') return /^(?:status|ledger|brief|route|task)$/.test(name ?? '') || (name === 'review' && rest[0] === 'history')
+  return group === 'node' && kind === 'mission' && !(name === 'show' && rest.includes('--project'))
+}
 
 /**
  * Before a review helper's first judgement: whether a call would show it the team's records (anchoring). Returns the
@@ -930,10 +955,8 @@ export function isolationDenial(tool: string, args: unknown, review: { id: strin
   }
   const command = record?.command
   if (typeof command !== 'string') return undefined
-  const cleaned = command.split(review.brief).join('')
-  if (TEAM_COMMAND.test(cleaned)) return reason
-  if (review.kind === 'mission' && NODE_HISTORY.test(command)) return reason
-  return undefined
+  if (TEAM_DIR.test(command.replace(/\\/g, '/').split(review.brief).join(''))) return reason
+  return commandsIn(command).some(words => showsTeam(kitArguments(words) ?? [], review.kind)) ? reason : undefined
 }
 
 // ------------------------------------------------------------------------------------------------ runtime

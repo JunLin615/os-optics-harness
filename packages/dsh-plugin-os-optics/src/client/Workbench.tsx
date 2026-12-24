@@ -48,13 +48,12 @@ import { boundDesignOf, HIDDEN as DESIGN_BINDING_HIDDEN, teamActivityText, viewe
 import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingControl.tsx'
 import { DesignStopBar } from './DesignStopBar.tsx'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
-import { projectViewerPane } from './project-viewer-pane.ts'
+import { PROJECT_SLOW_MS, projectViewerPane } from './project-viewer-pane.ts'
+import { conversationRunStatus, sessionRunStatus, type RunStatus } from './run-status.ts'
+import { RUN_OUTCOME_KEY, type RunOutcome } from '../run-outcome.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
-
-/** Run status shown in the chat header and the minimized pill. */
-export type RunStatus = 'no-session' | 'ready' | 'running' | 'needs-input' | 'finished' | 'failed' | 'stopped'
 
 /** Translate function over the workbench dictionary. */
 export type WorkbenchT = (key: keyof WorkbenchDict) => string
@@ -216,11 +215,8 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const start = useObservable(controls.onboarding.start)
   const showStart = startVisible(start)
   const sessionId = focus.target?.sessionId
-  // While the conversation's helpers still work, its run is not over, whatever the lead's own turn did (design-stop.ts).
   const helpers = useObservable(controls.designStop?.view ?? NO_DESIGN_STOP)
-  // A design the user stopped stays "Stopped" (held until the user's next message), never "Finished" (Harness #38).
-  const idle = focus.status === 'finished' || focus.status === 'ready'
-  const status: RunStatus = helpers.state === 'working' && idle ? 'running' : helpers.state === 'stopped' && idle ? 'stopped' : focus.status
+  const status = conversationRunStatus(focus.status, helpers.state)
   const team = useObservable(controls.designStop?.activity ?? NO_ACTIVITY)
   // ---- The conversation's design (header control) and what the Viewer is asked to show ----
   const binding = useObservable(controls.designBinding?.view ?? NO_BINDING)
@@ -784,6 +780,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
                 onboarding={controls.onboarding}
                 project={projectViewer}
+                onProjectRetry={lease === undefined ? undefined : () => { lease.retry() }}
                 activity={activityText}
               />
             </>
@@ -822,19 +819,17 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   const hero = sessionId === undefined || (shell === 'blank' && (session?.openState === 'open' || summaryBlank === true))
   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
 
-  const status: RunStatus = sessionId === undefined
-    ? 'no-session'
-    : pending !== undefined
-      ? 'needs-input'
-      : session?.running === true
-        ? 'running'
-        : session?.lastAgentError != null
-          ? 'failed'
-          : session !== undefined && !session.blank && !session.awaitingFirstTurn ? 'finished' : 'ready'
-
-  // Optional context: the working directory projection, and the experimental
+  // How the work ended (run-outcome.ts), then optional context: the working directory projection, and the experimental
   // forge bundle's worktree projection (absent unless that bundle is enabled).
   const readProjection = useProjection as unknown as <S>(key: string, selector: (value: unknown) => S) => S
+  const outcome = readProjection(RUN_OUTCOME_KEY, v => v as RunOutcome | null | undefined)
+  const status = sessionRunStatus(sessionId === undefined ? undefined : {
+    needsInput: pending !== undefined,
+    running: session?.running === true,
+    error: session?.lastAgentError != null,
+    used: session !== undefined && !session.blank && !session.awaitingFirstTurn,
+    outcome,
+  })
   const workingDirectory = readProjection('workingDirectory', v => (typeof v === 'string' ? v : undefined))
   const branch = readProjection('forgeWorktree', v => {
     const b = (v as { branch?: unknown } | null | undefined)?.branch
@@ -974,7 +969,7 @@ const SAVE_NOTICE_MS = 6000
  * Entries render in insertion order and are only hidden, never moved, so a
  * cached Viewer keeps its document when it becomes visible again.
  */
-function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project, activity }: {
+function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project, onProjectRetry, activity }: {
   pool: ViewerPool
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
@@ -985,6 +980,8 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   onboarding: OnboardingControls
   /** What the OS Optics launcher says about the focused project's own Viewer (C10), when known. */
   project?: ProjectViewerStatus | undefined
+  /** Have the launcher try that Viewer again. */
+  onProjectRetry?: (() => void) | undefined
   /** The team activity line (Command Center, before the first scene), when something runs. */
   activity?: string | undefined
 }): ReactNode {
@@ -1033,6 +1030,14 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   const pane = projectPane?.text !== undefined
     ? { text: projectPane.text, offerHome: false, ...(projectPane.code === undefined ? {} : { code: projectPane.code }) }
     : ownViewer ? { ...poolPane, offerHome: false, hint: undefined } : poolPane
+  const coming = projectPane?.text === 'project.starting' || projectPane?.text === 'project.startingAgain'
+  const [slowFor, setSlowFor] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    if (!coming) return undefined
+    const timer = setTimeout(() => { setSlowFor(focusPath) }, PROJECT_SLOW_MS)
+    return () => { clearTimeout(timer); setSlowFor(undefined) }
+  }, [coming, focusPath])
+  const slow = coming && slowFor !== undefined && slowFor === focusPath
   const overlay = pane.text === undefined ? undefined : t(pane.text)
   const refusal = pane.code
   const offerHome = pane.offerHome
@@ -1079,6 +1084,10 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
           )
           : null}
         {pane.hint !== undefined ? <span className="osw-overlay-hint" data-os-optics-viewer-hint="">{t(pane.hint)}</span> : null}
+        {slow ? <span className="osw-overlay-status" role="status" data-os-optics-project-slow="">{t('project.slow')}</span> : null}
+        {projectPane?.retry === true && onProjectRetry !== undefined
+          ? <button type="button" className="osw-reset" data-os-optics-project-retry="" onClick={onProjectRetry}>{t('project.retry')}</button>
+          : null}
         {offerHome && homeRow !== undefined
           ? (
             <button type="button" className="osw-reset" data-os-optics-viewer-home="" onClick={() => { void onboarding.openProject(homeRow.workspaceId) }}>

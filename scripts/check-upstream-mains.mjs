@@ -27,9 +27,9 @@
 // downloads the public catalog into its own folder. POSIX only, like the real-Kit tests. Exit 0: every check passed and
 // no Kit test skipped; 1: a check failed; 2: refused (usage, a dirty checkout, a source or wheel that is not as recorded, a used --out).
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, delimiter, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { PLUGIN_DIR } from './check-runtime-pins.mjs'
 import { COMPONENTS, git, materialise, readSourceSet, Refused, selectSource, sha256 } from './source-set.mjs'
@@ -88,6 +88,14 @@ export function rangeConflict(log) {
     + 'does not relax it. Build wheels that agree with each other and name them in "builds" of the --sources file.'
 }
 
+/** Whether `folder` (which may not exist yet) is `root` or lies in it, links followed. */
+export function insideCheckout(root, folder) {
+  let known = folder
+  while (!existsSync(known) && dirname(known) !== known) known = dirname(known)
+  const path = relative(realpathSync(root), join(realpathSync(known), relative(known, folder)))
+  return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
+}
+
 /** The commit of a clean checkout; a changed or untracked file would make that commit a false record. */
 export function cleanCommit(role, checkout) {
   const status = spawnSync('git', ['-C', checkout, 'status', '--porcelain'], { encoding: 'utf8' })
@@ -104,6 +112,11 @@ export function unexpectedSkips(tap, { agent }) {
   return [...tap.matchAll(/^\s*ok \d+ - (.*?) # SKIP ?(.*)$/gm)]
     .map(([, name, reason]) => ({ name, reason }))
     .filter(({ reason }) => reason !== 'Windows only' && !(agent === undefined && reason.startsWith('OSO_AGENT_REPO ')))
+}
+
+/** The tests of a TAP report that failed and are marked `todo`: the runner counts them neither as failed nor in its exit code. */
+export function failedTodos(tap) {
+  return [...tap.matchAll(/^ *not ok \d+ - (.*?) # TODO\b.*$/gm)].map(([, name]) => name)
 }
 
 /** The browser tests a Playwright report did not run and this run had to: without an agent, the project Viewers may skip. */
@@ -150,6 +163,8 @@ async function main(argv) {
   const sources = Object.fromEntries(Object.entries(inputs).map(([role, input]) => [role, input.commit]))
   // A plan may be followed by its run in the same folder.
   if (options.out !== undefined && existsSync(options.out) && readdirSync(options.out).some(name => name !== 'plan.json')) throw new Refused(`--out ${options.out} is not empty`)
+  // Its files would count as local edits of this checkout at the end of the run.
+  if (options.out !== undefined && insideCheckout(root, options.out)) throw new Refused(`--out ${options.out} is inside this checkout; name a folder outside it`)
   const out = options.out ?? mkdtempSync(join(tmpdir(), 'os-optics-mains-'))
   const notRun = CHECKS.filter(name => !chosen(name))
   const plan = {
@@ -241,6 +256,11 @@ async function main(argv) {
     const report = existsSync(tap) ? readFileSync(tap, 'utf8') : ''
     for (const key of ['tests', 'pass', 'fail', 'skipped']) row[key] = Number(report.match(new RegExp(`^# ${key} (\\d+)$`, 'm'))?.[1] ?? NaN)
     requireTests(row)
+    const todos = failedTodos(report)
+    if (todos.length > 0) {
+      Object.assign(row, { ok: false, failed_todo: todos })
+      console.log(`FAILED ${name}: ${todos.length} failing tests are marked todo: ${todos.join('; ')}`)
+    }
     skipped.push(...unexpectedSkips(report, options).map(skip => ({ suite: name, ...skip })))
   }
   if (await prepare() && chosen('build') && (await npm('build', 'build')).ok) {

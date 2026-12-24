@@ -12,7 +12,7 @@ Owner-authorized Developers can [manage issues within their assignment](../AGENT
 
 No automatic suite starts on a pull request. Select the workflow and topic branch in Actions. For example, `gh workflow run workbench.yml --ref my-branch` requests plugin checks.
 
-- `workbench.yml` covers build, types, unit and integration tests, runtime pins and all browser specs.
+- `workbench.yml` covers build, types, unit and integration tests, runtime pins and all browser specs on Linux. With `-f platform=windows` it runs the build, unit, desktop and most integration tests on Windows instead, and with `-f platform=all` both.
 - `model-access.yml` exercises the pinned runtime against a loopback model stub.
 - `desktop.yml` checks the desktop patches against the upstream tag.
 

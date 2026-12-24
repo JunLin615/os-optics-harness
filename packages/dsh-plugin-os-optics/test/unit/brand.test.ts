@@ -230,7 +230,7 @@ test('the default workspace is reported as the registry stores it: the real path
     const real = join(root, 'real-data')
     mkdirSync(join(real, 'workspace'), { recursive: true })
     symlinkSync(real, join(root, 'link-data'))
-    assert.equal(defaultWorkspaceOf(join(root, 'link-data')), realpathSync(join(real, 'workspace')))
+    assert.equal(defaultWorkspaceOf(join(root, 'link-data')), realpathSync.native(join(real, 'workspace')))
     assert.equal(defaultWorkspaceOf(join(root, 'missing')), join(root, 'missing', 'workspace'))
   } finally {
     rmSync(root, { recursive: true, force: true })

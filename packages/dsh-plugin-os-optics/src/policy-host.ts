@@ -10,7 +10,8 @@
  *    the 0.3.0 profile mirror `designMode` once (`legacyModeMigration`, `legacyMarker`).
  * 3. **Agent Teams mode at creation**: an `agent/created` listener switches DSH Agent Teams on for a new root Session
  *    on the lead while the mode is Autonomous; a preset change on a blank Session before its first turn is decided
- *    again (`blankPresetChanged`). Resumed and running Sessions and the user's own toggle are left alone; a failure is
+ *    again (`blankPresetChanged`). A stored Session in which no turn ever started counts as new: after a restart New
+ *    session reuses it by resuming it. Other resumed and running Sessions and the user's own toggle are left alone; a failure is
  *    logged and never fails the Agent's creation. `agent-team.defaultEnabled` stays unset.
  */
 import { readTrial } from './farema.ts'
@@ -77,7 +78,10 @@ interface AgentPresets {
 }
 interface AgentTeams { setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void> }
 interface Subagents { rootOf(agent: Agent): Agent }
-interface Agents { get(id: string): Agent | undefined }
+interface Agents {
+  get(id: string): Agent | undefined
+  turnBoundaryOf(session: Session): { readonly openTurnStartSeq: number | null; readonly lastTurn: number }
+}
 
 type HostOn = {
   (event: 'agent/created', listener: (payload: { agent: Agent; source: string; signal?: AbortSignal }) => unknown): unknown
@@ -280,7 +284,7 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
 export function installTeamMode(ctx: PolicyHostContext, teamMode: () => ResolvedMode['mode']): void {
   ctx.inject<{ agentTeams: AgentTeams; agentPresets: AgentPresets; subagents: Subagents; agents: Agents }>(
     ['agentTeams', 'agentPresets', 'subagents', 'agents'], (child) => {
-    /** New root Sessions created in this Host that have not started a turn: the preset they were decided for. */
+    /** Root Sessions created or resumed in this Host in which no turn has started: the preset they were decided for. */
     const blank = new Map<string, { preset: string | undefined }>()
     /** The `team/mode` event the policy last wrote, per Session. */
     const ours = new Map<string, number>()
@@ -289,6 +293,10 @@ export function installTeamMode(ctx: PolicyHostContext, teamMode: () => Resolved
         ?? agent.session.header.agentPreset
     const isRoot = (agent: Agent): boolean => {
       try { return child.subagents.rootOf(agent) === agent } catch { return false }
+    }
+    const neverRan = (agent: Agent): boolean => {
+      const { openTurnStartSeq, lastTurn } = child.agents.turnBoundaryOf(agent.session)
+      return openTurnStartSeq === null && lastTurn === 0
     }
     const apply = async (agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void> => {
       await child.agentTeams.setEnabled(agent, enabled, signal)
@@ -303,11 +311,12 @@ export function installTeamMode(ctx: PolicyHostContext, teamMode: () => Resolved
     child.on('agent/created', async ({ agent, source, signal }) => {
       try {
         const origin = agent.session.header.origin
-        if (source !== 'startup' || origin === 'subagent' || !isRoot(agent)) return
+        const unused = source === 'resume' && neverRan(agent)
+        if ((source !== 'startup' && !unused) || origin === 'subagent' || !isRoot(agent)) return
         const preset = presetOf(agent)
         blank.set(agent.id, { preset })
         const { saved } = await savedTeamSelection(agent.session)
-        const action = newRootTeamMode({ mode: teamMode(), preset, source, origin, saved })
+        const action = newRootTeamMode({ mode: teamMode(), preset, source, unused, origin, saved })
         if (action === 'enable') await apply(agent, true, signal)
       } catch (error) {
         // A default, not a precondition: the Session starts with Team mode off.

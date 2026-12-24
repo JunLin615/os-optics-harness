@@ -15,13 +15,13 @@
  *    its own.
  * 3. A folder the launcher does not serve (one of OS Optics' own folders) is explained in that project, with what to
  *    do; no Viewer is started for it and the pane never sends the user back to the OS Optics workspace.
+ *    A project whose Viewer could not run offers Try again, and gets its Viewer once the cause is gone.
  * 4. First-run onboarding stays: the Start view a first start shows by itself (no model yet) is kept by New session.
  *
  * Screenshots go to OS_OPTICS_PROJECT_EVIDENCE when set, else to the test's output folder.
  */
-import { spawnSync } from 'node:child_process'
 import { test, expect, type Page } from '@playwright/test'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { leaveSidebar, openWorkbench, startRuntime, type Runtime } from './support.ts'
 import { en as wbEn } from '../../src/client/locales.ts'
@@ -140,28 +140,23 @@ test.describe('a project the user adds', () => {
     await page.screenshot({ path: shot('project-viewer-activity', info.outputDir) })
 
     // Its figure studio (a frame inside the Kit's page) saves through the workbench, the only way out of the sandbox.
-    const kitHasStudio = spawnSync(join(process.env.OS_OPTICS_KIT_VENV!, 'bin', 'os-optics-kit'), ['figure', '--help']).status === 0
-    if (kitHasStudio) {
-      await expect(kit.locator('#open-figure')).toBeEnabled({ timeout: 30_000 })
-      await kit.locator('#open-figure').click()
-      const studio = kit.locator('iframe[src*="figure.html"]').contentFrame()
-      await expect(studio.locator('#save-png')).toBeEnabled({ timeout: 30_000 })
-      await page.screenshot({ path: shot('project-viewer-figure', info.outputDir) })
-      const figure = page.waitForEvent('download')
-      await studio.locator('#save-png').click()
-      expect((await figure).suggestedFilename()).toMatch(/\.png$/)
-      expect(readFileSync(await (await figure).path()).subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'))
-      await page.waitForTimeout(1100) // one save a second
-      const layout = page.waitForEvent('download')
-      await studio.locator('#save-layout').click()
-      expect((await layout).suggestedFilename()).toMatch(/\.layout\.json$/)
-      expect(typeof JSON.parse(readFileSync(await (await layout).path(), 'utf8'))).toBe('object')
-      expect((await page.evaluate(() => (globalThis as any).__OS_OPTICS_WORKBENCH__.viewer())).rejected).toEqual({})
-      expect(page.context().pages(), 'no new window').toHaveLength(1)
-      await studio.locator('body').press('Escape')
-    } else {
-      info.annotations.push({ type: 'note', description: 'this Kit has no figure studio' })
-    }
+    await expect(kit.locator('#open-figure')).toBeEnabled({ timeout: 30_000 })
+    await kit.locator('#open-figure').click()
+    const studio = kit.locator('iframe[src*="figure.html"]').contentFrame()
+    await expect(studio.locator('#save-png')).toBeEnabled({ timeout: 30_000 })
+    await page.screenshot({ path: shot('project-viewer-figure', info.outputDir) })
+    const figure = page.waitForEvent('download')
+    await studio.locator('#save-png').click()
+    expect((await figure).suggestedFilename()).toMatch(/\.png$/)
+    expect(readFileSync(await (await figure).path()).subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'))
+    await page.waitForTimeout(1100) // one save a second
+    const layout = page.waitForEvent('download')
+    await studio.locator('#save-layout').click()
+    expect((await layout).suggestedFilename()).toMatch(/\.layout\.json$/)
+    expect(typeof JSON.parse(readFileSync(await (await layout).path(), 'utf8'))).toBe('object')
+    expect((await page.evaluate(() => (globalThis as any).__OS_OPTICS_WORKBENCH__.viewer())).rejected).toEqual({})
+    expect(page.context().pages(), 'no new window').toHaveLength(1)
+    await studio.locator('body').press('Escape')
 
     // Chat Only: this window's lease is given back at once, and the launcher stops the Viewer.
     await page.locator('[data-os-optics-view-button="chat"]').click()
@@ -194,6 +189,26 @@ test.describe('a project the user adds', () => {
     await expect(page.locator('[data-os-optics-viewer-home]')).toHaveCount(0)
     expect(existsSync(join(own.path, '.os-optics')), 'nothing was started or written there').toBe(false)
     await page.screenshot({ path: shot('project-refused-private', info.outputDir) })
+  })
+
+  test('a project whose Viewer could not run gets it with Try again, once the cause is gone', async ({}, info) => {
+    test.skip(!withViewers || process.platform === 'win32', projectViewersUnavailable() ?? 'POSIX folder permissions')
+    const shared = join(rt.root, 'shared')
+    mkdirSync(join(shared, 'bench'), { recursive: true })
+    chmodSync(shared, 0o777) // others can change it: the Kit refuses to keep a private address below it
+    const created = await rt.api('workspace', 'create', { path: join(shared, 'bench') })
+    await newSessionIn(page, { name: 'bench', workspaceId: created.workspace.workspaceId as string })
+    const retry = page.locator('[data-os-optics-project-retry]')
+    await expect(page.locator('[data-os-optics-viewer-text]')).toHaveText(wbEn['project.unprotected'], { timeout: 60_000 })
+    await expect(retry).toHaveText(wbEn['project.retry'])
+    await page.locator('.osw-overlay-details summary').click()
+    await expect(page.locator('[data-os-optics-project-reason]')).toBeVisible()
+    await page.screenshot({ path: shot('project-retry', info.outputDir) })
+    chmodSync(shared, 0o755)
+    await retry.click()
+    await expect(pane(page)).toHaveAttribute('data-os-optics-viewer-state', 'connected', { timeout: 60_000 })
+    await expect(retry).toHaveCount(0)
+    pids.push((JSON.parse(readFileSync(join(shared, 'bench', '.os-optics', 'run', 'viewer.json'), 'utf8')) as { pid: number }).pid)
   })
 })
 

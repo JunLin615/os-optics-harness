@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, TOOL_PARAMETERS, autoFields, autoRegister, clip, designCommand, designDir,
+  BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, TOOL_PARAMETERS, autoFields, autoRegister, clip, designDir,
   installDesignBinding, isDesignWrite, kitLogHead, listDesigns, matchDesigns, overridesBindingEnv, readDesign, runAction,
   type ActionDeps, type ActionRequest, type ActionResult, type Caller, type KitHeadRunner,
   legacyExists,
@@ -71,27 +71,6 @@ function tree(dir: string, node: string, branch = 'main'): void {
 }
 
 // ------------------------------------------------------------------------------------------------ classification
-
-test('design writes: Kit, Engine and workspace-script commands that change something; read-only verbs are not', () => {
-  for (const command of [
-    'os-optics-kit node commit project.json -m first', 'cd ws && os-optics-kit optimize spec.json',
-    'os-optics-kit team init --text "50 mm"', 'os-optics-kit live run p.json', 'python -m os_optics_kit sweep s.json',
-    'os-optics project run p.json --out-dir runs/a', 'python -m os_optics project evaluate p.json',
-    'os-optics workspace run', 'python scripts/evaluate.py --branch wide', 'python scripts/outcome.py write --status DELIVERED',
-    'echo ok; os-optics-kit node ref wide abcdef12', 'python -m os_optics_kit.live.adopt runs/a',
-    // every launcher of a Windows install (the run publisher recognises the same names)
-    'os-optics.cmd project run p.json --out-dir run', 'os-optics.bat project run p.json --out-dir run',
-    '& "C:\\OS Optics\\bin\\os-optics.ps1" project run p.json --out-dir run',
-    '& "C:/OS Optics/bin/os-optics.cmd" project run p.json --out-dir run', 'os-optics-kit.bat node commit p.json -m x',
-  ]) assert.equal(designCommand(command), true, command)
-  for (const command of [
-    'echo 什么是球差', 'ls -la', 'os-optics-kit --help', 'os-optics-kit node log', 'os-optics-kit node show HEAD',
-    'os-optics-kit node diff a b', 'os-optics-kit team status', 'os-optics-kit doctor', 'os-optics-kit skills show',
-    'os-optics-kit mode', 'os-optics-kit mode set user-directed', 'os-optics-kit summary runs/a', 'os-optics --version',
-    'os-optics doctor', 'os-optics results monitors runs/a', 'os-optics project run --help', 'os-optics catalog status',
-    'python scripts/outcome.py check', 'os-optics-kit live case list', 'cat os-optics-kit.md', 'os-optics-lens search 50mm',
-  ]) assert.equal(designCommand(command), false, command)
-})
 
 test('file tools write the design only inside the workspace (relative paths from the working directory)', () => {
   const ws = '/w/ws'
