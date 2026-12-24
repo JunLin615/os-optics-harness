@@ -6,6 +6,8 @@ review or rerun. Report known failures honestly. Fix new defects that prevent th
 and file useful follow-ups separately. Finish at the confirmed merge without waiting on CI.
 External contributions retain maintainer review. Publication needs separate authorization.
 
+Owner-authorized Developers can [manage issues within their assignment](../AGENTS.md#github-issues) without further approval.
+
 ## What a pull request runs
 
 No automatic suite starts on a pull request. Select the workflow and topic branch in Actions. For example, `gh workflow run workbench.yml --ref my-branch` requests plugin checks.
