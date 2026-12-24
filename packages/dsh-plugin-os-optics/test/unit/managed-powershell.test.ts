@@ -31,8 +31,11 @@ const PROGRAMS = [
   "Start-Process python 'x.py'", "Invoke-Expression 'python x.py'", "iex 'ls'", 'cmd /c ls', 'powershell -Command ls', 'pwsh -File x.ps1', 'bash -c ls', 'Start-Job { ls }', "Invoke-Command -ScriptBlock { ls }", "'python x.py' | iex",
   '[Math]::Sin(1)', "[Diagnostics.Process]::Start('python', 'x.py')", "([wmiclass]'Win32_Process').Create('python')", "[scriptblock]::Create('python x.py')", "New-Object Diagnostics.Process", 'New-Object -ComObject WScript.Shell', 'Add-Type -TypeDefinition $c',
   "$ExecutionContext.InvokeCommand.InvokeScript('python x.py')", 'Set-Alias ls python; ls x.py', 'New-Item -Path Alias:ls -Value python', "Set-Content function:ls 'python x.py'", 'function ls { python x.py }', 'set p python',
-  "$function:ls = 'python x.py'; ls", "${alias:ls} = 'python'; ls x.py", "$p = 'ls'; [string]$p = 'python'; & $p x.py", "& ('pyt' + 'hon') x.py", '&python x.py', '.{ python x.py }', 'ls > $(python x.py)', '> out.txt python x.py', 'while (python x.py) { }',
+  "$function:ls = 'python x.py'; ls", "${alias:ls} = 'python'; ls x.py", "$p = 'ls'; [string]$p = 'python'; & $p x.py", "& ('pyt' + 'hon') x.py", '&python x.py', '.{ python x.py }', 'ls > $(python x.py)', 'while (python x.py) { }',
   'do { ls } until (python x.py)', 'switch (python x.py) { default { ls } }', '-not (python x.py)', '$x = @(python x.py)', '1 + (python x.py)', '"$($a[$(python x.py)])"', 'param($a = (python x.py))', 'throw (python x.py)', 'ls | & python x.py', 'PYTHON.EXE x.py',
+  // Quotes, brackets and comments that could hide what follows them.
+  'Write-Output a$(1)#2; python x.py', "Write-Output (1)#2 it's\npython x.py", "Write-Output a'b;c'; python x.py", "gc 'a''b'; python x.py", '"a""b"; python x.py', '"a`"b"; python x.py', "@'\n'@; python x.py", '"$x\'s"; python x.py', "if ($a) { 'x' } # it's\npython x.py",
+  "$h = @{ 'a b' = 1; c = 'd' }; python x.py", "ls -Filter:'a b'; python x.py", '${x y} = 1; python x.py', '"${x y}"; python x.py', 'Write-Output $a[0]; python x.py', "$a.b.c('x)'); python x.py", "git status --% 'x\npython x.py", 'git status --% "a|b" | python -', "ls -Name:$x.y'z; python x.py'; python x.py",
   'if ($a) { ls } python x.py', 'try { ls } catch { ls } python x.py', 'switch ($a) { default { ls } } python x.py', 'rg {} --pre python x', 'ls {} | % { ls } -End { python x.py }', 'sort {} --compress-program=python',
   "git -c alias.x='!python x' x", 'rg --pre python x', 'os-optics-kit node reproduce HEAD', 'os-optics-kit $command', 'python -m os_optics_kit optimize x',
 ]

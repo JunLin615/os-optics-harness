@@ -107,6 +107,8 @@ const EXPRESSION = /[$'"([@!,+-]|\.?\d[\d.]*(?:e[+-]?\d+)?(?:[kmgtp]b|u?l|d)?(?!
 /** Words before a statement or a block of their own. The second kind counts only before a parenthesis. */
 const KEYWORD = /^(?:return|exit|throw|else|do|try|finally|begin|process|end)$/i
 const PAREN_KEYWORD = /^(?:if|elseif|while|until|for|foreach|param)$/i
+/** The rest of a line behind `--%`, which a program gets as it is. */
+const VERBATIM = /--%(?=\s)((?:"[^"\r\n]*"?|[^"|\r\n])*)/y
 /** Commands whose block ends them: a statement may follow it on the same line. */
 const BLOCK_KEYWORD = /^(?:catch|switch|default|trap|function|filter)$/i
 /** Stands among the words of a command for a script block it is given. Its commands are read as well. */
@@ -286,6 +288,10 @@ function parse(text: string, offset: number, depth: number, table = false): Node
       while (i + 1 < text.length && text[i + 1] !== '\n') i++
     } else if (c === ' ' || c === '\t' || c === '\r') {
       flushWord(i)
+    } else if (c === '-' && word === undefined && words.length > 0 && matchAt(VERBATIM, text, i) !== null) {
+      const raw = matchAt(VERBATIM, text, i)!
+      for (const each of raw[1]!.replaceAll('"', '').split(/\s+/).filter(Boolean)) words.push({ parts: [each], literal: false, start: offset + i, end: offset + i + raw[0].length })
+      i += raw[0].length - 1
     } else if (c === '{' && takesBlock(i)) {
       const end = closing(text, i)
       words.push({ parts: [BLOCK], literal: false, start: offset + i, end: offset + end + 1 })
