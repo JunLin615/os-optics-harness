@@ -222,7 +222,8 @@ export interface DiagnosticArgs {
   'job-source': { job: string; call: string | null; origin: 'team'; launched: readonly string[]; designs: readonly string[] }
   /** The project file the readings of a job belong to, by the digest of its content. Null when that is not known. */
   'job-design': { job: string; execution: string; design: string | null }
-  /** A shell call used the Kit without a job, for example to read a record. Its CPU time is not metered. */
+  /** A shell call used the Kit without a job, for example to read a record. Its CPU time is not metered. A line with several
+   *  different OS Optics commands gives one event for each, with the same `call`. */
   'kit-command': { call: string | null; launched: readonly string[] }
   /** The secretary replaced one part of the team's record. */
   record: { kind: RecordPart; sha256: string }

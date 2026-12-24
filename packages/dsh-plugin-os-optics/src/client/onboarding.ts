@@ -286,6 +286,21 @@ export function draftText(kind: DraftKind, t: (key: keyof WorkbenchDict) => stri
 }
 
 /**
+ * Whether a chat box already holds a draft's text, also with what the user filled in after its headings.
+ * @param held - the chat box's text.
+ * @param draft - the text of `draftText`.
+ */
+export function holdsDraft(held: string, draft: string): boolean {
+  let from = 0
+  for (const line of draft.split('\n')) {
+    const at = held.indexOf(line.trim(), from)
+    if (at < 0) return false
+    from = at + line.trim().length
+  }
+  return true
+}
+
+/**
  * Key of the Models page provider-card extension for every pi-ai route: the pi-ai adapter's row id
  * (`PI_AI_ADAPTER_NS` of the Models page; the unit tests compare them).
  */

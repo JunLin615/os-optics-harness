@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { classify, isStrategyDecision, storedShellCalls } from '../../src/team-observer.ts'
+import { classify, isStrategyDecision, storedShellCalls, withoutHelp } from '../../src/team-observer.ts'
+import { verdictOf } from '../../src/verdict-exit.ts'
 import { bothWays, renderedText, type Finished } from '../support/shell-results.ts'
 
 /** The Engine's summary: indented, `execution` early and `exit_contract` last (shortened; `pad` stands for the rest). */
@@ -124,6 +125,50 @@ test('after a restart a killed call is a failed one, as it was live', () => {
   assert.deepEqual(classify(call!, new Set()), { branches: [] })
 })
 
+test('PowerShell: the program that decides the exit code is found in the commands of Windows agents, and 1 stands for every failure', () => {
+  const pwsh = (command: string, exit: number, stdout: string) => ({ tool: 'pwsh', command, exit, stdout })
+  const optimize = `& "C:\\OS Optics\\bin\\os-optics-kit.cmd" optimize s.json --out o`
+  const spec = `@'\n{"note": "it's; | x"}\n'@ | Set-Content -Encoding ascii s.json`
+  const cases: [Finished, string][] = [
+    [pwsh(optimize, 1, kit('NO_FEASIBLE')), 'unmet-after-optimisation'],
+    // The Kit ended with 2.
+    [pwsh(optimize, 1, kit('STOPPED')), 'criteria'],
+    [pwsh(`${optimize}; exit $LASTEXITCODE`, 2, kit('STOPPED')), 'criteria'],
+    [pwsh(`${spec}\n${optimize}`, 1, kit('NO_FEASIBLE')), 'unmet-after-optimisation'],
+    [pwsh(`Set-Location C:\\work\\; if ($?) { ${RUN} }`, 1, engine()), 'engine'],
+    [pwsh("os-optics project run p.json `\r\n  --out-dir 'C:\\runs\\'", 1, engine()), 'engine'],
+    [pwsh("$s = Get-Content s.json -Raw | ConvertFrom-Json; $s.n = 3; $s | ConvertTo-Json | Set-Content s.json; os-optics-kit.exe optimize s.json", 1, kit('NO_FEASIBLE')), 'unmet-after-optimisation'],
+    [pwsh(`$env:PYTHONUTF8 = '1'; $py = 'C:\\v\\python.exe'; & $py -m os_optics project run p.json | Tee-Object run.log`, 1, engine()), 'engine'],
+    [pwsh(`${RUN} | Out-File old.log; ${RUN}`, 1, engine()), 'engine'],
+  ]
+  for (const [done, kind] of cases) assert.deepEqual(classified(done), { kind, branches: [] }, `${done.command} ${done.exit}`)
+  for (const done of [pwsh(`${RUN}; Get-Item none`, 1, engine()), pwsh(`Get-Content old.json; ${RUN}`, 1, engine()), pwsh(`${RUN}; ${RUN}`, 1, engine()), pwsh(`${RUN} | python x.py`, 1, engine()), pwsh(`$old = ${RUN}; $old; ${RUN}`, 1, engine()),
+    pwsh(`foreach ($i in 1..2) { ${RUN} }`, 1, engine()), pwsh(`${RUN} &\n${RUN}`, 1, engine()), pwsh(optimize, 1, ''), pwsh(optimize, 4, kit('NO_FEASIBLE')), pwsh(`Write-Output '${RUN}'`, 1, engine())]) {
+    assert.deepEqual(classified(done, ['a']), { branches: [] }, `${done.command} ${done.exit}`)
+  }
+})
+
+test('PowerShell: a long loop and deep nesting are read in a moment', () => {
+  const started = performance.now()
+  for (const body of ['a;'.repeat(60), 'a;'.repeat(3000)]) {
+    const line = `foreach ($a in 1..32) { foreach ($b in 1..32) { ${body} } }; ${RUN}`
+    assert.notEqual(verdictOf(line, 1, engine(), true), undefined)
+    assert.match(withoutHelp(line, 'pwsh'), /os-optics project run/)
+  }
+  assert.doesNotThrow(() => withoutHelp('"$('.repeat(8000), 'pwsh'))
+  assert.ok(performance.now() - started < 10_000)
+})
+
+test('a run after a Kit record on the same line counts, also when it missed its targets', () => {
+  const record = '{"status":"COMMITTED","node_id":"4ba9"}\n'
+  for (const [tool, command] of [['bash', `os-optics-kit node commit p.json -m x && ${RUN}`], ['pwsh', `os-optics-kit node commit p.json -m x; if ($?) { ${RUN} }`]] as const) {
+    assert.deepEqual(classified({ tool, command, exit: 1, stdout: record + engine() }), { kind: 'engine', branches: [] }, command)
+    // The run printed nothing: it failed.
+    assert.deepEqual(classified({ tool, command, exit: 1, stdout: record }), { branches: [] }, command)
+  }
+  assert.deepEqual(classified({ command: `os-optics-kit node show HEAD; ${RUN}`, exit: 1, stdout: engine() }), { branches: [] }, 'a shown node may hold such a document')
+})
+
 test('a program that PowerShell cut at `Select-Object -First N` did its work (exit 1, all N lines, no error)', () => {
   const lines = (n: number): string => Array.from({ length: n }, (_, i) => `line ${i}\r\n`).join('')
   const evaluate = 'os-optics project evaluate p.json'
@@ -132,7 +177,10 @@ test('a program that PowerShell cut at `Select-Object -First N` did its work (ex
     { command: `$env:X = '1'; & 'C:\\Program Files\\OS\\os-optics.cmd' project evaluate p.json | select -first 5`, exit: 1, stdout: lines(5) },
     { command: `python -m os_optics project evaluate p.json | Out-String -Stream | Select-Object -First:5`, exit: 1, stdout: lines(5), stderr: 'progress 3/4\n' },
   ]
-  for (const done of cut) {
+  // Records name the tool. Older ones may not.
+  const only = [{ tool: 'pwsh', command: `@'\nit's "\n'@ | Set-Content a.md\n${evaluate} | Where-Object { $_ -ne '' } | Select-Object -First 5`, exit: 1, stdout: lines(5) },
+    { tool: 'pwsh', command: `if ($?) { ${evaluate} --out 'C:\\r\\' | select -First 5 }`, exit: 1, stdout: lines(5) }]
+  for (const done of [...cut, ...cut.map(each => ({ ...each, tool: 'pwsh' })), ...only]) {
     for (const call of bothWays(done)) {
       assert.equal(call.ok, true, done.command)
       assert.equal(classify(call, new Set()).signal?.kind, 'engine', done.command)
@@ -149,5 +197,5 @@ test('a program that PowerShell cut at `Select-Object -First N` did its work (ex
     { command: `${evaluate} | Select-Object -First 5; Get-Item nothing`, exit: 1, stdout: lines(5) },
     { command: `Get-ChildItem | Select-Object -First 5; ${evaluate}`, exit: 1, stdout: lines(5) },
   ]
-  for (const done of failed) for (const call of bothWays(done)) assert.equal(call.ok, false, `${done.command} ${done.exit}`)
+  for (const done of [...failed, ...failed.map(each => ({ ...each, tool: 'pwsh' }))]) for (const call of bothWays(done)) assert.equal(call.ok, false, `${done.command} ${done.exit}`)
 })

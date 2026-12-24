@@ -42,6 +42,8 @@ export type DesignStopView =
     readonly stoppedHelpers: number | undefined
     /** When the Host recorded the stop (a durable stop names it; absent from an earlier Host). */
     readonly stoppedAt?: string | undefined
+    /** Background jobs of the conversation that still run (absent: none). */
+    readonly backgroundJobs?: number
   }
 
 /**
@@ -96,6 +98,7 @@ export function designStopView(status: StatusWithTime | undefined, stop: DesignS
     return {
       state: 'stopped', rootSessionId: status.rootSessionId, stoppedHelpers: lastStop?.counts.stopped,
       ...(status.stoppedAt === undefined ? {} : { stoppedAt: status.stoppedAt }),
+      ...((status.backgroundJobs ?? 0) > 0 ? { backgroundJobs: status.backgroundJobs! } : {}),
     }
   }
   return HIDDEN
@@ -159,16 +162,17 @@ export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView
   DesignStopControls & { refresh(): Promise<void>; dispose(): void } {
   let disposed = false
   let status: StatusWithTime | undefined
-  let stopAnswer: DesignStopAnswer | undefined
-  let busy = false
-  let error = false
+  /** What became of each conversation's stop request: the user may open another conversation before the answer. */
+  const stops = new Map<string, { readonly busy: boolean; readonly answer?: DesignStopAnswer | undefined; readonly error: boolean }>()
   let generation = 0
   let lastRead = 0
   const now = deps.now ?? Date.now
   const publish = (): void => {
     if (disposed) return
     const root = deps.root.getSnapshot()
-    const next = status !== undefined && status.rootSessionId === root ? designStopView(status, stopAnswer, busy, error) : HIDDEN
+    const last = root === undefined ? undefined : stops.get(root)
+    const next = status !== undefined && status.rootSessionId === root
+      ? designStopView(status, last?.answer, last?.busy ?? false, last?.error ?? false) : HIDDEN
     if (JSON.stringify(next) !== JSON.stringify(target.getSnapshot())) target.set(next)
     if (activityTarget !== undefined) {
       const activity = status !== undefined && status.rootSessionId === root ? designActivity(status) : undefined
@@ -184,29 +188,25 @@ export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView
     // A newer read or a stop decides; an unreadable answer keeps the last one.
     if (disposed || asked !== generation || answer?.kind !== 'status' || deps.root.getSnapshot() !== root) return
     status = answer
-    // The stop answer belongs to this stop only: once the user wrote again, it is history.
-    if (!answer.stopped && answer.activeCount === 0) stopAnswer = undefined
+    // The outcome belongs to this stop only: once the user wrote again, it is history.
+    if (!answer.stopped && answer.activeCount === 0 && stops.get(root)?.busy !== true) stops.delete(root)
     publish()
   }
   const stop = async (): Promise<void> => {
     const root = deps.root.getSnapshot()
-    if (disposed || root === undefined || busy) return
-    busy = true
-    error = false
+    if (disposed || root === undefined || stops.get(root)?.busy === true) return
+    const before = stops.get(root)?.answer
+    stops.set(root, { busy: true, answer: before, error: false })
     generation++
     publish()
     const answer = await call(deps.fetcher, 'stop', root)
-    busy = false
-    if (disposed) return
-    if (answer?.kind === 'stop') stopAnswer = answer
-    else error = true
+    stops.set(root, answer?.kind === 'stop' ? { busy: false, answer, error: false } : { busy: false, answer: before, error: true })
+    if (disposed || deps.root.getSnapshot() !== root) return
     publish()
     await refresh()
   }
   const offRoot = deps.root.subscribe(() => {
     status = undefined
-    stopAnswer = undefined
-    error = false
     publish()
     void refresh()
   })
@@ -219,7 +219,7 @@ export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView
   })
   const tick = (): void => {
     if (disposed || deps.root.getSnapshot() === undefined || !(deps.visible?.() ?? true)) return
-    const hot = busy || deps.activity.getSnapshot().running || status?.rootRunning === true
+    const hot = stops.get(deps.root.getSnapshot()!)?.busy === true || deps.activity.getSnapshot().running || status?.rootRunning === true
       || (status?.activeCount ?? 0) > 0 || status?.stopped === true
     if (hot || now() - lastRead >= (deps.idleMs ?? IDLE_REFRESH_MS)) void refresh()
   }
@@ -330,7 +330,7 @@ export function installDesignStopClient(faces: DesignStopClientFaces): DesignSto
 
 export type DesignStopT = (key: keyof DesignStopDict) => string
 
-export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount', n: number): string =>
+export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount' | 'stop.background', n: number): string =>
   t(`${base}.${n === 1 ? 'one' : 'other'}` as keyof DesignStopDict).replace('{n}', String(n))
 
 /** The bar's sentence for a view (exported for tests). */
