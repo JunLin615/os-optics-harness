@@ -304,7 +304,7 @@ CI does **not** prove:
 - compaction on real long sessions, or context limits enforced by a real server;
 - anything that needs a GPU or real credentials, including the real DeepSeek and catalog endpoints;
 - egress behaviour on a real air-gapped network;
-- GUI rendering of the composed profiles. The first run and the Models page are checked here through composition and catalog services. The workbench plugin's Playwright suite renders the Start view on the web runtime without these overlays. In the GUI presets, `ask_user_question` and plan mode remain composed; the zero-interaction proof here covers the headless profile.
+- GUI rendering of the composed profiles. The first run and the Models page are checked here through composition and catalog services. The workbench plugin's Playwright suite renders the Start view on the web runtime without these overlays. In the GUI presets, `ask_user_question` and plan mode remain composed; the zero-interaction proof here covers the headless profile, and the plugin's `unattended.spec.ts` covers a brief in the web workbench with these overlays.
 - the desktop profile and the `desktop` group (see [`desktop/README.md`](../desktop/README.md) for the desktop tests and the Linux smoke);
 - other operating systems.
 

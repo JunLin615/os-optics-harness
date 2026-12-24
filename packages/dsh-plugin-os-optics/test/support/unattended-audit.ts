@@ -43,7 +43,7 @@ export interface AuditEvidence {
   readonly projections: any
   /** Pending approvals/questions the workbench saw in any Session. */
   readonly observedInteractions: readonly unknown[]
-  /** Trusted input events in the DSH document after submission. */
+  /** Trusted input events in the DSH page after submission, the Viewer's frame included. */
   readonly inputsAfterSubmit: readonly unknown[]
   /** Open pages in the browser context (popups add pages). */
   readonly pages: number
