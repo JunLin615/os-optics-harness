@@ -10,7 +10,7 @@
  *    test/support/project-viewers.ts): that project gets its own Kit Viewer by itself; the workbench verifies and shows
  *    it (the Kit's Live page, scoped to this conversation), not the other workspace's: it waits honestly, then shows
  *    the conversation's own run once its agent runs one (`os-optics-kit live run ... --session`), whose figure studio
- *    saves its image and layout as workbench downloads. Chat Only gives it
+ *    saves its image and layout as workbench downloads, and is still open after a visit to Plugins. Chat Only gives it
  *    back (the process stops, its descriptor goes); Command Center brings a new one; the first workspace still shows
  *    its own.
  * 3. A folder the launcher does not serve (one of OS Optics' own folders) is explained in that project, with what to
@@ -156,6 +156,16 @@ test.describe('a project the user adds', () => {
     expect(typeof JSON.parse(readFileSync(await (await layout).path(), 'utf8'))).toBe('object')
     expect((await page.evaluate(() => (globalThis as any).__OS_OPTICS_WORKBENCH__.viewer())).rejected).toEqual({})
     expect(page.context().pages(), 'no new window').toHaveLength(1)
+
+    // A global page and back: the same document, with its open studio and what was typed there.
+    await studio.locator('#label').evaluate((el) => { (el as HTMLInputElement).value = 'my own label' })
+    await page.getByRole('button', { name: 'Plugins', exact: true }).click()
+    await expect(page.locator('[data-global-panel]')).toBeVisible()
+    await expect(workbench(page)).toHaveCount(0)
+    await page.locator(`[data-row-key="session:${session}"]`).click()
+    await leaveSidebar(page)
+    await expect(pane(page)).toHaveAttribute('data-os-optics-viewer-state', 'connected')
+    await expect(studio.locator('#label')).toHaveValue('my own label')
     await studio.locator('body').press('Escape')
 
     // Chat Only: this window's lease is given back at once, and the launcher stops the Viewer.

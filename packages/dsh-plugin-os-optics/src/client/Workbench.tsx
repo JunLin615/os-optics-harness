@@ -5,11 +5,11 @@
  *   `conversation` key, shadowing the runtime's conversation panel; see
  *   `workbench-seat.ts`), so every host navigation that shows a Session shows
  *   it. It owns the window-level chrome: header, view switch (in every view),
- *   presentation controls, chat card geometry, run status and the Viewer
- *   iframe pool. It never remounts when the focused Session changes, so
- *   cached Viewers keep their documents (and WebGL state); only a global page
- *   (Plugins, Schedules) replaces it, and it mounts again when a Session is
- *   picked. A view chosen while no Session is bound (no workspace) is kept in
+ *   presentation controls, chat card geometry and run status, and shows the
+ *   Viewer iframe pool. It never remounts when the focused Session changes;
+ *   only a global page (Plugins, Schedules) replaces it, and it mounts again
+ *   when a Session is picked. The pool outlives it (`viewer-keep.ts`), so
+ *   cached Viewers keep their documents (and WebGL state). A view chosen while no Session is bound (no workspace) is kept in
  *   component state only.
  * - Its session-maybe child follows the host's focused main Session and holds
  *   only the one embedded Conversation occurrence; it reports the focused
@@ -24,11 +24,11 @@ import type { WorkspaceSelectedHandler } from '@deepseek-ai/dsh-client-ui-conver
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
-import { frameDisplayable, VIEWER_POOL_CAPACITY, ViewerPool, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerState } from './viewer-pool.ts'
+import { VIEWER_POOL_CAPACITY, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerPool, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { computeInsets, DESIGN_SCOPE_CAPABILITY, LINEAGE_MAX, liveConversation, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
-import { boundaryDocument, FRAME_SANDBOX, mountViewer } from './viewer-frame.ts'
+import type { ViewerKeep, ViewerSeat } from './viewer-keep.ts'
 import type { Observable } from './observable.ts'
 import { trackRefusal, viewerPane, viewerRestarting, VIEWER_RESTART_GRACE_MS, type RefusalTrack, type WorkbenchDict } from './locales.ts'
 import { DESIGN_MODES, type DesignMode, type DesignModeView } from './design-mode.ts'
@@ -49,7 +49,7 @@ import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingCont
 import { DesignStopBar } from './DesignStopBar.tsx'
 import { MemoryNotice } from './MemoryNotice.tsx'
 import type { MemoryNoticeControls } from './memory-notice.ts'
-import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
+import type { ProjectViewerStatus } from './workspace-viewer-client.ts'
 import { PROJECT_SLOW_MS, projectViewerPane } from './project-viewer-pane.ts'
 import { conversationRunStatus, sessionRunStatus, type RunStatus } from './run-status.ts'
 import { RUN_OUTCOME_KEY, type RunOutcome } from '../run-outcome.ts'
@@ -93,11 +93,8 @@ export interface WorkbenchControls {
    * the workbench shows, moving the draft with `adopt` (the host's own `uiWorkspace` navigation).
    */
   openWorkspace: WorkspaceSelectedHandler
-  createPool(): ViewerPool
-  publishPool(pool: ViewerPool | undefined): void
-  /** A lease on the focused project's own Viewer, served by the OS Optics launcher (contract C10); one per pool. */
-  createViewerLease?(): WorkspaceViewerLease
-  publishViewerLease?(lease: WorkspaceViewerLease | undefined): void
+  /** The window's Viewer pool, its frames and its project lease. */
+  readonly viewer: ViewerKeep
   readonly t: WorkbenchT
   /** Plugin package version. */
   readonly version: string
@@ -262,36 +259,27 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     setLayoutRequest(n => n + 1)
   }, [workspacePath])
   // Chat Only is not a cover over the Viewer: this window then has no Viewer pool at all. Its frames (and the WebGL
-  // contexts, frame loops and nested Inspect frames inside them) unmount, its endpoint polling, probes and proof
-  // timers stop with `dispose`, and nothing (a focus change, a timer, a reconnect, a late promise) can mount a frame,
-  // because there is no pool to mount it. Another view creates one pool, which reads the endpoint and opens one frame.
+  // contexts, frame loops and nested Inspect frames inside them) go, its endpoint polling, probes and proof timers stop,
+  // its project lease is given back, and nothing (a focus change, a timer, a reconnect, a late promise) can load a
+  // frame, because there is no pool to load it. Another view creates one pool, which reads the endpoint and opens one
+  // frame.
   const chatOnly = !viewShowsViewer(activeLayout)
 
-  // ---- Viewer pool: one per mounted panel (per window) while a view shows the Viewer ----
-  const pool = useMemo(() => (chatOnly ? undefined : controls.createPool()), [controls, chatOnly])
+  // ---- The window's Viewer: kept while this panel is not mounted, released by Chat Only ----
+  const seat = useMemo(() => (chatOnly ? undefined : controls.viewer.open()), [controls, chatOnly])
+  const pool = seat?.pool
+  const lease = seat?.lease
+  useLayoutEffect(() => { if (chatOnly) controls.viewer.close() }, [controls, chatOnly])
   useEffect(() => {
     if (pool === undefined) return undefined
-    controls.publishPool(pool)
     // Viewers post to their boundary window, never here: whatever arrives here
     // (forgeries, other frames, a Viewer posting to `top`) is counted and dropped.
     const onMessage = (event: MessageEvent): void => { pool.handleMessage(event, window) }
     window.addEventListener('message', onMessage)
-    pool.start()
-    return () => {
-      window.removeEventListener('message', onMessage)
-      pool.dispose()
-      controls.publishPool(undefined)
-    }
-  }, [controls, pool])
+    return () => { window.removeEventListener('message', onMessage) }
+  }, [pool])
   useEffect(() => { pool?.focus(viewerTarget) }, [pool, viewerTarget])
   const viewer = useObservable(pool?.snapshot ?? NO_VIEWER)
-  // ---- Project Viewer lease (C10): held with the pool, so Chat Only gives it back at once ----
-  const lease = useMemo(() => (pool === undefined ? undefined : controls.createViewerLease?.()), [controls, pool])
-  useEffect(() => {
-    if (lease === undefined) return undefined
-    controls.publishViewerLease?.(lease)
-    return () => { lease.dispose(); controls.publishViewerLease?.(undefined) }
-  }, [controls, lease])
   useEffect(() => { lease?.focus(focus.target) }, [lease, focus.target])
   const projectViewer = useObservable(lease?.status ?? NO_PROJECT_VIEWER)
   const visible = viewer.entries.find(e => e.url === viewer.visibleUrl)
@@ -776,7 +764,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
             onKeyDown={onCornerKey}
           />
         </aside>
-        {pool === undefined
+        {seat === undefined
           ? null
           : (
             <>
@@ -794,7 +782,8 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 onKeyDown={onSeparatorKey}
               />
               <ViewerPoolView
-                pool={pool}
+                keep={controls.viewer}
+                seat={seat}
                 snapshot={viewer}
                 visible={visible}
                 t={t}
@@ -802,7 +791,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 home={product?.state === 'ready' ? product.info.defaultWorkspace ?? undefined : undefined}
                 onboarding={controls.onboarding}
                 project={projectViewer}
-                onProjectRetry={lease === undefined ? undefined : () => { lease.retry() }}
+                onProjectRetry={() => { seat.lease.retry() }}
                 activity={activityText}
               />
             </>
@@ -986,13 +975,10 @@ function AboutPanel({ t, version, product, snapshot, visible, diagnostics, onClo
 /** How long the pane says that a save from the Viewer was not made. */
 const SAVE_NOTICE_MS = 6000
 
-/**
- * The per-window pool of same-page loopback iframes plus the state overlay.
- * Entries render in insertion order and are only hidden, never moved, so a
- * cached Viewer keeps its document when it becomes visible again.
- */
-function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboarding, project, onProjectRetry, activity }: {
-  pool: ViewerPool
+/** The Viewer pane: the window's pool of same-page loopback iframes (`viewer-frames.ts`) plus the state overlay. */
+function ViewerPoolView({ keep, seat, snapshot, visible, t, viewerRef, home, onboarding, project, onProjectRetry, activity }: {
+  keep: ViewerKeep
+  seat: ViewerSeat
   snapshot: PoolSnapshot
   visible: PoolEntry | undefined
   t: WorkbenchT
@@ -1003,11 +989,19 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
   /** What the OS Optics launcher says about the focused project's own Viewer (C10), when known. */
   project?: ProjectViewerStatus | undefined
   /** Have the launcher try that Viewer again. */
-  onProjectRetry?: (() => void) | undefined
+  onProjectRetry: () => void
   /** The team activity line (Command Center, before the first scene), when something runs. */
   activity?: string | undefined
 }): ReactNode {
   const { state } = snapshot
+  const framesRef = useRef<HTMLDivElement | null>(null)
+  // A layout effect: its cleanup runs while the pane is still in the document, so the frames can leave it alive.
+  useLayoutEffect(() => {
+    keep.show(framesRef.current!)
+    return () => { keep.leave() }
+  }, [keep, seat])
+  const title = t('viewer.title')
+  useLayoutEffect(() => { seat.frames.setTitle(title) }, [seat, title])
   const workspaces = useSyncExternalStore(onboarding.workspaces.subscribe, onboarding.workspaces.getSnapshot)
   // Workspaces whose Viewer was connected earlier in this page, and since when it is gone (only the OS Optics
   // workspace's Viewer is restarted, by the launcher; see viewerRestarting).
@@ -1084,9 +1078,7 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
       data-os-optics-pool-size={snapshot.entries.length}
       data-os-optics-project-viewer={aboutProject ? `${project.service}:${project.state ?? ''}` : ''}
     >
-      {snapshot.entries.map(entry => (
-        <PoolFrame key={entry.url} pool={pool} entry={entry} selected={entry.url === visible?.url} t={t} />
-      ))}
+      <div ref={framesRef} />
       <p className="osw-save-notice" role="status" data-os-optics-save-notice="" hidden={!noticeShown}>{noticeShown ? t('viewer.saveNotMade') : ''}</p>
       {activity === undefined
         ? null
@@ -1107,7 +1099,7 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
           : null}
         {pane.hint !== undefined ? <span className="osw-overlay-hint" data-os-optics-viewer-hint="">{t(pane.hint)}</span> : null}
         {slow ? <span className="osw-overlay-status" role="status" data-os-optics-project-slow="">{t('project.slow')}</span> : null}
-        {projectPane?.retry === true && onProjectRetry !== undefined
+        {projectPane?.retry === true
           ? <button type="button" className="osw-reset" data-os-optics-project-retry="" onClick={onProjectRetry}>{t('project.retry')}</button>
           : null}
         {offerHome && homeRow !== undefined
@@ -1127,86 +1119,6 @@ function ViewerPoolView({ pool, snapshot, visible, t, viewerRef, home, onboardin
           )
           : null}
       </div>
-    </div>
-  )
-}
-
-function relayNonce(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(18))
-  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
-}
-
-/**
- * One pooled Viewer: a boundary iframe (same origin as DSH, never scriptable
- * by the Viewer) whose CSP `frame-src` names only the approved Viewer origin,
- * and inside it the Viewer iframe. See viewer-frame.ts for what the browser
- * enforces there.
- */
-function PoolFrame({ pool, entry, selected, t }: { pool: ViewerPool; entry: PoolEntry; selected: boolean; t: WorkbenchT }): ReactNode {
-  const { url, origin, frameKey } = entry
-  // A frame is displayed only once its current document proved the instance and
-  // secret its descriptor names. A lost Viewer whose document had proved itself
-  // stays visible, dimmed by the overlay; one that never did is not shown at all.
-  const visible = selected && frameDisplayable(entry)
-  // A fresh relay nonce for every boundary document (every frame generation).
-  const srcDoc = useMemo(() => boundaryDocument(origin, relayNonce()), [origin, frameKey])
-  const title = t('viewer.title')
-  const onLoad = useCallback((event: { currentTarget: HTMLIFrameElement }) => {
-    const boundary = event.currentTarget
-    // Only the boundary document counts, never the initial about:blank before `srcdoc` is assigned (see `detach`).
-    if (boundary.contentDocument?.URL !== 'about:srcdoc') return
-    if (boundary.dataset.osOpticsMounted !== undefined) return
-    boundary.dataset.osOpticsMounted = ''
-    const mounted = mountViewer(boundary, url, title, {
-      onBlocked: (blocked) => { pool.frameBlocked(url, frameKey, 'navigation-blocked', blocked) },
-      onMessage: (message, receiver) => { pool.handleMessage(message, receiver) },
-      // Every document the Viewer iframe loads is challenged again.
-      onLoad: () => { pool.frameLoaded(url, frameKey) },
-    })
-    if (mounted.ok) pool.attachFrame(url, frameKey, mounted.handle)
-    else pool.frameBlocked(url, frameKey, 'boundary-unavailable', mounted.reason)
-  }, [pool, url, frameKey, title])
-  const boundaryRef = useRef<HTMLIFrameElement | null>(null)
-  const detach = useCallback((element: HTMLIFrameElement | null) => {
-    boundaryRef.current = element
-    if (element === null) {
-      pool.attachFrame(url, frameKey, null)
-      return
-    }
-    // Loopback ports share the DSH page's site and host cookies: the boundary
-    // and every frame below it use an ephemeral, cookie-less partition, so the
-    // DSH session cookie is never sent to (or readable by) whatever listens
-    // there. `credentialless` is set through the DOM, as viewer-frame.ts does,
-    // because React 18 renders it only as a string and React 19 only as a
-    // boolean; and before `srcdoc`, because the browser reads it when a
-    // navigation starts.
-    if (!element.hasAttribute('credentialless')) element.setAttribute('credentialless', '')
-    if (element.getAttribute('srcdoc') !== srcDoc) element.srcdoc = srcDoc
-  }, [pool, url, frameKey, srcDoc])
-  // The Viewer iframe is built once per boundary; keep its accessible title in step with the locale.
-  useEffect(() => {
-    const inner = boundaryRef.current?.contentDocument?.querySelector('iframe')
-    if (inner != null && inner.title !== title) inner.title = title
-  }, [title])
-  return (
-    <div className="osw-pool-slot" data-os-optics-pool-entry={url} data-visible={visible ? 'true' : 'false'} aria-hidden={!visible}>
-      <iframe
-        key={frameKey}
-        ref={detach}
-        onLoad={onLoad}
-        title={title}
-        tabIndex={visible ? undefined : -1}
-        {...(selected ? { 'data-os-optics-viewer-frame': '' } : {})}
-        data-os-optics-pool-frame={frameKey}
-        data-os-optics-viewer-url={url}
-        // Same flags as the Viewer iframe inside it, which can never exceed
-        // them: own origin (needed for the origin check) and scripts only. No
-        // popups, no top navigation, no forms, no modals.
-        sandbox={FRAME_SANDBOX}
-        // `credentialless` and `srcdoc` are set in `detach`, in that order.
-        referrerPolicy="no-referrer"
-        allow=""
-      />
     </div>
   )
 }

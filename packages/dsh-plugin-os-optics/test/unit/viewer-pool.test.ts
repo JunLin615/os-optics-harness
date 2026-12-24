@@ -985,11 +985,6 @@ test('Viewer messages are accepted only on their own boundary window', async () 
   // A stale handle (older generation) cannot replace the current one.
   h.pool.attachFrame(url, 0, { window: {}, receiver: {}, post: () => true })
   assert.equal(h.receive(selection), true)
-  // Detaching an older generation keeps the current handle.
-  h.pool.attachFrame(url, 0, null)
-  assert.equal(h.receive(selection), true)
-  h.pool.attachFrame(url, h.frameKeyOf(url), null)
-  assert.equal(h.receive(selection), false)
 })
 
 test('a redirect re-probe does not clear a navigation block that arrived while it ran', async () => {
@@ -2033,4 +2028,21 @@ test('C9: the example a Viewer announces in ready is kept on its entry, and a la
   assert.deepEqual(h.entryOf(url)?.example, { name: example.name, title: example.title, titleZh: example.title_zh })
   assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data: ready({}) }), true)
   assert.equal(h.entryOf(url)?.example, undefined)
+})
+
+test('a paused pool reads nothing and keeps its entries; start goes on', async () => {
+  let reads = 0
+  const pool = new ViewerPool({ readEndpoint: async () => { reads += 1; return { kind: 'ok', text: endpointText(54900, 'a') } }, probe: async () => 'alive', pollMs: 1 })
+  const reached = async (count: number) => { while (reads < count) await new Promise(resolve => setTimeout(resolve, 1)) }
+  pool.start()
+  pool.focus({ sessionId: 'A' })
+  await reached(3)
+  pool.pause()
+  const before = reads
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(reads, before)
+  assert.equal(pool.snapshot.getSnapshot().entries.length, 1)
+  pool.start()
+  await reached(before + 3)
+  pool.dispose()
 })

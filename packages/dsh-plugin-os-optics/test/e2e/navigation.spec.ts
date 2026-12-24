@@ -10,7 +10,8 @@
  * 4. New session reusing the current blank keeps the workbench; another workspace opens in its stored Chat Only,
  *    without a Viewer frame or endpoint read;
  * 5. an older Session opened from the sidebar search shows in the workbench;
- * 6. Plugins and Settings are never taken over (no Viewer work behind Plugins); a Session row returns to the workbench;
+ * 6. Plugins and Settings are never taken over (no Viewer work behind Plugins); a Session row returns to the workbench
+ *    and the same Viewer document, which was out of reach of the keyboard meanwhile;
  * 7. there is no "OS Optics" panel row; the More menu's import shows the workbench from Plugins;
  * 8. archiving the current Session leaves the workbench (no Session), not the runtime's own conversation;
  * 9. (in 3) the view switch in all three views;
@@ -136,18 +137,18 @@ async function watchLeaving(page: Page, sessionId: string): Promise<EndpointRead
 }
 
 /**
- * After leaving the workbench of `sessionId` (see `watchLeaving`): wait until the page has no Viewer pool, watch
- * `quietMs` more; then no read may be for another Session (the workspace now shown or hidden) at any time, no read may
+ * After leaving the workbench of `sessionId` (see `watchLeaving`): wait until the page has no Viewer pool (`released`),
+ * watch 3 s more; then no read may be for another Session (the workspace now shown or hidden) at any time, no read may
  * come later than TEARDOWN_GRACE_MS after the switch the user saw (polling into Chat Only or behind Plugins, however
  * late the product tears its Viewer down), and none once the outgoing Viewer is gone.
  */
-async function leftWithoutReads(page: Page, reads: EndpointReadWatch, sessionId: string, what: string, quietMs = 3000): Promise<void> {
+async function leftWithoutReads(page: Page, reads: EndpointReadWatch, sessionId: string, what: string, released = expectNoViewerPool): Promise<void> {
   const leftAt = await page.evaluate(() => (globalThis as { __osoLeftAt?: number }).__osoLeftAt)
   expect(leftAt, 'the page saw its workbench switch away from the outgoing Session').toBeDefined()
   const switched = leftAt! - reads.started
-  await expectNoViewerPool(page)
+  await released(page)
   const gone = reads.count()
-  await page.waitForTimeout(quietMs)
+  await page.waitForTimeout(3000)
   reads.stop()
   const all = reads.reads()
   const describe = (list: readonly EndpointRead[]) => list.map(r => ({ ...r, outgoing: r.sessionId === sessionId, afterSwitchMs: r.at - switched }))
@@ -319,16 +320,28 @@ test('an older Session opened from the sidebar search shows in the workbench', a
 
 test('Plugins and Settings stay until the user leaves them, with no Viewer work behind Plugins; a Session row returns to the workbench', async ({ browser }, info) => {
   const page = await newPage(browser)
-  const sessionId = await openWorkbench(page, rt, { viewer: 'any' })
-  // The workbench's Viewer polls until Plugins takes it down; its last reads before that are not behind Plugins.
+  await openWorkbench(page, rt, { viewer: 'any' })
+  await newSessionIn(page, { name: 'workspace', path: rt.workspace, workspaceId: rt.registration.workspace.workspaceId, viewer: rt.viewer })
+  const sessionId = (await workbench(page).getAttribute('data-session-id'))!
+  await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-state', 'connected', { timeout: 20_000 })
+  await visibleFrame(page).evaluate((el) => { (el as unknown as { __osMark: string }).__osMark = 'kept' })
+  const loadedBefore = loads(rt.viewer)
+  const size = await visibleFrame(page).boundingBox()
+  // The workbench's Viewer polls until Plugins covers it; its last reads before that are not behind Plugins.
   const reads = await watchLeaving(page, sessionId)
   await page.getByRole('button', { name: 'Plugins', exact: true }).click()
   await expect(page.locator('[data-global-panel]')).toBeVisible()
   await expect(workbench(page)).toHaveCount(0)
-  await leftWithoutReads(page, reads, sessionId, 'behind Plugins')
+  await leftWithoutReads(page, reads, sessionId, 'behind Plugins', async () => {
+    await expect.poll(() => page.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__!.viewer() === undefined)).toBe(true)
+  })
   await expect(page.locator('[data-global-panel]')).toBeVisible()
   await expect(workbench(page)).toHaveCount(0)
-  await expect(page.locator('[data-os-optics-viewer-frame]')).toHaveCount(0)
+  // The Viewer waits off the screen at its size, and takes no focus.
+  const parked = page.locator('[data-os-optics-viewer-parked]')
+  await expect(parked).not.toBeInViewport()
+  expect(await parked.boundingBox()).toMatchObject({ width: size!.width, height: size!.height })
+  expect(await parked.locator('iframe').evaluate((el) => { el.focus(); return document.activeElement === el })).toBe(false)
   await page.screenshot({ path: shotPath('nav-06-plugins', info.outputDir) })
 
   await page.getByRole('button', { name: 'Account menu' }).click()
@@ -344,6 +357,14 @@ test('Plugins and Settings stay until the user leaves them, with no Viewer work 
   await sessionRow(page, sessionId).click()
   await leaveSidebar(page)
   await expectWorkbench(page, sessionId)
+  await expect(page.locator('[data-os-optics-viewer-state]')).toHaveAttribute('data-os-optics-viewer-authenticated', 'true')
+  await expect(parked).toHaveCount(0)
+  expect(await visibleFrame(page).evaluate(el => (el as unknown as { __osMark?: string }).__osMark), 'the same iframe element').toBe('kept')
+  expect(loads(rt.viewer), 'no Viewer reload').toBe(loadedBefore)
+  // It polls again, and Chat Only still releases it.
+  await watchLeaving(page, sessionId)
+  await viewButton(page, 'chat').click()
+  await expectNoViewerPool(page)
   await page.context().close()
 })
 

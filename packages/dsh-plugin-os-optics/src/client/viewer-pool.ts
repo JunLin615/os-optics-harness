@@ -419,6 +419,8 @@ export class ViewerPool {
   private focusAbort: AbortController | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   private running = false
+  /** Counts `start` and `pause`: a loop goes on only while it is the last one. */
+  private loops = 0
   private ticking: Promise<void> | undefined
   private contextCounter = 0
   /** Descriptor last read for the current focus. */
@@ -456,19 +458,25 @@ export class ViewerPool {
     this.snapshot = this.cell
   }
 
-  /** Start polling. Idempotent. */
+  /** Start polling, or go on after `pause`. Idempotent. */
   start(): void {
     if (this.running || this.abort.signal.aborted) return
     this.running = true
-    void this.loop()
+    void this.loop(++this.loops)
+  }
+
+  /** Stop polling until `start`: the workbench panel is not mounted. The entries and their frames stay. */
+  pause(): void {
+    this.running = false
+    this.loops++
+    clearTimeout(this.timer)
   }
 
   /** Stop polling and abort in-flight reads. */
   dispose(): void {
-    this.running = false
+    this.pause()
     this.abort.abort()
     this.focusAbort?.abort()
-    if (this.timer !== undefined) clearTimeout(this.timer)
     this.pendingSave?.cancel()
     this.pendingSave = undefined
     this.frames.clear()
@@ -525,17 +533,13 @@ export class ViewerPool {
   }
 
   /**
-   * Bind one entry's mounted boundary (or unbind it with null when it unmounts).
+   * Bind one entry's mounted boundary.
    * @param url - the entry URL.
    * @param frameKey - the iframe generation the handle belongs to; a stale generation is ignored.
    * @param handle - the Viewer window, the boundary window it posts to, and the relay.
    */
-  attachFrame(url: string, frameKey: number, handle: ViewerFrameHandle | null): void {
+  attachFrame(url: string, frameKey: number, handle: ViewerFrameHandle): void {
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
-    if (handle === null) {
-      if (entry === undefined || entry.frameKey === frameKey) this.frames.delete(url)
-      return
-    }
     if (entry === undefined || entry.frameKey !== frameKey || this.abort.signal.aborted) return
     this.frames.set(url, handle)
   }
@@ -1196,15 +1200,14 @@ export class ViewerPool {
     this.cell.update(s => ({ ...s, boundaryBlocks: [...s.boundaryBlocks, { url, kind, blocked: value, at }].slice(-BLOCK_LIMIT) }))
   }
 
-  private async loop(): Promise<void> {
-    if (this.abort.signal.aborted) return
+  private async loop(id: number): Promise<void> {
     await this.tick()
-    if (this.abort.signal.aborted) return
+    if (id !== this.loops) return
     if (this.now() - this.lastRelease >= HIDDEN_PROBE_MS) {
       this.lastRelease = this.now()
       void this.releaseStopped()
     }
-    this.timer = setTimeout(() => { void this.loop() }, this.pollMs)
+    this.timer = setTimeout(() => { void this.loop(id) }, this.pollMs)
   }
 
   private async tick(): Promise<void> {

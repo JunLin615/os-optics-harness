@@ -8,7 +8,7 @@
  *   workspace stops renewing the old lease, which ends by itself after LEASE_TTL_MS (a quick return finds the Viewer
  *   still running).
  * - `retry()`: the launcher gave up on this project's Viewer and the user asks for another try.
- * - `dispose()`: the pool goes away (Chat Only, the panel unmounts): the lease is given back at once, so this
+ * - `dispose()`: the pool goes away (Chat Only): the lease is given back at once, so this
  *   window's project Viewer stops unless another window still shows the project.
  *
  * Nothing here reads or trusts a Viewer: the pool still reads and verifies the descriptor the launcher's Viewer
