@@ -131,6 +131,9 @@ for (const { profile, groups } of CASES) {
       // A patch row replaces the whole config, so any other value the runtime's row sets must survive unchanged.
       assert.deepEqual(row(rows, 'ui-settings-models').config, { ...row(baseRows, 'ui-settings-models').config, credentialOnboarding: false },
         'the automatic credential step is off and the rest of the Models row is the runtime\'s')
+      // A computer with no network still reaches its own Host; whatever else the runtime's row sets survives.
+      const connection = row(baseRows, 'connection')
+      assert.deepEqual(row(rows, 'connection'), { ...connection, config: { ...connection.config, recovery: { followBrowserNetwork: false } } })
     }
 
     const lan = groups.includes('lanOnly')
