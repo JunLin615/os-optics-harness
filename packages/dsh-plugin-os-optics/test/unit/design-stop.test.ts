@@ -99,6 +99,20 @@ function runtime() {
   }
 }
 
+test('a lead that the notice of its ended command wakes for a moment is reported as stopped', async () => {
+  const rt = runtime()
+  const lead = rt.agent('lead')
+  let waits = 0
+  lead.whenIdle = async () => {
+    waits += 1
+    if (waits > 1) return
+    lead.status = 'running'
+    setTimeout(() => { lead.status = 'idle' }, 5)
+  }
+  const answer = (await stopDesign({ ...rt.deps, settleMs: 2000 }, 'lead')).body as DesignStopAnswer
+  assert.equal(answer.root, 'stopped')
+})
+
 test('the record: written by a stop, gates the tree, lifted only by the user\'s new message to the lead', () => {
   const stops = new DesignStops(() => 42)
   stops.stop('lead', ['c1', 'g1'], ['queued-1'])
