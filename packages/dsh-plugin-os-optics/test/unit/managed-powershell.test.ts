@@ -3,7 +3,7 @@ import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { cmdletOf, readPowerShell } from '../../src/team-control/powershell-rules.ts'
-import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellRefusal } from '../../src/team-control/shell-rules.ts'
+import { inspectionRefusal, kitUse, launched, launches, portfolioRefusal, shellRefusal } from '../../src/team-control/shell-rules.ts'
 
 /** Ordinary file work. */
 const FILES = [
@@ -19,6 +19,7 @@ const FILES = [
   "switch ($x) { 'a' { ls } default { pwd } }", "Get-ChildItem | Select-Object Name, @{Name='KB'; Expression={ [int]($_.Length / 1KB) }} | Format-Table -AutoSize", '$h = @{ a = 1; b = "x" }; $h.Keys',
   "[IO.File]::WriteAllText(\"$PWD\\a.txt\", 'x', (New-Object System.Text.UTF8Encoding $false))", '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Content -Encoding UTF8 a.md', "(Get-Content a.txt) -replace 'a b','c' | Set-Content a.txt",
   "$s.Replace('a b','c'); ls", 'Get-ChildItem [a-z]*.json 2>$null', '# python x.py\nls # python y', '<# python x.py\n it\'s #> ls', 'git status --short; git -C sub log -3', "git commit -m \"the lens's edge\"", "git commit -m 'alias: x'",
+  "$p = 'ls'; if ($a) { $n = 'x' }; & $p", "$p = 'ls'; if ($a) { $p = 'ls' }; & $p", "if ($a) { $p = 'ls'; & $p }", "try { ls } finally { $p = 'ls' }; & $p", 'if ($a) { ls | sort } else { ls }',
   'findstr /s edge *.md', 'where.exe python', 'Get-Command python', '1..3 | ForEach-Object { "r$_" }', "Write-Output 'python x.py'", '$env:LC = "C"; ls', 'Rename-Item a b; Get-FileHash b', '"$(Get-Date) done"',
   'Get-ChildItem | Select-Object Name,\n  Length', 'Copy-Item a, # both\n  b out', "switch ($x) { json { ls } *.md { pwd } 'b' { 'x' } { $_ -gt 1 } { ls } default { ls } }", 'switch($x)\n{\n  a { ls }\n}', '$i += 1; $s += $_.Length; $all += Get-Content a',
   "Set-Content a.md 'Function: imaging lens'", "Select-String 'function:' a.js", 'ls | Select-Object @{n="KB"; e={ [math]::Round($_.Length / 1KB, 1) }}', "'a,b'.Split(',', [StringSplitOptions]::RemoveEmptyEntries)", 'if (-not(Test-Path a)) { ls }',
@@ -41,6 +42,9 @@ const PROGRAMS = [
   'if ($a) { ls } python x.py', 'try { ls } catch { ls } python x.py', 'switch ($a) { default { ls } } python x.py', 'rg {} --pre python x', 'ls {} | % { ls } -End { python x.py }', 'sort {} --compress-program=python',
   "git -c alias.x='!python x' x", 'rg --pre python x', 'os-optics-kit node reproduce HEAD',
   '1.exe x.py', "[Math]::'Sin'(1)", '[Math]::$m(1)', '[Math]::Round([Math]::Exp(1))', '[Math]::Sin[int](1)', '$x += python x.py', "$p = 'ls'; $p += 'x'; & $p", "$p = 'ls' | % { 'python' }; & $p x.py", "$p = 'ls'; Set-Content variable:p python; & $p x.py",
+  // A value that only one way through the text sets.
+  "$p = 'ls'; if ($a) { $p = 'python' } else { $p = 'ls' }; & $p x.py", "$p = 'python'; if ($a) { $p = 'ls' }; & $p x.py", "$p = 'python'; try { $p = 'ls' } catch { }; & $p x.py", "$p = 'python'; Get-Item a | % { $p = 'ls' }; & $p x.py",
+  "$p = 'ls'; while ($a) { & $p x.py; $p = 'python' }", "$p = 'python'; foreach ($i in Get-Item a) { $p = 'ls' }; & $p x.py", "$p = 'python'; switch ($a) { b { $p = 'ls' } }; & $p x.py", "foreach ($p in 'python','ls') { break }; & $p x.py",
   "Write-Output 'a,'\npython x.py", 'Write-Output a,\n (python x.py)', 'switch ($x) { a { python { ls } } }', 'switch ($x) { { python x } { ls } }', 'switch ($x) { a { ls } }; python { ls }', 'switch ($x) { a { ls } } python x.py',
  'os-optics-kit $command', 'python -m os_optics_kit optimize x',
 ]
@@ -72,6 +76,11 @@ describe('PowerShell in a managed run', () => {
     assert.equal(rule('os-optics-kit node portfolio event receipt', true), 'HOST_ONLY')
     for (const command of [`@'\nThe lead runs: ${close}\n'@ | Set-Content note.md`, `Write-Output '${close}'`, 'os-optics-kit node portfolio list']) assert.equal(rule(command, false), undefined, command)
     for (const command of ['powershell '.repeat(400) + 'x', 'iex '.repeat(400) + 'x']) assert.equal(rule(command, false), undefined)
+    // The verb may be the lead's or the host's.
+    for (const command of ["if ($a) { $v = 'close' } else { $v = 'list' }; os-optics-kit node portfolio $v", 'os-optics-kit node portfolio $env:V']) {
+      assert.deepEqual([rule(command, false), rule(command, true)], ['COMMAND_UNCLEAR', 'COMMAND_UNCLEAR'], command)
+    }
+    assert.equal(rule('os-optics-kit node --requirement $r portfolio list', false), undefined)
     // A job has no shell, but it can start one.
     for (const argv of [['powershell', '-Command', '.\\bin\\os-optics-kit node portfolio close'], ['C:\\Windows\\System32\\cmd.exe', '/c', 'C:\\bin\\os-optics-kit.exe node portfolio close']]) assert.equal(portfolioRefusal(argv, false)?.code, 'OWNER_ONLY', argv[0])
   })
@@ -81,6 +90,27 @@ describe('PowerShell in a managed run', () => {
     assert.deepEqual(kitUse('$o = os-optics-kit node log; $o | Select-Object -First 5', true), { closes: false })
     for (const [command, words] of [['& "C:\\my lens\\os-optics-kit.exe" node show n-1', ['os-optics-kit', 'node', 'show']], ['Get-Item secret; os-optics project evaluate p.json', ['os-optics', 'project', 'evaluate']],
       ['python private.py', ['python']], ['Get-Content secret', ['other']]] as const) assert.deepEqual(launched(command, true), words)
+  })
+
+  test('a Kit command that `&` sends to the background is refused with the way out', () => {
+    const rule = (command: string, pwsh: boolean, metered = false) => shellRefusal(command, { owner: true, metered, pwsh })
+    for (const command of ['os-optics-kit node log &', '& "C:\\OS Optics\\os-optics-kit.cmd" optimize s.json &', 'os-optics-kit optimize s.json | Out-File log.txt &\nls', 'if ($?) { os-optics-kit node log & }', 'cd w && & os-optics-kit node log &']) {
+      assert.equal(rule(command, true)?.code, 'KIT_IN_BACKGROUND', command)
+    }
+    for (const command of ['cd w; & os-optics-kit node log', 'cd w && & os-optics-kit node log', 'ls & os-optics-kit node log', '$j = os-optics-kit optimize s.json &; $j | Receive-Job -Wait', 'os-optics-kit node log > a 2>&1', 'ls &']) assert.equal(rule(command, true), undefined, command)
+    for (const command of ['os-optics-kit node log &', 'cd w && nohup os-optics-kit optimize s.json > log 2>&1 &', 'os-optics-kit optimize s.json | tee log & echo started', '(cd w; os-optics-kit optimize s.json) &', 'bash -c "os-optics-kit optimize s.json" &', 'wait; os-optics-kit node log &']) {
+      assert.equal(rule(command, false)?.code, 'KIT_IN_BACKGROUND', command)
+    }
+    for (const command of ['os-optics-kit optimize a.json & os-optics-kit optimize b.json & wait', 'os-optics-kit node log 2>&1 && ls', 'sleep 1 & os-optics-kit node log', 'os-optics-kit node log; ls &', 'os-optics-kit node log &> log', "os-optics-kit node commit p.json -m 'a & b'"]) assert.equal(rule(command, false), undefined, command)
+    assert.match(rule('os-optics-kit node log &', false, true)!.reason, /without the `&`/)
+    assert.equal(rule('os-optics-kit optimize s.json &', false, true)!.code, 'NUMERICAL_ROUTE_REQUIRED')
+  })
+
+  test('every OS Optics command of a line is reported', () => {
+    for (const [command, pwsh, found] of [
+      ["$o = os-optics-kit node log; if ($?) { & 'C:\\b\\os-optics.cmd' project run secret.json }", true, [['os-optics-kit', 'node', 'log'], ['os-optics', 'project', 'run']]],
+      ['os-optics-kit node commit a.json && os-optics-kit node commit b.json; os-optics-kit node log', false, [['os-optics-kit', 'node', 'commit'], ['os-optics-kit', 'node', 'log']]],
+      ["Start-Process os-optics-kit -ArgumentList 'node','log' -Wait", true, [['os-optics-kit', 'node', 'log']]], ['python a.py; ls', false, [['python']]]] as const) assert.deepEqual(launches(command, pwsh), found, command)
   })
 
   test('the shell of a member that executes nothing only reads', () => {

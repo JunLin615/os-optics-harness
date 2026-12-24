@@ -570,6 +570,18 @@ for (const [how, more] of [['outlasts its time limit', { timeoutMs: 300 }], ['is
   })
 }
 
+test('a Kit command that the line sends to the background is refused with what to do, and every Kit command of a line is reported', async t => {
+  const { start } = await managed(t, { arm: 'B0' }, { delivery: true })
+  const run = await start('Improve the lens. ' + script([
+    [sh('os-optics-kit node log &')],
+    [sh('os-optics-kit node log; os-optics-kit node show HEAD')],
+  ], 'Done.'))
+  run.ok()
+  assert.match(toolResults(run.trace)[0]!, /Run it without the `&`/)
+  assert.deepEqual(run.denied(), [`tool:${SHELL} KIT_IN_BACKGROUND`])
+  assert.deepEqual(run.of('kit-command').map(event => event.args.launched.join(' ')), ['os-optics-kit node log', 'os-optics-kit node show'])
+})
+
 test('closing the delivery ends the work of the others, and the closing answer is the last one', async t => {
   const { start } = await managed(t, {}, { delivery: true })
   const run = await start(script([

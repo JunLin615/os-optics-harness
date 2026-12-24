@@ -31,7 +31,7 @@ import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
 import { parseManifest, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type Observe, type ReviewPacketProvider, type RunManifest,
   type RunReport } from './contract.ts'
 import { isReviewPrompt, NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobTicket, type Outbound } from './controller.ts'
-import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
+import { inspectionRefusal, kitUse, launches, portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
 import { teamTools, toolNames } from './tools.ts'
 
 /** What a plugin of the same profile can connect to while a managed run is on. */
@@ -430,7 +430,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     if (!job && !SHELL_TOOLS.has(exec.name)) return
     const use = typeof command === 'string' ? kitUse(command, pwsh) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
     if (use === undefined) return
-    if (!job) controller.kitCommand(agent.id, exec.callId ?? null, launched(String(command), pwsh))
+    if (!job) for (const words of launches(String(command), pwsh)) controller.kitCommand(agent.id, exec.callId ?? null, words)
     const leave = await controller.enterDelivery(agent.id, use.closes && !job, exec.signal)
     // Its receipts have to reach the ledger while a job runs.
     if (job) await leave()

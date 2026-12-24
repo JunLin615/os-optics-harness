@@ -4,6 +4,7 @@
  */
 import { ENGINE_COMMANDS, KIT_COMMANDS, type CommandTable } from '../command-tables.ts'
 import { readOnlyCommand } from '../design-binding.ts'
+import { UNKNOWN } from '../powershell-line.ts'
 import { cmdletOf, givenLines, notFileCommand, onlyReads, powershellLines, readPowerShell } from './powershell-rules.ts'
 
 /** Programs that only move, show or compare files. A metered run lets the shell run these and nothing else. */
@@ -157,7 +158,9 @@ function closingParen(source: string, from: number): number {
   return source.length
 }
 
-interface Parsed { readonly commands: string[][]; /** Here-document bodies, as text. */ readonly bodies: string[] }
+interface Parsed { readonly commands: string[][]; /** Here-document bodies, as text. */ readonly bodies: string[]
+  /** The commands that `&` sends to the background and no later `wait` waits for. */
+  readonly background: string[][] }
 
 /** The substitution at `at` (a backtick or `$(`): its commands, and the index of its last character. */
 function substitution(source: string, at: number, out: Parsed): number {
@@ -170,12 +173,13 @@ function substitution(source: string, at: number, out: Parsed): number {
   const nested = arithmetic ? substitutions(inner) : parse(tick ? inner.replace(/\\([\\`$])/g, '$1') : inner)
   out.commands.push(...nested.commands)
   out.bodies.push(...nested.bodies)
+  out.background.push(...nested.background)
   return end
 }
 
 /** The commands that run inside text that is no command itself: a here-document body or arithmetic. */
 function substitutions(text: string): Parsed {
-  const out: Parsed = { commands: [], bodies: [] }
+  const out: Parsed = { commands: [], bodies: [], background: [] }
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\\') i++
     else if (text[i] === '`' || (text[i] === '$' && text[i + 1] === '(')) i = substitution(text, i, out)
@@ -184,7 +188,11 @@ function substitutions(text: string): Parsed {
 }
 
 export function parse(source: string): Parsed {
-  const out: Parsed = { commands: [], bodies: [] }
+  const out: Parsed = { commands: [], bodies: [], background: [] }
+  /** Where the statement at hand starts among the commands, one for each open subshell. */
+  const statements = [0]
+  /** Commands of a statement that ended in `&`, and how many commands stand before what follows it. */
+  const sent: { readonly words: string[]; readonly before: number }[] = []
   let docs: Heredoc[] = []
   let words: string[] = []
   let word = ''
@@ -284,6 +292,13 @@ export function parse(source: string): Parsed {
     }
     if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) {
       endCommand()
+      const count = out.commands.length
+      if (c === '(') statements.push(count)
+      else if (c === ')') { if (statements.length > 1) statements.pop() }
+      else if (c === '&' && source[i + 1] !== '&' && source[i - 1] !== '&') {
+        sent.push(...out.commands.slice(statements.at(-1)).map(words => ({ words, before: count })))
+        statements[statements.length - 1] = count
+      } else if (c === ';' || c === '\n') statements[statements.length - 1] = count
       if (c === ';' && /[;&]/.test(source[i + 1] ?? '')) {
         // `;;`, `;&` and `;;&` end a branch of a `case`.
         while (/[;&]/.test(source[i + 1] ?? '')) i++
@@ -306,7 +321,9 @@ export function parse(source: string): Parsed {
     word += c
   }
   endCommand()
-  return { commands: out.commands.map(stripPrefix).filter(command => command.length > 0), bodies: out.bodies }
+  const waits = out.commands.findLastIndex(words => stripPrefix(words)[0] === 'wait')
+  return { commands: out.commands.map(stripPrefix).filter(command => command.length > 0), bodies: out.bodies,
+           background: [...out.background, ...sent.filter(({ before }) => waits < before).map(({ words }) => stripPrefix(words))] }
 }
 
 /** The simple commands in a shell text, as words. Commands that a substitution runs count as commands of their own. */
@@ -365,13 +382,15 @@ export function* textLines(text: string, pwsh = false): Generator<readonly strin
   }
 }
 
-/** The change of the delivery portfolio a command line asks for. */
+/** The change of the delivery portfolio a command line asks for. {@link UNKNOWN}: the line does not show which command it is. */
 function portfolioChange(words: readonly string[]): string | undefined {
   const kit = kitArguments(words)
   const at = kit?.indexOf('portfolio') ?? -1
   if (kit === undefined || at < 0 || !kit.slice(0, at).includes('node')) return undefined
   // Options may come first, with values, so the first word that names a change counts.
-  return kit.slice(at + 1).find(word => PORTFOLIO_CHANGES.has(word))
+  const rest = kit.slice(at + 1)
+  return rest.find(word => PORTFOLIO_CHANGES.has(word))
+    ?? (rest.some(word => word.includes(UNKNOWN)) && !rest.some(word => Object.hasOwn(KIT_COMMANDS.node.portfolio, word)) ? UNKNOWN : undefined)
 }
 
 /** What a shell text or a job command line does with the Kit: nothing, or whether it closes the delivery. */
@@ -393,6 +412,9 @@ function firstRefusal(lines: Iterable<readonly string[]>, owner: boolean): Refus
 
 function portfolioRule(words: readonly string[], owner: boolean): Refusal | undefined {
   const verb = portfolioChange(words)
+  if (verb === UNKNOWN) {
+    return { code: 'COMMAND_UNCLEAR', reason: 'The line does not show which portfolio command it runs. Write the command out, without a variable.' }
+  }
   if (verb === 'event') {
     return { code: 'HOST_ONLY', reason: 'Only the host records delivery events. Use the portfolio commands for your own changes.' }
   }
@@ -430,16 +452,24 @@ const numericalRoute = (what: string, pwsh = false): Refusal => ({
 /** `set` is no file command in PowerShell: it gives a variable a value that the text does not show. */
 const meteredProgram = (words: readonly string[]): boolean => cmdletOf(words) !== 'set' && meteredCommand([cmdletOf(words), ...words.slice(1)])
 
+/** Whether a Kit command goes on in the background after the shell line has ended, which stops it. */
+function kitInBackground(text: string, pwsh = false): boolean {
+  if (!pwsh) return parse(text).background.some(words => [...commandLines(words)].some(line => kitArguments(line) !== undefined))
+  const commands = readPowerShell(text)
+  const at = commands.findLastIndex(({ background, words }) => background && kitArguments(words) !== undefined)
+  return at >= 0 && !commands.slice(at + 1).some(({ words }) => /^(?:wait-job|wjb|receive-job|rcjb)$/.test(cmdletOf(words)))
+}
+
 /** The first rule a shell command breaks. */
 export function shellRefusal(command: string, options: { owner: boolean; metered: boolean; pwsh?: boolean }): Refusal | undefined {
   const refusal = firstRefusal(textLines(command, options.pwsh), options.owner)
-  if (refusal !== undefined || !options.metered) return refusal
-  if (options.pwsh === true) {
-    const other = notFileCommand(command, meteredProgram)
-    return other === undefined ? undefined : numericalRoute(other, true)
+  if (refusal !== undefined) return refusal
+  if (options.metered) {
+    const other = options.pwsh === true ? notFileCommand(command, meteredProgram) : shellCommands(command).find(words => !meteredCommand(words))?.slice(0, 2).join(' ')
+    if (other !== undefined) return numericalRoute(other, options.pwsh)
   }
-  const other = shellCommands(command).find(words => !meteredCommand(words))
-  return other === undefined ? undefined : numericalRoute(other.slice(0, 2).join(' '))
+  return !kitInBackground(command, options.pwsh) ? undefined : { code: 'KIT_IN_BACKGROUND',
+    reason: 'A Kit command that `&` sends to the background is stopped when its shell ends, and nobody gets its result. Run it without the `&` and wait for the call to return.' }
 }
 
 /** Kit commands that select or publish a design as it is. */
@@ -501,15 +531,25 @@ const VOCABULARY: ReadonlySet<string> = new Set([...names(KIT_COMMANDS), ...name
 const PROGRAMS: Readonly<Record<string, string>> = { 'os-optics-kit': 'os-optics-kit', os_optics_kit: 'os-optics-kit', 'os-optics': 'os-optics', os_optics: 'os-optics',
   'os-optics-lens': 'os-optics-lens', os_optics_lens: 'os-optics-lens' }
 
-/** What a command line starts, in words that are safe to report: `[os-optics-kit, study, imaging, evaluate]`, `[python]` or `[other]`. */
-export function launched(command: string | readonly string[], pwsh = false): string[] {
+/** The first of {@link launches}. */
+export const launched = (command: string | readonly string[], pwsh = false): string[] => launches(command, pwsh)[0]!
+
+/**
+ * What a command line starts, in words that are safe to report: `[os-optics-kit, study, imaging, evaluate]` for each different
+ * OS Optics command on it, else `[python]` or `[other]`.
+ */
+export function launches(command: string | readonly string[], pwsh = false): string[][] {
   const lines = typeof command === 'string' ? [...textLines(command, pwsh)] : jobLines(command)
+  const found: string[][] = []
   for (const words of lines) {
     const at = words.findIndex((word, i) => Object.hasOwn(PROGRAMS, programOf(word)) && (!word.includes('_') || words[i - 1] === '-m'))
     if (at < 0) continue
     const rest = words.slice(at + 1)
     const end = rest.findIndex(word => !VOCABULARY.has(word))
-    return [PROGRAMS[programOf(words[at]!)]!, ...rest.slice(0, end < 0 ? undefined : end)]
+    found.push([PROGRAMS[programOf(words[at]!)]!, ...rest.slice(0, end < 0 ? undefined : end)])
   }
-  return [lines.some(words => /^python[\d.]*$/.test(programOf(words[0] ?? ''))) ? 'python' : 'other']
+  // A program that starts another one (`Start-Process os-optics-kit -ArgumentList ...`) stands there with fewer words.
+  const starts = (a: readonly string[], b: readonly string[]): boolean => a.every((word, i) => word === b[i])
+  const different = found.filter((words, i) => !found.some((other, k) => starts(words, other) && (other.length > words.length || k < i)))
+  return different.length > 0 ? different : [[lines.some(words => /^python[\d.]*$/.test(programOf(words[0] ?? ''))) ? 'python' : 'other']]
 }
