@@ -26,7 +26,6 @@
  * and environment its Kit wrapper uses); else the Python beside the `os-optics-kit` executable found on PATH (its
  * sibling `python`, or the interpreter its script names).
  */
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix, win32 } from 'node:path'
@@ -36,7 +35,7 @@ import { hostCallEnv, rootSessionId, type AgentLike, type HeaderLike } from './i
 import type { DesignBinding } from './design-binding-contract.ts'
 import { UNKNOWN, powershellCommands } from './powershell-line.ts'
 import {
-  KIT_COMMAND, PACKAGED_ROOT_ENV, bindingOfAgent, findOnPath, kitAnswer, kitProcessEnv, resolveKitCommand, withBinding, type BindingSource, type KitFileCheck, type KitLaunch, type KitRunner,
+  KIT_COMMAND, PACKAGED_ROOT_ENV, bindingOfAgent, boundedProcess, findOnPath, kitAnswer, kitProcessEnv, resolveKitCommand, withBinding, type BindingSource, type KitFileCheck, type KitLaunch, type KitRunner,
 } from './team-observer.ts'
 
 /** The Kit module that publishes a finished run directory (os-optics-kit `live/adopt.py`). */
@@ -655,19 +654,6 @@ export class RunPublisher {
       return agent.session.header.agentPreset
     }
   }
-}
-
-/** Run a program without a shell, killed after `timeoutMs` (never throws). */
-function boundedProcess(timeoutMs: number): KitRunner {
-  return (bin, args, options) => new Promise((resolve) => {
-    execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true,
-                               shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
-      const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
-      const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
-        : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
-      resolve({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
-    })
-  })
 }
 
 function errorText(error: unknown): string {

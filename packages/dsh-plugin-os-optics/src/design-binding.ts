@@ -74,7 +74,6 @@
  * A binding never changes under running work: rebinding a conversation whose lead or helpers are inside a turn (other
  * than the caller's own step) is refused `DESIGN_BUSY`. Browsing, listing and `show` never change a binding.
  */
-import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
@@ -87,7 +86,7 @@ import { writeJsonAtomic } from './import-files.ts'
 import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
 import { currentMode, type DesignMode } from './policy.ts'
 import { resolveKitPython } from './run-publish.ts'
-import { kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
+import { boundedProcess, kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
 import {
   CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED,
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
@@ -571,18 +570,6 @@ export type DesignSeeder = (request: SeedRequest) => Promise<SeedResult>
 export const SEED_MODULE = 'os_optics_kit.design_seed'
 export const SEED_TIMEOUT_MS = 120_000
 
-function boundedRun(timeoutMs: number): KitRunner {
-  return (bin, args, options) => new Promise((done) => {
-    execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true,
-                               shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
-      const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
-      const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
-        : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
-      done({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
-    })
-  })
-}
-
 /**
  * The Kit seeder: `<Kit Python> -m os_optics_kit.design_seed --workspace WS --design ID --node NODE --out-dir DIR`, run
  * with the Kit's own Python (`resolveKitPython`), without any binding or Session variable (it reads the design store
@@ -599,7 +586,7 @@ export function kitSeeder(env: NodeJS.ProcessEnv, options: { platform?: NodeJS.P
     const childEnv = kitProcessEnv(base, { ...python, via: 'path' }, platform)
     const args = [...python.args, '-m', SEED_MODULE, '--workspace', request.workspace, '--design', request.design,
       '--node', request.node, '--out-dir', request.outDir]
-    const done = await (options.run ?? boundedRun(options.timeoutMs ?? SEED_TIMEOUT_MS))(python.file, args, { cwd: request.workspace, env: childEnv })
+    const done = await (options.run ?? boundedProcess(options.timeoutMs ?? SEED_TIMEOUT_MS))(python.file, args, { cwd: request.workspace, env: childEnv })
     const answer = kitAnswer(done.stdout)
     if (done.exit === 0 && answer?.status === 'COMPLETED') {
       const files = Array.isArray(answer.files) ? answer.files.filter((f): f is string => typeof f === 'string') : []

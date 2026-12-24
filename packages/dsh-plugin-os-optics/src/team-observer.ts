@@ -1113,17 +1113,22 @@ const KIT_TIMEOUT_MS = 120_000
 /**
  * Run one command without a shell and report its exit and output (never throws). The arguments go to the program as
  * an array; on Windows Node quotes each one for the program's C runtime (a `.exe` such as the bundle's Python), so
- * spaces, quotes and shell characters in user text arrive unchanged.
+ * spaces, quotes and shell characters in user text arrive unchanged. A command that is stopped because it takes longer
+ * than `timeoutMs` says so in the last line of `stderr`, where callers look for the reason.
  */
-export const runKitProcess: KitRunner = (bin, args, options) => new Promise((resolve) => {
-  execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: KIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024,
-                             windowsHide: true, shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
-    const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
+export const boundedProcess = (timeoutMs: number, maxBuffer = 1024 * 1024): KitRunner => (bin, args, options) => new Promise((resolve) => {
+  execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: timeoutMs, maxBuffer, windowsHide: true, shell: false,
+                             encoding: 'utf8' }, (error, stdout, stderr) => {
+    const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null; killed?: boolean }) | null
     const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
       : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
-    resolve({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
+    const late = failure?.killed === true && typeof failure.code !== 'string'
+    resolve({ exit, stdout: String(stdout ?? ''),
+              stderr: String(stderr ?? '') + (late ? `\nit took longer than ${timeoutMs / 1000} s and was stopped` : '') })
   })
 })
+
+export const runKitProcess: KitRunner = boundedProcess(KIT_TIMEOUT_MS, 8 * 1024 * 1024)
 
 /** Whether `file` is a regular file the host can start (POSIX: also executable). */
 export type KitFileCheck = (file: string, platform: NodeJS.Platform) => Promise<boolean>
