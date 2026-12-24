@@ -136,6 +136,14 @@ names and emoji arrive exactly. Other output and unknown kinds are ignored.
    tarball cannot be read, the command fails or the files still differ, the start fails with `PLUGIN_INSTALL`
    naming the log, no marker is left, and a folder moved aside is put back as it was. Other plugins, the profile's
    settings and the user's data are not touched; only the package manager writes the manifest and lockfiles.
+   Another plugin operation can run on the same profile (`dsh plugin --profile desktop …` in a terminal). The command
+   takes the runtime's write lock, `<profile>/package.json.lock`; the look at the folder with the move, the check, and
+   the putting back each take that lock too, so they wait for a running operation (at most 2 minutes, then
+   `PLUGIN_INSTALL`) and none runs during them. If one runs between them and the files differ afterwards, the
+   replacement is repeated, up to three times in all. A healthy start takes no lock. The lock names its process: one
+   whose process is gone is taken over at once, and one a crashed start left is removed after 30 s even when another
+   program now has that process ID. The folder moved aside also names its process, so a second start removes only
+   those of starts that ended.
 6. Main registers `ready.workspace` before the window boots.
 7. On quit, main closes the supervisor's stdin; if the supervisor has not exited after a grace period, main sends
    SIGTERM, then SIGKILL. The app's `will-quit` holds the exit until the supervisor has gone (at most 10 s,
@@ -364,11 +372,14 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   stand-in CLI that keeps a same-version package folder the way the package manager does: tar reading (ustar, pax,
   GNU long names), the file comparison, the manifest and lockfile check, upgrade, repair of a profile whose marker
   names the new build over the earlier files, failures (`PLUGIN_INSTALL`, no marker, the earlier folder put back)
-  and a healthy start that runs nothing. `test/plugin-install-real.test.mjs` runs the same scenarios with the applied
+  and a healthy start that runs nothing; and the install overlapped with another operation on the profile (running
+  before it, between its steps, never ending), with a second start, with a start killed in the middle, and with locks
+  a crash left. `test/plugin-install-real.test.mjs` runs the same upgrade, repair and failure scenarios with the applied
   tree's own `oso-supervisor.ts` and its pinned pnpm in temporary profiles (HOME, XDG, DSH_HOME, store all temporary;
   `--offline`), and, with `OSO_DESKTOP_DSH_MODULES=<node_modules with the published @deepseek-ai/dsh of the pinned
   tag>` (for example a portable bundle's `app/node_modules`), through the desktop Host CLI laid out as packaged
-  (`OSO_DESKTOP_REQUIRE_HOST_CLI=1` turns that skip into a failure). `OSO_DESKTOP_PLUGIN_TARBALL` (and
+  (`OSO_DESKTOP_REQUIRE_HOST_CLI=1` turns that skip into a failure), where it also overlaps replacements with the real
+  plugin manager adding and removing another plugin. `OSO_DESKTOP_PLUGIN_TARBALL` (and
   `OSO_DESKTOP_PLUGIN_OLD_TARBALL`) use real workbench tarballs instead of synthetic ones.
   Tests that need the applied tree run when `OSO_DESKTOP_TREE=<applied tree>` is set, after
   `pnpm install --frozen-lockfile --ignore-scripts --filter @deepseek-ai/dsh-desktop` for the builder-config tests.

@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROSTERS, type Assignment, type RunEvent, type RunReport } from '../../src/team-control/contract.ts'
+import { sh, SHELL } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -15,7 +16,6 @@ import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 
 type Step = { tool: string; args?: unknown; delayMs?: number }[]
 const marker = (steps: Step[], final: string, reviewer?: { steps: Step[]; final: string }): string => scriptMarker({ steps, final, ...(reviewer ? { reviewer } : {}) })
-const bash = (command: string) => ({ tool: 'bash', args: { command, description: 'x' } })
 const write = (file_path: string, content = '{"components": []}') => ({ tool: 'write', args: { file_path, content } })
 const job = (...command: string[]) => ({ tool: 'numerical_job', args: { kind: 'optics', command: ['synthetic', 'ok', '0', ...command] } })
 const delegate = (post: string, task_id: string, brief: string) => ({ tool: 'team_delegate', args: { post, task_id, brief } })
@@ -59,18 +59,18 @@ test('a single designer edits and computes, in parallel', async t => {
 })
 
 test('a lead without execution cannot do the executor\'s work by any path, and selects its result', async t => {
-  const executor = marker([[write('project.json'), write('run.py', 'print(1)')], [job('project.json'), { tool: 'bash', args: { command: "sed -i 's/\\[\\]/[1]/' project.json", description: 'edit' } }],
+  const executor = marker([[write('project.json'), write('run.py', 'print(1)')], [job('project.json'), sh(`echo '{"components": [1]}' > project.json`)],
     [job('project.json')], [{ tool: 'team_finish_task', args: { task_id: 't1', result: 'Two results.' } }]], 'The work is done.')
   const run = await start(t, {}, marker([
     [write('project.json'), write('lead.py', 'x'), { tool: 'edit', args: { file_path: 'project.json', old_string: 'a', new_string: 'b' } },
-      { tool: 'apply_patch', args: { input: '*** Begin Patch\n*** Add File: lead.py\n+x\n*** End Patch\n' } }, job(), bash('python3 -c "print(1)"'), bash('echo {} > project.json')],
-    [bash('os-optics-kit dfx project.json'), bash('cp a.json project.json'), { tool: 'subagent', args: { name: 'x', description: 'x', prompt: 'x' } }, delegate('helper', 't0', 'x'),
+      { tool: 'apply_patch', args: { input: '*** Begin Patch\n*** Add File: lead.py\n+x\n*** End Patch\n' } }, job(), sh('python3 -c "print(1)"'), sh('echo {} > project.json')],
+    [sh('os-optics-kit dfx project.json'), sh('cp a.json project.json'), { tool: 'subagent', args: { name: 'x', description: 'x', prompt: 'x' } }, delegate('helper', 't0', 'x'),
       { tool: 'document_convert', args: { input: 'a' } }, write('notes.md', 'The plan.')],
     [delegate('executor', 't1', executor)], [wait],
-    [bash('os-optics-kit node show HEAD'), bash('os-optics-kit node commit project.json --message pick'), bash('os-optics-kit node portfolio list')],
+    [sh('os-optics-kit node show HEAD'), sh('os-optics-kit node commit project.json --message pick'), sh('os-optics-kit node portfolio list')],
   ], 'Selected.'))
   const denied = run.denied()
-  assert.deepEqual(denied.filter(line => line.startsWith('lead')), ['tool:write', 'tool:write', 'tool:edit', 'tool:apply_patch', 'tool:numerical_job', 'tool:bash', 'tool:bash', 'tool:bash', 'tool:bash']
+  assert.deepEqual(denied.filter(line => line.startsWith('lead')), ['tool:write', 'tool:write', 'tool:edit', 'tool:apply_patch', 'tool:numerical_job', ...Array<string>(4).fill(`tool:${SHELL}`)]
     .map(name => `lead ${name} EXECUTION_RESERVED`).concat(['lead tool:subagent TOOL_DISABLED', 'lead delegate POST_UNKNOWN', 'lead tool:document_convert EXECUTION_RESERVED']))
   assert.equal(denied.length, 12, 'the executor was refused nothing')
   assert.ok(!toolsOf(run).includes('numerical_job') && !toolsOf(run).includes('team_review') && !toolsOf(run).includes('team_reorganize'))
@@ -86,7 +86,7 @@ test('a lead without execution cannot do the executor\'s work by any path, and s
 
 test('reviews and secretary are there when they are assigned, and nobody has to use them', async t => {
   const choices: [Partial<Assignment>, string[]][] = [[{ reviews: ['optical', 'mission'] }, ['team_review']], [{ secretary: true }, []], [{ reviews: ['optical'], secretary: true }, ['team_review']]]
-  const runs = await Promise.all(choices.map(([choice]) => start(t, choice, marker([[bash('ls'), delegate('executor', 't1', marker([[job()], [{ tool: 'team_finish_task', args: { task_id: 't1', result: 'r' } }]], 'Over.'))], [wait]], 'Done.'))))
+  const runs = await Promise.all(choices.map(([choice]) => start(t, choice, marker([[sh('ls'), delegate('executor', 't1', marker([[job()], [{ tool: 'team_finish_task', args: { task_id: 't1', result: 'r' } }]], 'Over.'))], [wait]], 'Done.'))))
   for (const [i, run] of runs.entries()) {
     assert.deepEqual(['team_review', 'team_reorganize', 'team_record'].filter(name => toolsOf(run).includes(name)), choices[i]![1])
     assert.deepEqual([run.of('invite').length, run.of('record').length, run.children.length, run.denied()], [0, 0, 1, []])
@@ -95,7 +95,7 @@ test('reviews and secretary are there when they are assigned, and nobody has to 
 })
 
 test('with equal support a fixed team refuses the move that a flexible one makes', async t => {
-  const secretary = marker([[{ tool: 'team_record', args: { brief: 'The goal.', decisions: 'None yet.' } }, write('project.json'), job(), bash('touch x')],
+  const secretary = marker([[{ tool: 'team_record', args: { brief: 'The goal.', decisions: 'None yet.' } }, write('project.json'), job(), sh('touch x')],
     [{ tool: 'team_finish_task', args: { task_id: 'notes', result: 'Kept.' } }]], 'Kept.')
   const executor = marker([[job()]], 'Measured.')
   const task = marker([[delegate('secretary', 'notes', secretary)], [wait], [delegate('executor', 't1', executor)], [wait], [move('secretary', 't1')],
@@ -118,7 +118,7 @@ test('with equal support a fixed team refuses the move that a flexible one makes
 
 test('nothing is added to a conversation after a tolerance or manufacturing command', async t => {
   const prompts = (run: { trace: Row[] }): string[] => run.trace.map(row => String(row.type)).filter(type => !type.startsWith('tool/'))
-  const task = (command: string[]) => marker([[{ tool: 'numerical_job', args: { kind: 'tolerance', command: ['synthetic', 'ok', '0', ...command] } }], [bash('os-optics-kit node log')]], 'Done.')
+  const task = (command: string[]) => marker([[{ tool: 'numerical_job', args: { kind: 'tolerance', command: ['synthetic', 'ok', '0', ...command] } }], [sh('os-optics-kit node log')]], 'Done.')
   const single = { roster: 'single', execution: 'owner' } as const
   const [checked, plain] = await Promise.all([start(t, single, task(['os-optics-kit', 'tolerance', 'x'])), start(t, single, task([]))])
   assert.deepEqual([checked.requests.length, prompts(checked)], [plain.requests.length, prompts(plain)])

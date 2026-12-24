@@ -15,6 +15,7 @@ import type { HostReport } from '../../src/run-host/index.ts'
 import { KitMeter } from '../../src/run-host/numerical.ts'
 import { sha256 } from '../../src/team-control/canonical.ts'
 import type { LedgerSummary } from '../../src/run-host/ledger.ts'
+import { sh } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -48,7 +49,6 @@ print(json.dumps({"measurements": [{"quantity": "mtf", "unit": "1", "value": sou
                   "conditions": {"cutoff_lp_mm": 50}}))
 `
 const job = (seconds: number | string) => ({ tool: 'numerical_job', args: { kind: 'optics', command: ['python3', 'measure.py', 'project.json', String(seconds)] } })
-const sh = (command: string) => ({ tool: 'bash', args: { command, description: 'Use the Kit' } })
 const KIT = 'os-optics-kit node portfolio'
 const PREPARE = sh(`cat > measure.py <<'EOF'\n${PROGRAM}EOF\n`)
 

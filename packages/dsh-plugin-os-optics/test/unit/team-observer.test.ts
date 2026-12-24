@@ -1052,7 +1052,7 @@ test('standalone Harness (no OS_OPTICS_ROOT): the Kit on PATH as before; on Wind
   assert.equal(await findOnPath('os-optics-kit', wrappers, 'win32', pathExt), undefined)
 })
 
-test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', POSIX_HOST, async () => {
+test('packaged Windows launch, executed: the observer\'s corrective review reaches the bundle Python with argv byte-identical', async () => {
   // The real launch path (resolveKitCommand, kitProcessEnv, runKitProcess through execFile without a shell) with the
   // Windows layout forced; the stand-in python.exe records what it got and answers through the Kit shim.
   const root = packagedRoot(hardFolder(), 'win32')

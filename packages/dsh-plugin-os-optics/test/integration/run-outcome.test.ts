@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 // @ts-expect-error -- plain ESM harness without declarations
 import { startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { sh, SHELL } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
@@ -29,9 +30,8 @@ interface Runtime {
   stop(): Promise<void>
 }
 const TIMEOUT = 300_000
-const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
 const endings = (trace: Rec[]) => trace.filter(r => r.type === 'turn/end').map(r => r.data?.reason?.kind)
-const inShell = (trace: Rec[]) => trace.some(r => r.type === 'tool/call' && r.data?.name === 'bash')
+const inShell = (trace: Rec[]) => trace.some(r => r.type === 'tool/call' && r.data?.name === SHELL)
 
 describe('the outcome of a conversation in the product composition', { timeout: TIMEOUT }, () => {
   let rt: Runtime
