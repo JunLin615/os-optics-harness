@@ -219,8 +219,9 @@ export function ImportPanel({ controls }: { controls: OnboardingControls }): Rea
 const label = (names: Readonly<Record<string, string>>, ref: ModelRef): string => `${names[ref.provider] ?? ref.provider} · ${ref.model}`
 const list = (items: readonly string[]): string => items.join(', ')
 
-function ConversationRow({ session, state, controls, importId }: {
-  session: ReportSummary['sessions'][number]; state: ContinuationState | undefined; controls: OnboardingControls; importId: string
+/** `elsewhere`: it was started in another folder, which is named; it is carried over only when the user asks. */
+function ConversationRow({ session, state, controls, importId, elsewhere }: {
+  session: ReportSummary['sessions'][number]; state: ContinuationState | undefined; controls: OnboardingControls; importId: string; elsewhere?: boolean
 }): ReactNode {
   const { t } = controls
   const [busy, setBusy] = useState(false)
@@ -233,7 +234,7 @@ function ConversationRow({ session, state, controls, importId }: {
     <li className="oss-conv" data-os-optics-conversation={session.id} data-state={s.state}>
       <span className="oss-conv-title">{session.title ?? t('res.convUntitled')}</span>
       {session.messages !== null ? <span className="oss-note">{fill(t('res.convMessages'), { n: session.messages })}</span> : null}
-      <span className="oss-chip" data-state={s.state}>{stateText}</span>
+      {elsewhere === true && s.state === 'not-requested' ? null : <span className="oss-chip" data-state={s.state}>{stateText}</span>}
       {s.state === 'continued'
         ? <button type="button" className="osw-reset" data-os-optics-conversation-open={s.child} onClick={() => { controls.openConversation(s.child) }}>{t('res.convOpen')}</button>
         : s.state === 'failed' || s.state === 'not-requested'
@@ -250,6 +251,22 @@ function ConversationRow({ session, state, controls, importId }: {
           )
           : null}
       {s.state === 'failed' ? <details className="oss-details"><summary>{t('imp.details')}</summary><code>{s.code}</code></details> : null}
+      {elsewhere === true
+        ? <span className="oss-path oss-conv-line">{session.cwd === undefined ? t('res.elsewhereNoFolder') : fill(t('res.elsewhereFolder'), { path: session.cwd })}</span>
+        : null}
+    </li>
+  )
+}
+
+/** A conversation the import left out: why, and where its copy is. */
+function LeftOutRow({ session, t }: { session: ReportSummary['leftOut'][number]; t: StartT }): ReactNode {
+  const where = session.saved !== undefined ? fill(t('res.leftOutSaved'), { path: session.saved })
+    : session.log !== undefined ? fill(t('res.leftOutLog'), { path: session.log }) : undefined
+  return (
+    <li className="oss-conv" data-os-optics-left-out={session.reason}>
+      <span className="oss-conv-title">{session.title ?? t('res.convUntitled')}</span>
+      <span className="oss-note oss-conv-line">{t(`res.leftOut.${session.reason}`)}</span>
+      {where !== undefined ? <span className="oss-path oss-conv-line">{where}</span> : null}
     </li>
   )
 }
@@ -344,7 +361,8 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
   const route = useObservable(controls.start).route
   const [usedOlder, setUsedOlder] = useState(false)
   const states = report.sessions.map(s => latest.continuation[s.id]?.state ?? 'not-requested')
-  const anyArchived = report.sessions.some(s => { const c = latest.continuation[s.id]; return c?.state === 'continued' && c.archived })
+  const continuations = Object.values(latest.continuation)
+  const anyArchived = continuations.some(c => c.state === 'continued' && c.archived)
   const dm = report.defaultModel
   const defaultDiffers = dm?.older != null && dm.kept !== undefined && (dm.older.provider !== dm.kept.provider || dm.older.model !== dm.kept.model)
   const providersStatus = report.providers.status
@@ -362,17 +380,35 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
       {report.files > 0 ? <p className="oss-note">{fill(t(countedKey('res.files', report.files, lang)), { n: report.files })}</p> : null}
       <h4 className="oss-h4">{t('res.conv')}</h4>
       {report.sessions.length === 0
-        ? <p className="oss-note">{t('res.convNone')}</p>
+        ? report.elsewhere.length + report.leftOut.length > 0 ? null : <p className="oss-note">{t('res.convNone')}</p>
         : (
           <>
             <ul className="oss-convs" data-os-optics-conversations="">
               {report.sessions.map(s => <ConversationRow key={s.id} session={s} state={latest.continuation[s.id]} controls={controls} importId={latest.importId} />)}
             </ul>
-            {anyArchived ? <p className="oss-note" data-os-optics-conv-note="archived">{t('res.convArchived')}</p> : null}
-            {states.includes('failed') ? <p className="oss-note" data-os-optics-conv-note="failed">{t('res.convRetry')}</p> : null}
             {states.includes('not-requested') ? <p className="oss-note" data-os-optics-conv-note="not-requested">{t('res.convNotRequestedNote')}</p> : null}
           </>
         )}
+      {report.elsewhere.length > 0
+        ? (
+          <div data-os-optics-elsewhere={report.elsewhere.length}>
+            <p className="oss-note">{t('res.elsewhere')}</p>
+            <ul className="oss-convs">
+              {report.elsewhere.map(s => <ConversationRow key={s.id} session={s} state={latest.continuation[s.id]} controls={controls} importId={latest.importId} elsewhere />)}
+            </ul>
+          </div>
+        )
+        : null}
+      {anyArchived ? <p className="oss-note" data-os-optics-conv-note="archived">{t('res.convArchived')}</p> : null}
+      {continuations.some(c => c.state === 'failed') ? <p className="oss-note" data-os-optics-conv-note="failed">{t('res.convRetry')}</p> : null}
+      {report.leftOut.length > 0
+        ? (
+          <div data-os-optics-left-out-list={report.leftOut.length}>
+            <p className="oss-note">{t('res.leftOut')}</p>
+            <ul className="oss-convs">{report.leftOut.map((s, i) => <LeftOutRow key={i} session={s} t={t} />)}</ul>
+          </div>
+        )
+        : null}
       {readOnlyEntries.length > 0
         ? (
           <p className="oss-note" data-os-optics-older-records={readOnlyEntries.length}>
@@ -540,7 +576,8 @@ function UndoConversationModels({ latest, controls }: { latest: LatestImport; co
       setBusy(false)
     }
   }
-  const titleOf = (original: string): string => latest.report?.sessions.find(s => s.id === original)?.title ?? t('res.convUntitled')
+  const titleOf = (original: string): string => [...latest.report?.sessions ?? [], ...latest.report?.elsewhere ?? []]
+    .find(s => s.id === original)?.title ?? t('res.convUntitled')
   const byState = (['set', 'choose'] as const)
     .map(state => ({ state, rows: conversations.filter(c => c.state === state) }))
     .filter(g => g.rows.length > 0)
@@ -603,7 +640,7 @@ export function ImportResult({ latest, view, controls, onClose }: {
   const continuedHere = Object.values(latest.continuation).filter((c): c is Extract<ContinuationState, { state: 'continued' }> => c.state === 'continued')
   const keptLive = keptLiveText(t, latest.keptChanged, controls.lang())
   const keptFiles = keptChangedText(t, latest.keptChanged, controls.lang())
-  const continuedRows = (report?.sessions ?? []).flatMap((s) => {
+  const continuedRows = [...report?.sessions ?? [], ...report?.elsewhere ?? []].flatMap((s) => {
     const c = latest.continuation[s.id]
     return c?.state === 'continued' ? [{ session: s, child: c.child }] : []
   })

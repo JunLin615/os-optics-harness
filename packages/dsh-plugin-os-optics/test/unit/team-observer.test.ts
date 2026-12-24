@@ -480,6 +480,17 @@ async function step(f: Fake, agentId: string): Promise<{ source: { kind: string 
   return decision.messages
 }
 
+test('runtime: an optimisation without a feasible design brings the checkpoint; a refused one does not', async () => {
+  const f = fakeRuntime()
+  const optimize = async (exitCode: number, text: string) => {
+    const exec = { name: 'bash', arguments: { command: 'os-optics-kit optimize spec.json --out o' }, agent: f.agents.get('S-lead') }
+    await f.listeners.get('tools/post-execute')!(exec, { isError: false, value: { exitCode, stdout: { text } }, content: [] }, async () => ({ kind: 'accept' }))
+    return (await step(f, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary)
+  }
+  assert.deepEqual(await optimize(4, ''), [])
+  assert.deepEqual(await optimize(1, '{"status":"NO_FEASIBLE","best":null}\n'), ['Team checkpoint: an optimize run left a requirement unmet'])
+})
+
 test('runtime: one checkpoint at the first substantive signal, delivered at the lead\'s next step, never again', async () => {
   const f = fakeRuntime()
   await call(f, 'S-lead', 'os-optics-kit node commit --branch a')

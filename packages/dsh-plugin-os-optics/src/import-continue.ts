@@ -30,7 +30,7 @@ import {
   writeContinued, writeJournal, writeJsonAtomic, type ImportRecord, type Journal,
 } from './import-files.ts'
 import {
-  SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, summarizeReport, type UndoModelRepair,
+  NOT_ORDINARY, SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, summarizeReport, type UndoModelRepair,
 } from './import-contract.ts'
 
 /** The event fields the boundary rule reads. */
@@ -166,7 +166,7 @@ async function forkInto(rt: ContinueRuntime, original: string, childId: string, 
   const source = await rt.sessionQuery.observeSession(original, { projectionMode: 'all' })
   let created: { agent: AgentFace; dispose(): Promise<void> } | undefined
   try {
-    if (source.header.origin === 'subagent' || source.header.origin === 'side') throw Object.assign(new Error('not an ordinary conversation'), { code: 'NOT_ORDINARY' })
+    if (source.header.origin === 'subagent' || source.header.origin === 'side') throw Object.assign(new Error('not an ordinary conversation'), { code: NOT_ORDINARY })
     const events = await source.data.readEvents(0, source.cursor + 1)
     const boundary = latestCompletedBoundary(events)
     if (boundary === undefined || events[boundary]?.seq !== boundary) return 'empty'
@@ -347,7 +347,18 @@ export async function continueOne(
 }
 
 /**
- * Continue the older conversations of an import, all of them or one ("Continue here").
+ * Older conversations the user asked to continue whose run was cut off. The planned child may exist already and still
+ * point at the older conversation's folder (its inherited history says so), so the run is finished without a new click.
+ */
+function interrupted(record: ImportRecord): string[] {
+  const { planned, failed } = readJournal(record.dir)
+  const continued = readContinued(record.dir)
+  return Object.keys(planned).filter(id => failed[id] === undefined && continued[id] === undefined)
+}
+
+/**
+ * Continue the older conversations of an import, all of them or one ("Continue here"). One started in another folder
+ * (the report's `elsewhere`) is continued only when it is the `only` one asked for.
  * @param rt - Host services.
  * @param dataDir - this data folder.
  * @param importId - which import (default: the latest).
@@ -361,9 +372,12 @@ export async function continueImport(
   const record = importId === undefined ? latestRecord(dataDir) : readImport(dataDir, importId)
   if (record?.status === undefined) return { outcomes: {}, reason: 'no-import' }
   if (record.status.action !== 'import' || record.status.state !== 'done') return { importId: record.id, outcomes: {}, reason: 'not-done' }
-  if (!explicit && !carriesConversations(record)) return { importId: record.id, outcomes: {}, reason: 'not-carried' }
-  const sessions = summarizeReport(record.report, record.request).sessions.map(s => s.id)
-  const targets = only === undefined ? sessions : sessions.filter(id => id === only)
+  const all = explicit || carriesConversations(record)
+  const cutOff = new Set(interrupted(record))
+  if (!all && cutOff.size === 0) return { importId: record.id, outcomes: {}, reason: 'not-carried' }
+  const { sessions, elsewhere } = summarizeReport(record.report, record.request)
+  const targets = [...sessions, ...elsewhere].map(s => s.id)
+    .filter((id, i) => only !== undefined ? id === only : (all && i < sessions.length) || cutOff.has(id))
   if (only !== undefined && (targets.length === 0 || !SESSION_ID.test(only))) return { importId: record.id, outcomes: {}, reason: 'unknown-session' }
   let workspace: string
   try {
@@ -372,7 +386,11 @@ export async function continueImport(
     return { importId: record.id, outcomes: {}, reason: 'no-workspace' }
   }
   const journal = readJournal(record.dir)
-  if (explicit && only !== undefined) delete journal.failed[only]
+  if (explicit && only !== undefined && journal.failed[only] !== undefined) {
+    // Written before the retry: one that is cut off is then finished at the next start, like a first try.
+    delete journal.failed[only]
+    writeJournal(record.dir, journal)
+  }
   const outcomes: Record<string, ContinueOutcome> = {}
   for (const original of targets) {
     // A failure is retried only when the user asks again.
@@ -392,7 +410,9 @@ export async function continueImport(
 /** Whether an import still has older conversations to continue automatically. */
 export function needsContinuation(dataDir: string): boolean {
   const record = latestRecord(dataDir)
-  if (record === undefined || !carriesConversations(record)) return false
+  if (record?.status?.action !== 'import' || record.status.state !== 'done') return false
+  if (interrupted(record).length > 0) return true
+  if (!carriesConversations(record)) return false
   const continued = readContinued(record.dir)
   const journal = readJournal(record.dir)
   return summarizeReport(record.report, record.request).sessions
