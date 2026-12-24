@@ -153,7 +153,7 @@ jobs:
         if: success() || failure()
         # The files left out script the agent's shell in bash, which the runtime does not offer on Windows.
         run: |
-          $bash = 'assignment', 'design-binding', 'design-stop', 'requirement-tree', 'team-control', 'team-observer'
+          $bash = 'assignment', 'design-binding', 'design-stop', 'requirement-tree', 'run-outcome', 'team-control', 'team-observer'
           $files = Get-ChildItem test/integration/*.test.ts | Where-Object { $_.Name.Replace('.test.ts', '') -notin $bash }
           node --test $files.FullName
 
