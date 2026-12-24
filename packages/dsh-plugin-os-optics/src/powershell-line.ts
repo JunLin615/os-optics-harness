@@ -1,34 +1,79 @@
 /**
  * The commands of a PowerShell command line, as far as the line itself shows them (run-publish.ts looks for Engine calls
- * in them). Never used to run anything.
+ * in them, team-control/powershell-rules.ts for what a managed run refuses). Never used to run anything.
  *
- * Read: quotes with their doubled and backtick escapes, a backtick at the end of a line, comments, redirections (dropped
- * with their targets), script blocks and parentheses (their commands count too), variables the line sets to a literal,
- * `$PWD`, `(Join-Path A B)`, and `foreach ($x in 'a','b') {...}` or `foreach ($i in 1..3) {...}`, once per value. A word
- * whose value the line does not show holds {@link UNKNOWN}.
+ * Read: quotes with their doubled and backtick escapes, here-strings, a backtick at the end of a line, comments,
+ * redirections (their targets are no words of the command), script blocks, parentheses and hashtables (their commands count
+ * too), variables the line sets to a literal, `$PWD`, `(Join-Path A B)`, and `foreach ($x in 'a','b') {...}` or
+ * `foreach ($i in 1..3) {...}`, once per value. A word whose value the line does not show holds {@link UNKNOWN}.
  */
 
 /** Stands in a word for a value that is not on the line (`$env:X`, `$(...)`, the output of a command). */
 export const UNKNOWN = '\u0000'
-/** Values of one `foreach` that are followed, and nested groups that are read. */
+/** Values of one `foreach` that are followed, those of nested ones together, and nested groups that are read. */
 const MAX_VALUES = 64
+const MAX_ROUNDS = 1024
 const MAX_DEPTH = 8
 
 type Part = string | { readonly variable: string } | { readonly join: readonly Word[] }
 /** `literal`: a quoted string, a number or a `Join-Path`: what an assignment may take as a value. */
 interface Word { readonly parts: Part[]; literal: boolean; readonly start: number; end: number }
+/** What a command is beside its words. */
+interface Shape {
+  /** It stands behind the call operator `&`, so that even a quoted first word names a program. */
+  called: boolean
+  /** A value (`$x.Length -gt 3`, `'a','b'`), which starts no program by itself. */
+  expression: boolean
+  /** A word of the language that stands before a statement or a block (`if`, `return`). */
+  keyword: boolean
+  /** The .NET types an expression names (`[Math]::Pi`, `[int]$x`), and the methods the command calls (`.Trim()`). */
+  readonly types: string[]
+  readonly methods: string[]
+  /** The left side of an assignment that is no plain variable: `$env:X`, `$item.IsReadOnly`. */
+  sets?: string
+}
 type Node =
-  | { readonly kind: 'command'; readonly words: Word[]; readonly assign?: string }
+  | { readonly kind: 'command'; readonly words: Word[]; readonly targets: Word[]; readonly shape: Shape; readonly assign?: string }
   | { readonly kind: 'loop'; readonly variable: string; readonly values: readonly string[] | undefined; readonly body: readonly Node[] }
+
+const matchAt = (pattern: RegExp, text: string, at: number): RegExpExecArray | null => {
+  pattern.lastIndex = at
+  return pattern.exec(text)
+}
+
+const HERE_STRING = /@(['"])[ \t]*\r?\n/y
+/** The here-string at `at`: its text's first index and the one after it, and the index of its last character. */
+function hereString(text: string, at: number): { from: number; to: number; end: number } | undefined {
+  const head = text[at] === '@' ? matchAt(HERE_STRING, text, at) : null
+  if (head === null) return undefined
+  const from = at + head[0].length
+  // The terminator starts a line, so an empty text has the line end of the header before it.
+  const stop = text.indexOf(`\n${head[1]!}@`, from - 1)
+  return stop < 0 ? { from, to: text.length, end: text.length } : { from, to: Math.max(from, stop), end: stop + 2 }
+}
+
+/** The index of the last character of the `<# ... #>` comment at `at`. */
+const commentEnd = (text: string, at: number): number => {
+  const end = text.indexOf('#>', at + 2)
+  return end < 0 ? text.length : end + 1
+}
 
 /** The index of the bracket that closes the one at `from`, or the text's length. Quoted text and comments are skipped. */
 function closing(text: string, from: number): number {
   let depth = 0
   for (let i = from; i < text.length; i++) {
     const c = text[i]!
-    if (c === '`') i++
-    else if (c === "'" || c === '"') {
-      for (i++; i < text.length && text[i] !== c; i++) if (c === '"' && text[i] === '`') i++
+    const here = hereString(text, i)
+    if (here !== undefined) i = here.end
+    else if (c === '<' && text[i + 1] === '#') i = commentEnd(text, i)
+    else if (c === '`') i++
+    else if (c === '"') {
+      for (i++; i < text.length && text[i] !== c; i++) {
+        if (text[i] === '`') i++
+        else if (text[i] === '$' && text[i + 1] === '(') i = closing(text, i + 1)
+      }
+    } else if (c === "'") {
+      for (i++; i < text.length && text[i] !== c;) i++
     } else if (c === '#' && /[\s;({]/.test(text[i - 1] ?? ' ')) {
       while (i + 1 < text.length && text[i + 1] !== '\n') i++
     } else if (c === '(' || c === '{') depth++
@@ -51,18 +96,23 @@ function listValues(text: string): string[] | undefined {
   return values.length > MAX_VALUES ? undefined : values
 }
 
-const VARIABLE = /\$(?:\{(\w+)\}|(\w+))/y
+const VARIABLE = /\$(?:\{([^{}]+)\}|(\w+))/y
 const ASSIGN = /\$(\w+)\s*([-+*/%]|\?\?)?=(?!=)[ \t]*/y
 const FOREACH = /foreach\s*\(\s*\$(\w+)\s+in\s/iy
+/** A key of a hashtable with its `=`. */
+const KEY = /\s*(?:[\w.-]+|'[^']*'|"[^"$`]*"|\$\w+)\s*=\s*/y
+const TYPE = /\[\s*([A-Za-z_][\w.+]*)/y
+/** The start of a value. `7z` and `3dview` are programs. */
+const EXPRESSION = /[$'"([@!,+-]|\.?\d[\d.]*(?:e[+-]?\d+)?(?:[kmgtp]b|u?l|d)?(?![\w\\/:])/iy
+/** Words before a statement or a block of their own. The second kind counts only before a parenthesis. */
+const KEYWORD = /^(?:return|exit|throw|else|do|try|finally|begin|process|end)$/i
+const PAREN_KEYWORD = /^(?:if|elseif|while|until|for|foreach|param)$/i
+/** What a backtick makes of the character after it. */
+const ESCAPES: Readonly<Record<string, string>> = { n: '\n', r: '\r', t: '\t', 0: '' }
 const REDIRECT = /[\d*]?>>?(?:&\d)?|</y
 
 /** A whole word that is a number. */
 const NUMBER = /^-?\d+(?:\.\d+)?(?=[\s;})]|$)/
-
-const matchAt = (pattern: RegExp, text: string, at: number): RegExpExecArray | null => {
-  pattern.lastIndex = at
-  return pattern.exec(text)
-}
 
 /** Add plain text to a word, joined to the text before it. */
 function add(word: Word, text: string): void {
@@ -79,32 +129,52 @@ function joinedPath(words: readonly Word[]): Part | undefined {
   return paths.length >= 2 ? { join: paths } : UNKNOWN
 }
 
-/** `offset`: where `text` stands in the whole line, so words keep their place in it. */
-function parse(text: string, offset: number, depth: number): Node[] {
+const newShape = (): Shape => ({ called: false, expression: false, keyword: false, types: [], methods: [] })
+/** Stands for commands that are nested too deep to read: a call of something unknown. */
+const unread = (at: number): Node => ({ kind: 'command', words: [{ parts: [UNKNOWN], literal: false, start: at, end: at }], targets: [], shape: { ...newShape(), called: true } })
+
+/** `offset`: where `text` stands in the whole line, so words keep their place in it. `table`: the inside of a hashtable. */
+function parse(text: string, offset: number, depth: number, table = false): Node[] {
   const out: Node[] = []
   let words: Word[] = []
+  let targets: Word[] = []
+  let shape = newShape()
   let assign: string | undefined
   let word: Word | undefined
   let dropNext = false
+  const nested = (from: number, to: number, inTable = false): Node[] =>
+    depth < MAX_DEPTH ? parse(text.slice(from, to), offset + from, depth + 1, inTable) : [unread(offset + from)]
+  /** Whether the word that ends at `at` is one of the language. */
+  const isKeyword = (at: number): boolean => {
+    if (word === undefined || words.length > 0 || shape.called || shape.expression || dropNext || word.parts.length !== 1) return false
+    const name = String(word.parts[0])
+    return KEYWORD.test(name) || (PAREN_KEYWORD.test(name) && matchAt(/\s*\(/y, text, at) !== null)
+  }
   const flushWord = (at: number): void => {
     if (word === undefined) return
+    const keyword = isKeyword(at)
     word.end = offset + at
-    if (dropNext) dropNext = false
+    if (dropNext) targets.push(word)
     else words.push(word)
+    dropNext = false
     word = undefined
+    if (keyword) { shape.keyword = true; flush(at) }
   }
   const flush = (at: number): void => {
     flushWord(at)
-    if (words.length > 0 || assign !== undefined) out.push({ kind: 'command', words, ...(assign === undefined ? {} : { assign }) })
-    words = []; assign = undefined; dropNext = false
+    if (words.length > 0 || assign !== undefined) out.push({ kind: 'command', words, targets, shape, ...(assign === undefined ? {} : { assign }) })
+    words = []; targets = []; shape = newShape(); assign = undefined; dropNext = false
   }
-  const current = (at: number): Word => (word ??= { parts: [], literal: false, start: offset + at, end: offset + at })
+  const current = (at: number): Word => {
+    if (word === undefined && words.length === 0 && !dropNext) shape.expression = !shape.called && matchAt(EXPRESSION, text, at) !== null
+    return word ??= { parts: [], literal: false, start: offset + at, end: offset + at }
+  }
   /** `(...)` or `$(...)` at `open`: its commands are read too. Returns where it closes. */
   const group = (open: number, into: Word): number => {
     const end = closing(text, open)
-    const inner = depth < MAX_DEPTH ? parse(text.slice(open + 1, end), offset + open + 1, depth + 1) : []
+    const inner = nested(open + 1, end)
     const only = inner.length === 1 ? inner[0]! : undefined
-    const joined = only?.kind === 'command' && only.assign === undefined ? joinedPath(only.words) : undefined
+    const joined = only?.kind === 'command' && only.assign === undefined && only.targets.length === 0 ? joinedPath(only.words) : undefined
     if (joined !== undefined) {
       into.literal = into.parts.length === 0
       into.parts.push(joined)
@@ -120,16 +190,35 @@ function parse(text: string, offset: number, depth: number): Node[] {
     const name = matchAt(VARIABLE, text, i)
     if (name === null) { add(into, '$'); return i }
     const end = i + name[0].length
-    // `$env:X`, `$x.Name`, `$x[0]`: not the variable's own value (inside quotes only the scope counts).
-    const more = text[end] === ':' && /\w/.test(text[end + 1] ?? '') ? /:\w+/y : quoted ? undefined : /[.[][^\s;|&)}/\\]*/y
+    // `$env:X`, `$x.Name`, `$x[0]`: not the variable's own value (inside quotes only the scope counts). An index and the
+    // arguments of a method are read like the rest of the line.
+    const more = text[end] === ':' && /\w/.test(text[end + 1] ?? '') ? /:\w+/y : quoted ? undefined : /(?:\.\w+)+|(?=[.[])/y
     const rest = more === undefined ? null : matchAt(more, text, end)
     if (rest !== null) { into.parts.push(UNKNOWN); return end + rest[0].length - 1 }
     into.parts.push({ variable: (name[1] ?? name[2]!).toLowerCase() })
     return end - 1
   }
+  /** Text in which only variables and `$(...)` are replaced, from `from` up to `to` or the closing quote. Returns where it ends. */
+  const expandable = (from: number, to: number, into: Word, quote: boolean): number => {
+    let i = from
+    for (; i < to; i++) {
+      const d = text[i]!
+      if (quote && d === '"') {
+        if (text[i + 1] !== '"') break
+        add(into, d); i++
+      } else if (d === '`' && i + 1 < to) { const e = text[++i]!; add(into, ESCAPES[e] ?? e) }
+      else if (d === '$') i = dollar(i, into, true)
+      else add(into, d)
+    }
+    return i
+  }
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!
-    if (word === undefined && words.length === 0 && assign === undefined) {
+    if (word === undefined && words.length === 0 && !shape.called) {
+      if (table && assign === undefined) {
+        const key = matchAt(KEY, text, i)
+        if (key !== null) { i += key[0].length - 1; continue }
+      }
       const loop = matchAt(FOREACH, text, i)
       if (loop !== null) {
         const open = text.indexOf('(', i)
@@ -137,13 +226,15 @@ function parse(text: string, offset: number, depth: number): Node[] {
         const body = text.indexOf('{', close)
         if (body >= 0 && text.slice(close + 1, body).trim() === '') {
           const end = closing(text, body)
-          out.push({ kind: 'loop', variable: loop[1]!.toLowerCase(), values: listValues(text.slice(i + loop[0].length, close)),
-                     body: depth < MAX_DEPTH ? parse(text.slice(body + 1, end), offset + body + 1, depth + 1) : [] })
+          const values = listValues(text.slice(i + loop[0].length, close))
+          flush(i)
+          if (values === undefined) out.push(...nested(i + loop[0].length, close))
+          out.push({ kind: 'loop', variable: loop[1]!.toLowerCase(), values, body: nested(body + 1, end) })
           i = end
           continue
         }
       }
-      const set = matchAt(ASSIGN, text, i)
+      const set = assign === undefined ? matchAt(ASSIGN, text, i) : null
       if (set !== null) {
         assign = set[1]!.toLowerCase()
         if (set[2] !== undefined) words.push({ parts: [UNKNOWN], literal: true, start: offset + i, end: offset + i })
@@ -155,31 +246,49 @@ function parse(text: string, offset: number, depth: number): Node[] {
       const line = /`\r?\n/y
       const continued = matchAt(line, text, i)
       if (continued !== null) { flushWord(i); i += continued[0].length - 1; continue }
-      if (i + 1 < text.length) add(current(i), text[++i]!)
-    } else if (c === '@' && word === undefined && /^@(['"])[ \t]*\r?\n/.test(text.slice(i, i + 16))) {
-      const end = text.indexOf(`\n${text[i + 1]!}@`, i)
+      if (i + 1 < text.length) { const into = current(i); const e = text[++i]!; add(into, ESCAPES[e] ?? e) }
+    } else if (c === '@' && word === undefined && hereString(text, i) !== undefined) {
+      const { from, to, end } = hereString(text, i)!
+      const into = current(i)
+      into.literal = to > from
+      if (to <= from) into.parts.push(UNKNOWN)
+      else if (text[i + 1] === '"') expandable(from, to, into, false)
+      else add(into, text.slice(from, to))
+      i = end
+    } else if (c === '@' && text[i + 1] === '{') {
+      const end = closing(text, i + 1)
       current(i).parts.push(UNKNOWN)
-      i = end < 0 ? text.length : end + 2
+      out.push(...nested(i + 2, end, true))
+      i = end
     } else if (c === "'" || c === '"') {
       const into = current(i)
       if (into.parts.length === 0) { into.literal = true; into.parts.push('') } else into.literal = false
+      if (c === '"') { i = expandable(i + 1, text.length, into, true); continue }
       for (i++; i < text.length; i++) {
-        const d = text[i]!
-        if (d === c) {
-          if (text[i + 1] !== c) break
-          add(into, c); i++
-        } else if (c === '"' && d === '`' && i + 1 < text.length) add(into, text[++i]!)
-        else if (c === '"' && d === '$') i = dollar(i, into, true)
-        else add(into, d)
+        if (text[i] === c && text[i + 1] !== c) break
+        if (text[i] === c) i++
+        add(into, text[i]!)
       }
-    } else if (c === '#' && word === undefined) {
+    } else if (c === '<' && text[i + 1] === '#') {
+      flushWord(i)
+      i = commentEnd(text, i)
+    } else if (c === '#' && (word === undefined || (text[i - 1] === ')' && /[($@]/.test(text[word.start - offset]!)))) {
       while (i + 1 < text.length && text[i + 1] !== '\n') i++
     } else if (c === ' ' || c === '\t' || c === '\r') {
       flushWord(i)
     } else if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '{' || c === '}' || c === ')') {
       flush(i)
+      shape.called = c === '&' && text[i + 1] !== '&' && text[i - 1] !== '&'
     } else if (c === '(') {
+      if (isKeyword(i)) flushWord(i)
+      const method = /(?:\.|::)(\w+)$/.exec(text.slice(Math.max(0, i - 80), i))
+      if (word !== undefined && method !== null) shape.methods.push(method[1]!.toLowerCase())
       i = group(i, current(i))
+    } else if (c === '=' && shape.expression) {
+      // `$env:X = ...`, `$a.b += ...`, `[int]$n = ...`: what follows is a statement of its own.
+      const first = words[0] ?? word
+      if (first !== undefined) shape.sets = text.slice(first.start - offset, i).replace(/[-+*/%?\s]+$/, '')
+      flush(i)
     } else {
       const redirect = word === undefined || c === '>' || c === '<' ? matchAt(REDIRECT, text, i) : null
       if (redirect !== null) {
@@ -189,6 +298,8 @@ function parse(text: string, offset: number, depth: number): Node[] {
       } else if (c === '$') i = dollar(i, current(i), false)
       else {
         const into = current(i)
+        const type = c === '[' && shape.expression ? matchAt(TYPE, text, i) : null
+        if (type !== null) shape.types.push(type[1]!.toLowerCase())
         if (into.parts.length === 0) into.literal = NUMBER.test(text.slice(i, i + 24))
         add(into, c)
       }
@@ -201,21 +312,29 @@ function parse(text: string, offset: number, depth: number): Node[] {
 /** What the line has set so far. `folder`: where it stands (`$PWD`; {@link UNKNOWN} once it cannot be told). */
 export interface PowerShellState { folder: string; readonly variables: Map<string, string> }
 
+/** One command: its words and where they stand in the line, and the files its output is redirected to (`$null` is empty). */
+export interface PowerShellCommand extends Readonly<Shape> { readonly words: string[]; readonly starts: number[]; readonly ends: number[]; readonly targets: string[] }
+
+/** PowerShell also reads typographic quotes as quotes. */
+const straight = (line: string): string => line.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201e]/g, '"')
+
 /**
- * Visit each command of `line` in the order it is written.
- * @param visit - gets the command's words and where they stand in the line; it may move `state.folder`.
+ * Visit each command of `line` in the order it is written. A value counts as a command of its own (`expression`).
+ * @param visit - it may move `state.folder`.
  */
 export function powershellCommands(line: string, state: PowerShellState,
-                                   visit: (command: { words: string[]; starts: number[]; ends: number[] }) => void): void {
+                                   visit: (command: PowerShellCommand) => void): void {
   const value = (word: Word): string => word.parts.map((part) => {
     if (typeof part === 'string') return part
     if ('join' in part) return part.join.map(value).reduce((a, b) => `${a.replace(/[\\/]+$/, '')}/${b.replace(/^[\\/]+/, '')}`)
+    if (part.variable === 'null') return ''
     return part.variable === 'pwd' ? state.folder : state.variables.get(part.variable) ?? UNKNOWN
   }).join('')
-  const walk = (nodes: readonly Node[]): void => {
+  const walk = (nodes: readonly Node[], rounds: number): void => {
     for (const node of nodes) {
       if (node.kind === 'loop') {
-        for (const each of node.values ?? [UNKNOWN]) { state.variables.set(node.variable, each); walk(node.body) }
+        const values = node.values !== undefined && rounds * node.values.length <= MAX_ROUNDS ? node.values : [UNKNOWN]
+        for (const each of values) { state.variables.set(node.variable, each); walk(node.body, rounds * values.length) }
         continue
       }
       if (node.assign !== undefined) {
@@ -225,8 +344,9 @@ export function powershellCommands(line: string, state: PowerShellState,
         state.variables.set(node.assign, only ?? UNKNOWN)
         if (only !== undefined || node.words.length === 0) continue
       }
-      visit({ words: node.words.map(value), starts: node.words.map(word => word.start), ends: node.words.map(word => word.end) })
+      visit({ ...node.shape, words: node.words.map(value), starts: node.words.map(word => word.start), ends: node.words.map(word => word.end),
+              targets: node.targets.map(value) })
     }
   }
-  walk(parse(line, 0, 0))
+  walk(parse(straight(line), 0, 0), 1)
 }
