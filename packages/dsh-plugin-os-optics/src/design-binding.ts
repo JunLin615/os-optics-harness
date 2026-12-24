@@ -2715,6 +2715,7 @@ async function runningElsewhere(deps: ActionDeps, caller: Caller, workspace: str
 
 /** Solution names being started right now (`<workspace>\n<requirement>\n<name>`), until they are bound or given up. */
 const startingSolutions = new Set<string>()
+const startingSlot = (workspace: string, design: string, name: string): string => `${workspace}\n${design}\n${name}`
 
 /** The next unused generated solution name: `s2`, `s3`, ... */
 function nextSolutionName(taken: ReadonlySet<string>): string {
@@ -2728,7 +2729,7 @@ function nextSolutionName(taken: ReadonlySet<string>): string {
  * conversation is bound to it, or it is being started now.
  */
 function heldByHost(deps: ActionDeps, workspace: string, design: string, name: string): boolean {
-  if (startingSolutions.has(`${workspace}\n${design}\n${name}`)) return true
+  if (startingSolutions.has(startingSlot(workspace, design, name))) return true
   for (const [, bound] of deps.store.entries()) {
     if (bound.workspace === workspace && bound.design === design && solutionOf(bound) === name) return true
   }
@@ -2749,7 +2750,7 @@ async function startSolution(deps: ActionDeps, caller: Caller, current: DesignBi
   const context = solutionRule(solutionOf(current)) === undefined ? current : requirementOnly(current)
   const held = (name: string): boolean => heldByHost(deps, current.workspace, current.design, name)
   const reserve = (name: string): (() => void) => {
-    const slot = `${current.workspace}\n${current.design}\n${name}`
+    const slot = startingSlot(current.workspace, current.design, name)
     startingSolutions.add(slot)
     return () => { startingSolutions.delete(slot) }
   }
@@ -2935,8 +2936,11 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     const again = unfinished !== undefined && start !== undefined && plan?.kind !== 'copy'
       && (unfinished.name === mine || !heldByHost(deps, current.workspace, current.design, unfinished.name))
       && solutionStart(current.workspace, current.design, unfinished.name) === base
-    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over).
-    if (asked !== undefined && (start === undefined || again) && taken.has(asked)) {
+    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over). One
+    // that is being started at this moment does not exist yet (the Kit may have recorded it already): the caller asked
+    // for a new one too.
+    const starting = asked !== undefined && startingSolutions.has(startingSlot(current.workspace, current.design, asked))
+    if (asked !== undefined && !starting && (start === undefined || again) && taken.has(asked)) {
       const own = deps.store.ownBinding(caller.id)
       const keep = own !== undefined && own.origin !== 'inherited' && own.design === current.design && own.workspace === current.workspace
         && solutionOf(own) === asked && await deps.store.takenOver(caller.id) === undefined

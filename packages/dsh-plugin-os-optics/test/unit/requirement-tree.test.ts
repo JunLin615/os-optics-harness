@@ -1456,6 +1456,7 @@ test('a solution folder the Kit does not know keeps its name: a new solution of 
   const data = tmp()
   let kitKnows = false
   let root = ''
+  let onRecorded: (() => void) | undefined
   // A Kit that sees its own records and branches only, as the real one does; first one without the command.
   const kit = ({ args }: KitCall) => {
     if (!kitKnows) return { exit: 'KIT_NOT_FOUND', stdout: '', stderr: '' }
@@ -1467,6 +1468,7 @@ test('a solution folder the Kit does not know keeps its name: a new solution of 
     let name = String(args[3])
     for (let n = 2; existsSync(join(root, 'solutions', `${name}.json`)) || existsSync(join(root, 'refs', 'heads', name)); n++) name = `${String(args[3])}-${n}`
     writeFileSync(join(root, 'solutions', `${name}.json`), '{"from":null}')
+    onRecorded?.()
     return kitOk(name, String(args[3]))
   }
   const h = host({ kit, data })
@@ -1505,6 +1507,14 @@ test('a solution folder the Kit does not know keeps its name: a new solution of 
   // Two conversations that ask for one name at the same moment.
   const both = await Promise.all([started('S-b', 'twin'), started('S-c', 'twin')])
   assert.deepEqual(both.map(value => value.binding.variant).sort(), ['twin', 'twin-2'])
+  // The same when the Kit has recorded the name for the first one, whose folder is not made yet: not a solution to
+  // return to.
+  const beside = again.agents.get('S-c')!
+  let during: Promise<any> | undefined
+  onRecorded = () => { onRecorded = undefined; during = again.tool(beside, { action: 'solution', solution: 'early' }) }
+  assert.equal((await started('S-b', 'early')).binding.variant, 'early')
+  const besides = (await during)!.value
+  assert.deepEqual([besides.binding?.variant, besides.solution], ['early-2', { name: 'early-2', started: true, via: 'kit', requested: 'early' }], JSON.stringify(besides))
   // Another writer takes the name in the tree after the Host looked, and the Kit's suffix meets a folder it does not
   // know: asked again.
   mkdirSync(join(second.binding.dir, '..', 'late-2'))
