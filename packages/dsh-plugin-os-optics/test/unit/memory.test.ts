@@ -1,6 +1,7 @@
 /** The low-memory notice: the Host's readings, the thresholds, one notice per shortage, and the page's polling. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { totalmem } from 'node:os'
 import { installMemory, memoryReader, parseMeminfo, parsePerformanceInformation, type MemoryHostContext } from '../../src/memory.ts'
 import { memoryRecovered, memoryShort, parseMemoryAnswer, type MemoryReading } from '../../src/memory-contract.ts'
 import { bindMemoryNotice, nextMemoryState, type MemoryState } from '../../src/client/memory-notice.ts'
@@ -35,7 +36,8 @@ test('this system: a plausible reading on Windows and Linux, none on macOS', () 
   const reading = read?.()
   assert.ok(reading !== undefined, 'a reading')
   assert.ok(reading.available > 0 && reading.available <= reading.total, JSON.stringify(reading))
-  assert.ok(reading.total > GIB && reading.total < 2 ** 50, JSON.stringify(reading))
+  // The commit limit (Windows), or memory and swap (Linux), is about the physical memory or more.
+  assert.ok(reading.total > 0.9 * totalmem() && reading.total < 100 * totalmem(), JSON.stringify([reading, totalmem()]))
 })
 
 test('short means under 5% of the total and under 1 GiB; recovered means twice that', () => {
