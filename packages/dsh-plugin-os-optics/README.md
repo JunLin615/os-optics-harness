@@ -239,8 +239,8 @@ ledger would allow the lead more, such as a job of its own. This runtime refuses
   child processes inside its total. Nothing divides that total between commands, and nothing counts tolerance samples.
 - **Delivery.** With a connected delivery provider the run starts with a requirement, named after `task` in the manifest, whose
   statement is the assignment. The provider issues the delivery before time zero, and a refusal stops the run. It keeps its ledger
-  still while a shell command uses the Kit. Once the lead has closed the portfolio, further jobs, tasks, team changes and reviews are
-  refused (`DELIVERY_CLOSED`) and only the lead's closing answer follows. A provider that fails or cannot settle its ledger at the end
+  still while a shell command uses the Kit. Once the lead has closed the portfolio, the other agents and their running jobs are stopped, further
+  jobs, tasks, team changes and reviews are refused (`DELIVERY_CLOSED`) and only the lead's closing answer follows. A provider that fails or cannot settle its ledger at the end
   does not stop the work, but the run is not `qualified`. A job asked for while the lead closes the portfolio waits for the outcome.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,

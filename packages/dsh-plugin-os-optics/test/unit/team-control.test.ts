@@ -9,7 +9,7 @@ import { CallGate } from '../../src/team-control/call-gate.ts'
 import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts'
 import { canonicalDigest, canonicalJson, sha256 } from '../../src/team-control/canonical.ts'
 import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type Assignment, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
-import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
+import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type HistoryEntry, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
 import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
@@ -307,6 +307,7 @@ function setup(change: Partial<RunManifest> = {}, provider: Partial<NumericalPro
     },
     async send(_from, to, text) { log.push(`send ${to} ${text.split('\n')[0]}`) },
     async retire(instance) { log.push(`retire ${instance}`) },
+    async dismiss(instances) { log.push(`dismiss ${instances.join(' ')}`) },
     stopAll(reason) { log.push(`stop ${reason}`) },
   }
   const controller = new RunController(manifest, capabilitiesOf(manifest,
@@ -678,6 +679,30 @@ describe('controller', () => {
     assert.deepEqual(texts, ['光'.repeat(20_000), `${'学'.repeat(20_000)}END`])
     starts[1]!.end()
     await review
+  })
+
+  test('a long history comes in parts that a tool result holds, and only what was read counts as read', async () => {
+    const { controller, events } = setup()
+    for (let n = 1; n <= 12; n++) await controller.delegate('root', { post: 'lens-designer', task_id: `t${n}`, brief: `${n} "${'x'.repeat(9000)}"` }, never)
+    await compute(controller, 's1', { ...JOB, task_id: 't1' }, never)
+    const history = teamTools(controller, {} as never).find(tool => tool.name === 'team_history')!
+    const read = async (after?: number): Promise<[HistoryEntry[], string | undefined]> => {
+      const text = await history.execute((after === undefined ? {} : { after }) as never, { agent: { id: 'root' } } as never) as unknown as string
+      assert.ok(text.length < 50_000)
+      const [entries, note] = text.split('\n')
+      return [JSON.parse(entries!), note]
+    }
+    const observed = async (): Promise<number> => { (await controller.startCall('root', ROUTE)).end('completed'); return events.filter(event => event.action === 'observe').length }
+    const seen: number[] = []
+    for (let note: string | undefined = 'start'; note !== undefined;) {
+      const [entries, next] = await read(seen.at(-1))
+      seen.push(...entries.map(entry => entry.seq))
+      assert.ok(next === undefined || next === `[The history goes on to seq 13. Read on with after: ${seen.at(-1)}.]`, next)
+      note = next
+      assert.equal(await observed(), next === undefined ? 1 : 0, 'the result is in the last part')
+    }
+    assert.deepEqual(seen, Array.from({ length: 13 }, (_, n) => n + 1))
+    assert.deepEqual(await read(13), [[], undefined])
   })
 
   test('readings that nobody verified stay out of the history and the packets', async () => {
@@ -1077,6 +1102,20 @@ describe('controller', () => {
     assert.match(failing.starts[0]!.prompt, /Task t1:\nExplore\.[^]*Go on\./)
   })
 
+  test('a follow-up stays with its task when another instance or post takes it over', async () => {
+    const { controller, starts, failNextStart } = setup({ arm: 'Full' })
+    const follow = (brief: string) => controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief }, never)
+    await follow('Explore.')
+    await follow('Keep the length below 80 mm.')
+    await controller.replace('root', { post: 'lens-designer' }, never)
+    assert.match(starts[1]!.prompt, /Task t1:\nExplore\.\n\nFollow-up:\nKeep the length below 80 mm\./)
+    await follow('Use two glasses.')
+    failNextStart()
+    await assert.rejects(controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never), /no start/)
+    await controller.delegate('root', { post: 'imaging-optimizer', task_id: 't1', brief: 'Go on.' }, never)
+    assert.match(starts[2]!.prompt, /Explore\.\n\nFollow-up:\nKeep the length below 80 mm\.\n\nFollow-up:\nUse two glasses\.\n\nFollow-up:\nGo on\.$/)
+  })
+
   test('review texts that are too long are refused, not cut', async () => {
     const { controller } = setup({ arm: 'Full' })
     await compute(controller, 'root', JOB, never)
@@ -1420,7 +1459,7 @@ describe('the delivery ledger', () => {
 
   test('is held for one call at a time and learns what is open before the delivery closes', async () => {
     const { provider, log, close } = ledger()
-    const { controller, of, events, starts } = setup({ arm: 'Full' })
+    const { controller, of, events, starts, log: host } = setup({ arm: 'Full' })
     controller.provideDelivery(provider)
     await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
     await (await controller.enterDelivery('s1', false, never))()
@@ -1431,6 +1470,7 @@ describe('the delivery ledger', () => {
     await leave()
     const closing = events.findLast(event => event.action === 'close')!
     assert.deepEqual([closing.actor, closing.causes, of('close')], ['root', [events.find(event => event.action === 'assign')!.source_id], [{}]])
+    assert.deepEqual(host, ['dismiss s1'], 'nobody goes on with work that cannot count')
     // What could still change the delivery is refused, for everybody.
     const refused = code('DELIVERY_CLOSED')
     assert.throws(() => controller.checkJob('root', undefined), refused)
@@ -1450,6 +1490,27 @@ describe('the delivery ledger', () => {
     await controller.settleDelivery()
     assert.equal(log.at(-1), 'finish')
     assert.ok(controller.report().qualified)
+  })
+
+  test('is closed once the model calls in flight have ended, which are no reason to refuse it', async () => {
+    const { provider, log } = ledger()
+    const { controller, of } = setup()
+    controller.provideDelivery(provider)
+    await controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief: 'x' }, never)
+    const call = await controller.startCall('s1', ROUTE)
+    const entering = controller.enterDelivery('root', true, never)
+    await settle()
+    assert.deepEqual([log, of('run-state')], [[], []])
+    call.end('completed')
+    await (await entering)()
+    assert.deepEqual([log, of('run-state').map(state => state.pending)], [['enter', 'leave'], [false]])
+    // A call that does not end holds nobody longer than the one who asked.
+    await controller.startCall('s1', ROUTE)
+    const abort = new AbortController()
+    const stuck = controller.enterDelivery('root', true, abort.signal)
+    abort.abort()
+    await (await stuck)()
+    assert.deepEqual(of('run-state').map(state => state.pending), [false, true])
   })
 
   test('that fails does not stop the call, but the run is not qualified', async (t) => {
