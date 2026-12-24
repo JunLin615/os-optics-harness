@@ -102,23 +102,31 @@ const SILENT: ReadonlySet<string> = new Set(['set-content', 'sc', 'add-content',
 function decidingPowerShell(command: string): readonly string[] | undefined {
   if (commandText(command, true).length > MAX_COMMAND_CHARS) return undefined
   const commands = readPowerShell(command.replace(/[;\s]*\bexit\s+\$LASTEXITCODE[;\s]*$/i, ''))
-  const last = pipelineOf(commands, commands.at(-1))
+  const lines = pipelines(commands)
+  const last = lines.at(-1) ?? []
   const at = last.findIndex(({ words }) => ours(words))
   if (at < 0 || commands.some(each => each.background)) return undefined
   if (!last.slice(at + 1).every(({ words }) => PASS_ON.has(cmdletOf(words)))) return undefined
-  for (const each of commands) {
-    if (last.includes(each)) continue
-    const line = pipelineOf(commands, each)
+  for (const line of lines.slice(0, -1)) {
     if (SILENT.has(cmdletOf(line.at(-1)!.words))) continue
+    const kept = line.some(({ assigned }) => assigned)
     // (a later `$o` could print what a run gave to a variable)
-    if (reports(each.words) || (each.words.length > 1 && PRINTS_FILES.has(cmdletOf(each.words)) && !line.some(({ assigned }) => assigned))) return undefined
+    if (line.some(({ words }) => reports(words) || (!kept && words.length > 1 && PRINTS_FILES.has(cmdletOf(words))))) return undefined
   }
   return last[at]!.words
 }
 
-/** The commands of one pipeline, in order. */
-const pipelineOf = (commands: readonly PowerShellCommand[], one: PowerShellCommand | undefined): PowerShellCommand[] =>
-  commands.filter(each => each.pipeline === one?.pipeline)
+/** The commands of each pipeline, in order. The last one holds the last command. */
+function pipelines(commands: readonly PowerShellCommand[]): PowerShellCommand[][] {
+  const lines = new Map<number, PowerShellCommand[]>()
+  for (const each of commands) {
+    const line = lines.get(each.pipeline)
+    if (line === undefined) lines.set(each.pipeline, [each])
+    else line.push(each)
+  }
+  const last = lines.get(commands.at(-1)?.pipeline ?? -1)
+  return last === undefined ? [] : [...[...lines.values()].filter(line => line !== last), last]
+}
 
 /** What a tool that failed writes on stderr: the Kit's and the Engine's error document, or Python's own words. */
 const ERROR_TEXT = /"error"\s*:|\bTraceback \(most recent call last\)|\b\w*(?:Error|Exception)\b/
@@ -153,8 +161,7 @@ function lastPipeline(command: string): (readonly string[])[] {
     .map(({ words }) => words[0] === '&' ? words.slice(1) : words)
 }
 function lastPowerShellPipeline(command: string): (readonly string[])[] {
-  const commands = readPowerShell(command)
-  return pipelineOf(commands, commands.at(-1)).map(({ words }) => words)
+  return (pipelines(readPowerShell(command)).at(-1) ?? []).map(({ words }) => words)
 }
 
 /** N of `Select-Object -First N` (`-First:N`, and the parameter shortened as PowerShell allows). */

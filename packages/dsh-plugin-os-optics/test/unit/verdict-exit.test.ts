@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { classify, isStrategyDecision, storedShellCalls } from '../../src/team-observer.ts'
+import { classify, isStrategyDecision, storedShellCalls, withoutHelp } from '../../src/team-observer.ts'
+import { verdictOf } from '../../src/verdict-exit.ts'
 import { bothWays, renderedText, type Finished } from '../support/shell-results.ts'
 
 /** The Engine's summary: indented, `execution` early and `exit_contract` last (shortened; `pad` stands for the rest). */
@@ -145,6 +146,17 @@ test('PowerShell: the program that decides the exit code is found in the command
     pwsh(`foreach ($i in 1..2) { ${RUN} }`, 1, engine()), pwsh(`${RUN} &\n${RUN}`, 1, engine()), pwsh(optimize, 1, ''), pwsh(optimize, 4, kit('NO_FEASIBLE')), pwsh(`Write-Output '${RUN}'`, 1, engine())]) {
     assert.deepEqual(classified(done, ['a']), { branches: [] }, `${done.command} ${done.exit}`)
   }
+})
+
+test('PowerShell: a long loop and deep nesting are read in a moment', () => {
+  const started = performance.now()
+  for (const body of ['a;'.repeat(60), 'a;'.repeat(3000)]) {
+    const line = `foreach ($a in 1..32) { foreach ($b in 1..32) { ${body} } }; ${RUN}`
+    assert.notEqual(verdictOf(line, 1, engine(), true), undefined)
+    assert.match(withoutHelp(line, 'pwsh'), /os-optics project run/)
+  }
+  assert.doesNotThrow(() => withoutHelp('"$('.repeat(8000), 'pwsh'))
+  assert.ok(performance.now() - started < 10_000)
 })
 
 test('a run after a Kit record on the same line counts, also when it missed its targets', () => {

@@ -16,7 +16,11 @@ export const UNKNOWN = '\u0000'
 /** Values of one `foreach` that are followed, those of nested ones together, and nested groups that are read. */
 const MAX_VALUES = 64
 const MAX_ROUNDS = 1024
+/** Commands that the rounds of one loop may give. */
+const MAX_REPEATED = 20_000
 const MAX_DEPTH = 16
+/** Texts with a `$(...)` in each other (`"$("$(...)")"`) whose end is looked for. */
+const MAX_QUOTED = 100
 
 type Part = string | { readonly variable: string } | { readonly join: readonly Word[] }
 /** `literal`: a quoted string, a number or a `Join-Path`: what an assignment may take as a value. */
@@ -67,7 +71,8 @@ const commentEnd = (text: string, at: number): number => {
 }
 
 /** The index of the bracket that closes the one at `from`, or the text's length. Quoted text and comments are skipped. */
-function closing(text: string, from: number): number {
+function closing(text: string, from: number, inside = 0): number {
+  if (inside > MAX_QUOTED) return text.length
   let depth = 0
   for (let i = from; i < text.length; i++) {
     const c = text[i]!
@@ -78,7 +83,7 @@ function closing(text: string, from: number): number {
     else if (c === '"') {
       for (i++; i < text.length && text[i] !== c; i++) {
         if (text[i] === '`') i++
-        else if (text[i] === '$' && text[i + 1] === '(') i = closing(text, i + 1)
+        else if (text[i] === '$' && text[i + 1] === '(') i = closing(text, i + 1, inside + 1)
       }
     } else if (c === "'") {
       for (i++; i < text.length && text[i] !== c;) i++
@@ -429,6 +434,9 @@ function changed(nodes: readonly Node[], into = new Set<string>()): Set<string> 
   return into
 }
 
+/** How many commands stand in a block. */
+const sizeOf = (nodes: readonly Node[]): number => nodes.reduce((sum, node) => sum + (node.kind === 'command' ? 1 : sizeOf(node.body)), 0)
+
 /** What the line has set so far. `folder`: where it stands (`$PWD`; {@link UNKNOWN} once it cannot be told). */
 export interface PowerShellState { folder: string; readonly variables: Map<string, string> }
 
@@ -459,7 +467,7 @@ export function powershellCommands(line: string, state: PowerShellState,
         const names = changed(node.body)
         const { folder } = state
         const known = new Map(state.variables)
-        const values = node.kind === 'loop' && node.values !== undefined && rounds * node.values.length <= MAX_ROUNDS ? node.values : undefined
+        const values = node.kind === 'loop' && node.values !== undefined && rounds * node.values.length <= Math.min(MAX_ROUNDS, MAX_REPEATED / sizeOf(node.body)) ? node.values : undefined
         if (values !== undefined && node.kind === 'loop') {
           for (const each of values) { state.variables.set(node.variable, each); walk(node.body, rounds * values.length) }
         } else {
