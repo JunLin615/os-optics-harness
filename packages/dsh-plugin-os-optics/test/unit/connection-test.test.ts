@@ -1,7 +1,7 @@
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runConnectionTest, installConnectionTest, type LlmFace, type StreamChunkFace } from '../../src/connection-test.ts'
-import { CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, MIN_STEP_TIMEOUT_MS, parseResult } from '../../src/connection-check.ts'
+import { CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, MIN_CONTEXT_TOKENS, MIN_STEP_TIMEOUT_MS, parseResult } from '../../src/connection-check.ts'
 
 type Finish = { kind: string; failure?: { code: string; message: string; status?: number } }
 
@@ -11,6 +11,8 @@ interface FakeOptions {
   listed?: string[] | Error | 'hang'
   chunks?: StreamChunkFace[] | Error | 'hang'
   finish?: Finish
+  /** The provider card's context length. */
+  contextWindow?: number
 }
 
 const BASE = 'http://10.0.0.9:8000/v1'
@@ -28,6 +30,7 @@ function fake(o: FakeOptions = {}): { llm: LlmFace; calls: { stream: unknown[]; 
       if (o.listed instanceof Error) throw o.listed
       return (o.listed ?? ['m1']).map(id => ({ id }))
     },
+    ...(o.contextWindow === undefined ? {} : { resolveModelInfo: async () => ({ context: { contextWindow: o.contextWindow! } }) }),
     stream: (options) => {
       calls.stream.push(options)
       return (async function* (): AsyncGenerator<StreamChunkFace> {
@@ -60,6 +63,24 @@ test('a route that lists its model and calls the tool passes every step', async 
   assert.deepEqual(parseResult(JSON.parse(JSON.stringify(result))), JSON.parse(JSON.stringify(result)))
 })
 
+test('a context length too small for a first message fails the test; a server with less than the card says is named', async () => {
+  const enough = MIN_CONTEXT_TOKENS * 2
+  const check = (contextWindow: number, served: number | undefined, declared = true) =>
+    runConnectionTest({ llm: fake({ contextWindow, declared }).llm, settings, servedContext: async () => served }, {})
+  for (const small of [await check(MIN_CONTEXT_TOKENS - 1, undefined), await check(enough, MIN_CONTEXT_TOKENS - 1)]) {
+    assert.equal(small.ok, false)
+    assert.equal(small.failure?.class, 'context')
+    assert.equal(small.context?.tokens, MIN_CONTEXT_TOKENS - 1)
+    assert.ok(small.steps.every(s => s.status === 'pass'), 'the connection itself works')
+  }
+  const less = await check(enough * 2, enough)
+  assert.equal(less.ok, true)
+  assert.deepEqual(less.context, { tokens: enough, declared: enough * 2 })
+  assert.deepEqual((await check(enough, enough * 2)).context, { tokens: enough }, 'a server with more than the card says is fine')
+  assert.deepEqual((await check(enough, undefined)).context, { tokens: enough })
+  assert.deepEqual((await check(enough, MIN_CONTEXT_TOKENS - 1, false)).context, { tokens: enough }, 'a catalog provider is not asked')
+})
+
 test('a catalog route is not listed over the network', async () => {
   const { llm, calls } = fake({ declared: false })
   const result = await runConnectionTest({ llm, settings }, {})
@@ -75,10 +96,31 @@ test('without any route, or with an unknown provider', async () => {
   assert.equal(other.failure?.class, 'not-configured')
 })
 
-test('a model the server does not list', async () => {
-  const result = await runConnectionTest({ llm: fake({ listed: ['other'] }).llm, settings }, {})
-  assert.equal(result.failure?.class, 'unknown-model')
-  assert.equal(result.steps.at(-1)?.id, 'listing')
+const notFound: Finish = { kind: 'error', failure: { code: 'PI_AI_ERROR', message: '404 404 page not found', status: 404 } }
+const listing = (message: string): Error => Object.assign(new Error(message), { code: 'DISCOVERY_FAILED' })
+
+test('a model the server lists under another name passes when it answers, and is unknown when it does not', async () => {
+  const works = await runConnectionTest({ llm: fake({ listed: ['m1:latest'] }).llm, settings }, {})
+  assert.equal(works.ok, true)
+  assert.equal(works.steps.find(s => s.id === 'listing')?.status, 'unlisted')
+  const failure = { code: 'INVALID_REQUEST', message: '400 bad request', status: 400 }
+  const fails = await runConnectionTest({ llm: fake({ listed: ['other'], chunks: [], finish: { kind: 'error', failure } }).llm, settings }, {})
+  assert.equal(fails.failure?.class, 'unknown-model')
+})
+
+test('a server without a model list passes when its model answers; a wrong address is named', async () => {
+  for (const message of [`${BASE}/models answered 404`, `${BASE}/models did not answer with JSON`]) {
+    const works = await runConnectionTest({ llm: fake({ listed: listing(message) }).llm, settings }, {})
+    assert.equal(works.ok, true, message)
+    const early: Finish = { kind: 'error', failure: { code: 'TRANSPORT', message: 'Stream ended without finish_reason' } }
+    for (const finish of [notFound, early]) {
+      const fails = await runConnectionTest({ llm: fake({ listed: listing(message), chunks: [], finish }).llm, settings }, {})
+      assert.equal(fails.failure?.class, 'wrong-address', `${message}, ${finish.failure?.code}`)
+    }
+  }
+  const { llm, calls } = fake({ listed: listing(`${BASE}/models answered 401; check the API key`) })
+  assert.equal((await runConnectionTest({ llm, settings }, {})).failure?.class, 'auth')
+  assert.deepEqual(calls.stream, [], 'a refused key is not tried again')
 })
 
 test('a server without a model list goes on to the completion', async () => {
@@ -113,6 +155,21 @@ test('a step that does not answer in time is a timeout, within the step limit', 
     const result = await runConnectionTest({ llm: fake(hang).llm, settings }, { timeoutMs: MIN_STEP_TIMEOUT_MS })
     assert.equal(result.failure?.class, 'timeout', JSON.stringify(hang))
     assert.ok(Date.now() - started < MIN_STEP_TIMEOUT_MS * 4)
+  }
+})
+
+test('a local model that needs a minute to load passes', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { llm } = fake()
+    const answer = llm.stream.bind(llm)
+    const slow: LlmFace = { ...llm, stream: options => (async function* () {
+      await new Promise<void>((resolve) => { setTimeout(resolve, 60_000); setImmediate(() => { mock.timers.tick(60_000) }) })
+      yield* answer(options)
+    })() }
+    assert.equal((await runConnectionTest({ llm: slow, settings }, {})).ok, true)
+  } finally {
+    mock.timers.reset()
   }
 })
 

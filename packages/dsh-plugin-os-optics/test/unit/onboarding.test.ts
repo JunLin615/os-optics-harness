@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  DRAFT_KINDS, modelCardState, INITIAL_START, PI_AI_CARD_KEY, draftText, failureKeys, requestConnectionTest, routeViewOf, startVisible, undoModelLine, usableSelection, withRoute,
+  DRAFT_KINDS, modelCardState, INITIAL_START, PI_AI_CARD_KEY, draftText, failureKeys, holdsDraft, requestConnectionTest, routeViewOf, startVisible, undoModelLine, usableSelection, withRoute,
   type RouteView, type UndoModelRecord,
 } from '../../src/client/onboarding.ts'
 import { CONNECTION_TEST_ROUTE, CONNECTION_TEST_SCHEMA, FAILURE_CLASSES } from '../../src/connection-check.ts'
@@ -73,6 +73,16 @@ test('every failure class has a short message and a hint in en and zh', () => {
       assert.notEqual(dict[title], dict[hint])
     }
   }
+})
+
+test('a chat box holds a draft also after the user filled it in, and not when a part is missing', () => {
+  const draft = draftText('new', k => en[k])
+  assert.ok(holdsDraft(draft, draft))
+  assert.ok(holdsDraft(`My notes.\n\n${draft.replace('Goal: ', 'Goal: a 50 mm relay').replaceAll('\n', '\n\n')}\nThanks`, draft))
+  assert.equal(holdsDraft('', draft), false)
+  assert.equal(holdsDraft(draftText('analyze', k => en[k]), draft), false)
+  assert.equal(holdsDraft(draft.split('\n').slice(0, 2).join('\n'), draft), false)
+  assert.equal(holdsDraft(draftText('project', k => en[k], { path: '/a' }), draftText('project', k => en[k], { path: '/b' })), false)
 })
 
 test('drafts exist in both languages and the project draft names the picked folder', () => {

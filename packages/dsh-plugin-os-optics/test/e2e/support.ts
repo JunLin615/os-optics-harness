@@ -67,8 +67,8 @@ export async function startRuntime(label: string,
     /** Extra mock routes `probe-<name>`, one per connection probe of the mock (`refused`: a closed loopback port). */
     probes?: string[]
     env?: Record<string, string>
-    /** Start with the product's composition overlays (common and gui), as the launcher does. */
-    composition?: boolean
+    /** Start with the product's composition overlays, or the named groups (see the harness). */
+    composition?: boolean | string[]
   } = {}): Promise<Runtime> {
   return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env, composition }) as Runtime
 }

@@ -39,6 +39,13 @@ test('the header design mode is the Kit setting, persists, and picks the default
   expect(existsSync(settingsFile()), 'the default needs no file: the Kit reads a missing setting as autonomous').toBe(false)
   await expect.poll(selectedPreset, { message: 'Autonomous starts new sessions with the lead' }).toBe('os-optics-lead')
 
+  // A save that gets no answer goes back to the mode in force, and says so.
+  await page.route('**/api/os-optics.design-mode', route => (route.request().method() === 'POST' ? route.abort() : route.continue()))
+  await select.selectOption('user-directed')
+  await expect(page.locator('[data-os-optics-design-mode-notice]')).toHaveText('The design mode was not saved. Try again.')
+  await expect(select).toHaveValue('autonomous')
+  await page.unroute('**/api/os-optics.design-mode')
+
   await select.selectOption('user-directed')
   await expect(control).toHaveAttribute('data-os-optics-design-mode', 'user-directed')
   await expect.poll(savedMode).toBe('user-directed')

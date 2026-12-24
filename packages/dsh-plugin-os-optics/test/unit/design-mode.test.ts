@@ -53,7 +53,7 @@ test('the header shows the Kit setting and saves a change in the Kit file, keepi
   const bound = bindDesignMode({ fetcher: h.fetcher, intervalMs: 20 }, view)
   try {
     await until(() => view.getSnapshot().state === 'ready')
-    assert.deepEqual(view.getSnapshot(), { state: 'ready', mode: 'autonomous', source: 'default', writable: true, saving: false })
+    assert.deepEqual(view.getSnapshot(), { state: 'ready', mode: 'autonomous', source: 'default', writable: true, saving: false, notSaved: false })
     assert.equal(existsSync(file), false, 'the default needs no file')
 
     bound.set('user-directed')
@@ -91,7 +91,7 @@ test('the header cannot save where the choice would not apply: environment overr
     const bound = bindDesignMode({ fetcher: broken.fetcher, intervalMs: 20 }, view)
     try {
       await until(() => view.getSnapshot().state === 'ready')
-      assert.deepEqual(view.getSnapshot(), { state: 'ready', mode: 'autonomous', source: 'default', writable: false, saving: false },
+      assert.deepEqual(view.getSnapshot(), { state: 'ready', mode: 'autonomous', source: 'default', writable: false, saving: false, notSaved: false },
         'an unreadable file means the default, as the Kit reports it')
       bound.set('user-directed')
       await tick()
@@ -99,6 +99,40 @@ test('the header cannot save where the choice would not apply: environment overr
       assert.match(broken.warnings.join('\n'), /not JSON; using the default/)
     } finally { bound.dispose() }
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a choice that was not saved is said for a moment, one saved without an answer is not', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oso-header-'))
+  const h = host({ OS_OPTICS_USER_SETTINGS: join(dir, 'settings.json') })
+  let post: 'lost' | 'saved but no answer' = 'lost'
+  const fetcher = (async (input: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      if (post !== 'lost') await h.fetcher(input, init)
+      throw new TypeError('network')
+    }
+    return h.fetcher(input, init)
+  }) as unknown as typeof fetch
+  const view = cell<DesignModeView>({ state: 'unavailable' })
+  const shown: boolean[] = []
+  view.subscribe(() => { shown.push((view.getSnapshot() as { notSaved: boolean }).notSaved) })
+  const bound = bindDesignMode({ fetcher, intervalMs: 20, notSavedMs: 50 }, view)
+  const ready = () => view.getSnapshot() as Extract<DesignModeView, { state: 'ready' }>
+  try {
+    await until(() => view.getSnapshot().state === 'ready')
+    bound.set('user-directed')
+    await until(() => !ready().saving)
+    assert.deepEqual([ready().mode, ready().notSaved], ['autonomous', true])
+    await until(() => !ready().notSaved)
+    shown.length = 0
+    post = 'saved but no answer'
+    bound.set('user-directed')
+    await until(() => !ready().saving)
+    assert.equal(ready().mode, 'user-directed')
+    assert.deepEqual(shown.filter(Boolean), [])
+  } finally {
+    bound.dispose()
     rmSync(dir, { recursive: true, force: true })
   }
 })

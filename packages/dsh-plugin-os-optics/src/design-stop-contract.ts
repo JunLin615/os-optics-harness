@@ -7,10 +7,12 @@
  *
  * - `status`: whether the conversation's lead (`rootSessionId`, a top-level Session) runs, which of its own helpers
  *   (subagent descendants) are still inside a turn, and whether the user stopped all its work (held until the user
- *   sends the conversation a new message; also by "Stop and archive"), and since when (`stoppedAt`, durable).
+ *   sends the conversation a new message; also by "Stop and archive"), since when (`stoppedAt`, durable), and how many
+ *   background jobs of the conversation still run.
  * - `stop`: stops every active helper of that conversation (deepest first) with the runtime's user interrupt, and the
- *   lead with the user's own Stop, and answers per helper what happened. Idempotent: a second stop answers
- *   `already-finished` for everything that no longer runs.
+ *   lead with the user's own Stop, ends their commands that the shell tool moved to the background at the time limit,
+ *   and answers per helper what happened. Idempotent: a second stop answers `already-finished` for everything that no
+ *   longer runs.
  */
 
 export const DESIGN_STOP_PATH = '/api/os-optics.design-stop'
@@ -54,6 +56,8 @@ export interface DesignStatusAnswer {
    * the conversation and an app restart, so a later short turn (a wake the stop held) is never read as completion.
    */
   readonly stoppedAt?: string
+  /** Jobs of the lead and its helpers that have not ended, while `stopped` (additive). */
+  readonly backgroundJobs?: number
 }
 
 /**
@@ -134,6 +138,7 @@ export function parseDesignStopAnswer(body: unknown): DesignStatusAnswer | Desig
       active: active as DesignHelper[], activeCount: body.activeCount, stopped: body.stopped,
       ...(body.stopped && typeof body.stoppedAt === 'string' && !Number.isNaN(Date.parse(body.stoppedAt))
         ? { stoppedAt: body.stoppedAt } : {}),
+      ...(body.stopped && Number.isSafeInteger(body.backgroundJobs) ? { backgroundJobs: body.backgroundJobs as number } : {}),
     }
   }
   if (body.kind === 'stop') {

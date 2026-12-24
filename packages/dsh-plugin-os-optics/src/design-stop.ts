@@ -27,13 +27,17 @@
  *    a conversation), collects its helpers from the parent-owned catalogs (`subagents.listDescendants`) and the live
  *    Agents whose subagent ancestry leads to it, interrupts every running helper deepest first with the runtime's user
  *    interrupt (`subagents.interrupt(id, { kind: 'user' })`, what the helper's own Stop button calls), stops the lead
- *    with the user's own Stop, waits a few seconds for them to end, and answers per helper. Background jobs and
- *    schedules are not touched: they make no model request, and a job such as the Kit Viewer is the user's to keep.
+ *    with the user's own Stop, waits a few seconds for them to end, and answers per helper. A shell command that began
+ *    as an ordinary call and that the shell tool moved to the background at its time limit is stopped too
+ *    (`stopMovedCommands`). Jobs started in the background on purpose, an open Viewer (however it was started) and
+ *    schedules are not touched: they make no model request, and the page the user looks at is theirs to keep; the
+ *    status says how many jobs still run.
  *    Their completion notices wake nothing while the record holds. Unrelated conversations are never touched.
  * 4. **The route** (`design-stop-contract.ts`): one exact route on the runtime's authenticated `/api` channel.
  */
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { MAX_TOKENS, commandText, programArgs, segments, tokenize } from './command-line.ts'
 import { writeJsonAtomic } from './import-files.ts'
 import {
   DESIGN_STOP_MAX_ROWS, DESIGN_STOP_PATH, DESIGN_STOP_SCHEMA, STOP_OUTCOMES, parseDesignStopRequest,
@@ -66,6 +70,9 @@ export function designStopsFile(env: Readonly<Record<string, string | undefined>
 }
 
 const ids = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [])
+
+/** Messages the user writes: in the chat box, or as the answer to a question left open (the runtime's timed questions). */
+const USER_KINDS: ReadonlySet<unknown> = new Set(['user', 'user-question-reply'])
 
 /** The Host's record of user-stopped design trees, by the conversation's top-level Session id. */
 export class DesignStops {
@@ -187,15 +194,15 @@ export class DesignStops {
   }
 
   /**
-   * A message entered an agent's inbox. A new message from the user to the lead lifts the stop; one to a helper lets
-   * that helper work again. Anything else (a helper's report, a notice, a message the gate put back) changes nothing.
+   * A message entered an agent's inbox. A new message from the user to the lead (an answer to a question too) lifts
+   * the stop; one to a helper lets that helper work again. Anything else (a helper's report, a notice, a message the gate put back) changes nothing.
    * @param ancestry - the receiving agent's id followed by its subagent ancestors, nearest first.
    * @param message - the inserted message.
    * @returns what changed.
    */
   observeInserted(ancestry: readonly string[], message: { id?: unknown; source?: { kind?: unknown } }):
     'lifted' | 'allowed' | 'none' {
-    if (message.source?.kind !== 'user') return 'none'
+    if (!USER_KINDS.has(message.source?.kind)) return 'none'
     const root = this.stoppedRootOf(ancestry)
     if (root === undefined) return 'none'
     const record = this.records.get(root)!
@@ -227,11 +234,13 @@ export function isDesignStopped(rootSessionId: string): boolean {
 // ---- runtime shapes (the subset this module uses) ----
 
 interface Header { readonly id?: string; readonly origin?: string; readonly parentSession?: string }
+/** One event of a Session's log. */
+interface LogEvent { readonly type: string; readonly data?: unknown }
 interface UserMessageLike { readonly id: string; readonly source?: { readonly kind?: unknown } }
 export interface StopAgent {
   readonly id: string
   readonly status: string
-  readonly session: { readonly header: Header }
+  readonly session: { readonly header: Header; readEvents?(): Promise<readonly LogEvent[]> }
   readonly inbox: {
     readonly nextTurn: readonly UserMessageLike[]
     readonly nextStep: readonly UserMessageLike[]
@@ -248,6 +257,8 @@ interface DescendantEntry {
   readonly name?: string
   readonly label?: string
 }
+/** A background job as the runtime shows it (`dsh-jobs` `JobView`). */
+interface JobLike { readonly id: string; readonly kind: string; readonly owner?: string; readonly status: string }
 export interface StopDeps {
   readonly agents: { get(id: string): StopAgent | undefined; list(): readonly StopAgent[] }
   readonly subagents: {
@@ -259,6 +270,9 @@ export interface StopDeps {
   readonly sessions?: { get(id: string): { readonly header: Header } | undefined }
   /** Stored Sessions (to tell a stored helper id from an unknown one). */
   readonly persistence?: { stat(id: string): Promise<{ readonly header?: Header } | undefined> }
+  /** The runtime's background jobs, when it has them. */
+  readonly jobs?: { list(caller: string): readonly JobLike[]; kill(id: string, caller: string, reason: string): unknown
+    readAt?(id: string, from: number, caller: string): { readonly chunks: readonly { readonly text: string }[] } }
   readonly stops: DesignStops
   readonly settleMs?: number
   readonly sleep?: (ms: number) => Promise<void>
@@ -340,6 +354,72 @@ const inboxIds = (agent: StopAgent | undefined): string[] =>
   agent === undefined ? [] : [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(m => m.id).filter(id => typeof id === 'string')
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 300)
 
+/** The jobs of one agent that have not ended (the runtime lists unowned jobs to every caller). */
+const liveJobs = (deps: StopDeps, owner: string): JobLike[] => (deps.jobs?.list(owner) ?? [])
+  .filter(job => job.owner === owner && (job.status === 'running' || job.status === 'stopping'))
+
+/** The shell tools: they wait for a command and move it to the background at its time limit. */
+const SHELLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
+
+/**
+ * The jobs in an agent's log that began as an ordinary shell call. The runtime's job does not say how it was started,
+ * but the log names the call that created it, and only a call that asks for the background says `run_in_background`.
+ * @returns their command lines by job id.
+ */
+function ordinaryJobs(events: readonly LogEvent[]): Map<string, string> {
+  // Some models number their calls anew in every turn: a job belongs to the last call of that id before it.
+  const calls = new Map<unknown, unknown>()
+  const ordinary = new Map<string, string>()
+  for (const { type, data } of events) {
+    if (type === 'tool/call') {
+      const call = data as { callId?: unknown; arguments?: unknown }
+      calls.set(call.callId, call.arguments)
+    } else if (type === 'job/registered') {
+      const job = data as { jobId: string; toolCall?: { callId?: unknown } }
+      const text = calls.get(job.toolCall?.callId)
+      if (typeof text !== 'string') continue
+      try {
+        const args = JSON.parse(text) as { command?: unknown; run_in_background?: unknown } | null
+        if (args?.run_in_background !== true) ordinary.set(job.jobId, String(args?.command ?? ''))
+      } catch { /* not known: left alone */ }
+    }
+  }
+  return ordinary
+}
+
+/**
+ * Whether a command shows a Viewer now: the Kit's or the Engine's `view` serves its page until it is stopped, and says
+ * the page's address once it is up. An agent often starts it as an ordinary call.
+ */
+function showsViewer(deps: StopDeps, job: JobLike, owner: string, command: string): boolean {
+  const { tokens, truncated } = tokenize(commandText(command, job.kind === 'pwsh'), MAX_TOKENS)
+  const commands = segments(tokens, truncated).map(s => s.words)
+  const views = (words: string[]): boolean => (programArgs(words, 'os_optics_kit') ?? programArgs(words, 'os_optics'))?.[0] === 'view'
+  if (!commands.some(views)) return false
+  // Nothing but the Viewer: its output may go to a file.
+  if (commands.every(words => views(words) || words[0] === 'cd')) return true
+  try {
+    return /"url": ?"http:\/\//.test((deps.jobs?.readAt?.(job.id, 0, owner).chunks ?? []).map(c => c.text).join(''))
+  } catch { return false }
+}
+
+/** Stop the commands of these agents that went on in the background only because they passed their time limit, but no open Viewer. */
+async function stopMovedCommands(deps: StopDeps, owners: readonly string[]): Promise<void> {
+  const shells = (owner: string): JobLike[] => liveJobs(deps, owner).filter(job => SHELLS.has(job.kind) && job.status === 'running')
+  await Promise.all(owners.map(async (owner) => {
+    if (shells(owner).length === 0) return
+    // One that cannot be stopped is counted as still running (`backgroundJobs`).
+    try {
+      const ordinary = ordinaryJobs(await deps.agents.get(owner)?.session.readEvents?.() ?? [])
+      for (const job of shells(owner)) {
+        const command = ordinary.get(job.id)
+        if (command === undefined || showsViewer(deps, job, owner, command)) continue
+        try { deps.jobs!.kill(job.id, owner, 'the user stopped all work in this conversation') } catch { /* it still runs */ }
+      }
+    } catch { /* no log to tell by */ }
+  }))
+}
+
 /**
  * The conversation's state for the workbench.
  * @returns the answer, or a refusal with its HTTP status.
@@ -348,7 +428,8 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
   Promise<{ status: 200; body: DesignStatusAnswer } | { status: number; body: DesignStopError }> {
   const root = await resolveRoot(deps, rootSessionId)
   if (root.kind === 'error') return { status: root.status, body: root.body }
-  const active = deepestFirst((await membersOf(deps, rootSessionId)).filter(m => running(m.agent)))
+  const members = await membersOf(deps, rootSessionId)
+  const active = deepestFirst(members.filter(m => running(m.agent)))
   const stoppedAt = deps.stops.stoppedAt(rootSessionId)
   return {
     status: 200,
@@ -356,7 +437,10 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
       schema: DESIGN_STOP_SCHEMA, v: 1, kind: 'status', rootSessionId, rootRunning: running(root.agent),
       active: active.slice(0, DESIGN_STOP_MAX_ROWS).map(helperRow), activeCount: active.length,
       stopped: deps.stops.isStopped(rootSessionId),
-      ...(stoppedAt === undefined ? {} : { stoppedAt: new Date(stoppedAt).toISOString() }),
+      ...(stoppedAt === undefined ? {} : {
+        stoppedAt: new Date(stoppedAt).toISOString(),
+        backgroundJobs: [rootSessionId, ...members.map(m => m.id)].reduce((n, id) => n + liveJobs(deps, id).length, 0),
+      }),
     },
   }
 }
@@ -396,6 +480,7 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
       rootError = errorText(error)
     }
   }
+  await stopMovedCommands(deps, [rootSessionId, ...members.map(m => m.id)])
 
   // Wait (bounded) for what was stopped to end, and for any member a late wake set running (its step is gated, so it
   // ends at once); whatever still runs then is reported as `stopping`, never as stopped.
@@ -403,13 +488,19 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.() }))
   const treeRunning = (): StopAgent[] => [rootSessionId, ...members.map(m => m.id)]
     .map(id => deps.agents.get(id)).filter((agent): agent is StopAgent => running(agent))
-  const waiting = new Set([...issued.values(), ...(rootIssued ? [root.agent!] : []), ...treeRunning()])
-  if (waiting.size > 0) {
-    await Promise.race([Promise.allSettled([...waiting].map(agent => agent.whenIdle())), sleep(settleMs)])
+  let late = false
+  const deadline = sleep(settleMs).then(() => { late = true })
+  let waiting = new Set([...issued.values(), ...(rootIssued ? [root.agent!] : []), ...treeRunning()])
+  let after: Awaited<ReturnType<typeof membersOf>>
+  for (;;) {
+    if (waiting.size > 0) await Promise.race([Promise.allSettled([...waiting].map(agent => agent.whenIdle())), deadline])
+    // A helper that started while the stop ran (its first step is gated) is reported too.
+    after = await membersOf(deps, rootSessionId)
+    waiting = new Set(treeRunning())
+    if (waiting.size === 0 || late) break
+    // The notice of a command this stop ended woke its agent just after it went idle: that step is gated too.
+    await Promise.race([sleep(20), deadline])
   }
-
-  // A helper that started while the stop ran (its first step is gated) is reported too.
-  const after = await membersOf(deps, rootSessionId)
   const known = new Set(members.map(m => m.id))
   const all = [...members, ...after.filter(m => !known.has(m.id))]
   deps.stops.addMembers(rootSessionId, all.filter(m => !known.has(m.id)).map(m => m.id))
@@ -501,6 +592,7 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
       subagents: child.subagents,
       sessions: ctx.get('sessions') as StopDeps['sessions'],
       persistence: ctx.get('sessionPersistence') as StopDeps['persistence'],
+      jobs: ctx.get('jobs') as StopDeps['jobs'],
       stops,
     })
     const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })

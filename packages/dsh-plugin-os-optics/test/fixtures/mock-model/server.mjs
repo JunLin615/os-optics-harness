@@ -592,6 +592,10 @@ export const PROBES = Object.freeze({
   auth: { http: 401, body: { error: { message: 'Incorrect API key provided: os-opt************mock.', type: 'invalid_request_error', code: 'invalid_api_key' } } },
   nomodel: { models: false, chat: 'model-404' },
   notools: { models: true, chat: 'text' },
+  toolsrefused: { models: true, chat: 'tools-400' },
+  webpage: { page: true },
+  // vLLM with a short `--max-model-len`: the check's tiny request fits, a conversation's first message does not.
+  smallcontext: { models: true, chat: 'tool', context: 4096 },
   ratelimit: { models: true, chat: 'rate-limit' },
   'server-error': { models: true, chat: 'server-error' },
 })
@@ -659,17 +663,26 @@ async function answerProbe(probe, req, res, chunks, n, base, record) {
     await new Promise(resolve => { setTimeout(resolve, spec.delayMs) })
     if (res.destroyed || res.writableEnded) return
   }
+  if (spec.page) { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<!DOCTYPE html><title>Not a model API</title>'); return }
   if (spec.http !== undefined) { sendJson(res, spec.http, spec.body); return }
   if (req.method === 'GET' && /\/models$/.test(probe.rest)) {
-    const data = spec.models ? [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'os-optics-mock' }] : [{ id: 'some-other-model', object: 'model', owned_by: 'os-optics-mock' }]
+    const data = spec.models ? [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'os-optics-mock', ...(spec.context === undefined ? {} : { max_model_len: spec.context }) }] : [{ id: 'some-other-model', object: 'model', owned_by: 'os-optics-mock' }]
     sendJson(res, 200, { object: 'list', data })
     return
   }
   if (req.method !== 'POST' || !/\/chat\/completions$/.test(probe.rest)) { sendJson(res, 404, { error: { message: 'os-optics mock: no route', type: 'not_found' } }); return }
+  // About four characters a token: close enough to tell the check's request from a conversation's.
+  if (spec.context !== undefined && Buffer.concat(chunks).length / 4 > spec.context) {
+    sendJson(res, 400, { error: { message: `This model's maximum context length is ${spec.context} tokens. Please reduce the length of the messages.`, type: 'BadRequestError', code: 400 } })
+    return
+  }
   const id = `chatcmpl-os-optics-probe-${n}`
   switch (spec.chat) {
     case 'model-404':
       sendJson(res, 404, { error: { message: `The model \`${body?.model ?? ''}\` does not exist or you do not have access to it.`, type: 'invalid_request_error', code: 'model_not_found' } })
+      return
+    case 'tools-400':
+      sendJson(res, 400, { error: { message: `registry.ollama.ai/library/${body?.model ?? ''} does not support tools`, type: 'api_error', param: null, code: null } })
       return
     case 'rate-limit':
       sendJson(res, 429, { error: { message: 'Rate limit reached for requests', type: 'requests', code: 'rate_limit_exceeded' } }, { 'retry-after': '1' })
@@ -707,6 +720,7 @@ export async function startMockModel({ logFile } = {}) {
   let overflowed = false
   let held
   let failures = 0
+  let outage = false
   const bodies = []
   /** The delayed answers that are not given yet. */
   const waiting = new Set()
@@ -743,6 +757,11 @@ export async function startMockModel({ logFile } = {}) {
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
         bodies.push(body)
         const c = classify(body, held)
+        if (outage) {
+          record({ ...base, classification: 'outage', scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 503 })
+          sendJson(res, 503, { error: { message: 'os-optics mock: the model is away', type: 'server_error' } })
+          return
+        }
         if (failures > 0 && REVIEW_PROMPT.test(contentText(body?.messages?.find(m => m?.role === 'user')?.content))) {
           failures--
           record({ ...base, classification: 'http-error', scenario: 'script', toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 500 })
@@ -824,6 +843,8 @@ export async function startMockModel({ logFile } = {}) {
     bodies: () => bodies.slice(),
     /** Give the delayed final answers tagged `tag` now, so a test need not guess how long its checks take. */
     release(tag) { for (const answer of [...waiting]) if (answer.tag === tag) answer.done() },
+    /** While `on`, every chat request is answered 503, as by a model server that went away in the middle of the work. */
+    outage(on) { outage = on },
     /** Scripts by conversation (`heldScript`). `reviewerFailures`: how many requests of reviewers fail first. */
     script({ reviewerFailures = 0, ...scripts }) { held = scripts; failures = reviewerFailures },
     stop() {

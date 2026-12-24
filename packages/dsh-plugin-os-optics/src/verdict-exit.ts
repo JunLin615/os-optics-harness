@@ -11,6 +11,8 @@
  *   Under another status contract 1 and 2 can also mean "did not complete", so the document has to say it completed.
  * - The Kit: 1 and 2 with the `status` in {@link KIT_VERDICTS}. A refusal exits 4 and prints nothing on stdout.
  */
+import type { PowerShellCommand } from './powershell-line.ts'
+import { cmdletOf, readPowerShell } from './team-control/powershell-rules.ts'
 import { MAX_COMMAND_CHARS, MAX_TOKENS, base, commandText, programArgs, segments, tokenize } from './command-line.ts'
 
 /** The verdicts of the Kit's commands: the `status` they print, and the exit code that goes with it. */
@@ -38,10 +40,12 @@ export interface Verdict {
  * The verdict of a shell call that exited `exit`, or undefined when the call failed, or when its exit code is not
  * certainly a finished calculation's. `output` is the call's stdout, or the stored text of the whole result (stdout, the
  * `[stderr]` section, the runtime's markers), which may have lost its middle: both give the same answer.
+ * @param pwsh - PowerShell ran the line. It ends with 1 whatever failed in it, unless the line passes the code on
+ *   (`exit $LASTEXITCODE`).
  */
-export function verdictOf(command: string, exit: number | undefined, output: string): Verdict | undefined {
+export function verdictOf(command: string, exit: number | undefined, output: string, pwsh = false): Verdict | undefined {
   if (exit !== 1 && exit !== 2) return undefined
-  const words = decidingCommand(command)
+  const words = pwsh ? decidingPowerShell(command) : decidingCommand(command)
   if (words === undefined) return undefined
   // No line of a JSON document starts with `[`: the first that does is the runtime's (`[stderr]`, `[exit code: 1]`).
   const stdout = output.split(/(?:^|\n)\[(?!\.\.\.\]\n)/, 1)[0]!.trim()
@@ -53,7 +57,7 @@ export function verdictOf(command: string, exit: number | undefined, output: str
   const kit = programArgs(words, 'os_optics_kit')
   const verdicts = kit?.[0] !== undefined && Object.hasOwn(KIT_VERDICTS, kit[0]) ? KIT_VERDICTS[kit[0]]! : undefined
   const result = verdicts === undefined ? undefined : kitDocument(stdout)
-  if (typeof result?.status !== 'string' || !Object.hasOwn(verdicts!, result.status) || verdicts![result.status] !== exit) return undefined
+  if (typeof result?.status !== 'string' || !Object.hasOwn(verdicts!, result.status) || (verdicts![result.status] !== exit && !(pwsh && exit === 1))) return undefined
   const commit = result.commit as { node_id?: unknown; branch?: unknown } | null | undefined
   return typeof commit?.node_id === 'string' && typeof commit.branch === 'string' ? { committed: commit.branch } : {}
 }
@@ -73,12 +77,55 @@ function decidingCommand(command: string): string[] | undefined {
   let piped = false
   for (const { words, after } of all) {
     if (after === '&') return undefined
-    if (programArgs(words, 'os_optics') !== undefined || programArgs(words, 'os_optics_kit') !== undefined) return undefined
+    if (reports(words)) return undefined
     // (`cat` alone wrote a here-document into a file; what goes into a pipe is not on stdout)
     if (after !== '|' && (words.length > 1 || piped) && PRINTS_FILES.has(base(words[0]!))) return undefined
     piped = after === '|'
   }
   return last.words
+}
+
+/** Whether `words` run an OS Optics program that could print such a document. The Kit's records are none. */
+function reports(words: readonly string[]): boolean {
+  const kit = programArgs(words, 'os_optics_kit')
+  if (kit === undefined) return programArgs(words, 'os_optics') !== undefined
+  return !(kit[0] === 'team' || kit[0] === 'requirement' || (kit[0] === 'node' && ['commit', 'mark', 'unmark', 'log', 'status', 'solution'].includes(kit[1] ?? '')))
+}
+
+/** Whether a command runs an OS Optics program. */
+const ours = (words: readonly string[]): boolean => programArgs(words, 'os_optics') !== undefined || programArgs(words, 'os_optics_kit') !== undefined
+/** Cmdlets that pass on what they get, and those that print nothing at the end of a pipeline. */
+const PASS_ON: ReadonlySet<string> = new Set(['tee-object', 'tee', 'out-string', 'out-host', 'oh'])
+const SILENT: ReadonlySet<string> = new Set(['set-content', 'sc', 'add-content', 'ac', 'out-file', 'out-null', 'export-csv'])
+
+/** {@link decidingCommand} for PowerShell, where the program may also stand in a block (`; if ($?) { ... }`). */
+function decidingPowerShell(command: string): readonly string[] | undefined {
+  if (commandText(command, true).length > MAX_COMMAND_CHARS) return undefined
+  const commands = readPowerShell(command.replace(/[;\s]*\bexit\s+\$LASTEXITCODE[;\s]*$/i, ''))
+  const lines = pipelines(commands)
+  const last = lines.at(-1) ?? []
+  const at = last.findIndex(({ words }) => ours(words))
+  if (at < 0 || commands.some(each => each.background)) return undefined
+  if (!last.slice(at + 1).every(({ words }) => PASS_ON.has(cmdletOf(words)))) return undefined
+  for (const line of lines.slice(0, -1)) {
+    if (SILENT.has(cmdletOf(line.at(-1)!.words))) continue
+    const kept = line.some(({ assigned }) => assigned)
+    // (a later `$o` could print what a run gave to a variable)
+    if (line.some(({ words }) => reports(words) || (!kept && words.length > 1 && PRINTS_FILES.has(cmdletOf(words))))) return undefined
+  }
+  return last[at]!.words
+}
+
+/** The commands of each pipeline, in order. The last one holds the last command. */
+function pipelines(commands: readonly PowerShellCommand[]): PowerShellCommand[][] {
+  const lines = new Map<number, PowerShellCommand[]>()
+  for (const each of commands) {
+    const line = lines.get(each.pipeline)
+    if (line === undefined) lines.set(each.pipeline, [each])
+    else line.push(each)
+  }
+  const last = lines.get(commands.at(-1)?.pipeline ?? -1)
+  return last === undefined ? [] : [...[...lines.values()].filter(line => line !== last), last]
 }
 
 /** What a tool that failed writes on stderr: the Kit's and the Engine's error document, or Python's own words. */
@@ -90,25 +137,31 @@ const ERROR_TEXT = /"error"\s*:|\bTraceback \(most recent call last\)|\b\w*(?:Er
  * lines are there and no error is. With fewer lines the program ended by itself, and the exit code is its own.
  * @param output - the call's stdout, or its whole text with the `[stderr]` section.
  * @param stderr - its stderr, when that is not in `output`.
+ * @param pwsh - the `pwsh` tool ran it. Records without the name of their tool are read word by word.
  */
-export function cutShort(command: string, exit: number | undefined, output: string, stderr = ''): boolean {
+export function cutShort(command: string, exit: number | undefined, output: string, stderr = '', pwsh = false): boolean {
   // With `2>&1` an error's lines count as output too.
-  if (exit !== 1 || command.length > MAX_COMMAND_CHARS || /2>&1/.test(command) || ERROR_TEXT.test(stderr)) return false
-  const { tokens, truncated } = tokenize(command, MAX_TOKENS)
-  if (truncated) return false
-  // The line's last pipeline has its exit code.
-  const all = segments(tokens, false)
-  const pipeline = all.slice(all.findLastIndex((segment, i) => i < all.length - 1 && segment.after !== '|') + 1).map(segment => segment.words)
-  const ours = pipeline.findIndex(words => {
-    const plain = words[0] === '&' ? words.slice(1) : words
-    return programArgs(plain, 'os_optics') !== undefined || programArgs(plain, 'os_optics_kit') !== undefined
-  })
-  const select = ours < 0 ? undefined : pipeline.slice(ours + 1).find(words => /^select(?:-object)?$/i.test(words[0]!))
+  if (exit !== 1 || commandText(command, pwsh).length > MAX_COMMAND_CHARS || /2>&1/.test(command) || ERROR_TEXT.test(stderr)) return false
+  const pipeline = pwsh ? lastPowerShellPipeline(command) : lastPipeline(command)
+  const program = pipeline.findIndex(ours)
+  const select = program < 0 ? undefined : pipeline.slice(program + 1).find(words => /^select(?:-object)?$/i.test(words[0]!))
   const lines = select === undefined ? undefined : firstLines(select)
   if (lines === undefined) return false
   // The runtime's own lines (`[stderr]`, `[exit code: 1]`) end the stdout of a stored result.
   const [stdout, ...rest] = output.split(/(?:^|\n)(?=\[(?:stderr\]\n|exit code: |output truncated))/)
   return stdout!.trimEnd().split('\n').length >= lines && stdout!.trim() !== '' && !ERROR_TEXT.test(rest.join('\n'))
+}
+
+/** The last pipeline of a line, which has its exit code. */
+function lastPipeline(command: string): (readonly string[])[] {
+  const { tokens, truncated } = tokenize(command, MAX_TOKENS)
+  if (truncated) return []
+  const all = segments(tokens, false)
+  return all.slice(all.findLastIndex((segment, i) => i < all.length - 1 && segment.after !== '|') + 1)
+    .map(({ words }) => words[0] === '&' ? words.slice(1) : words)
+}
+function lastPowerShellPipeline(command: string): (readonly string[])[] {
+  return (pipelines(readPowerShell(command)).at(-1) ?? []).map(({ words }) => words)
 }
 
 /** N of `Select-Object -First N` (`-First:N`, and the parameter shortened as PowerShell allows). */
@@ -120,7 +173,10 @@ function firstLines(words: readonly string[]): number | undefined {
 }
 
 /** Whether the Engine's document says that the calculation completed. */
-function engineCompleted(stdout: string): boolean {
+function engineCompleted(printed: string): boolean {
+  // It is indented. What an earlier command of the line printed stands before it.
+  const start = [...printed.matchAll(/^\{\r?$/gm)].at(-1)?.index ?? 0
+  const stdout = printed.slice(start)
   const document = members(stdout)
   if (document === undefined) {
     // The shell keeps the end of a very long output. The document's last member is then what is left to read, and under
