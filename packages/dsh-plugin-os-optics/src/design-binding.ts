@@ -1912,6 +1912,10 @@ const KIT_RECORD_LINES = 60
 const RECORD_TARGET = /\+ CategoryInfo\s*:\s*\w+: \((.+):[A-Za-z][\w.]*\) \[[A-Za-z]+-[A-Za-z]+\]/
 /** An unquoted absolute path before a colon in a record's message (`Cannot remove item C:\\x\\y: Access to the path is denied.`). */
 const PATH_BEFORE_COLON = /(?:[A-Za-z]:[\\/]|\\\\)[^\uFFFD\r\n:*?"<>|“”‘’]+(?=: )/g
+/** PowerShell's words around a .NET method's exception (`Exception calling "WriteAllText" with "2" argument(s): "..."`):
+ *  its quotes hold the method, the number of arguments and the whole message, so only the full paths in it count. */
+const NET_CALL = /\bException calling "|个参数调用“/
+const QUOTED_FULL_PATH = /['"“‘]((?:[A-Za-z]:[\\/]|\\\\)[^'"”’\r\n]+)['"”’]/g
 /** The detail line Node prints below an error's message and stack (`  code: 'EPERM',`). */
 const NODE_CODE_LINE = /^\s+code: '(EPERM|EACCES|EROFS)',?\s*$/
 
@@ -2003,7 +2007,7 @@ function readDenials(stderr: string): Denial[] {
     found.push({ message, paths: named, target: options.target,
       intact: options.intact !== false && !named.some(path => path.includes('\uFFFD')) })
   }
-  const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
+  const quotes = (text: string): string[] => [...text.matchAll(NET_CALL.test(text) ? QUOTED_FULL_PATH : QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
   const inRecord = new Set<number>()
   for (const record of errorRecords(lines)) {
     for (let k = record.first; k <= record.last; k++) inRecord.add(k)
@@ -2017,8 +2021,11 @@ function readDenials(stderr: string): Denial[] {
       continue
     }
     const quoted = quotes(joined)
+    // `Cannot remove item C:\x\y.txt: Access to the path 'y.txt' is denied.` (`-Recurse`): the quoted name is that path's.
+    const whole = quoted.length !== 1 ? undefined
+      : [...joined.matchAll(PATH_BEFORE_COLON)].map(match => match[0].trimEnd()).find(path => path.endsWith(`\\${quoted[0]!}`))
     if (quoted.length > 0) {
-      unit(joined, quoted)
+      unit(joined, whole === undefined ? quoted : [whole], { intact: whole === undefined })
       continue
     }
     const unquoted = [...joined.matchAll(joined.includes('\uFFFD') ? ABSOLUTE_PATH : PATH_BEFORE_COLON)].map(match => match[0].trimEnd())

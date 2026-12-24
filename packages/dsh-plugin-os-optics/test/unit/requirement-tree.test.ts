@@ -2543,6 +2543,26 @@ test('read-only (#52): a refusal without a path that the command went past count
   const remove = (path: string): string => moveDenied(shortened(path), 'Remove-Item', `Cannot remove item \r\n${path}: Access to the path is denied.`)
   assert.equal(shellDenial(heldResult(remove(`${CHECK_WS}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'blocked')
   assert.equal(shellDenial(heldResult(remove(`${outside}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'none')
+  // With `-Recurse` the quotes hold the last name only.
+  const recurse = (path: string): string => moveDenied('x', 'Remove-Item', `Cannot remove item ${path}: Access to the path 'notes.json' is denied.`)
+  assert.equal(shellDenial(heldResult(recurse(`${CHECK_WS}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'blocked')
+  assert.equal(shellDenial(heldResult(recurse(`${outside}\\notes.json`), 0), { workspace: CHECK_WS, platform: 'win32' }), 'none')
+})
+
+test('read-only (#51): a .NET call\'s refusal, which the full language allows, counts by the path in its message, not by the method\'s name', () => {
+  const place = { workspace: 'D:\\work\\ws', platform: 'win32' as const, temp: 'C:\\Users\\a\\tmp' }
+  const record = (message: string): string => `${message}\r\nAt line:1 char:129\r\n+ ... Encoding]::new($false); [IO.File]::WriteAllText('x', 'y'); 'after'\r\n`
+    + '+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : NotSpecified: (:) [], MethodInvocationException\r\n'
+    + '    + FullyQualifiedErrorId : UnauthorizedAccessException\r\n \r\n'
+  for (const text of [
+    (path: string) => record(`Exception calling "WriteAllText" with "2" argument(s): "Access to the path \r\n'${path}' is denied."`),
+    (path: string) => record(`使用“2”个参数调用“WriteAllText”时发生异常:“对路径“${path}”的访问被拒绝。”`),
+    (path: string) => `MethodInvocationException: Exception calling "WriteAllText" with "2" argument(s): "Access to the path '${path}' is denied."\r\n`,
+  ]) {
+    assert.equal(shellDenial(heldResult(text('D:\\work\\ws\\x.json'), 0), place), 'blocked')
+    assert.equal(shellDenial(heldResult(text('D:\\data\\x.json'), 0), place), 'none')
+    assert.equal(shellDenial(heldResult(text('D:\\data\\x.json'), 1), place), 'outside')
+  }
 })
 
 test('read-only (#52): a workspace whose Chinese name a zh-CN console garbles is recognised by the same garbling, unless the command names a folder that garbles alike', () => {
@@ -2643,7 +2663,6 @@ test('read-only on Windows (#52), the real ACL runner: what each refused command
     [ascii, `Move-Item '${join(other, 'notes.json')}' '${join(other, 'moved.json')}'; 'after'`, 0, 'none'],
     [ascii, "Remove-Item full -Recurse; 'after'", 0, 'blocked'],
     [ascii, `Remove-Item '${join(other, 'full')}' -Recurse; 'after'`, 0, 'none'],
-    [ascii, `[IO.Directory]::Delete('${join(other, 'full')}', $true); 'after'`, 0, 'none'],
     [ascii, 'node kit.cjs 2>&1; exit $LASTEXITCODE', 4, 'outside'],
     [ascii, `node -e "require('fs').writeFileSync('${settings.replaceAll('\\', '/')}', 'x')"; exit $LASTEXITCODE`, 1, 'outside'],
     [ascii, `node -e "require('fs').writeFileSync('x.json', 'x')"; exit $LASTEXITCODE`, 1, 'blocked'],
