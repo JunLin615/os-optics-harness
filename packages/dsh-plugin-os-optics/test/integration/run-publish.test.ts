@@ -170,18 +170,23 @@ describe('a run that outlives its shell call, in the pinned runtime', { timeout:
   })
 
   test('"Stop all work" stops the rest of a command past its time limit; the run it had completed is published', async () => {
-    const { sessionId } = await rt.api('session', 'create', { workspaceId: rt.registration.workspace.workspaceId, agentPreset: LEAD_PRESET })
-    const command = `'${engine}' project run p.json --out-dir finished; touch '${tools}/next'; sleep 300; touch '${tools}/end'`
+    // A workspace of its own: in the first one this conversation would have to choose a requirement before it writes.
+    const { workspaceId } = await rt.addWorkspace({ name: 'stopped-command' })
+    const { sessionId } = await rt.api('session', 'create', { workspaceId, agentPreset: LEAD_PRESET })
+    const command = `'${engine}' project run p.json --out-dir finished; sleep 300; touch end`
     const text = `Run it. ${scriptMarker({ steps: [[{ tool: 'bash', args: { description: 'Run and go on', command, timeoutMs: 1000 } }]], final: 'DONE.' })}`
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text }] })
     const wait = async (ok: () => boolean) => { for (const until = Date.now() + 60_000; !ok() && Date.now() < until;) await new Promise(r => setTimeout(r, 200)) }
-    await wait(() => existsSync(join(tools, 'next')))
+    // Moved to the background at its limit, in the folder the result names; the run is complete once it has its manifest.
+    let folder: string | undefined
+    await wait(() => (folder = rt.sessionTrace(sessionId).find((r: any) => r.type === 'tool/result')?.data.meta?.cwd) !== undefined)
+    await wait(() => existsSync(join(folder!, 'finished', 'manifest.json')))
     const response = await fetch(`${rt.origin}${DESIGN_STOP_PATH}`, { method: 'POST',
       headers: { 'cookie': rt.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'stop', rootSessionId: sessionId }) })
     assert.equal(response.status, 200)
     await wait(() => /finished/.test(readFileSync(log, 'utf8')))
     assert.match(readFileSync(log, 'utf8'), /finished\n$/, rt.dshLog().slice(-3000))
     assert.ok(rt.sessionTrace(sessionId).some((r: any) => r.type === 'job/settled' && r.data.status === 'killed'))
-    assert.equal(existsSync(join(tools, 'end')), false, 'the sleep did not simply end')
+    assert.equal(existsSync(join(folder!, 'end')), false, 'the sleep did not simply end')
   })
 })
