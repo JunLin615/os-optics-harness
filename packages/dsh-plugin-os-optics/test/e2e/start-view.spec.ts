@@ -254,6 +254,26 @@ test.describe('open an existing project', () => {
     await page.context().close()
   })
 
+  test('the keyboard reaches the Start view, never the chat box it covers', async ({ browser }) => {
+    const page = await startPage(browser, rt, { locale: 'en-US', colorScheme: 'light', size: SIZES[0]! })
+    const composer = page.locator('[data-os-optics-chat] [data-composer-input]')
+    await composer.click()
+    await page.locator('[data-os-optics-start-toggle]').click()
+    await expect(page.locator('[data-os-optics-start]')).toBeVisible()
+    await composer.evaluate((el: HTMLElement) => { el.focus() })
+    await expect(composer).not.toBeFocused()
+    await page.locator('[data-os-optics-about]').focus()
+    await page.keyboard.press('Tab')
+    await expect(page.locator('[data-os-optics-start-close]')).toBeFocused()
+    // Closed again: the chat box takes the keyboard as before.
+    await page.keyboard.press('Enter')
+    await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
+    await composer.click()
+    await page.keyboard.type('hello')
+    await expect(composer).toContainText('hello')
+    await page.context().close()
+  })
+
   test('where no folder window can open, Choose folder says so and asks for the path', async ({ browser }) => {
     const page = await startPage(browser, rt, { locale: 'zh-CN', colorScheme: 'light', size: SIZES[0]! })
     await page.locator('[data-os-optics-start-toggle]').click()

@@ -315,6 +315,13 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
     observer.observe(el)
     return () => { observer.disconnect() }
   }, [])
+  // What the Start view covers takes no keyboard focus: Tab goes on to the Start view, and nothing typed lands (or is
+  // sent) in a chat box out of sight. Set on the elements, which stay mounted.
+  useLayoutEffect(() => {
+    for (const el of stageRef.current?.children ?? []) {
+      if (!el.hasAttribute('data-os-optics-start')) el.toggleAttribute('inert', showStart)
+    }
+  }, [showStart, pool])
   const dockWidth = clampDockWidth(layout.dockWidth, stage?.width)
   const float = clampFloat(layout.float, stage)
   const floatMax = floatMaxWidth(stage)
