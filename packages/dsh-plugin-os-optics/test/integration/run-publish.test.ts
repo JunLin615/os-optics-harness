@@ -10,14 +10,24 @@
  * is handed over; the same under `--status-contract aggregate`, and a real error against a folder holding an earlier
  * valid run, are not.
  * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics` and `os-optics-kit`).
+ *
+ * Then, always: the pinned runtime with the product composition and a stand-in Engine, for runs that outlive their shell
+ * call.
  */
-import { describe, test } from 'node:test'
+import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ADOPT_MODULE, KIT_PYTHON_ENV, installRunPublish, resolveKitPython, type PublishOutcome } from '../../src/run-publish.ts'
+import { LEAD_PRESET } from '../../src/policy.ts'
+import { pluginTarball } from '../support/plugin-tarball.ts'
+// @ts-expect-error -- plain ESM fixture without declarations
+import { scriptMarker } from '../fixtures/mock-model/server.mjs'
+// @ts-expect-error -- plain ESM harness without declarations
+import { startWorkbenchRuntime } from '../harness/runtime.mjs'
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
 
@@ -131,5 +141,30 @@ describe('run publication with the real Engine', { timeout: 300_000, skip: BIN =
     const error = await h.whole(['project', 'run', 'no-such-project.json', '--progress', 'none', '--out-dir', 'runs/missed target'])
     assert.notEqual(error.exit, 0)
     assert.deepEqual(error.published, [])
+  })
+})
+
+describe('a run that outlives its shell call, in the pinned runtime', { timeout: 300_000, skip: process.platform === 'win32' && 'POSIX programs' }, () => {
+  const tools = mkdtempSync(join(tmpdir(), 'oso-run-background-'))
+  const log = join(tools, 'published.log')
+  const engine = join(tools, 'os-optics')
+  let rt: any
+  before(async () => {
+    writeFileSync(engine, '#!/bin/sh\nsleep 3\nmkdir -p "$5"\necho "{}" > "$5/manifest.json"\n', { mode: 0o755 })
+    const python = join(tools, 'python')
+    writeFileSync(python, `#!/bin/sh\necho "$3" >> '${log}'\necho '{"status":"PUBLISHED"}'\n`, { mode: 0o755 })
+    rt = await startWorkbenchRuntime({ label: 'run-publish', pluginTarball: pluginTarball(), composition: true, env: { [KIT_PYTHON_ENV]: python } })
+  }, { timeout: 300_000 })
+  after(async () => { await rt?.stop() })
+
+  test('a call past its time limit and one started in the background are published when their jobs end', async () => {
+    const { sessionId } = await rt.api('session', 'create', { workspaceId: rt.registration.workspace.workspaceId, agentPreset: LEAD_PRESET })
+    const run = (out: string, more: object) => ({ tool: 'bash', args: { description: 'Run the project', command: `'${engine}' project run p.json --out-dir ${out}`, ...more } })
+    const text = `Run it. ${scriptMarker({ steps: [[run('limit', { timeoutMs: 1000 })], [run('started', { run_in_background: true })]], final: 'DONE.' })}`
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text }] })
+    const published = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(line => line.split('/').at(-1)) : [])
+    for (const until = Date.now() + 60_000; published().length < 2 && Date.now() < until;) await new Promise(r => setTimeout(r, 200))
+    assert.deepEqual(published(), ['limit', 'started'], rt.dshLog().slice(-3000))
+    assert.match(JSON.stringify(rt.sessionTrace(sessionId)), /moved to background job/)
   })
 })

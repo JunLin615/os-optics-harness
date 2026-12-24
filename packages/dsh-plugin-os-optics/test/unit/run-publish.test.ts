@@ -281,7 +281,20 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
   const lead = { id: 'S-lead', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }
   const helper = { id: 'S-h', session: { header: { id: 'S-h', origin: 'subagent', parentSession: 'S-lead', agentPreset: 'os-optics-commander' } }, ctx: {} }
   const sessions = new Map<string, unknown>([['S-lead', lead.session], ['S-h', helper.session]])
+  /** The runtime's background jobs: `end` settles one, as `dsh-jobs` tells its subscribers. */
+  const jobs = {
+    views: new Map<string, { id: string; status: string; exitCode?: number }>(),
+    listeners: [] as ((event: any) => void)[],
+    get: (id: string) => jobs.views.get(id) ?? { id, status: 'running' },
+    events: { subscribe: (_filter: unknown, listener: (event: any) => void) => { jobs.listeners.push(listener) } },
+    end: (id: string, status: string, exitCode?: number) => {
+      const job = { id, status, ...(exitCode === undefined ? {} : { exitCode }) }
+      jobs.views.set(id, job)
+      for (const listener of jobs.listeners) listener({ type: 'settled', job })
+    },
+  }
   const publisher = installRunPublish({
+    inject: (_names: string[], callback: (child: any) => void) => { callback({ jobs, effect: (run: () => void) => { run() } }) },
     get: (name: string) => (name === 'sessions' ? { get: (id: string) => sessions.get(id) }
       : name === 'workingDirectory' ? { get: () => ws } : undefined),
     on: (event: string, l: any) => { if (event === 'tools/pre-execute') before = l; else listener = l },
@@ -313,7 +326,7 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
     await publisher.idle()
     return decision
   }
-  return { dir, ws, python, publisher, call, run, outcomes, skipped, warnings, lead, helper }
+  return { dir, ws, python, publisher, call, run, jobs, outcomes, skipped, warnings, lead, helper }
 }
 
 /**
@@ -456,6 +469,32 @@ test('a real error, a stale or reused folder, another status contract and a canc
   assert.deepEqual(calls(p.dir), [])
 })
 
+test('a run that goes on in the background is published when its job ends', async () => {
+  const p = publisherIn()
+  const command = 'os-optics project run p.json --out-dir r'
+  const r = join(p.ws, 'r')
+  // Past its time limit the shell tool hands the command over to a job and answers at once.
+  await p.run(command, { exit: null, value: { kind: 'promoted', jobId: 'bash-1', exitCode: undefined } })
+  assert.deepEqual(handed(p.dir), [])
+  writeRun(r)
+  p.jobs.end('other', 'completed', 0)
+  p.jobs.end('bash-1', 'completed', 1)
+  await p.publisher.idle()
+  assert.deepEqual(handed(p.dir), [r], 'a missed target too')
+  p.jobs.end('bash-1', 'completed', 1)
+  // Started there, and ended before the call's result came.
+  await p.run(command, { value: { kind: 'background', jobId: 'bash-2', exitCode: undefined }, during: () => { writeRun(r); p.jobs.end('bash-2', 'completed', 0) } })
+  assert.equal(handed(p.dir).length, 2)
+  // Stopped, failed, or without a new run: nothing.
+  for (const [id, status, exit, write] of [['bash-3', 'killed', undefined, true], ['bash-4', 'completed', 3, true], ['bash-5', 'completed', 0, false]] as const) {
+    await p.run(command, { value: { kind: 'background', jobId: id, exitCode: undefined } })
+    if (write) writeRun(r)
+    p.jobs.end(id, status, exit)
+    await p.publisher.idle()
+  }
+  assert.equal(handed(p.dir).length, 2)
+})
+
 test('relative folders resolve against the call\'s workdir (itself against the Session\'s folder)', async () => {
   const p = publisherIn()
   mkdirSync(join(p.ws, 'designs/lens/main'), { recursive: true })
@@ -532,7 +571,7 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
       get: (name: string) => (name === 'workingDirectory' ? { get: (session: { header: { cwd: string } }) => session.header.cwd } : undefined),
       on: (event: string, listener: any) => { if (event === 'tools/pre-execute') pre.push(listener); else if (event === 'tools/post-execute') posts.push(listener) },
       inject: (_names: string[], callback: (child: any) => void) => callback({
-        tools: { register: () => () => {} }, connection: { fetch: { register: () => async () => {} } }, effect: (run: () => void) => { run() },
+        jobs: { events: { subscribe: () => {} } }, tools: { register: () => () => {} }, connection: { fetch: { register: () => async () => {} } }, effect: (run: () => void) => { run() },
       }),
     }
     const store = new DesignBindings()

@@ -15,9 +15,9 @@
  *
  * Which calls are handed over (`RunPublisher`): only a run whose manifest the call itself wrote (a snapshot before the
  * call, compared after it), after exit 0, or after exit 1 / 2 under the `requirements` status contract when the
- * calculation completed (a target missed or undetermined, shown as such); never a real error, a cancelled or timed-out
- * call, a background start, an Engine call without `--out-dir`, an earlier run left in a reused folder, or a bound
- * call's run outside its working folder.
+ * calculation completed (a target missed or undetermined, shown as such); never a real error, a cancelled or killed
+ * call, an Engine call without `--out-dir`, an earlier run left in a reused folder, or a bound call's run outside its
+ * working folder. A call that goes on in the background is handed over when its job ends.
  *
  * The call is never delayed or changed beyond reading the run's manifest before it: publication is fire-and-forget
  * after the result, bounded by a timeout, at most one in flight per run directory (a second request while one runs is
@@ -348,6 +348,13 @@ interface ExecutionLike {
 }
 interface ResultLike { readonly isError: boolean; readonly value?: unknown }
 
+/** A background job as the runtime shows it (`dsh-jobs` `JobView`). */
+interface JobLike { readonly id: string; readonly status: string; readonly exitCode?: number }
+export interface JobsLike {
+  get(id: string, caller?: string): JobLike
+  readonly events: { subscribe(filter: { owners: 'all' }, listener: (event: { readonly type: string; readonly job?: JobLike }) => void): unknown }
+}
+
 /** What one publication answered (the Kit's one JSON line), or why it did not run. */
 export type PublishOutcome =
   | { readonly runDir: string; readonly answer: Record<string, unknown> }
@@ -373,6 +380,8 @@ export interface RunPublishContext {
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<unknown>) => Promise<unknown>): unknown
   on(event: 'tools/post-execute', listener: (exec: ExecutionLike, result: ResultLike, next: () => Promise<unknown>) => Promise<unknown>): unknown
+  /** The runtime's background jobs (`dsh-jobs`), when it has them. */
+  inject?(names: string[], callback: (child: { readonly jobs: JobsLike; effect(execute: () => () => void): unknown }) => void): unknown
   readonly logger?: {
     warn(message: string, ...args: unknown[]): void; info?(message: string, ...args: unknown[]): void; debug?(message: string, ...args: unknown[]): void
   }
@@ -388,6 +397,9 @@ interface Capture {
   readonly keepsRequirements: boolean
 }
 
+/** A call that goes on as a background job: what its end needs. */
+interface Background { readonly agent: AgentLike; readonly capture: Capture }
+
 /** Calls captured at once at most (a call another gate denies never reaches post-execute; the oldest are dropped). */
 const MAX_CAPTURES = 256
 
@@ -401,7 +413,9 @@ const MAX_CAPTURES = 256
  * - exit 1 or 2: only under the `requirements` status contract (no other `--status-contract`, no other
  *   `OS_OPTICS_STATUS_CONTRACT` on the line or in the Host environment), when the fresh manifest's execution is
  *   `COMPLETED`: a completed calculation whose target was missed (1) or is undetermined (2);
- * - anything else (a real error, a cancelled or timed-out call, a background start): nothing.
+ * - anything else (a real error, a cancelled or killed call): nothing.
+ * A call that goes on in the background (started there, or moved there when its time limit passed) is judged the same way
+ * when its job ends (`jobEnded`).
  * A bound call's run outside its working folder (the captured binding's `dir`) is foreign and never handed over. The
  * publication runs under the captured binding even when the conversation's binding changed since.
  */
@@ -409,6 +423,9 @@ export class RunPublisher {
   private readonly inFlight = new Map<string, Promise<void>>()
   private readonly settling = new Set<Promise<void>>()
   private readonly captures = new Map<unknown, Capture>()
+  /** Calls that go on as background jobs, by job id. */
+  private readonly background = new Map<string, Background>()
+  private jobs: JobsLike | undefined
   private readonly ctx: RunPublishContext
   private readonly options: RunPublishOptions
 
@@ -469,33 +486,57 @@ export class RunPublisher {
       const command = (exec.arguments as { command?: unknown } | null)?.command
       const agent = exec.agent
       if (typeof command !== 'string' || agent === undefined || result.isError || exec.signal?.aborted === true) return
-      const value = result.value as { exitCode?: unknown; cwd?: unknown; aborted?: unknown; timedOut?: unknown } | undefined
+      const value = result.value as { kind?: unknown; jobId?: unknown; exitCode?: unknown; cwd?: unknown; aborted?: unknown; timedOut?: unknown } | undefined
       if (value === undefined || value.aborted === true || value.timedOut === true) return
-      const exit = value.exitCode
-      if (exit !== 0 && exit !== 1 && exit !== 2) return
-      if (exit !== 0 && capture === undefined) return
-      const done = this.settle(agent, exit, command, exec.name === 'pwsh', value, capture)
-        .catch((error: unknown) => { this.ctx.logger?.warn(`os-optics run publish: ${errorText(error)}`) })
-        .finally(() => { this.settling.delete(done) })
-      this.settling.add(done)
+      if ((value.kind === 'background' || value.kind === 'promoted') && typeof value.jobId === 'string') {
+        if (capture !== undefined && this.jobs !== undefined) this.follow(value.jobId, { agent, capture }, this.jobs)
+      } else if (capture !== undefined) this.settleLater(this.settle(agent, value.exitCode, capture))
+      else if (value.exitCode === 0) this.settleLater(this.settleUnseen(agent, command, exec.name === 'pwsh', value.cwd))
     } catch (error) {
       this.ctx.logger?.warn(`os-optics run publish: ${errorText(error)}`)
     }
   }
 
-  private async settle(agent: AgentLike, exit: 0 | 1 | 2, command: string, pwsh: boolean,
-                       value: { cwd?: unknown }, capture: Capture | undefined): Promise<void> {
-    if (capture === undefined) {
-      // A call pre-execute did not see (exit 0 only): the folder the result names, the binding of now; the Kit verifies.
-      const workdir = value.cwd
-      if (typeof workdir !== 'string' || workdir === '' || !(this.platform === 'win32' ? win32 : posix).isAbsolute(workdir)) return
-      const binding = await bindingOfAgent(this.options.bindings, agent, this.root(agent))
-      for (const request of publishRequests(command, workdir, this.platform, pwsh)) {
-        if (await this.foreign(request, binding)) continue
-        this.start(agent, request, workdir, binding)
-      }
-      return
+  /** Hear when background jobs end. Returns the function that stops it. */
+  watchJobs(jobs: JobsLike): () => void {
+    this.jobs = jobs
+    jobs.events.subscribe({ owners: 'all' }, ({ type, job }) => { if (type === 'settled' && job !== undefined) this.jobEnded(job) })
+    return () => { if (this.jobs === jobs) { this.jobs = undefined; this.background.clear() } }
+  }
+
+  private follow(id: string, call: Background, jobs: JobsLike): void {
+    this.background.set(id, call)
+    while (this.background.size > MAX_CAPTURES) this.background.delete(this.background.keys().next().value!)
+    // It may have ended before its call's result came here.
+    const job = jobs.get(id, call.agent.id)
+    if (job.status !== 'running' && job.status !== 'stopping') this.jobEnded(job)
+  }
+
+  private jobEnded(job: JobLike): void {
+    const call = this.background.get(job.id)
+    this.background.delete(job.id)
+    if (call !== undefined && job.status === 'completed') this.settleLater(this.settle(call.agent, job.exitCode, call.capture))
+  }
+
+  private settleLater(work: Promise<void>): void {
+    const done = work
+      .catch((error: unknown) => { this.ctx.logger?.warn(`os-optics run publish: ${errorText(error)}`) })
+      .finally(() => { this.settling.delete(done) })
+    this.settling.add(done)
+  }
+
+  /** A call pre-execute did not see (exit 0 only): the folder the result names, the binding of now; the Kit verifies. */
+  private async settleUnseen(agent: AgentLike, command: string, pwsh: boolean, workdir: unknown): Promise<void> {
+    if (typeof workdir !== 'string' || workdir === '' || !(this.platform === 'win32' ? win32 : posix).isAbsolute(workdir)) return
+    const binding = await bindingOfAgent(this.options.bindings, agent, this.root(agent))
+    for (const request of publishRequests(command, workdir, this.platform, pwsh)) {
+      if (await this.foreign(request, binding)) continue
+      this.start(agent, request, workdir, binding)
     }
+  }
+
+  private async settle(agent: AgentLike, exit: unknown, capture: Capture): Promise<void> {
+    if (exit !== 0 && exit !== 1 && exit !== 2) return
     const hostContract = (this.options.env ?? process.env)[STATUS_CONTRACT_ENV]?.trim().toLowerCase() ?? ''
     for (const request of capture.requests) {
       const after = await manifestSnapshot(request.runDir)
@@ -627,7 +668,7 @@ function errorText(error: unknown): string {
 /**
  * Register the publisher: on `tools/pre-execute`, after every gate (the decision is returned untouched), it captures an
  * allowed Engine call; on `tools/post-execute` the call's own decision is returned untouched, and publication starts
- * after it (fire-and-forget).
+ * after it (fire-and-forget), or after the background job the call became.
  */
 export function installRunPublish(ctx: RunPublishContext, options: RunPublishOptions = {}): RunPublisher {
   const publisher = new RunPublisher(ctx, options)
@@ -641,5 +682,6 @@ export function installRunPublish(ctx: RunPublishContext, options: RunPublishOpt
     publisher.afterCall(exec, result)
     return decision
   })
+  ctx.inject?.(['jobs'], (child) => { child.effect(() => publisher.watchJobs(child.jobs)) })
   return publisher
 }
