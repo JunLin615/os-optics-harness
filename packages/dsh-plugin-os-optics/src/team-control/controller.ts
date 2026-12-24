@@ -873,14 +873,26 @@ export class RunController {
     }
   }
 
+  /** The entries after a seq, as many as one tool result holds. {@link historyLength} tells whether more follow. */
   readHistory(actor: string, after = 0): readonly HistoryEntry[] {
     const instance = this.member(actor, 'history')
     if (!this.rights.sharedHistory) throw this.refuse(actor, 'history', 'CAPABILITY_ABSENT', 'This run has a single designer.')
-    const entries = this.history.filter(entry => entry.seq > after)
-    for (const { seq } of entries) this.gave(instance, this.receipts.get(seq))
-    // A tool result has a size limit, so an agent gets long texts shortened. A reviewer reads the whole record.
-    return entries.map(entry => ({ ...entry, text: fit(entry.text) }))
+    const page: HistoryEntry[] = []
+    let size = 0
+    for (const entry of this.history) {
+      if (entry.seq <= after) continue
+      // An agent gets long texts shortened. A reviewer reads the whole record.
+      const shown = { ...entry, text: fit(entry.text) }
+      size += JSON.stringify(shown).length + 1
+      if (page.length > 0 && size > TOOL_RESULT_MAX) break
+      page.push(shown)
+      this.gave(instance, this.receipts.get(entry.seq))
+    }
+    return page
   }
+
+  /** The seq of the last entry. */
+  get historyLength(): number { return this.history.length }
 
   // ---- numerical work
 
@@ -1222,8 +1234,8 @@ export class RunController {
   }
 
   private checkDisclosure(actor: string, kind: ReviewKind, { disclosure = '' }: Review['packets']): void {
-    if (disclosure.length <= DISCLOSURE_MAX) return
-    throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${disclosure.length} of at most ${DISCLOSURE_MAX} characters.`, kind)
+    if (disclosure.length <= TOOL_RESULT_MAX) return
+    throw this.refuse(actor, 'review', 'REVIEW_INVALID', `Rules, explanations and ranking are too long together: ${disclosure.length} of at most ${TOOL_RESULT_MAX} characters.`, kind)
   }
 
   /** Identifiers that would tell a blind reviewer who worked on the evidence. */
@@ -1321,8 +1333,8 @@ const taskText = (task: Task, ...more: string[]): string =>
 export const REVIEWER_PERSONA = 'You are an independent reviewer. You judge the material you are given and you change nothing.'
 /** The line the runtime puts before a message from another agent. */
 const SENDER = /^Agent \S+ sent a message: /
-/** The runtime cuts a longer tool result (12 500 tokens of 4 characters), and a disclosure is one. */
-const DISCLOSURE_MAX = 48_000
+/** The runtime cuts the middle out of a longer tool result (12 500 tokens of 4 characters). A disclosure is one, and so is a page of the history. */
+const TOOL_RESULT_MAX = 48_000
 const DISCLOSURE_OPENING = 'Your first judgment is sealed.'
 /** First line of every reviewer's first message. */
 export const REVIEW_OPENING = 'Independent review. Judge only the material in this message.'

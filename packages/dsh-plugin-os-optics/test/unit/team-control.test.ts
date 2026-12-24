@@ -9,7 +9,7 @@ import { CallGate } from '../../src/team-control/call-gate.ts'
 import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts'
 import { canonicalDigest, canonicalJson, sha256 } from '../../src/team-control/canonical.ts'
 import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type Assignment, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
-import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
+import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type HistoryEntry, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
 import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
@@ -679,6 +679,30 @@ describe('controller', () => {
     assert.deepEqual(texts, ['光'.repeat(20_000), `${'学'.repeat(20_000)}END`])
     starts[1]!.end()
     await review
+  })
+
+  test('a long history comes in parts that a tool result holds, and only what was read counts as read', async () => {
+    const { controller, events } = setup()
+    for (let n = 1; n <= 12; n++) await controller.delegate('root', { post: 'lens-designer', task_id: `t${n}`, brief: `${n} "${'x'.repeat(9000)}"` }, never)
+    await compute(controller, 's1', { ...JOB, task_id: 't1' }, never)
+    const history = teamTools(controller, {} as never).find(tool => tool.name === 'team_history')!
+    const read = async (after?: number): Promise<[HistoryEntry[], string | undefined]> => {
+      const text = await history.execute((after === undefined ? {} : { after }) as never, { agent: { id: 'root' } } as never) as unknown as string
+      assert.ok(text.length < 50_000)
+      const [entries, note] = text.split('\n')
+      return [JSON.parse(entries!), note]
+    }
+    const observed = async (): Promise<number> => { (await controller.startCall('root', ROUTE)).end('completed'); return events.filter(event => event.action === 'observe').length }
+    const seen: number[] = []
+    for (let note: string | undefined = 'start'; note !== undefined;) {
+      const [entries, next] = await read(seen.at(-1))
+      seen.push(...entries.map(entry => entry.seq))
+      assert.ok(next === undefined || next === `[The history goes on to seq 13. Read on with after: ${seen.at(-1)}.]`, next)
+      note = next
+      assert.equal(await observed(), next === undefined ? 1 : 0, 'the result is in the last part')
+    }
+    assert.deepEqual(seen, Array.from({ length: 13 }, (_, n) => n + 1))
+    assert.deepEqual(await read(13), [[], undefined])
   })
 
   test('readings that nobody verified stay out of the history and the packets', async () => {
