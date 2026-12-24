@@ -196,7 +196,8 @@ export const WORKBENCH_CSS = `
 /* Narrow workbench: the agent's reason control keeps its icon; its name, tooltip and panel carry the words. A long
    selection id leaves room for the current view's name: it takes two small lines, whole. */
 @container osw (max-width: 1079px) {
-  .osw-selection { max-width: 160px; padding: 0 8px; }
+  .osw-selection { max-width: 136px; padding: 0 8px; }
+  .osw-views button[aria-pressed="true"] { padding: 0 8px; }
   .osw-selection-value { font-size: 11px; line-height: 14px; }
   .osw-header .osw-layout-reason { width: 28px; padding: 0; }
   .osw-header .osw-layout-reason .osw-btn-text { display: none; }
