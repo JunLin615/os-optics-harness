@@ -344,9 +344,11 @@ test('a folder left aside by an interrupted replacement is removed at the next s
   await installOsoPlugin(s.options)
   // Interrupted after moving the package folder aside, before the add placed the new one.
   cpSync(s.packageDirectory, join(s.profile, '.os-optics-plugin-replaced-0badc0de'), { recursive: true })
+  // Somebody's own folder with a similar name.
+  mkdirSync(join(s.profile, '.os-optics-plugin-replaced-notes'))
   rmSync(s.packageDirectory, { recursive: true })
   assert.equal(await installOsoPlugin(s.options), 'installed')
-  assert.deepEqual(readdirSync(s.profile).filter(name => name.startsWith('.os-optics-plugin-replaced-')), [])
+  assert.deepEqual(readdirSync(s.profile).filter(name => name.startsWith('.os-optics-plugin-replaced-')), ['.os-optics-plugin-replaced-notes'])
   assert.equal(s.marker(), sha256(archive))
   assert.equal(resolve(s.packageDirectory), resolve(join(s.profile, 'node_modules', '@os-optics', 'dsh-plugin-os-optics')))
   assert.deepEqual([...tarballContents(archive).keys()].sort(), Object.keys(snapshot(s.packageDirectory)).sort())
