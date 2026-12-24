@@ -9,9 +9,10 @@
  */
 import {
   CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, DEFAULT_COMPLETION_TIMEOUT_MS, classifyFailure, endpointOrigin, failureDetail, parseRequest,
-  rawFailureOf, stepTimeout, type ConnectionFailure, type ConnectionTestRequest, type ConnectionTestResult,
-  type FailureClass, type RawFailure, type StepResult,
+  MIN_CONTEXT_TOKENS, rawFailureOf, stepTimeout, type ConnectionFailure, type ConnectionTestRequest, type ConnectionTestResult,
+  type FailureClass, type ModelContext, type RawFailure, type StepResult,
 } from './connection-check.ts'
+import { servedContext } from './server-context.ts'
 
 /** The parts of the runtime's `ctx.llm` the check uses. */
 export interface LlmFace {
@@ -25,7 +26,9 @@ export interface LlmFace {
   }[]
   listModels(provider: string): Promise<readonly { id: string }[]>
   discoverModels(settingsNs: string, request: { provider?: string; baseURL?: string; api?: string }, signal?: AbortSignal):
-    Promise<readonly { id: string }[]>
+    Promise<readonly { id: string; contextWindow?: number }[]>
+  /** The model as the runtime uses it: its context length is the provider card's, or the adapter's own number. */
+  resolveModelInfo?(provider: string, model: string): Promise<{ context?: { contextWindow?: number } | undefined }>
   stream(options: {
     provider: string
     model: string
@@ -54,6 +57,8 @@ export interface ConnectionTestDeps {
   readonly settings?: SettingsFace | undefined
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly now?: () => number
+  /** Asks a local server for the context length it runs the model with. */
+  readonly servedContext?: (baseURL: string, model: string) => Promise<number | undefined>
 }
 
 /** Settings row whose `{provider, model}` is the default for new sessions. */
@@ -143,7 +148,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   const steps: StepResult[] = []
   const fallback = defaultModel(deps)
   const provider = request.provider ?? fallback.provider
-  const finish = (failure: ConnectionFailure | undefined, extra: { model?: string | undefined; endpoint?: string | undefined } = {}): ConnectionTestResult => ({
+  const finish = (failure: ConnectionFailure | undefined, extra: { model?: string | undefined; endpoint?: string | undefined; context?: ModelContext | undefined } = {}): ConnectionTestResult => ({
     schema: CONNECTION_TEST_SCHEMA,
     v: 1,
     ok: failure === undefined,
@@ -152,6 +157,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
     ...(extra.endpoint === undefined ? {} : { endpoint: extra.endpoint }),
     steps,
     ...(failure === undefined ? {} : { failure }),
+    ...(extra.context === undefined ? {} : { context: extra.context }),
     ms: Math.max(0, now() - started),
   })
   const fail = (raw: RawFailure, endpoint: string | undefined, forced?: FailureClass): ConnectionFailure => ({
@@ -192,12 +198,14 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   // Host); a catalog route answers from the adapter's catalog. A conversation needs no list, so a server that has none,
   // or lists the model under another name, goes on to the completion; `listed` is what that adds to a failure there.
   let listed: ConnectionFailure | undefined
+  let listedContext: number | undefined
   if (entry !== undefined && entry.declared === true && profile.baseURL !== undefined) {
     const t0 = now()
     const listing = await withTimeout(stepTimeout(request.timeoutMs, env), signal => deps.llm.discoverModels(entry.settingsNs, {
       provider, baseURL: profile.baseURL, ...(profile.api === undefined ? {} : { api: profile.api }),
     }, signal))
     let status: StepResult['status'] = 'pass'
+    if (listing.ok) listedContext = listing.value.find(m => m.id === model)?.contextWindow
     if (!listing.ok) {
       const raw = rawFailureOf(listing.error)
       const failure = fail(raw, endpoint, listing.timedOut ? 'timeout' : undefined)
@@ -248,7 +256,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
       : { code: failure.code, message: failure.message, ...(failure.status === undefined ? {} : { status: failure.status }) }
     const failed = fail(raw, endpoint, kind === 'aborted' ? 'timeout' : undefined)
     // The server answered the listing, so "unreachable" is not it: a web page also ends a model stream early.
-    const vague = failed.class === 'other' || failed.class === 'wrong-address' || failed.class === 'unreachable'
+    const vague = failed.class === 'other' || failed.class === 'cut-off' || failed.class === 'wrong-address' || failed.class === 'unreachable'
     return finish(listed !== undefined && listed.class !== 'other' && vague ? { ...failed, class: listed.class } : failed, { model, endpoint })
   }
   if (!toolCalled) {
@@ -256,7 +264,18 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
     return finish({ class: 'no-tool-calls', ...(kind === undefined ? {} : { code: kind.toUpperCase() }) }, { model, endpoint })
   }
   steps.push({ id: 'completion', status: 'pass', ms })
-  return finish(undefined, { model, endpoint })
+
+  // ---- the context length ----
+  // This tiny request fits anywhere; a conversation's first message is thousands of tokens long. Asked now, because
+  // Ollama and LM Studio report the length of a loaded model and the request above has just loaded it.
+  const declared = await deps.llm.resolveModelInfo?.(provider, model).then(info => info.context?.contextWindow, () => undefined)
+  const served = entry?.declared === true && profile.baseURL !== undefined
+    ? await (deps.servedContext ?? servedContext)(profile.baseURL, model) ?? listedContext
+    : undefined
+  const tokens = Math.min(declared ?? Infinity, served ?? Infinity)
+  const context: ModelContext | undefined = tokens === Infinity ? undefined
+    : { tokens, ...(declared !== undefined && declared > tokens ? { declared } : {}) }
+  return finish(context !== undefined && tokens < MIN_CONTEXT_TOKENS ? { class: 'context' } : undefined, { model, endpoint, context })
 }
 
 /** How many checks may run at once (each makes at most two outbound requests). */
