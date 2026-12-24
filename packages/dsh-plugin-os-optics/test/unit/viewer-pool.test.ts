@@ -253,6 +253,55 @@ test('a focus change reuses a cached entry without a remount and evicts the leas
   assert.deepEqual(remaining, [urls[0], urls[2], urls[3], 'http://127.0.0.1:41004/'])
 })
 
+test('a hidden Viewer that has stopped leaves the pool; a slow one, a running one and the visible one stay', async () => {
+  const h = harness()
+  const url = (i: number) => `http://127.0.0.1:${41000 + i}/`
+  for (const [i, sid] of ['A', 'B', 'C', 'D'].entries()) {
+    h.files.set(sid, { kind: 'ok', text: endpointText(41000 + i, sid) })
+    h.pool.focus({ sessionId: sid })
+    h.advance(10)
+    await h.poll()
+    await h.mountAndReady(url(i), sid)
+  }
+  h.alive.set(url(0), false) // hidden, stopped
+  h.slow.add(url(1)) // hidden, busy
+  h.alive.set(url(3), false) // visible: the poll's business
+  await h.pool.releaseStopped()
+  assert.equal(h.snap().entries.length, 4, 'one refusal is not enough')
+  h.alive.set(url(0), true)
+  await h.pool.releaseStopped()
+  h.alive.set(url(0), false)
+  await h.pool.releaseStopped()
+  assert.equal(h.snap().entries.length, 4, 'an answer starts the count again')
+  await h.pool.releaseStopped()
+  assert.deepEqual(h.snap().entries.map(e => e.url), [url(1), url(2), url(3)])
+  assert.deepEqual(h.snap().evictions.map(e => e.url), [url(0)])
+  assert.equal(h.snap().visibleUrl, url(3))
+
+  // Its project is shown again: the Viewer that runs then loads as a new one.
+  h.alive.set(url(0), true)
+  h.pool.focus({ sessionId: 'A' })
+  h.advance(10)
+  await h.poll()
+  await h.mountAndReady(url(0), 'A')
+  assert.equal(h.snap().state, 'connected')
+
+  // Shown while the answer was on its way: it stays.
+  h.pool.focus({ sessionId: 'B' })
+  h.slow.clear()
+  await h.poll()
+  h.alive.set(url(0), false)
+  await h.pool.releaseStopped()
+  const release = h.holdProbe()
+  const asked = h.pool.releaseStopped()
+  h.pool.focus({ sessionId: 'A' })
+  const shown = h.poll()
+  await h.settle()
+  release()
+  await Promise.all([asked, shown])
+  assert.ok(h.entryOf(url(0)) !== undefined)
+})
+
 test('sessions sharing a Viewer URL reuse one iframe and get a fresh context per focus', async () => {
   const h = harness()
   const url = 'http://127.0.0.1:42000/'
