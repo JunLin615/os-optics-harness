@@ -83,6 +83,7 @@ const RULES = [
     match: src('autonomy-guard\\.ts|team-observer\\.ts|delivery-review\\.ts|farema\\.ts|progress-updates\\.ts') },
   { area: 'design binding', specs: [...DESIGN, 'attribution'], match: src('design-binding(?:-contract)?\\.ts') },
   { area: 'stop', specs: ['design-stop'], match: src('design-stop(?:-contract)?\\.ts') },
+  { area: 'run status', specs: ['run-status', 'design-stop'], match: src('run-outcome\\.ts|client/run-status\\.ts') },
   { area: 'policy', specs: ['design-mode', 'progress-updates', 'negative-control'], match: src('policy(?:-contract|-host)?\\.ts') },
   { area: 'run publication', specs: ['attribution', 'viewer-pane'], match: src('run-publish\\.ts') },
   { area: 'model connection', specs: [...START, 'import-undo-model'], match: src('connection-(?:check|test)\\.ts|default-model\\.ts') },

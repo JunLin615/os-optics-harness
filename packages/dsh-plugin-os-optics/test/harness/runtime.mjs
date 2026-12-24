@@ -356,10 +356,10 @@ export async function startWorkbenchRuntime({
       if (exchange.status !== 303 || cookies.length === 0) throw new Error(`token exchange: expected 303 + dsh-auth cookie, got ${exchange.status}`)
       cookie = cookies.join('; ')
     }
-    /** Stop `dsh web` (SIGTERM to its group, SIGKILL after the grace period) and reap the group. */
-    const halt = async () => {
+    /** Stop `dsh web` (SIGTERM to its group, SIGKILL after the grace period; `crash`: SIGKILL at once) and reap the group. */
+    const halt = async ({ crash = false } = {}) => {
       if (child.exitCode === null && child.signalCode === null) {
-        try { process.kill(-child.pid, 'SIGTERM') } catch { /* gone */ }
+        try { process.kill(-child.pid, crash ? 'SIGKILL' : 'SIGTERM') } catch { /* gone */ }
         const t = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }, STOP_GRACE_MS)
         await exited
         clearTimeout(t)
@@ -508,11 +508,11 @@ export async function startWorkbenchRuntime({
       dshLog: () => redactToken(`${stdoutText}${stderrText}`),
       /**
        * Stop `dsh web` and start it again on the same home, workspace, mock model and Viewer stub (a new port and
-       * auth cookie; `api` follows them). Sessions persist on disk, as after an app restart.
+       * auth cookie; `api` follows them). Sessions persist on disk, as after an app restart. `crash`: it is killed.
        */
-      async restart() {
+      async restart({ crash = false } = {}) {
         if (stopping !== undefined) throw new Error('restart: the runtime was stopped')
-        await halt()
+        await halt({ crash })
         await launch()
       },
       stop() {
