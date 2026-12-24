@@ -140,6 +140,12 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Folders without short (8.3) names, and one packed plugin for all tests
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\t" | Out-Null
+          "TEMP=$env:RUNNER_TEMP\t", "TMP=$env:RUNNER_TEMP\t", "OS_OPTICS_WB_RUNTIME_DIR=$env:RUNNER_TEMP\wb" >> $env:GITHUB_ENV
+          "OS_OPTICS_WB_TARBALL=$(node scripts/pack.mjs | Select-Object -Last 1)" >> $env:GITHUB_ENV
+
       - name: Unit tests
         run: npm run test:unit
 
@@ -203,7 +209,7 @@ jobs:
     # The one result of this workflow, under the name its single job used to have. It runs whatever happened before it.
     name: workbench plugin (build, unit, smoke, e2e)
     needs: [plan, checks, browser]
-    if: always()
+    if: always() && inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

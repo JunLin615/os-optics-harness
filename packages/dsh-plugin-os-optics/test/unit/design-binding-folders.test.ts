@@ -22,6 +22,7 @@ import {
   installDesignBinding, kitSeeder, linkType, listDesigns, patchPaths, readDesign, readOnlyCommand, realExisting, runAction,
   scopeViolation, writtenPaths, FOLDER_CONTEXT, type ActionDeps, type ActionResult, type Caller, type DesignSeeder, type LinkMaker,
 } from '../../src/design-binding.ts'
+import { scriptRunner } from '../support/script-runner.ts'
 import { BINDING_ENV, designFolderName, type DesignBinding } from '../../src/design-binding-contract.ts'
 import type { HeaderLike } from '../../src/identity-env.ts'
 import { FAKE_KIT_PYTHON, fakeSeeder, nodeTree, type SeedCall } from '../fixtures/design-seed/fake.ts'
@@ -264,7 +265,8 @@ test('kitSeeder: runs the Kit Python with the seeder module and no binding varia
   writeFileSync(python, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_KIT_PYTHON}" "$@"\n`)
   chmodSync(python, 0o755)
   const env = { PATH: process.env.PATH, OS_OPTICS_KIT_PYTHON: python, DSH_OSO_DESIGN_ID: 'd-ffffffffffff', DSH_SESSION_ID: 'S-x' }
-  const seed = kitSeeder(env, { platform: 'linux' })
+  const run = scriptRunner(FAKE_KIT_PYTHON)
+  const seed = kitSeeder(env, { platform: 'linux', ...(run === undefined ? {} : { run }) })
   const out = join(ws, 'out')
   mkdirSync(out)
   const done = await seed({ workspace: ws, design: id, node: 'HEAD', outDir: out })

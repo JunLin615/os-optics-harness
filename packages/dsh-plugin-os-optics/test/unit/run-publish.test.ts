@@ -9,6 +9,9 @@ import {
 } from '../../src/run-publish.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import { DesignBindings, effectiveFolder, installDesignBinding } from '../../src/design-binding.ts'
+import { scriptRunner } from '../support/script-runner.ts'
+
+const WINDOWS = process.platform === 'win32'
 
 test('the Engine runs a command line wrote: --out-dir and the Project, resolved against the call\'s folder', () => {
   const at = '/w'
@@ -30,7 +33,7 @@ test('the Engine runs a command line wrote: --out-dir and the Project, resolved 
     ['python scripts/evaluate.py p.json --out-dir r', []],
     ['python -m os_optics_kit project run p.json --out-dir r', []],
   ]
-  for (const [command, expected] of cases) assert.deepEqual(publishRequests(command, at), expected, command)
+  for (const [command, expected] of cases) assert.deepEqual(publishRequests(command, at, 'linux'), expected, command)
   // A Windows path keeps its backslashes; a quoted operator is a word.
   assert.deepEqual(shellTokens('os-optics project run C:\\w\\p.json "a;b"'), [
     { word: 'os-optics' }, { word: 'project' }, { word: 'run' }, { word: 'C:\\w\\p.json' }, { word: 'a;b' }])
@@ -110,7 +113,7 @@ test('the status contract variable on the line: only `requirements` keeps the de
   }
 })
 
-test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s interpreter, the packaged bundle\'s', async () => {
+test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s interpreter, the packaged bundle\'s', { skip: WINDOWS && 'POSIX programs; the next test has the Windows ones' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'oso-kitpy-'))
   const exe = (path: string, text = '#!/bin/sh\n') => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, text, { mode: 0o755 }) }
   assert.deepEqual((await resolveKitPython({ env: { [KIT_PYTHON_ENV]: '/x/python', PATH: '' } }))?.file, '/x/python')
@@ -133,6 +136,15 @@ test('the Kit\'s Python: the override, the venv beside the Kit, its script\'s in
   assert.equal(posix?.file, join(root, 'runtime/python/bin/python3'))
   assert.deepEqual(posix?.args, ['-s', '-P'])
   assert.deepEqual(posix?.unsetEnv, ['PYTHONHOME', 'PYTHONPATH'])
+})
+
+test('the Kit\'s Python on Windows: the environment beside the Kit, the packaged bundle\'s', async () => {
+  if (WINDOWS) {
+    const scripts = join(mkdtempSync(join(tmpdir(), 'oso-kitpy-')), 'venv', 'Scripts')
+    mkdirSync(scripts, { recursive: true })
+    for (const name of ['os-optics-kit.exe', 'python.exe']) writeFileSync(join(scripts, name), '')
+    assert.equal((await resolveKitPython({ env: { PATH: scripts } }))?.file.toLowerCase(), join(scripts, 'python.exe').toLowerCase())
+  }
   const win = await resolveKitPython({ env: { OS_OPTICS_ROOT: 'C:\\OS Optics', PATH: '' }, platform: 'win32', exists: async () => true })
   assert.match(win!.file, /python\.exe$/)
   assert.deepEqual(win?.args, ['-s', '-P'])
@@ -164,6 +176,7 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
   const python = fakeKitPython(dir, options.answer, options.delayS)
   let listener: ((exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
   let before: ((exec: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  const runner = scriptRunner()
   const outcomes: PublishOutcome[] = []
   const skipped: { runDir: string; reason: string }[] = []
   const warnings: string[] = []
@@ -177,6 +190,7 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
     logger: { warn: (m: string) => { warnings.push(m) }, info: () => {} },
   } as never, {
     env: { [KIT_PYTHON_ENV]: python, PATH: process.env.PATH, DSH_SESSION_ID: 'S-stale', DSH_OSO_DESIGN_ID: 'd-stalestale00' },
+    ...(runner === undefined ? {} : { run: runner }),
     onPublished: (o) => { outcomes.push(o) },
     onSkipped: (skip) => { skipped.push(skip) },
     ...options,
@@ -272,7 +286,7 @@ test('publication never holds the call; one in flight per run directory; a slow 
   await slow.call('os-optics project run p.json --out-dir r')
   await slow.call('os-optics project run p.json --out-dir ./r/')
   assert.ok(Date.now() - started < 400, 'the calls returned before the publisher answered')
-  assert.deepEqual(slow.publisher.running, [join(slow.ws, 'r')])
+  assert.deepEqual(slow.publisher.running, [WINDOWS ? join(slow.ws, 'r').toLowerCase() : join(slow.ws, 'r')])
   await slow.publisher.idle()
   assert.equal(calls(slow.dir).length, 1, 'at most one publication in flight per run directory')
   await slow.call('os-optics project run p.json --out-dir r')
@@ -436,7 +450,7 @@ test('in the plugin\'s order (the publisher outside the design gate) an unbound 
     const chain = (index: number): Promise<unknown> => (index < pre.length ? pre[index]!(exec, () => chain(index + 1)) : Promise.resolve({ kind: 'allow' }))
     assert.deepEqual(await chain(0), { kind: 'allow' })
     const dir = effectiveFolder(store, 'S-lead')!
-    assert.match(dir, /designs\/[^/]+\/s1$/)
+    assert.match(dir, /designs[\\/][^\\/]+[\\/]s1$/)
     writeRun(join(dir, 'r'))
     const result = { isError: false, value: { cwd: dir, exitCode: 0 } }
     const after = (index: number): Promise<unknown> => (index < posts.length ? posts[index]!(exec, result, () => after(index + 1)) : Promise.resolve({ kind: 'accept' }))
