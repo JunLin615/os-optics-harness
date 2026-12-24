@@ -1901,9 +1901,19 @@ const SHELL_DENIAL_START = /^(?:read-only file system|permission denied|operatio
  *  char:1`, `所在位置 行:1 字符: 129`, also garbled); the record's source line (`+ ...`, column 0) follows it. */
 const RECORD_POSITION = /\d+\D+\d+\s*$/
 /** The first line of a cmdlet's error record (`Set-Content : `, `out-file : `). */
-const RECORD_START = /^[A-Za-z][\w-]*(?:\.exe)? : /
+const RECORD_START = /^[A-Za-z][\w-]*(?:\.\w+)? : /
 /** At most this many lines of a record's message (a long path wraps over several). */
 const RECORD_MESSAGE_LINES = 8
+/** `os-optics-kit ... 2>&1` in Windows PowerShell: the Kit's error line as a record's message, wrapped at the console
+ *  width over at most this many lines. */
+const KIT_RECORD_START = /^[A-Za-z][\w-]*(?:\.\w+)? : \{\s*"error"/
+const KIT_RECORD_LINES = 60
+/** The target of a record's `CategoryInfo` detail, `(<target>:<type>) [<cmdlet>]`. */
+const RECORD_TARGET = /\+ CategoryInfo\s*:\s*\w+: \((.+):[A-Za-z][\w.]*\) \[[A-Za-z]+-[A-Za-z]+\]/
+/** An unquoted absolute path before a colon in a record's message (`Cannot remove item C:\\x\\y: Access to the path is denied.`). */
+const PATH_BEFORE_COLON = /(?:[A-Za-z]:[\\/]|\\\\)[^\uFFFD\r\n:*?"<>|“”‘’]+(?=: )/g
+/** The detail line Node prints below an error's message and stack (`  code: 'EPERM',`). */
+const NODE_CODE_LINE = /^\s+code: '(EPERM|EACCES|EROFS)',?\s*$/
 
 /** A Windows PowerShell error record in a stderr's lines: its message (`first` up to `position`), its position line
  *  and its detail lines (source, caret, `+ CategoryInfo`, `+ FullyQualifiedErrorId`, up to `last`). */
@@ -1920,6 +1930,11 @@ function errorRecords(lines: readonly string[]): ErrorRecord[] {
       if (RECORD_START.test(lines[first]!)) break
     }
     if (first === p) continue
+    if (!RECORD_START.test(lines[first]!)) {
+      for (let k = first; k > floor && p - k <= KIT_RECORD_LINES && lines[k]!.trim() !== ''; k--) {
+        if (KIT_RECORD_START.test(lines[k - 1]!)) { first = k - 1; break }
+      }
+    }
     // The detail lines: `+ ...` at column 0, indented ones, and the wrapped rest of an indented one.
     let last = p + 1
     while (last + 1 < lines.length && lines[last + 1]!.trim() !== '' && /^(?:\+|\s)/.test(lines[last + 1]!)) last++
@@ -1943,6 +1958,28 @@ function kitRefusal(line: string): { readonly path: string } | { readonly messag
   return { message: typeof message === 'string' ? message : '' }
 }
 
+/** Whether line `at` is Node's `code: 'EPERM'` detail of an error whose first line names the same code and a path. */
+function nodeCodeDetail(lines: readonly string[], at: number): boolean {
+  const code = NODE_CODE_LINE.exec(lines[at]!)?.[1]
+  if (code === undefined) return false
+  let head = at - 1
+  while (head >= 0 && /^\s+\S/.test(lines[head]!)) head--
+  return head >= 0 && new RegExp(`\\b${code}: .*'[^']+'`).test(lines[head]!)
+}
+
+/** One denial of a stderr. */
+interface Denial {
+  /** The paths it names (none: it names no path). */
+  readonly paths: readonly string[]
+  /** Whether the paths came through intact (not garbled by GBK read as UTF-8, not read from unquoted text). */
+  readonly intact: boolean
+  /** Its message, a PowerShell record's wrapped lines joined. */
+  readonly message: string
+  /** What a PowerShell record's `CategoryInfo` names, when its message names no path. PowerShell shortens a target of
+   *  more than 40 characters to its first 15, `...` and its last 15. */
+  readonly target?: string | undefined
+}
+
 /**
  * The denials of a stderr, each with the paths it names (none: it names no path): a Windows PowerShell error record, a
  * Kit refusal (its `path`), or another denial line. Quoted paths (Python, PowerShell, Node, coreutils: `'x'`, `"x"`,
@@ -1953,29 +1990,41 @@ function kitRefusal(line: string): { readonly path: string } | { readonly messag
  * path often starts on the next line or runs over several (`Access to the path \r\n'C:\...\des\r\nigns\...' is
  * denied.`); the message lines are joined up to the record's position line. The record names a denial in its message
  * or in its details (`UnauthorizedAccessException`), and in its message only its path: where the quotes were garbled
- * (a zh-CN console's GBK read as UTF-8), the absolute path in the message.
+ * (a zh-CN console's GBK read as UTF-8), the absolute path in the message. A Kit refusal that PowerShell wrapped in a
+ * record (`os-optics-kit ... 2>&1`) is read as the Kit's line.
  */
-export function denials(stderr: string, options: { readonly trusted?: boolean } = {}): string[][] {
+function readDenials(stderr: string): Denial[] {
   const lines = stderr.split(/\r?\n/)
-  const found: string[][] = []
+  const found: Denial[] = []
   const plain = (path: string): string => (path.includes('\\\\') ? path.replace(/\\\\/g, '\\') : path)
-  const unit = (paths: readonly string[], garbled = false): void => {
+  const unit = (message: string, paths: readonly string[], options: { intact?: boolean; target?: string | undefined } = {}): void => {
     const named: string[] = []
     for (const path of paths.map(plain)) if (path.trim() !== '' && !named.includes(path)) named.push(path)
-    // `trusted`: a path that came through garbled (GBK read as UTF-8: a CJK folder in it, or quotes that were lost)
-    // may be cut short or point elsewhere, so the denial counts as naming no path.
-    found.push(options.trusted === true && (garbled || named.some(path => path.includes('\uFFFD'))) ? [] : named)
+    found.push({ message, paths: named, target: options.target,
+      intact: options.intact !== false && !named.some(path => path.includes('\uFFFD')) })
   }
   const quotes = (text: string): string[] => [...text.matchAll(QUOTED_PATH)].map(match => match.slice(1).find(group => group !== undefined)!)
   const inRecord = new Set<number>()
   for (const record of errorRecords(lines)) {
     for (let k = record.first; k <= record.last; k++) inRecord.add(k)
     const message = lines.slice(record.first, record.position)
-    if (!namesDenial(message.join('\n')) && !namesDenial(lines.slice(record.position + 1, record.last + 1).join('\n'))) continue
+    const details = lines.slice(record.position + 1, record.last + 1).join('\n')
+    if (!namesDenial(message.join('\n')) && !namesDenial(details)) continue
     const joined = message.join('')
+    const kit = kitRefusal(joined.replace(RECORD_START, ''))
+    if (kit !== undefined) {
+      unit(joined, 'path' in kit ? [kit.path] : quotes(kit.message))
+      continue
+    }
     const quoted = quotes(joined)
-    if (quoted.length > 0 || !joined.includes('\uFFFD')) unit(quoted)
-    else unit([...joined.matchAll(ABSOLUTE_PATH)].map(match => match[0].trimEnd()), true)
+    if (quoted.length > 0) {
+      unit(joined, quoted)
+      continue
+    }
+    const unquoted = [...joined.matchAll(joined.includes('\uFFFD') ? ABSOLUTE_PATH : PATH_BEFORE_COLON)].map(match => match[0].trimEnd())
+    // A wrapped detail goes on after ` \r\n` and three spaces.
+    const target = unquoted.length > 0 ? undefined : RECORD_TARGET.exec(details.replace(/ ?\n {3}(?=\S)/g, ''))?.[1]
+    unit(joined, unquoted, { intact: unquoted.length === 0, target })
   }
   for (let i = 0; i < lines.length; i++) {
     if (inRecord.has(i)) continue
@@ -1983,9 +2032,10 @@ export function denials(stderr: string, options: { readonly trusted?: boolean } 
     const next = lines[i + 1] ?? ''
     // A wrapped Chinese phrase ends on the next line: that pair is one denial line.
     if (!namesDenial(line) && !(namesDenial(`${line}\n${next}`) && !namesDenial(next))) continue
+    if (nodeCodeDetail(lines, i)) continue
     const kit = kitRefusal(line)
     if (kit !== undefined && 'path' in kit) {
-      unit([kit.path])
+      unit(line, [kit.path])
       continue
     }
     if (kit !== undefined) line = kit.message
@@ -1993,12 +2043,12 @@ export function denials(stderr: string, options: { readonly trusted?: boolean } 
     // A quoted path the console wrapped onto the next line is joined again (a console breaks at the width, no indent).
     const quoted = quotes(line).length > 0 || !opens || kit !== undefined ? quotes(line) : quotes(`${line}${next}`)
     if (quoted.length > 0) {
-      unit(quoted)
+      unit(line, quoted)
       continue
     }
     // A quote that does not close, or a detail line of a PowerShell error record (`+ CategoryInfo : ...`): no guess.
     if (opens || /^\s*\+ /.test(line)) {
-      unit([])
+      unit(line, [])
       continue
     }
     // `<shell>: [line N: ]<path>: <denial>`: the part before the one that starts with the denial.
@@ -2006,13 +2056,22 @@ export function denials(stderr: string, options: { readonly trusted?: boolean } 
     const at = parts.findIndex((part, index) => index > 0 && SHELL_DENIAL_START.test(part) && !namesDenial(parts.slice(0, index).join(': ')))
     const before = at > 0 ? parts[at - 1]!.trim() : ''
     if (before === '' || /^line \d+$/.test(before) || /^\d+$/.test(before)) {
-      unit([])
+      unit(line, [])
       continue
     }
     // `cannot create x` (dash): the path is the last word, unless the part is a path itself.
-    unit([/^(?:[/~.]|[A-Za-z]:[\\/]|\\\\)/.test(before) ? before : before.split(/\s+/).at(-1)!])
+    unit(line, [/^(?:[/~.]|[A-Za-z]:[\\/]|\\\\)/.test(before) ? before : before.split(/\s+/).at(-1)!])
   }
   return found
+}
+
+/**
+ * The paths each denial of a stderr names (`readDenials`).
+ * @param options - `trusted`: a denial whose path did not come through intact counts as naming none: a garbled path may
+ *   be cut short or point elsewhere.
+ */
+export function denials(stderr: string, options: { readonly trusted?: boolean } = {}): string[][] {
+  return readDenials(stderr).map(({ paths, intact }) => (options.trusted === true && !intact ? [] : [...paths]))
 }
 
 /** The paths the denials of a stderr name (`denials`), each once. */
@@ -2030,6 +2089,90 @@ export interface DenialPlace {
   readonly platform?: NodeJS.Platform
   /** The temp folder the conversation's commands write to (`os.tmpdir()`): choosing a requirement makes it writable. */
   readonly temp?: string | undefined
+  /** The command's own text: what a shortened or a garbled path is compared with. */
+  readonly command?: string | undefined
+}
+
+let gbkBytes: Map<string, readonly [number, number]> | undefined
+/** What a text reads like after a Chinese console wrote it in GBK and the runtime decoded the bytes as UTF-8; undefined
+ *  for a text GBK cannot write. */
+export function gbkReadAsUtf8(text: string): string | undefined {
+  if (gbkBytes === undefined) {
+    const pairs: [number, number][] = []
+    for (let lead = 0x81; lead <= 0xFE; lead++) for (let trail = 0x40; trail <= 0xFE; trail++) if (trail !== 0x7F) pairs.push([lead, trail])
+    const characters = new TextDecoder('gbk').decode(Uint8Array.from(pairs.flatMap(pair => [...pair, 0x0A]))).split('\n')
+    gbkBytes = new Map()
+    for (const [index, pair] of pairs.entries()) {
+      const character = characters[index]!
+      if (character.length === 1 && character !== '\uFFFD' && !gbkBytes.has(character)) gbkBytes.set(character, pair)
+    }
+  }
+  const bytes: number[] = []
+  for (const character of text) {
+    if (character <= '\x7F') bytes.push(character.charCodeAt(0))
+    else {
+      const pair = gbkBytes.get(character)
+      if (pair === undefined) return undefined
+      bytes.push(...pair)
+    }
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
+/** How often `name` stands in a text as a whole name between separators, quotes or spaces. */
+function namedTimes(text: string, name: string): number {
+  return [...text.matchAll(new RegExp(`(?<![^\\s\\\\/'",;=()])${escapeRegExp(name)}(?![^\\s\\\\/'",;()])`, 'gi'))].length
+}
+
+/**
+ * Whether a garbled message names a path below the workspace: it holds the workspace's path garbled the same way. Two
+ * Chinese names of one length often garble alike, so this counts only when the command's text is known and names no
+ * other folder that reads like one of the workspace's.
+ */
+function garbledInside(message: string, workspace: string, command: string | undefined): boolean {
+  const garbled = gbkReadAsUtf8(workspace)
+  const typed = command === undefined ? undefined : gbkReadAsUtf8(command)
+  if (command === undefined || garbled === undefined || typed === undefined || !garbled.includes('\uFFFD')) return false
+  if (!message.replace(/\\\\/g, '\\').toLowerCase().includes(`${garbled.replace(/[\\/]+$/, '')}\\`.toLowerCase())) return false
+  return workspace.split(/[\\/]/).filter(name => /[^\x00-\x7F]/.test(name))
+    .every(name => namedTimes(typed, gbkReadAsUtf8(name)!) <= namedTimes(command, name))
+}
+
+/** A command that changes its folder, after which a relative word no longer resolves against the starting folder. */
+const CHANGES_FOLDER = /(?<![\w-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)(?![\w-])/i
+
+/**
+ * Whether a record's `CategoryInfo` target (`Denial.target`) lies inside the workspace: a full path itself, or the
+ * shortened form of paths the command names, all of them inside. PowerShell shortens the full path, so the start and the
+ * end alone would not tell the workspace from a folder beside it.
+ */
+function targetInside(target: string, command: string | undefined, resolved: (path: string) => string, inWorkspace: (path: string) => boolean): boolean {
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(target) && target.length <= 40 && !target.includes('...') && !target.includes('\uFFFD')) return inWorkspace(target)
+  const mask = command === undefined ? undefined : unquoted(command, true)
+  if (command === undefined || mask === undefined || CHANGES_FOLDER.test(mask)) return false
+  // The separators of the command line and of a list of paths, outside quotes, become spaces.
+  let text = ''
+  for (let i = 0; i < command.length; i++) text += /[;|&,(){}\r\n]/.test(mask[i]!) ? ' ' : command[i]
+  const named = shellWords(text, true).filter(word => !word.expands && !word.text.startsWith('-')).map(word => resolved(word.text))
+  const same = named.filter((path) => {
+    const shown = path.length <= 40 ? path : `${path.slice(0, 15)}...${path.slice(-15)}`
+    return [shown, gbkReadAsUtf8(shown)].some(form => form?.toLowerCase() === target.toLowerCase())
+  })
+  return same.length > 0 && same.every(inWorkspace)
+}
+
+/** Whether `path` may lie in `folder` when a part of either is a Windows short name (`ADMINI~1`), judged by the names
+ *  alone: a short name keeps at least the first two characters of an ordinary long one. */
+function insideByShortName(folder: string, path: string): boolean {
+  const parts = (text: string): string[] => text.toLowerCase().split(/[\\/]+/).filter(part => part !== '')
+  const alias = (short: string, long: string): boolean => {
+    if (!/~\d/.test(short)) return false
+    const start = long.replace(/[ .]/g, '').slice(0, 2)
+    return /[^a-z0-9_-]/.test(start) || short.startsWith(start)
+  }
+  const inner = parts(path)
+  const outer = parts(folder)
+  return inner.length >= outer.length && outer.every((part, index) => part === inner[index] || alias(part, inner[index]!) || alias(inner[index]!, part))
 }
 
 /** A program's own words that it could not make a temporary folder (Matplotlib's config fallback, Python's `tempfile`):
@@ -2048,10 +2191,12 @@ export type ShellDenial = 'blocked' | 'outside' | 'none'
  *   a PowerShell record's, a Kit refusal's `path`) and each lies outside the workspace and outside temp (`place`),
  *   such as the Kit's settings file for `mode set`: that stays refused after choosing too. A denial that names no
  *   path (or only a garbled one: GBK read as UTF-8), one inside the workspace or temp, or a program that says it could not make a temporary folder either
- *   (Matplotlib for a fresh user: its config folder, then temp), is `blocked`, as without `place`;
+ *   (Matplotlib for a fresh user: its config folder, then temp), is `blocked`, as without `place`; so is a path that
+ *   may lie in one of them under a Windows short name (`insideByShortName`);
  * - a command that exited 0 (it went on after the blocked write): `blocked` only when a path its denial names lies
- *   inside the workspace (`place`). A warning about a cache outside it (Matplotlib's font cache) is a read that went
- *   well (`none`).
+ *   inside the workspace (`place`); for a denial without a path the target PowerShell shows (`Move-Item`,
+ *   `targetInside`), and for a garbled one the workspace's path garbled the same way (`garbledInside`). A warning about
+ *   a cache outside it (Matplotlib's font cache) is a read that went well (`none`).
  */
 export function shellDenial(value: unknown, place?: DenialPlace): ShellDenial {
   const result = value as { exitCode?: unknown; stderr?: unknown; sandbox?: { mode?: unknown; denied?: unknown } } | null | undefined
@@ -2062,14 +2207,26 @@ export function shellDenial(value: unknown, place?: DenialPlace): ShellDenial {
   const api = pathApi(platform)
   const cwd = api.resolve(place.workspace, place.cwd ?? place.workspace)
   const inWorkspace = (path: string): boolean => insideFolder(place.workspace, api.resolve(cwd, path), platform)
-  if (result.exitCode === 0) return deniedPaths(text).some(inWorkspace) ? 'blocked' : 'none'
+  if (result.exitCode === 0) {
+    const workspace = api.resolve(place.workspace)
+    const inside = readDenials(text).some(({ paths, intact, message, target }) =>
+      // A garbled path cut at the workspace's own name may be a folder beside it (`D:\\ws` of `D:\\ws的备份`).
+      paths.some(path => inWorkspace(path) && (intact || api.resolve(cwd, path) !== workspace || /[\\/]$/.test(path)))
+      || (platform === 'win32' && message.includes('\uFFFD') && garbledInside(message, workspace, place.command))
+      || (platform === 'win32' && target !== undefined && targetInside(target, place.command, path => api.resolve(cwd, path), inWorkspace)))
+    return inside ? 'blocked' : 'none'
+  }
   if (result.sandbox.denied !== true && !namesDenial(text)) return 'none'
   if (TEMP_UNAVAILABLE.test(text.replace(/\s+/g, ' '))) return 'blocked'
   // Only paths that came through intact decide `outside`: a garbled one (a CJK workspace on a zh-CN console) may be
   // cut at its first CJK folder, which would put a workspace write outside.
   const found = denials(text, { trusted: true })
   const temp = place.temp
-  const outside = (path: string): boolean => !inWorkspace(path) && (temp === undefined || !insideFolder(temp, api.resolve(cwd, path), platform))
+  const outside = (path: string): boolean => {
+    const target = api.resolve(cwd, path)
+    return [place.workspace, ...temp === undefined ? [] : [temp]].every(folder =>
+      !insideFolder(folder, target, platform) && !(platform === 'win32' && insideByShortName(api.resolve(folder), target)))
+  }
   return found.length > 0 && found.every(paths => paths.length > 0 && paths.every(outside)) ? 'outside' : 'blocked'
 }
 
@@ -2133,6 +2290,25 @@ export function withoutPreambleContent(content: readonly ContentBlockLike[], emp
     return { ...block, text }
   })
   return changed ? out : content
+}
+
+/** The completion notices of background jobs (dsh-tool-jobs) among a step's messages, without the preamble's error
+ *  records; the same array when nothing changed. A changed notice keeps its id. */
+export function withoutPreambleNotices(messages: readonly unknown[]): readonly unknown[] {
+  let changed = false
+  const out = messages.map((message) => {
+    const notice = message as { source?: { kind?: unknown } | null; content?: unknown } | null
+    if (notice?.source?.kind !== 'tool-jobs' || !Array.isArray(notice.content)) return message
+    const content = (notice.content as ContentBlockLike[]).map((block) => {
+      const text = typeof block.text === 'string' ? withoutPreambleText(block.text, '') : undefined
+      // Nothing else was printed: as the runtime says it.
+      return text === undefined || text === block.text ? block : { ...block, text: text.replace(/\. Output:\s*$/, '. No new output.') }
+    })
+    if (content.every((block, index) => block === (notice.content as ContentBlockLike[])[index])) return message
+    changed = true
+    return { ...notice, content }
+  })
+  return changed ? out : messages
 }
 
 /** The tools whose results carry a PowerShell's output: `pwsh` (finished, or moved to the background) and `job_output`. */
@@ -3031,8 +3207,9 @@ export const CHOICE_ROWS = 12
  */
 export const READ_ONLY_RULE = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
 /** What else read-only changes on Windows: PowerShell starts in ConstrainedLanguage there (it cannot write its policy
- *  probe to temp), so the runtime's UTF-8 setting fails and cmdlets print in the console's code page. */
-export const WINDOWS_READ_ONLY_NOTE = 'On Windows, PowerShell then runs in constrained language: cmdlets work, .NET method calls do not, '
+ *  probe to temp), so the runtime's UTF-8 setting fails and cmdlets print in the console's code page. The desktop app's
+ *  patched runtime gives the probe a folder (desktop patch 27); the published runtime does not. */
+export const WINDOWS_READ_ONLY_NOTE = 'On Windows, PowerShell may then run in constrained language: cmdlets work, .NET method calls do not, '
   + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
 /** `READ_ONLY_RULE`, with `WINDOWS_READ_ONLY_NOTE` on Windows. */
 export function readOnlyRule(windows = false): string {
@@ -4118,7 +4295,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     if (shell) {
       const workdir = (exec.arguments as { workdir?: unknown } | null)?.workdir
       const cwd = typeof workdir === 'string' && workdir.trim() !== '' ? api.resolve(own, workdir) : own
-      const denial = confined ? shellDenial(result.value, { workspace, cwd, platform, temp }) : 'none'
+      const command = (exec.arguments as { command?: unknown } | null)?.command
+      const denial = confined ? shellDenial(result.value, { workspace, cwd, platform, temp, command: typeof command === 'string' ? command : undefined }) : 'none'
       if (denial === 'outside') {
         const kept = withoutEscalationHint(content)
         return kept.some((block, index) => block.text !== content[index]?.text) ? { kind: 'accept', content: kept, ...more } : clean
@@ -4161,10 +4339,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     const id = payload.agent.id
     if (decision.kind !== 'enter') return decision
     steps.set(id, (steps.get(id) ?? 0) + 1)
+    // A background PowerShell's completion notice carries its output, as `job_output` would (`withoutPreambleResult`).
+    const messages = withoutPreambleNotices(decision.messages)
     const pending = notices.get(id)
-    if (pending === undefined || pending.length === 0 || payload.signal?.aborted === true) return decision
+    if (pending === undefined || pending.length === 0 || payload.signal?.aborted === true) {
+      return messages === decision.messages ? decision : { ...decision, messages: [...messages] }
+    }
     notices.delete(id)
-    return { ...decision, messages: [...decision.messages, ...pending] }
+    return { ...decision, messages: [...messages, ...pending] }
   })
 
   // The session context: a bound agent's requirement, solution and working folder; an unbound one's workspace list
