@@ -369,7 +369,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
         : { code: 'CAPABILITY_ABSENT', reason: `${name} is not part of your work in this run.` }
     }
     if (!controller.executes(agent.id)) return inspection(exec, agent, owner)
-    if (SHELL_TOOLS.has(name) && typeof args?.command === 'string') return shellRefusal(args.command, { owner, metered: controller.metered })
+    if (SHELL_TOOLS.has(name) && typeof args?.command === 'string') return shellRefusal(args.command, { owner, metered: controller.metered, pwsh: name === 'pwsh' })
     if (name === 'numerical_job' && Array.isArray(args?.command)) return portfolioRefusal(args.command.map(String), owner)
     return undefined
   }
@@ -383,10 +383,11 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   const hold = async (exec: ToolExecution, agent: Agent): Promise<void> => {
     const command = (exec.arguments as { command?: unknown } | null)?.command
     const job = exec.name === 'numerical_job'
+    const pwsh = exec.name === 'pwsh'
     if (!job && !SHELL_TOOLS.has(exec.name)) return
-    const use = typeof command === 'string' ? kitUse(command) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
+    const use = typeof command === 'string' ? kitUse(command, pwsh) : Array.isArray(command) ? kitUse(command.map(String)) : undefined
     if (use === undefined) return
-    if (!job) controller.kitCommand(agent.id, exec.callId ?? null, launched(String(command)))
+    if (!job) controller.kitCommand(agent.id, exec.callId ?? null, launched(String(command), pwsh))
     const leave = await controller.enterDelivery(agent.id, use.closes && !job, exec.signal)
     // Its receipts have to reach the ledger while a job runs.
     if (job) await leave()
