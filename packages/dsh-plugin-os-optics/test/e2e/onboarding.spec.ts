@@ -113,6 +113,24 @@ test.describe('without a usable model route', () => {
   })
 })
 
+test.describe('a LAN-only installation', () => {
+  let rt: Runtime
+  test.beforeAll(async () => { rt = await startRuntime('onboarding-lan', { modelRoute: false, composition: ['common', 'gui', 'lanOnly', 'lanOnlyGui'] }) })
+  test.afterAll(async () => { await rt?.stop() })
+
+  test('the setup starts with a local server and names no DeepSeek card', async ({ browser }) => {
+    const page = await startPage(browser, rt)
+    await page.locator('[data-os-optics-model-setup-toggle]').click()
+    const setup = page.locator('[data-os-optics-model-setup]')
+    await expect(setup.locator('[data-os-optics-setup-guide]')).toHaveAttribute('data-os-optics-setup-guide', 'local')
+    await expect(setup.locator('[data-os-optics-setup-choice]')).toHaveCount(2)
+    await setup.locator('[data-os-optics-models-advanced] > summary').click()
+    await expect(page.locator('[data-os-optics-models-embed]')).not.toBeEmpty()
+    await expect(setup).not.toContainText('DeepSeek')
+    await page.context().close()
+  })
+})
+
 test.describe('default model unusable while another route works', () => {
   // The shipped default (DeepSeek, no key) next to one working custom route: what the gateway and local guides lead to.
   let rt: Runtime

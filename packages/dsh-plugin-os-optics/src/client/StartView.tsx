@@ -104,16 +104,20 @@ const CHOICES: readonly Choice[] = ['cloud', 'gateway', 'local']
 /** How to add a model route: the three ways, each with its steps; the upstream Models page under Advanced. */
 function AddModel({ controls, renderFactorySlot }: { controls: OnboardingControls; renderFactorySlot: RenderFactorySlot }): ReactNode {
   const { t } = controls
-  const [choice, setChoice] = useState<Choice>('cloud')
+  const [chosen, setChosen] = useState<Choice | undefined>(undefined)
   const [advanced, setAdvanced] = useState(false)
   const providers = useObservable(controls.providers)
   const catalog = providers.filter(p => !p.declared)
+  // A LAN-only installation has no DeepSeek card to paste a key into: it offers the gateway and local ways only.
+  const lanOnly = catalog.length > 0 && !catalog.some(p => p.provider === 'deepseek-official')
+  const choices = lanOnly ? CHOICES.filter(c => c !== 'cloud') : CHOICES
+  const choice = chosen ?? (lanOnly ? 'local' : 'cloud')
   return (
     <>
       <h3 className="oss-h3">{t('add.heading')}</h3>
       <div className="osw-choices" role="group" aria-label={t('add.heading')}>
-        {CHOICES.map(c => (
-          <button key={c} type="button" className="osw-choice" aria-pressed={choice === c} data-os-optics-setup-choice={c} onClick={() => { setChoice(c) }}>
+        {choices.map(c => (
+          <button key={c} type="button" className="osw-choice" aria-pressed={choice === c} data-os-optics-setup-choice={c} onClick={() => { setChosen(c) }}>
             <span className="osw-choice-title">{t(`add.${c}` as keyof StartDict)}</span>
             <span className="osw-choice-hint">{t(`add.${c}Hint` as keyof StartDict)}</span>
           </button>
