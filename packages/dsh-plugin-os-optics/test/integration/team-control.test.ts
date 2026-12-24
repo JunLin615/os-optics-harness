@@ -537,8 +537,8 @@ test('closing the delivery ends the work of the others, and the closing answer i
   const { start } = await managed(t, {}, { delivery: true })
   const run = await start(script([
     [delegate('lens-designer', 'form', script([[job('ok', 40_000)]], 'Report.')),
-      delegate('imaging-optimizer', 'focus', script([[{ tool: 'bash', args: { command: 'sleep 40', description: 'wait' } }]], 'Report.'))],
-    [{ tool: 'bash', args: { command: 'os-optics-kit node portfolio close', description: 'Use the Kit' }, delayMs: 2500 }],
+      delegate('imaging-optimizer', 'focus', script([[sh('sleep 40')]], 'Report.'))],
+    [{ ...sh('os-optics-kit node portfolio close'), delayMs: 2500 }],
   ], 'The set is closed.'))
   run.ok()
   consistent(run.log)
