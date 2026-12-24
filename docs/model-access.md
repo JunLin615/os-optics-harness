@@ -94,7 +94,7 @@ API-key access is the same with or without them. CI checks in the web profile th
 On a page load where new sessions cannot run, the workbench opens the OS Optics **Start view** by itself: either no model route is usable, or another route works but the default model (the one new sessions start on) cannot run. The **Start** button in the workbench header opens it at any time. The [workbench plugin README](../packages/dsh-plugin-os-optics/README.md#start-view-and-model-setup) has the details.
 
 - **Connect a model.** The Start view shows the model state and offers three guides: a cloud provider with an API key, a company gateway (custom model API), or a model on this computer or LAN (Ollama, vLLM, SGLang, with the values of the [examples](#custom-endpoints-common-rules) below). LAN-only installations show the last two. Each guide leads into the runtime's own **Settings → Models** page, shown inside the Start view, so there is one settings store.
-- **Test connection.** The button in the Start view, and on every saved provider card of the Models page, checks the route from the Host with the stored key: it lists the server's models for a custom route, then makes one small request that offers a tool. The result names the failure (missing key, key rejected, unknown model, wrong address, unreachable, timeout, TLS, proxy, no tool calls, rate limit, server error and others) and what to try. The key never reaches the page.
+- **Test connection.** The button in the Start view, and on every saved provider card of the Models page, checks the route from the Host with the stored key: it lists the server's models for a custom route, then makes one small request that offers a tool. The result names the failure (missing key, key rejected, unknown model, wrong address, unreachable, timeout, TLS, proxy, no tool calls, context too short, rate limit, server error and others) and what to try. A failed request in a conversation shows the same words. The key never reaches the page.
 - **Make the new model the default.** New sessions use the default model. After adding a model, open a session and pick the new model once in the chat box's model menu: that choice also becomes the default for new sessions. The Models page itself has no default selector (observed on 0.3.0-rc.2). The Start view warns when the default cannot run and lists the routes that work.
 
 The runtime's own automatic credential step is turned off. It is a DeepSeek-only API-key dialog for `deepseek-official` (it also hosts the account sign-in choice when account sign-in is enabled), opens on its own when no route is usable, and would cover the Start view. `os-optics-gui.patch.yml` sets `ui-settings-models` `credentialOnboarding: false` for the web and desktop profiles, with or without LAN-only and the optional account groups; the desktop shell's preload also suppresses it. The DeepSeek API-key card, third-party catalog providers and custom model APIs stay in **Settings → Models**. An installer that provisions a route and its key before first launch lands the customer in a working session, and the Start view does not open by itself.
@@ -112,6 +112,7 @@ The examples in [`dsh/examples/providers/`](../dsh/examples/providers) are pi-ai
 **Capacity, set explicitly on every model:**
 
 - `contextWindow`: the server's real context length. The runtime budgets compaction against it. A value larger than the server serves makes long sessions fail or be silently truncated by the server.
+- A first message already takes about 13,000 tokens (the instructions and all tool descriptions), so with the 4096 tokens kept free below, a conversation needs at least about 17,000. Use 32768 or more. Test connection fails below the minimum, and asks vLLM, SGLang, Ollama and LM Studio on plain `http` which length they really serve.
 - `maxTokens`: the output cap, sent on every agent request. pi-ai lowers it per request when the prompt leaves less room: it keeps at least 4096 tokens, or 15% of the estimated input, free in `contextWindow`. Without an explicit `maxTokens`, the route default of 128000, clamped to the context, is sent instead, and the runtime reports no default output limit for the model.
 
 **`compat`** for vLLM, Ollama and SGLang:
@@ -179,7 +180,7 @@ The addresses in the examples are documentation addresses (192.0.2.0/24); replac
 | Compat | `supportsStore: false`, `supportsDeveloperRole: false`, `maxTokensField: max_tokens` |
 | Reasoning | none declared; the server's default decides whether the model thinks |
 
-Ollama's default context length is far smaller than 32768. Start the server with `OLLAMA_CONTEXT_LENGTH`, or a Modelfile `num_ctx`, at least as large as `contextWindow`. Otherwise the server truncates the prompt without an error.
+Ollama's default context length is far smaller than 32768. Start the server with `OLLAMA_CONTEXT_LENGTH`, or a Modelfile `num_ctx`, at least as large as `contextWindow`. Otherwise the server truncates the prompt without an error; Test connection says so when the loaded model's length is shorter.
 
 ## SGLang
 
