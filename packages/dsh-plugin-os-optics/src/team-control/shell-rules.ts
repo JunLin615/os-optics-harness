@@ -446,7 +446,7 @@ function commitsWhatExists(args: readonly string[]): boolean {
   const projects: string[] = []
   for (let i = 0; i < args.length; i++) {
     const word = args[i]!
-    if (word === '--no-mark') continue
+    if (word === '--no-mark' || /^-m./.test(word)) continue
     if (!word.startsWith('-')) { projects.push(word); continue }
     const at = word.startsWith('--') ? word.indexOf('=') : -1
     const name = at < 0 ? word : word.slice(0, at)
@@ -460,14 +460,11 @@ const selects = (args: readonly string[]): boolean => args[0] === 'node'
   && (SELECTS.has(args[1] ?? '') || (args[1] === 'commit' && commitsWhatExists(args.slice(2)))
     || (args[1] === 'portfolio' && args.some(word => word !== 'event' && PORTFOLIO_CHANGES.has(word))))
 
-/** Words that the general lookup rule takes for a request for help or misses as an output file, and that a program does not. */
+/** Shortened options that name an output file, which the general lookup rule misses. */
 function writesUnseen(words: readonly string[]): boolean {
   const program = programOf(words[0] ?? '')
   if (program === 'sort') return words.some(word => /^--(?:o|com)/.test(word))
-  if (program === 'git') return words.some(word => /^--ou(?!rs)/.test(word))
-  const args = kitArguments(words) ?? (Object.hasOwn(PROGRAMS, program) ? words.slice(1) : undefined)
-  // Only the word `help` in the first place or an option of its own asks for help. In a title or a message it does not.
-  return args !== undefined && args.slice(1).some(word => word !== '-h' && word !== '--help' && /(?:^|\s)(?:-h|--help|--version|help)(?=\s|$)/.test(word))
+  return program === 'git' && words.some(word => /^--ou(?!rs)/.test(word))
 }
 
 /**
