@@ -8,8 +8,10 @@
  * 1. **route**: the runtime has the provider route registered (it is configured and its adapter accepted it);
  * 2. **listing**: the model is listed. For a route the adapter does not describe itself (a company gateway, Ollama,
  *    vLLM, SGLang) the endpoint's own model listing is asked through the runtime's model discovery, with the stored
- *    key and headers: this checks reachability, TLS, the key and the model id over the network. For a route the
- *    adapter ships (DeepSeek, the cloud catalog) the adapter's own catalog answers without a network call;
+ *    key and headers: this checks reachability, TLS and the key over the network. A server without a readable list,
+ *    or one that does not list the model (Ollama lists `llama3:latest` for `llama3`), may still serve it: the next
+ *    step decides. For a route the adapter ships (DeepSeek, the cloud catalog) the adapter's own catalog answers
+ *    without a network call;
  * 3. **completion**: one tiny model request that offers one tool and asks the model to call it. It checks the key,
  *    the model and that the model returns a tool call, which every OS Optics design run needs.
  *
@@ -40,6 +42,7 @@ export type FailureClass =
   | 'missing-key'
   | 'auth'
   | 'unknown-model'
+  | 'wrong-address'
   | 'unreachable'
   | 'timeout'
   | 'tls'
@@ -50,13 +53,16 @@ export type FailureClass =
   | 'other'
 
 export const FAILURE_CLASSES: readonly FailureClass[] = [
-  'no-route', 'not-configured', 'missing-key', 'auth', 'unknown-model', 'unreachable', 'timeout', 'tls', 'proxy',
-  'no-tool-calls', 'rate-limit', 'server', 'other',
+  'no-route', 'not-configured', 'missing-key', 'auth', 'unknown-model', 'wrong-address', 'unreachable', 'timeout', 'tls',
+  'proxy', 'no-tool-calls', 'rate-limit', 'server', 'other',
 ]
 
 export type StepId = 'route' | 'listing' | 'completion'
-/** `catalog`: the adapter's own catalog answered (no network); `skipped`: not asked (unsupported, or an earlier failure). */
-export type StepStatus = 'pass' | 'fail' | 'catalog' | 'skipped'
+/**
+ * `catalog`: the adapter's own catalog answered (no network); `skipped`: the server offers no readable list;
+ * `unlisted`: it lists models, but not this one.
+ */
+export type StepStatus = 'pass' | 'fail' | 'catalog' | 'skipped' | 'unlisted'
 
 export interface StepResult {
   readonly id: StepId
@@ -138,7 +144,12 @@ const UNREACHABLE_TEXT = /\b(?:could not reach|fetch failed|connection error|con
 const TIMEOUT_TEXT = /\b(?:timed? ?out|timeout|etimedout|und_err_headers_timeout|und_err_body_timeout)\b/i
 const RATE_TEXT = /\b(?:rate.?limit|too many requests|quota|429)\b/i
 const AUTH_TEXT = /\b(?:401|403|unauthori[sz]ed|forbidden|invalid[ _-]?api[ _-]?key|incorrect api key|authentication|check the api key)\b/i
-const MODEL_TEXT = /\b(?:model[ _-]?not[ _-]?found|does not exist|unknown model|no such model|not a valid model|invalid model|404)\b/i
+const MODEL_TEXT = /\b(?:model[ _-]?not[ _-]?found|does not exist|unknown model|no such model|not a valid model|invalid model)\b/i
+// An error to a request that offers a tool, about tool support: Ollama's "... does not support tools", vLLM's
+// '"auto" tool choice requires ... --tool-call-parser', OpenRouter's "No endpoints found that support tool use".
+const NO_TOOLS_TEXT = /support\w*.{0,40}(?<![a-z])(?:tool|function[ _-]?call)|(?<![a-z])(?:tool|function[ _-]?call).{0,60}(?:support|parser)/i
+// The runtime's model discovery got an answer that is no model list: a web page, or another service.
+const NOT_A_LIST_TEXT = /did not answer with JSON|model listing has (?:neither|no) /i
 const MISSING_KEY_TEXT = /\b(?:no api key|missing[ _-]?credential|api key is required|not configured)\b/i
 
 /** One failure as the runtime or the network reported it. */
@@ -187,22 +198,31 @@ export function rawFailureOf(error: unknown): RawFailure {
 export interface NetworkContext {
   /** The endpoint's host name, when known. */
   readonly host?: string | undefined
+  /** Whether the endpoint is an `http:` one (then `HTTPS_PROXY` does not apply); undefined when not known. */
+  readonly plain?: boolean | undefined
   /** The Host process environment (proxy variables). */
   readonly env?: Readonly<Record<string, string | undefined>>
 }
 
+const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1)$/
+
 /**
- * Whether requests to `host` go through a proxy the environment names (and `NO_PROXY` does not exempt).
+ * Whether requests to `host` go through a proxy the environment names. As the runtime routes them: this computer's
+ * own addresses never do, `NO_PROXY` exempts others, and the proxy variable depends on the endpoint's scheme.
  * @param host - endpoint host name or address.
  * @param env - process environment.
+ * @param plain - whether the endpoint is an `http:` one.
  * @returns the proxy decision.
  */
-export function proxied(host: string | undefined, env: Readonly<Record<string, string | undefined>> = {}): boolean {
-  const proxy = env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? env.ALL_PROXY ?? env.all_proxy
-  if (proxy === undefined || proxy.trim() === '') return false
+export function proxied(host: string | undefined, env: Readonly<Record<string, string | undefined>> = {}, plain?: boolean): boolean {
+  const named = (name: string): string | undefined => [env[name], env[name.toUpperCase()]].find(v => v !== undefined && v.trim() !== '')
+  const http = named('http_proxy')
+  const proxy = plain === true ? http ?? named('all_proxy') : named('https_proxy') ?? named('all_proxy') ?? http
+  if (proxy === undefined) return false
   if (host === undefined) return true
   const bare = host.replace(/^\[|\]$/g, '').toLowerCase()
-  const exempt = (env.NO_PROXY ?? env.no_proxy ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => s !== '')
+  if (LOOPBACK.test(bare)) return false
+  const exempt = (named('no_proxy') ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => s !== '')
   // An entry may carry a port (`host:8080`, `[::1]:8080`); a bare IPv6 address has more than one colon.
   const hostOf = (entry: string): string => (entry.startsWith('[')
     ? entry.slice(1, entry.indexOf(']') < 0 ? undefined : entry.indexOf(']'))
@@ -222,9 +242,13 @@ export function proxied(host: string | undefined, env: Readonly<Record<string, s
  */
 export function classifyFailure(raw: RawFailure, network: NetworkContext = {}): FailureClass {
   const code = (raw.code ?? '').toUpperCase()
-  const status = raw.status ?? (/^HTTP_(\d{3})$/.exec(code) === null ? undefined : Number(/^HTTP_(\d{3})$/.exec(code)![1]))
+  // The runtime's model discovery reports the HTTP status only in its words ("<url> answered 401").
+  const named = /^HTTP_(\d{3})$/.exec(code) ?? (code === 'DISCOVERY_FAILED' ? /\banswered (\d{3})\b/.exec(raw.message ?? '') : null)
+  const status = raw.status ?? (named === null ? undefined : Number(named[1]))
   const causeCodes = (raw.causes ?? []).map(c => (c.code ?? '').toUpperCase())
   const text = [raw.message ?? '', ...(raw.causes ?? []).map(c => `${c.code ?? ''} ${c.message ?? ''}`)].join(' \n ')
+    // An address is no reason: a gateway called `llm-proxy` that refuses a key has no proxy problem.
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, '')
 
   if (code === 'MISSING_CREDENTIAL' || code === 'NO_CREDENTIAL_STORE') return 'missing-key'
   if (code === 'AUTH' || code === 'INVALID_CREDENTIAL' || code === 'ACCOUNT_TOKEN_INVALID' || code === 'ACCOUNT_SIGN_IN_REQUIRED') return 'auth'
@@ -233,12 +257,15 @@ export function classifyFailure(raw: RawFailure, network: NetworkContext = {}): 
   if (code === 'TIMEOUT' || code === 'ABORTED') return 'timeout'
   if (status === 407) return 'proxy'
   if (status === 401 || status === 403) return 'auth'
-  if (status === 404) return 'unknown-model'
+  if (status !== undefined && NO_TOOLS_TEXT.test(text)) return 'no-tool-calls'
+  // The server's words tell a model it does not have from an address it does not serve ("404 page not found").
+  if (status === 404) return /\bmodels?\b/i.test(text) ? 'unknown-model' : 'wrong-address'
+  if (status === 405 || (code === 'DISCOVERY_FAILED' && NOT_A_LIST_TEXT.test(text))) return 'wrong-address'
   if (status === 408 || status === 504) return 'timeout'
   if (status === 429) return 'rate-limit'
   if (causeCodes.some(c => c.startsWith('ERR_TLS') || c.includes('CERT') || c.startsWith('ERR_SSL') || c === 'DEPTH_ZERO_SELF_SIGNED_CERT')) return 'tls'
   if (causeCodes.some(c => c === 'ETIMEDOUT' || c === 'UND_ERR_HEADERS_TIMEOUT' || c === 'UND_ERR_BODY_TIMEOUT' || c === 'ABORT_ERR' || c === 'TIMEOUT_ERR')) return 'timeout'
-  if (causeCodes.some(c => UNREACHABLE_CODES.has(c))) return proxied(network.host, network.env) ? 'proxy' : 'unreachable'
+  if (causeCodes.some(c => UNREACHABLE_CODES.has(c))) return proxied(network.host, network.env, network.plain) ? 'proxy' : 'unreachable'
   if (code === 'PI_AI_ERROR' && MISSING_KEY_TEXT.test(text)) return 'missing-key'
   if (TLS_TEXT.test(text)) return 'tls'
   if (PROXY_TEXT.test(text)) return 'proxy'
@@ -246,7 +273,7 @@ export function classifyFailure(raw: RawFailure, network: NetworkContext = {}): 
   if (RATE_TEXT.test(text)) return 'rate-limit'
   if (AUTH_TEXT.test(text)) return 'auth'
   if (MODEL_TEXT.test(text)) return 'unknown-model'
-  if (UNREACHABLE_TEXT.test(text) || code === 'TRANSPORT') return proxied(network.host, network.env) ? 'proxy' : 'unreachable'
+  if (UNREACHABLE_TEXT.test(text) || code === 'TRANSPORT') return proxied(network.host, network.env, network.plain) ? 'proxy' : 'unreachable'
   if (MISSING_KEY_TEXT.test(text)) return 'missing-key'
   if (code === 'SERVER' || (status !== undefined && status >= 500)) return 'server'
   return 'other'

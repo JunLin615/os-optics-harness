@@ -10,7 +10,7 @@
 import {
   CHECK_TOOL, CONNECTION_TEST_PATH, CONNECTION_TEST_SCHEMA, classifyFailure, endpointOrigin, failureDetail, parseRequest,
   rawFailureOf, stepTimeout, type ConnectionFailure, type ConnectionTestRequest, type ConnectionTestResult,
-  type RawFailure, type StepResult,
+  type FailureClass, type RawFailure, type StepResult,
 } from './connection-check.ts'
 
 /** The parts of the runtime's `ctx.llm` the check uses. */
@@ -141,7 +141,6 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   const env = deps.env ?? {}
   const started = now()
   const steps: StepResult[] = []
-  const timeout = stepTimeout(request.timeoutMs, env)
   const fallback = defaultModel(deps)
   const provider = request.provider ?? fallback.provider
   const finish = (failure: ConnectionFailure | undefined, extra: { model?: string | undefined; endpoint?: string | undefined } = {}): ConnectionTestResult => ({
@@ -155,8 +154,8 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
     ...(failure === undefined ? {} : { failure }),
     ms: Math.max(0, now() - started),
   })
-  const fail = (raw: RawFailure, host: string | undefined, forced?: ConnectionFailure['class']): ConnectionFailure => ({
-    class: forced ?? classifyFailure(raw, { host, env }),
+  const fail = (raw: RawFailure, endpoint: string | undefined, forced?: FailureClass): ConnectionFailure => ({
+    class: forced ?? classifyFailure(raw, endpoint === undefined ? { env } : { host: new URL(endpoint).hostname, plain: endpoint.startsWith('http:'), env }),
     ...(raw.code === undefined ? {} : { code: raw.code }),
     ...(raw.status === undefined ? {} : { status: raw.status }),
     ...(raw.message === undefined && raw.causes === undefined ? {} : { detail: failureDetail(raw) }),
@@ -173,7 +172,6 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   const profile = profileOf(deps, entry)
   const baseURL = profile.baseURL ?? entry?.defaultBaseURL
   const endpoint = endpointOrigin(baseURL)
-  const host = endpoint === undefined ? undefined : new URL(endpoint).hostname
 
   let model = request.model ?? (fallback.provider === provider ? fallback.model : undefined)
   if (model === undefined) {
@@ -181,7 +179,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
       model = (await deps.llm.listModels(provider))[0]?.id
     } catch (error) {
       steps.push({ id: 'listing', status: 'fail' })
-      return finish(fail(rawFailureOf(error), host), { endpoint })
+      return finish(fail(rawFailureOf(error), endpoint), { endpoint })
     }
     if (model === undefined) {
       steps.push({ id: 'listing', status: 'fail' })
@@ -191,26 +189,31 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
 
   // ---- 2. listing ----
   // A route the adapter does not describe itself is asked over the network (the stored key and headers apply on the
-  // Host); a catalog route answers from the adapter's catalog.
+  // Host); a catalog route answers from the adapter's catalog. A conversation needs no list, so a server that has none,
+  // or lists the model under another name, goes on to the completion; `listed` is what that adds to a failure there.
+  let listed: ConnectionFailure | undefined
   if (entry !== undefined && entry.declared === true && profile.baseURL !== undefined) {
     const t0 = now()
-    const listed = await withTimeout(timeout, signal => deps.llm.discoverModels(entry.settingsNs, {
+    const listing = await withTimeout(stepTimeout(request.timeoutMs, env), signal => deps.llm.discoverModels(entry.settingsNs, {
       provider, baseURL: profile.baseURL, ...(profile.api === undefined ? {} : { api: profile.api }),
     }, signal))
-    if (!listed.ok) {
-      const raw = rawFailureOf(listed.error)
-      if (!listed.timedOut && raw.code === 'DISCOVERY_UNSUPPORTED') {
-        steps.push({ id: 'listing', status: 'skipped' })
-      } else {
-        steps.push({ id: 'listing', status: 'fail', ms: now() - t0 })
-        return finish(fail(raw, host, listed.timedOut ? 'timeout' : undefined), { model, endpoint })
+    let status: StepResult['status'] = 'pass'
+    if (!listing.ok) {
+      const raw = rawFailureOf(listing.error)
+      const failure = fail(raw, endpoint, listing.timedOut ? 'timeout' : undefined)
+      if (raw.code !== 'DISCOVERY_UNSUPPORTED') {
+        if (failure.class !== 'wrong-address' && failure.class !== 'other') {
+          steps.push({ id: 'listing', status: 'fail', ms: now() - t0 })
+          return finish(failure, { model, endpoint })
+        }
+        listed = failure
       }
-    } else if (!listed.value.some(m => m.id === model)) {
-      steps.push({ id: 'listing', status: 'fail', ms: now() - t0 })
-      return finish({ class: 'unknown-model', code: 'NOT_LISTED' }, { model, endpoint })
-    } else {
-      steps.push({ id: 'listing', status: 'pass', ms: now() - t0 })
+      status = 'skipped'
+    } else if (!listing.value.some(m => m.id === model)) {
+      listed = { class: 'unknown-model', code: 'NOT_LISTED' }
+      status = 'unlisted'
     }
+    steps.push({ id: 'listing', status, ms: now() - t0 })
   } else {
     steps.push({ id: 'listing', status: 'catalog' })
   }
@@ -219,7 +222,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   const t1 = now()
   let toolCalled = false
   let finishReason: { kind: string; failure?: { code: string; message: string; status?: number } } | undefined
-  const completed = await withTimeout(timeout, async (signal) => {
+  const completed = await withTimeout(stepTimeout(request.timeoutMs, env), async (signal) => {
     const stream = deps.llm.stream({
       provider, model: model!, system: SYSTEM,
       messages: [{ role: 'user', content: [{ type: 'text', text: PROMPT }] }],
@@ -234,7 +237,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
   const ms = now() - t1
   if (!completed.ok) {
     steps.push({ id: 'completion', status: 'fail', ms })
-    return finish(fail(rawFailureOf(completed.error), host, completed.timedOut ? 'timeout' : undefined), { model, endpoint })
+    return finish(fail(rawFailureOf(completed.error), endpoint, completed.timedOut ? 'timeout' : undefined), { model, endpoint })
   }
   const kind = finishReason?.kind
   if (kind === 'error' || kind === 'aborted') {
@@ -243,7 +246,10 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
     const raw: RawFailure = failure === undefined
       ? { code: kind.toUpperCase() }
       : { code: failure.code, message: failure.message, ...(failure.status === undefined ? {} : { status: failure.status }) }
-    return finish(fail(raw, host, kind === 'aborted' ? 'timeout' : undefined), { model, endpoint })
+    const failed = fail(raw, endpoint, kind === 'aborted' ? 'timeout' : undefined)
+    // The server answered the listing, so "unreachable" is not it: a web page also ends a model stream early.
+    const vague = failed.class === 'other' || failed.class === 'wrong-address' || failed.class === 'unreachable'
+    return finish(listed !== undefined && listed.class !== 'other' && vague ? { ...failed, class: listed.class } : failed, { model, endpoint })
   }
   if (!toolCalled) {
     steps.push({ id: 'completion', status: 'fail', ms })

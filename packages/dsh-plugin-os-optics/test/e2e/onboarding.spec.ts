@@ -26,6 +26,8 @@ const PROBE_CLASSES: Readonly<Record<string, FailureClass | 'ok'>> = {
   auth: 'auth',
   nomodel: 'unknown-model',
   notools: 'no-tool-calls',
+  toolsrefused: 'no-tool-calls',
+  webpage: 'wrong-address',
   [SLOW]: 'timeout',
   ratelimit: 'rate-limit',
   refused: 'unreachable',
