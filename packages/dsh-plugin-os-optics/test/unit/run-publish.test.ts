@@ -87,6 +87,51 @@ test('Windows launchers, quoted paths with spaces, the PowerShell call operator 
   }
 })
 
+test('PowerShell: continued lines, variables, Join-Path, loops and blocks', () => {
+  const W = 'C:\\Work Space'
+  const ps = (command: string) => publishRequests(command, W, 'win32', true)
+  const p = 'C:\\Work Space\\p.json'
+  const run = [{ runDir: 'C:\\Work Space\\run', project: p }]
+  for (const command of [
+    'os-optics project run p.json `\n  --out-dir run',
+    'os-optics project run p.json `\r\n  --out-dir `\r\n  "run"',
+    'os-optics project run "p.json" --out-dir "run\\"',
+    "$out = 'run'\nos-optics project run p.json --out-dir $out",
+    '$name = "run"; os-optics project run p.json --out-dir "${name}" 2>&1 | Select-Object -Last 5',
+    '$out = Join-Path $PWD "run"; os-optics project run p.json --out-dir $out',
+    "$out = (Join-Path $PWD 'run'); os-optics project run p.json --out-dir $out",
+    'os-optics project run p.json --out-dir (Join-Path $PWD run)',
+    'os-optics project run p.json --out-dir (Join-Path -Path . -ChildPath run) > log.txt',
+    'os-optics project run p.json --out-dir "$PWD\\run"',
+    "$py = 'C:\\py\\python.exe'; & $py -m os_optics project run p.json --out-dir run",
+    '$py = (Get-Command python).Source; & $py -m os_optics project run p.json --out-dir run',
+    '& $env:OSO_PY -m os_optics project run p.json --out-dir run',
+    '$o = os-optics project run p.json --out-dir run; $o | Select-Object -First 5',
+    '$o = (os-optics project run p.json --out-dir run) | Out-String',
+    'if (Test-Path p.json) { os-optics project run p.json --out-dir run } else { "no" }',
+    '# a comment; os-optics project run x.json --out-dir y\nos-optics project run p.json --out-dir run # done',
+    'powershell -Command "os-optics project run p.json --out-dir run\\"',
+    'Set-Location "C:\\Work Space\\"; os-optics project run p.json --out-dir run',
+  ]) assert.deepEqual(ps(command), run, command)
+  // One run per value of a loop that is written out.
+  const three = ['a', 'b'].map(n => ({ runDir: `C:\\Work Space\\runs\\${n}`, project: `C:\\Work Space\\${n}.json` }))
+  assert.deepEqual(ps("foreach ($n in 'a','b') { os-optics project run \"$n.json\" --out-dir \"runs\\$n\" }"), three)
+  assert.deepEqual(ps("foreach ($n in @('a', \"b\")) {\n  os-optics project run \"$n.json\" `\n    --out-dir runs/$n\n}"), three)
+  assert.deepEqual(ps('foreach ($i in 1..2) { os-optics project run p.json --out-dir (Join-Path runs "r$i") }'),
+    [1, 2].map(i => ({ runDir: `C:\\Work Space\\runs\\r${i}`, project: p })))
+  // A project the line does not show is left out; the Kit reads it from the run.
+  assert.deepEqual(ps('foreach ($f in Get-ChildItem *.json) { os-optics project run $f.FullName --out-dir run }'), [{ runDir: 'C:\\Work Space\\run' }])
+  // A folder the line does not show names no run.
+  for (const command of [
+    'os-optics project run p.json --out-dir $env:OUT', 'os-optics project run p.json --out-dir $out', 'os-optics project run p.json --out-dir "$(Get-Date)"',
+    '$out = Get-Content dir.txt; os-optics project run p.json --out-dir $out', "$out = 'a'; $out += 'b'; os-optics project run p.json --out-dir $out",
+    'cd $env:TEMP; os-optics project run p.json --out-dir run', "'os-optics project run p.json --out-dir run'",
+    "@'\nos-optics project run p.json --out-dir run\n'@ | Set-Content x.ps1", 'foreach ($i in 1..9999) { os-optics project run p.json --out-dir "r$i" }',
+  ]) assert.deepEqual(ps(command), [], command)
+  // Unclosed quotes and brackets, and deep nesting, end quietly.
+  for (const command of ['"', "os-optics 'x", '(', '{'.repeat(4000), '('.repeat(4000), '$(', '`', '$', '@"\n', 'foreach ($x in']) assert.deepEqual(ps(command), [], command.slice(0, 20))
+})
+
 test('parsing is bounded: a long line gives nothing, a command cut at the token bound is dropped', () => {
   const tail = ' && os-optics project run p.json --out-dir r'
   assert.deepEqual(publishRequests(`echo ${'x'.repeat(MAX_COMMAND_CHARS)}${tail}`, '/w', 'linux'), [])

@@ -20,11 +20,11 @@
  *
  * Pure decisions and constants; the Host wiring is `policy-host.ts`.
  */
-import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { writeJsonAtomic } from './import-files.ts'
 import { DESIGN_MODES, type DesignMode, type ModeSource } from './policy-contract.ts'
 
 export { DESIGN_MODES as MODES, type DesignMode, type ModeSource } from './policy-contract.ts'
@@ -141,15 +141,7 @@ export async function writeSettings(path: string, mode: DesignMode): Promise<boo
   if (current.state === 'unreadable' || (current.state === 'ok' && !current.writable)) return false
   const document = { ...(current.state === 'ok' ? current.document : {}), [SETTINGS_KEY]: mode,
                      schema: SETTINGS_SCHEMA, schema_version: SETTINGS_VERSION }
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = join(dirname(path), `.settings.json.${process.pid}-${randomUUID().slice(0, 12)}.tmp`)
-  try {
-    await writeFile(temporary, `${JSON.stringify(document, null, 1)}\n`, 'utf8')
-    await rename(temporary, path)
-  } catch (error) {
-    await rm(temporary, { force: true })
-    throw error
-  }
+  writeJsonAtomic(path, document)
   return true
 }
 
