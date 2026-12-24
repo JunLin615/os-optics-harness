@@ -2235,13 +2235,19 @@ export function blockedWrite(value: unknown, place?: DenialPlace): boolean {
   return shellDenial(value, place) === 'blocked'
 }
 
+/** The same two refusals in PowerShell 7's one-line form, the first lines of a stderr (`NO_COLOR` drops the colours). */
+const PREAMBLE_7_LINE = String.raw`(?:\x1b\[[\d;]*m)*InvalidOperation: (?:\x1b\[[\d;]*m)*Cannot create type\. Only core types are supported in this language mode\.(?:\x1b\[[\d;]*m)*`
+const PREAMBLE_7 = new RegExp(String.raw`(^|\[stderr\]\r?\n)${PREAMBLE_7_LINE}\r?\n${PREAMBLE_7_LINE}\r?(?:\n|$)`)
+
 /**
  * Windows PowerShell's error records for the runtime's own UTF-8 preamble (`[Console]::OutputEncoding = ...;
  * $OutputEncoding = ...;`, line 1 at char 1 and char 70), which a read-only sandbox's ConstrainedLanguage refuses
  * before every command: `CannotCreateTypeConstrainedLanguage`, in any display language. The command's own errors stay
- * (its text starts after the preamble, so never at those places). Unchanged text is returned as it came.
+ * (its text starts after the preamble, so never at those places). PowerShell 7 writes one line for each, without a
+ * place: there the first two lines of the stderr go. Unchanged text is returned as it came.
  */
 export function withoutPreambleErrors(text: string): string {
+  if (PREAMBLE_7.test(text)) return text.replace(PREAMBLE_7, '$1')
   if (!text.includes('CannotCreateTypeConstrainedLanguage')) return text
   const lines = text.split(/(?<=\n)/)
   const drop = new Set<number>()

@@ -2108,6 +2108,14 @@ const BOUND_LINE = '[os-optics: this conversation had not chosen a requirement w
 
 test('read-only on Windows (H1): the preamble\'s two error records go from a held PowerShell result, in any display language; everything else stays', async () => {
   assert.equal(withoutPreambleErrors(PREAMBLE_EN), '')
+  // PowerShell 7: one line each, in colour without NO_COLOR; a third one is the command's own.
+  const seven = 'InvalidOperation: Cannot create type. Only core types are supported in this language mode.\r\n'
+  const coloured = '\x1b[31;1mInvalidOperation: \x1b[31;1mCannot create type. Only core types are supported in this language mode.\x1b[0m\r\n'
+  for (const line of [seven, coloured]) {
+    assert.equal(withoutPreambleText(`notes.json\r\n[stderr]\n${line}${line}`), 'notes.json\r\n')
+    assert.equal(withoutPreambleErrors(`${line}${line}${line}`), line)
+    assert.equal(withoutPreambleErrors(line), line)
+  }
   assert.equal(withoutPreambleErrors(PREAMBLE_ZH), '')
   assert.equal(withoutPreambleErrors(`${PREAMBLE_EN}${OWN_CLM_ERROR}`), OWN_CLM_ERROR, 'the command\'s own constrained-language error stays')
   assert.equal(withoutPreambleErrors(`${PREAMBLE_ZH}warning: x\r\n`), 'warning: x\r\n')
@@ -2468,22 +2476,27 @@ test('read-only on Windows (H1), the real ACL runner: PowerShell runs in Constra
   const ws = tmp()
   writeFileSync(join(ws, 'notes.json'), '{}')
   const preamble = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
-  const pwsh = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const run = (command: string): { exit: number | null; stdout: string; stderr: string } => {
+  const run = (pwsh: string, command: string): { exit: number | null; stdout: string; stderr: string } => {
     const done = spawnSync(process.execPath, [ACL_RUNNER, '--workspace', ws, '--temp', tmpdir(), '--mode', 'read-only', '--',
-      pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${preamble}${command}`], { cwd: ws, encoding: 'utf8', timeout: 60000 })
+      pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${preamble}${command}`],
+    { cwd: ws, encoding: 'utf8', timeout: 60000, env: { ...process.env, NO_COLOR: '1' } })
     return { exit: done.status, stdout: done.stdout ?? '', stderr: done.stderr ?? '' }
   }
-  const mode = run('$ExecutionContext.SessionState.LanguageMode')
-  if (mode.exit === 127 || mode.stderr.includes('windows-acl-run:')) { t.skip(`the ACL runner cannot run here: ${mode.stderr.slice(0, 200)}`); return }
-  if (mode.stdout.trim() === 'FullLanguage') { t.skip('PowerShell can write its policy probe here: nothing to strip'); return }
-  assert.equal(mode.stdout.trim(), 'ConstrainedLanguage')
-  const ls = run('Get-ChildItem -Name')
-  assert.equal(ls.exit, 0)
-  assert.match(ls.stderr, /CannotCreateTypeConstrainedLanguage/, 'the runtime\'s preamble fails before the command')
-  // As the pwsh tool renders it, then as the plugin gives it back.
-  assert.equal(withoutPreambleText(`${ls.stdout}[stderr]\n${ls.stderr}`), ls.stdout)
-  assert.equal(ls.stdout.trim(), 'notes.json')
+  const five = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const seven = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe')
+  for (const pwsh of [five, ...existsSync(seven) ? [seven] : []]) {
+    const mode = run(pwsh, '$ExecutionContext.SessionState.LanguageMode')
+    if (mode.exit === 127 || mode.stderr.includes('windows-acl-run:')) { t.skip(`the ACL runner cannot run here: ${mode.stderr.slice(0, 200)}`); return }
+    if (mode.stdout.trim() === 'FullLanguage') { t.skip('PowerShell can write its policy probe here: nothing to strip'); return }
+    assert.equal(mode.stdout.trim(), 'ConstrainedLanguage')
+    const ls = run(pwsh, 'Get-ChildItem -Name')
+    t.diagnostic(JSON.stringify({ pwsh, stderr: ls.stderr }))
+    assert.equal(ls.exit, 0)
+    assert.match(ls.stderr, /CannotCreateTypeConstrainedLanguage|Cannot create type/, 'the runtime\'s preamble fails before the command')
+    // As the pwsh tool renders it, then as the plugin gives it back.
+    assert.equal(withoutPreambleText(`${ls.stdout}[stderr]\n${ls.stderr}`), ls.stdout)
+    assert.equal(ls.stdout.trim(), 'notes.json')
+  }
 })
 
 test('read-only (T1): a CJK workspace on a zh-CN console names its paths garbled (GBK read as UTF-8); those never decide `outside`, so a workspace write keeps the choice', () => {
