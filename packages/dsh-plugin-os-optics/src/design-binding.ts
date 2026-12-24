@@ -3220,14 +3220,15 @@ export const CHOICE_ROWS = 12
  * commands run in the runtime's read-only sandbox until it has chosen.
  */
 export const READ_ONLY_RULE = 'Until it has chosen, this conversation\'s commands run read-only: reading works as usual; nothing can be written.'
-/** What else read-only changes on Windows: PowerShell starts in ConstrainedLanguage there (it cannot write its policy
- *  probe to temp), so the runtime's UTF-8 setting fails and cmdlets print in the console's code page. The desktop app's
- *  patched runtime gives the probe a folder (desktop/patches, "Read-only PowerShell"); the published runtime does not. */
-export const WINDOWS_READ_ONLY_NOTE = 'On Windows, PowerShell may then run in constrained language: cmdlets work, .NET method calls do not, '
+/** What else read-only changes where PowerShell starts in ConstrainedLanguage (it cannot write its policy probe to
+ *  temp): the runtime's UTF-8 setting fails and cmdlets print in the console's code page. The published runtime does
+ *  this on Windows; the desktop app and the portable bundle give the probe a folder (desktop/patches, "Read-only
+ *  PowerShell"). So the texts say it only once a result has shown it (`withoutPreambleResult`). */
+export const CONSTRAINED_NOTE = 'PowerShell runs in constrained language then: cmdlets work, .NET method calls do not, '
   + 'and non-ASCII text printed by cmdlets may come out garbled; the Kit\'s JSON and the `requirement` tool are unaffected.'
-/** `READ_ONLY_RULE`, with `WINDOWS_READ_ONLY_NOTE` on Windows. */
-export function readOnlyRule(windows = false): string {
-  return windows ? `${READ_ONLY_RULE} ${WINDOWS_READ_ONLY_NOTE}` : READ_ONLY_RULE
+/** `READ_ONLY_RULE`, with `CONSTRAINED_NOTE` where PowerShell is constrained. */
+export function readOnlyRule(constrained = false): string {
+  return constrained ? `${READ_ONLY_RULE} ${CONSTRAINED_NOTE}` : READ_ONLY_RULE
 }
 /**
  * The refusal of a file tool's write outside the workspace of a conversation that has not chosen (`DESIGN_SCOPE`): the
@@ -3279,7 +3280,7 @@ const requirementCount = (rows: readonly DesignSummary[]): string => {
  * @param options - `short`: for a command's result (no reading advice and no rule: the result's own line says it);
  *   `readOnly`: false where the person chose the conversation's mode (`OWN_MODE_RULE`).
  */
-function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined, options: { short?: boolean; readOnly?: boolean; windows?: boolean } = {}): string[] {
+function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined, options: { short?: boolean; readOnly?: boolean; constrained?: boolean } = {}): string[] {
   const own = rows.filter(row => row.status !== 'historical')
   const shown = own.slice(0, CHOICE_ROWS)
   const lines = shown.map((row, index) => choiceRow(row, index, true))
@@ -3293,7 +3294,7 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
   if (options.short !== true) {
     lines.push(`You may read before you choose: \`${REQUIREMENT_TOOL}\` {"action":"show","requirement":"<id from the list>"} gives a requirement's statement, `
       + 'solutions and newest node; for one that has nodes, `os-optics-kit node status --requirement <id>` gives its solutions, milestones and metrics.')
-    lines.push(options.readOnly === false ? OWN_MODE_RULE : readOnlyRule(options.windows))
+    lines.push(options.readOnly === false ? OWN_MODE_RULE : readOnlyRule(options.constrained))
   }
   const decide = 'Decide from the user\'s own words and the record. Taking an existing requirement up again is normal: a task outlives the conversation that started it.'
   lines.push(mode === 'user-directed'
@@ -3309,13 +3310,13 @@ function choiceBody(rows: readonly DesignSummary[], mode: DesignMode | undefined
  * requirements (`REQUIREMENT_CHOICE`). The same text at every refusal, until the lead chooses.
  * @param rows - the workspace's requirements, most recently changed first (the historical row included, if any).
  * @param options - `mode`: the design mode in force; `readOnly`: false where the person chose the conversation's mode;
- *   `windows`: the Host runs on Windows (`WINDOWS_READ_ONLY_NOTE`).
+ *   `constrained`: read-only PowerShell is constrained on this Host (`CONSTRAINED_NOTE`).
  */
-export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined; readOnly?: boolean; windows?: boolean } = {}): string {
+export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: DesignMode | undefined; readOnly?: boolean; constrained?: boolean } = {}): string {
   return [
     `This conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed. `
       + 'Which requirement this conversation serves is your decision as its lead; choose before writing:',
-    ...choiceBody(rows, options.mode, { readOnly: options.readOnly !== false, windows: options.windows === true }),
+    ...choiceBody(rows, options.mode, { readOnly: options.readOnly !== false, constrained: options.constrained === true }),
     'Then run this call again. Writes are refused until this conversation has a requirement.',
   ].join('\n')
 }
@@ -3324,11 +3325,11 @@ export function choiceMessage(rows: readonly DesignSummary[], options: { mode?: 
  * The refusal of a helper's write in a conversation whose lead has not chosen a requirement (`REQUIREMENT_CHOICE`). A
  * helper can make neither answer, so the text holds no call: only what to tell its lead, and to stop writing.
  */
-export function helperChoiceMessage(rows: readonly DesignSummary[], options: { readOnly?: boolean; windows?: boolean } = {}): string {
+export function helperChoiceMessage(rows: readonly DesignSummary[], options: { readOnly?: boolean; constrained?: boolean } = {}): string {
   return [
     `The lead of this conversation has not chosen a requirement yet, and this workspace already has ${requirementCount(rows)}. Nothing ran and no file was changed.`,
     HELPER_TOLD,
-    options.readOnly === false ? OWN_MODE_RULE : readOnlyRule(options.windows),
+    options.readOnly === false ? OWN_MODE_RULE : readOnlyRule(options.constrained),
   ].join('\n')
 }
 
@@ -3363,11 +3364,11 @@ export function blockedWriteText(rows: readonly DesignSummary[], options: { mode
  * The notice a lead gets, once, when a helper of its conversation was refused a write because the conversation has no
  * requirement: the choice is the lead's, so the list and the answers go to it.
  */
-export function choiceNotice(rows: readonly DesignSummary[], mode: DesignMode | undefined, locale: MarkerLocale, windows = false): unknown {
+export function choiceNotice(rows: readonly DesignSummary[], mode: DesignMode | undefined, locale: MarkerLocale, constrained = false): unknown {
   const text = [
     `OS Optics requirement choice: a helper of this conversation tried to write, but this conversation has no requirement yet, so nothing was written. This workspace already has ${requirementCount(rows)}. `
       + 'Only you, its lead, can choose; your helpers cannot write until you have:',
-    ...choiceBody(rows, mode, { windows }),
+    ...choiceBody(rows, mode, { constrained }),
     'Then tell your helpers to go on. Writes of this conversation, your helpers\' included, are refused until it has a requirement.',
   ].join('\n')
   return noticeOf(text, SWITCH_SUMMARY[locale].choice)
@@ -3385,10 +3386,10 @@ export const FOLDER_CONTEXT_ORDER_AFTER = 'WORKING_DIRECTORY'
  * does) and the rule to bind first.
  * @param rows - the workspace's requirements for an unbound agent (undefined: unknown, the short rule only).
  * @param options - `helper`: a helper of the conversation; `readOnly`: false where the person chose the conversation's
- *   mode (its commands do not run read-only); `windows`: the Host runs on Windows (`WINDOWS_READ_ONLY_NOTE`).
+ *   mode (its commands do not run read-only); `constrained`: read-only PowerShell is constrained on this Host (`CONSTRAINED_NOTE`).
  */
 export function folderContextText(store: DesignBindings, agentId: string | undefined, rows?: readonly DesignSummary[],
-                                  options: { helper?: boolean; readOnly?: boolean; windows?: boolean } = {}): string {
+                                  options: { helper?: boolean; readOnly?: boolean; constrained?: boolean } = {}): string {
   if (agentId === undefined) return ''
   try {
     const binding = store.bindingFor(agentId)
@@ -3401,10 +3402,10 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
     }
     if (binding !== undefined) return ''
     const folder = 'Design work runs in the working folder of the bound solution; leave the shell workdir out and use relative paths for project files.'
-    const windows = options.windows === true ? ` ${WINDOWS_READ_ONLY_NOTE}` : ''
+    const constrained = options.constrained === true ? ` ${CONSTRAINED_NOTE}` : ''
     if (options.helper === true) {
       const rule = rows !== undefined && rows.some(row => row.status !== 'historical') && options.readOnly !== false
-        ? ` Until then its commands run read-only: reading works as usual; nothing can be written.${windows}` : ''
+        ? ` Until then its commands run read-only: reading works as usual; nothing can be written.${constrained}` : ''
       return `This conversation has no requirement yet; its lead binds one with the \`${REQUIREMENT_TOOL}\` tool before design work is written.${rule} ${folder}`
     }
     const own = (rows ?? []).filter(row => row.status !== 'historical')
@@ -3419,7 +3420,7 @@ export function folderContextText(store: DesignBindings, agentId: string | undef
       ...(own.length > shown.length ? [`(${own.length - shown.length} more: ${LIST_CALL} shows all.)`] : []),
       (options.readOnly === false
         ? 'Until this conversation has chosen, its file writes are refused. '
-        : `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written.${windows} `)
+        : `Until this conversation has chosen, its commands run read-only: reading works as usual, the Kit's read commands included; nothing can be written.${constrained} `)
         + `To write, choose with the \`${REQUIREMENT_TOOL}\` tool: ${CONTINUE_CALL} to continue the one the user means, or ${NEW_CALL} for a new one. `
         + `When it is unclear which one the user means, ask the user; when nobody can be asked (Autonomous mode), start a new one. ${folder}`,
     ].join('\n')
@@ -3786,8 +3787,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   })
   const platform = options.platform ?? process.platform
   const temp = options.temp ?? tmpdir()
-  // The Windows texts say what read-only changes there besides writing (PowerShell's constrained language).
-  const windows = platform === 'win32'
+  // A result has shown that read-only PowerShell runs in constrained language on this Host (`CONSTRAINED_NOTE`).
+  let constrained = false
   const seed = options.seed ?? kitSeeder(env, { platform })
   store.useWorkingCopies({ seed, platform, link: options.link })
   // Every shell call of an agent and every host-run Kit call carries its binding (identity-env.ts).
@@ -4122,7 +4123,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     choices.set(caller.root, asked)
     if (caller.id !== caller.root) {
       if (asked.notice === undefined) {
-        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), windows)
+        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), constrained)
         notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
         ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
       }
@@ -4227,8 +4228,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       const rows = summaries(caller.workspace!, deps)
       const readOnly = held || readOnlyFor(agent, caller.root)
       const kind = refuseWrite(agent, caller, rows, mode)
-      if (kind === 'helper') return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows, { readOnly, windows }))
-      if (kind === 'lead') return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode, readOnly, windows }))
+      if (kind === 'helper') return deny('REQUIREMENT_CHOICE', helperChoiceMessage(rows, { readOnly, constrained }))
+      if (kind === 'lead') return deny('REQUIREMENT_CHOICE', choiceMessage(rows, { mode, readOnly, constrained }))
       return lastResort(exec, agent, caller, decision)
     }
     // A workspace without requirements: nothing to choose, so nothing runs read-only. The first write registers a
@@ -4292,6 +4293,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     const agent = exec.agent
     const ranHeld = heldCalls.delete(exec)
     const clean = withoutPreambleResult(exec.name, result, decision)
+    if (clean !== decision) constrained = true
     if (agent === undefined || (!ranHeld && store.holdOf(agent.id) === undefined)) return clean
     if (decision.kind !== 'accept' || decision.content !== undefined || decision.value !== undefined) return clean
     const shell = isShellCall(exec.name, exec.arguments)
@@ -4333,8 +4335,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     const mode = await modeNow()
     const rows = summaries(workspace, deps)
     const kind = refuseWrite(agent, caller, rows, mode)
-    if (kind === 'helper') return answer(shell ? blockedWriteText(rows, { helper: true }) : helperChoiceMessage(rows, { windows }))
-    if (kind === 'lead') return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode, windows }))
+    if (kind === 'helper') return answer(shell ? blockedWriteText(rows, { helper: true }) : helperChoiceMessage(rows, { constrained }))
+    if (kind === 'lead') return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode, constrained }))
     // The last resort, after the write was blocked: the conversation gets a requirement now, and the call is run again.
     const choosing = routing.get(caller.root)
     if (choosing !== undefined) await choosing
@@ -4344,7 +4346,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     } catch (error) {
       ctx.logger?.warn(`os-optics design binding: automatic registration for ${agent.id} failed: ${errorText(error)}`)
     }
-    return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode, windows }))
+    return answer(shell ? blockedWriteText(rows, { mode }) : choiceMessage(rows, { mode, constrained }))
   })
 
   // Each step of an agent: its number (the choice above is asked within one step), and a lead's pending switch markers.
@@ -4384,7 +4386,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       if (store.bindingFor(agent.id) !== undefined) return folderContextText(store, agent.id)
       const caller = callerOf(agent as LiveAgent)
       const rows = caller.workspace === undefined ? undefined : rowsOf(caller.workspace)
-      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root, readOnly: readOnlyFor(agent, caller.root), windows })
+      return folderContextText(store, agent.id, rows, { helper: caller.id !== caller.root, readOnly: readOnlyFor(agent, caller.root), constrained })
     } catch {
       return folderContextText(store, agent.id)
     }
