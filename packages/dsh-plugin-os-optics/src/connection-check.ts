@@ -8,8 +8,10 @@
  * 1. **route**: the runtime has the provider route registered (it is configured and its adapter accepted it);
  * 2. **listing**: the model is listed. For a route the adapter does not describe itself (a company gateway, Ollama,
  *    vLLM, SGLang) the endpoint's own model listing is asked through the runtime's model discovery, with the stored
- *    key and headers: this checks reachability, TLS, the key and the model id over the network. For a route the
- *    adapter ships (DeepSeek, the cloud catalog) the adapter's own catalog answers without a network call;
+ *    key and headers: this checks reachability, TLS and the key over the network. A server without a readable list,
+ *    or one that does not list the model (Ollama lists `llama3:latest` for `llama3`), may still serve it: the next
+ *    step decides. For a route the adapter ships (DeepSeek, the cloud catalog) the adapter's own catalog answers
+ *    without a network call;
  * 3. **completion**: one tiny model request that offers one tool and asks the model to call it. It checks the key,
  *    the model and that the model returns a tool call, which every OS Optics design run needs.
  *
@@ -28,10 +30,26 @@ export const CHECK_TOOL = 'os_optics_connection_check'
 
 /** Per-step time limit when the request names none (each network step gets its own). */
 export const DEFAULT_STEP_TIMEOUT_MS = 30_000
+/** The model request may first load a large local model; a server that is not there fails long before. */
+export const DEFAULT_COMPLETION_TIMEOUT_MS = 120_000
 export const MIN_STEP_TIMEOUT_MS = 500
 export const MAX_STEP_TIMEOUT_MS = 120_000
 /** Host environment override of the default step limit (diagnostics and tests). */
 export const TIMEOUT_ENV = 'OS_OPTICS_CONNECTION_TEST_TIMEOUT_MS'
+
+/**
+ * Tokens the first request of a conversation takes before the user has written much: the instructions and the
+ * descriptions of all 38 tools. Counted for the product composition on Linux (54 KB of JSON): 12,800 with the
+ * tokenizer of Qwen3, 12,700 with o200k (gpt-oss).
+ */
+export const FIRST_MESSAGE_TOKENS = 13_000
+/**
+ * The shortest context a conversation can start in: the runtime keeps 4096 tokens of it free on every request
+ * (pi-ai), so below this length nothing is left for an answer.
+ */
+export const MIN_CONTEXT_TOKENS = FIRST_MESSAGE_TOKENS + 4096
+/** The context length of the documented local routes (`dsh/examples/providers`), as the hints recommend it. */
+export const RECOMMENDED_CONTEXT_TOKENS = 32_768
 
 /** What went wrong, as the workbench explains it. */
 export type FailureClass =
@@ -40,23 +58,29 @@ export type FailureClass =
   | 'missing-key'
   | 'auth'
   | 'unknown-model'
+  | 'wrong-address'
   | 'unreachable'
   | 'timeout'
   | 'tls'
   | 'proxy'
   | 'no-tool-calls'
+  | 'context'
+  | 'cut-off'
   | 'rate-limit'
   | 'server'
   | 'other'
 
 export const FAILURE_CLASSES: readonly FailureClass[] = [
-  'no-route', 'not-configured', 'missing-key', 'auth', 'unknown-model', 'unreachable', 'timeout', 'tls', 'proxy',
-  'no-tool-calls', 'rate-limit', 'server', 'other',
+  'no-route', 'not-configured', 'missing-key', 'auth', 'unknown-model', 'wrong-address', 'unreachable', 'timeout', 'tls',
+  'proxy', 'no-tool-calls', 'context', 'cut-off', 'rate-limit', 'server', 'other',
 ]
 
 export type StepId = 'route' | 'listing' | 'completion'
-/** `catalog`: the adapter's own catalog answered (no network); `skipped`: not asked (unsupported, or an earlier failure). */
-export type StepStatus = 'pass' | 'fail' | 'catalog' | 'skipped'
+/**
+ * `catalog`: the adapter's own catalog answered (no network); `skipped`: the server offers no readable list;
+ * `unlisted`: it lists models, but not this one.
+ */
+export type StepStatus = 'pass' | 'fail' | 'catalog' | 'skipped' | 'unlisted'
 
 export interface StepResult {
   readonly id: StepId
@@ -79,6 +103,14 @@ export interface ConnectionFailure {
   readonly detail?: string
 }
 
+/** How many tokens the model takes in and gives out together, as far as the check could learn it. */
+export interface ModelContext {
+  /** What the model really has: the smaller of the provider card's number and the server's own. */
+  readonly tokens: number
+  /** The provider card's number, when the server runs the model with less. */
+  readonly declared?: number
+}
+
 export interface ConnectionTestResult {
   readonly schema: typeof CONNECTION_TEST_SCHEMA
   readonly v: 1
@@ -89,6 +121,7 @@ export interface ConnectionTestResult {
   readonly endpoint?: string
   readonly steps: readonly StepResult[]
   readonly failure?: ConnectionFailure
+  readonly context?: ModelContext
   readonly ms: number
 }
 
@@ -119,11 +152,14 @@ export function parseRequest(body: unknown): { ok: true; request: ConnectionTest
  * The time limit of one network step.
  * @param requested - the request's `timeoutMs`, if any.
  * @param env - the Host environment (for {@link TIMEOUT_ENV}).
+ * @param standard - the step's own limit when neither names one.
  * @returns milliseconds, clamped to the allowed range.
  */
-export function stepTimeout(requested: number | undefined, env: Readonly<Record<string, string | undefined>> = {}): number {
+export function stepTimeout(
+  requested: number | undefined, env: Readonly<Record<string, string | undefined>> = {}, standard = DEFAULT_STEP_TIMEOUT_MS,
+): number {
   const fromEnv = Number(env[TIMEOUT_ENV])
-  const base = requested ?? (Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : DEFAULT_STEP_TIMEOUT_MS)
+  const base = requested ?? (Number.isFinite(fromEnv) && fromEnv > 0 ? fromEnv : standard)
   return Math.min(MAX_STEP_TIMEOUT_MS, Math.max(MIN_STEP_TIMEOUT_MS, Math.round(base)))
 }
 
@@ -138,7 +174,14 @@ const UNREACHABLE_TEXT = /\b(?:could not reach|fetch failed|connection error|con
 const TIMEOUT_TEXT = /\b(?:timed? ?out|timeout|etimedout|und_err_headers_timeout|und_err_body_timeout)\b/i
 const RATE_TEXT = /\b(?:rate.?limit|too many requests|quota|429)\b/i
 const AUTH_TEXT = /\b(?:401|403|unauthori[sz]ed|forbidden|invalid[ _-]?api[ _-]?key|incorrect api key|authentication|check the api key)\b/i
-const MODEL_TEXT = /\b(?:model[ _-]?not[ _-]?found|does not exist|unknown model|no such model|not a valid model|invalid model|404)\b/i
+const MODEL_TEXT = /\b(?:model[ _-]?not[ _-]?found|does not exist|unknown model|no such model|not a valid model|invalid model)\b/i
+// An error to a request that offers a tool, about tool support: Ollama's "... does not support tools", vLLM's
+// '"auto" tool choice requires ... --tool-call-parser', OpenRouter's "No endpoints found that support tool use".
+const NO_TOOLS_TEXT = /support\w*.{0,40}(?<![a-z])(?:tool|function[ _-]?call)|(?<![a-z])(?:tool|function[ _-]?call).{0,60}(?:support|parser)/i
+// The runtime's model discovery got an answer that is no model list: a web page, or another service.
+const NOT_A_LIST_TEXT = /did not answer with JSON|model listing has (?:neither|no) /i
+// The connection was made and the answer stopped before its end: the server went away, or never spoke the protocol.
+const CUT_OFF_TEXT = /ended without finish_reason|\bpremature close\b|^terminated\b/i
 const MISSING_KEY_TEXT = /\b(?:no api key|missing[ _-]?credential|api key is required|not configured)\b/i
 
 /** One failure as the runtime or the network reported it. */
@@ -187,22 +230,31 @@ export function rawFailureOf(error: unknown): RawFailure {
 export interface NetworkContext {
   /** The endpoint's host name, when known. */
   readonly host?: string | undefined
+  /** Whether the endpoint is an `http:` one (then `HTTPS_PROXY` does not apply); undefined when not known. */
+  readonly plain?: boolean | undefined
   /** The Host process environment (proxy variables). */
   readonly env?: Readonly<Record<string, string | undefined>>
 }
 
+const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1)$/
+
 /**
- * Whether requests to `host` go through a proxy the environment names (and `NO_PROXY` does not exempt).
+ * Whether requests to `host` go through a proxy the environment names. As the runtime routes them: this computer's
+ * own addresses never do, `NO_PROXY` exempts others, and the proxy variable depends on the endpoint's scheme.
  * @param host - endpoint host name or address.
  * @param env - process environment.
+ * @param plain - whether the endpoint is an `http:` one.
  * @returns the proxy decision.
  */
-export function proxied(host: string | undefined, env: Readonly<Record<string, string | undefined>> = {}): boolean {
-  const proxy = env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? env.ALL_PROXY ?? env.all_proxy
-  if (proxy === undefined || proxy.trim() === '') return false
+export function proxied(host: string | undefined, env: Readonly<Record<string, string | undefined>> = {}, plain?: boolean): boolean {
+  const named = (name: string): string | undefined => [env[name], env[name.toUpperCase()]].find(v => v !== undefined && v.trim() !== '')
+  const http = named('http_proxy')
+  const proxy = plain === true ? http ?? named('all_proxy') : named('https_proxy') ?? named('all_proxy') ?? http
+  if (proxy === undefined) return false
   if (host === undefined) return true
   const bare = host.replace(/^\[|\]$/g, '').toLowerCase()
-  const exempt = (env.NO_PROXY ?? env.no_proxy ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => s !== '')
+  if (LOOPBACK.test(bare)) return false
+  const exempt = (named('no_proxy') ?? '').split(',').map(s => s.trim().toLowerCase()).filter(s => s !== '')
   // An entry may carry a port (`host:8080`, `[::1]:8080`); a bare IPv6 address has more than one colon.
   const hostOf = (entry: string): string => (entry.startsWith('[')
     ? entry.slice(1, entry.indexOf(']') < 0 ? undefined : entry.indexOf(']'))
@@ -222,23 +274,34 @@ export function proxied(host: string | undefined, env: Readonly<Record<string, s
  */
 export function classifyFailure(raw: RawFailure, network: NetworkContext = {}): FailureClass {
   const code = (raw.code ?? '').toUpperCase()
-  const status = raw.status ?? (/^HTTP_(\d{3})$/.exec(code) === null ? undefined : Number(/^HTTP_(\d{3})$/.exec(code)![1]))
+  // The runtime's model discovery reports the HTTP status only in its words ("<url> answered 401").
+  const named = /^HTTP_(\d{3})$/.exec(code) ?? (code === 'DISCOVERY_FAILED' ? /\banswered (\d{3})\b/.exec(raw.message ?? '') : null)
+  // A failed turn keeps the code and the message only; the message then starts with the status ("404 404 page not found").
+  const leading = raw.status === undefined && named === null ? /^\s*([45]\d\d)(?=[\s:]|$)/.exec(raw.message ?? '') : null
+  const status = raw.status ?? (named === null ? (leading === null ? undefined : Number(leading[1])) : Number(named[1]))
   const causeCodes = (raw.causes ?? []).map(c => (c.code ?? '').toUpperCase())
   const text = [raw.message ?? '', ...(raw.causes ?? []).map(c => `${c.code ?? ''} ${c.message ?? ''}`)].join(' \n ')
+    // An address is no reason: a gateway called `llm-proxy` that refuses a key has no proxy problem.
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, '')
 
   if (code === 'MISSING_CREDENTIAL' || code === 'NO_CREDENTIAL_STORE') return 'missing-key'
   if (code === 'AUTH' || code === 'INVALID_CREDENTIAL' || code === 'ACCOUNT_TOKEN_INVALID' || code === 'ACCOUNT_SIGN_IN_REQUIRED') return 'auth'
   if (code === 'UNKNOWN_MODEL' || code === 'MODEL_UNSUPPORTED') return 'unknown-model'
+  if (code === 'CONTEXT_WINDOW_EXCEEDED') return 'context'
+  if (code === 'NO_ADAPTER') return 'not-configured'
   if (code === 'RATE_LIMIT' || code === 'QUOTA' || code === 'ACCOUNT_QUOTA') return 'rate-limit'
   if (code === 'TIMEOUT' || code === 'ABORTED') return 'timeout'
   if (status === 407) return 'proxy'
   if (status === 401 || status === 403) return 'auth'
-  if (status === 404) return 'unknown-model'
+  if (status !== undefined && NO_TOOLS_TEXT.test(text)) return 'no-tool-calls'
+  // The server's words tell a model it does not have from an address it does not serve ("404 page not found").
+  if (status === 404) return /\bmodels?\b/i.test(text) ? 'unknown-model' : 'wrong-address'
+  if (status === 405 || (code === 'DISCOVERY_FAILED' && NOT_A_LIST_TEXT.test(text))) return 'wrong-address'
   if (status === 408 || status === 504) return 'timeout'
-  if (status === 429) return 'rate-limit'
+  if (status === 429 || status === 402) return 'rate-limit'
   if (causeCodes.some(c => c.startsWith('ERR_TLS') || c.includes('CERT') || c.startsWith('ERR_SSL') || c === 'DEPTH_ZERO_SELF_SIGNED_CERT')) return 'tls'
   if (causeCodes.some(c => c === 'ETIMEDOUT' || c === 'UND_ERR_HEADERS_TIMEOUT' || c === 'UND_ERR_BODY_TIMEOUT' || c === 'ABORT_ERR' || c === 'TIMEOUT_ERR')) return 'timeout'
-  if (causeCodes.some(c => UNREACHABLE_CODES.has(c))) return proxied(network.host, network.env) ? 'proxy' : 'unreachable'
+  if (causeCodes.some(c => UNREACHABLE_CODES.has(c))) return proxied(network.host, network.env, network.plain) ? 'proxy' : 'unreachable'
   if (code === 'PI_AI_ERROR' && MISSING_KEY_TEXT.test(text)) return 'missing-key'
   if (TLS_TEXT.test(text)) return 'tls'
   if (PROXY_TEXT.test(text)) return 'proxy'
@@ -246,7 +309,8 @@ export function classifyFailure(raw: RawFailure, network: NetworkContext = {}): 
   if (RATE_TEXT.test(text)) return 'rate-limit'
   if (AUTH_TEXT.test(text)) return 'auth'
   if (MODEL_TEXT.test(text)) return 'unknown-model'
-  if (UNREACHABLE_TEXT.test(text) || code === 'TRANSPORT') return proxied(network.host, network.env) ? 'proxy' : 'unreachable'
+  if (code === 'STREAM_CLOSED' || CUT_OFF_TEXT.test(text)) return 'cut-off'
+  if (UNREACHABLE_TEXT.test(text) || code === 'TRANSPORT') return proxied(network.host, network.env, network.plain) ? 'proxy' : 'unreachable'
   if (MISSING_KEY_TEXT.test(text)) return 'missing-key'
   if (code === 'SERVER' || (status !== undefined && status >= 500)) return 'server'
   return 'other'
@@ -260,15 +324,16 @@ const KEY_LIKE = /\b(?:sk|pk|rk|ak|gsk|xai|key)[-_][A-Za-z0-9_-]{8,}/gi
  * folder) and cut short.
  * @param raw - the failure facts.
  * @param secrets - literal values that must never appear (for example a key the check had in hand).
- * @returns at most 300 characters.
+ * @param limit - longest text.
+ * @returns at most `limit` characters.
  */
-export function failureDetail(raw: RawFailure, secrets: readonly string[] = []): string {
+export function failureDetail(raw: RawFailure, secrets: readonly string[] = [], limit = 300): string {
   let text = [raw.message ?? '', ...(raw.causes ?? []).map(c => [c.code, c.message].filter(Boolean).join(': '))]
     .filter(part => part !== '')
     .join(' <- ')
   for (const secret of secrets) if (secret.length >= 4) text = text.split(secret).join(REDACTED)
   text = redactDiagnostics(text.replace(KEY_LIKE, REDACTED)).replace(/\s+/g, ' ').trim()
-  return text.length > 300 ? `${text.slice(0, 299)}…` : text
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text
 }
 
 /**

@@ -60,15 +60,17 @@ export function pluginTarball(): string {
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
 export async function startRuntime(label: string,
-  { profileRows, designMode, modelRoute, probes, env }: {
+  { profileRows, designMode, modelRoute, probes, env, composition }: {
     profileRows?: string; designMode?: 'autonomous' | 'user-directed'
     /** `false`: no model route at all (a first start before model setup); `'keyless'`: the mock route without its key. */
     modelRoute?: boolean | 'keyless'
     /** Extra mock routes `probe-<name>`, one per connection probe of the mock (`refused`: a closed loopback port). */
     probes?: string[]
     env?: Record<string, string>
+    /** Start with the product's composition overlays, or the named groups (see the harness). */
+    composition?: boolean | string[]
   } = {}): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env }) as Runtime
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env, composition }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */

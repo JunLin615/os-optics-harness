@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse } from 'yaml'
+import { RECOMMENDED_CONTEXT_TOKENS } from '../../src/connection-check.ts'
 import { LOCAL_KINDS, PROTOCOL_LABELS, presetFromPatch } from '../../src/client/local-presets.ts'
 
 const PKG = join(import.meta.dirname, '../..')
@@ -22,6 +23,7 @@ test('each preset is the documented example route, moved to this computer', () =
     assert.equal(preset.keyRef, profile.apiKeyEnv)
     assert.equal(preset.model, profile.models[0].id)
     assert.equal(preset.contextWindow, profile.models[0].contextWindow)
+    assert.equal(preset.contextWindow, RECOMMENDED_CONTEXT_TOKENS, 'the guide recommends the length of the example')
     assert.equal(local.port, documented.port)
     assert.equal(preset.port, Number(documented.port))
     assert.equal(local.pathname.replace(/\/$/, ''), documented.pathname.replace(/\/$/, ''))

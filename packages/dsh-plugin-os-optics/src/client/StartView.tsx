@@ -19,6 +19,7 @@ import {
 import type { OnboardingControls, StartPanel, StartT } from './onboarding-controller.ts'
 import { LOCAL_KINDS, PROTOCOL_LABELS, localPresets, type LocalKind, type LocalPreset } from './local-presets.ts'
 import type { WorkbenchDict } from './locales.ts'
+import { FIRST_MESSAGE_TOKENS, RECOMMENDED_CONTEXT_TOKENS } from '../connection-check.ts'
 import type { Observable } from './observable.ts'
 import type { ViewerExample } from './viewer-protocol.ts'
 import { fill, type StartDict } from './start-locales.ts'
@@ -63,6 +64,7 @@ function LocalGuide({ t }: { t: StartT }): ReactNode {
   const presets = localPresets()
   const [kind, setKind] = useState<LocalKind>(LOCAL_KINDS[0])
   const preset: LocalPreset | undefined = presets.find(p => p.kind === kind)
+  const contextText = (key: keyof WorkbenchDict): string => fill(t(key), { min: FIRST_MESSAGE_TOKENS, n: RECOMMENDED_CONTEXT_TOKENS })
   return (
     <div data-os-optics-local-guide={kind}>
       <div className="osw-segment" role="group" aria-label={t('local.server')}>
@@ -91,9 +93,14 @@ function LocalGuide({ t }: { t: StartT }): ReactNode {
         <li>{t('add.local3')}</li>
       </ol>
       <p className="oss-note">{t('local.lan')}</p>
-      {preset?.contextWindow !== undefined
-        ? <p className="oss-note">{t('local.context').replace('{n}', String(preset.contextWindow))}</p>
-        : null}
+      <div className="oss-note" data-os-optics-local-context="">
+        <p>{contextText('local.context')}</p>
+        <ul>
+          <li>{contextText('local.context.ollama')}</li>
+          <li>{contextText('local.context.lmstudio')}</li>
+          <li>{contextText('local.context.vllm')}</li>
+        </ul>
+      </div>
     </div>
   )
 }
@@ -104,16 +111,20 @@ const CHOICES: readonly Choice[] = ['cloud', 'gateway', 'local']
 /** How to add a model route: the three ways, each with its steps; the upstream Models page under Advanced. */
 function AddModel({ controls, renderFactorySlot }: { controls: OnboardingControls; renderFactorySlot: RenderFactorySlot }): ReactNode {
   const { t } = controls
-  const [choice, setChoice] = useState<Choice>('cloud')
+  const [chosen, setChosen] = useState<Choice | undefined>(undefined)
   const [advanced, setAdvanced] = useState(false)
   const providers = useObservable(controls.providers)
   const catalog = providers.filter(p => !p.declared)
+  // A LAN-only installation has no DeepSeek card to paste a key into: it offers the gateway and local ways only.
+  const lanOnly = catalog.length > 0 && !catalog.some(p => p.provider === 'deepseek-official')
+  const choices = lanOnly ? CHOICES.filter(c => c !== 'cloud') : CHOICES
+  const choice = chosen ?? (lanOnly ? 'local' : 'cloud')
   return (
     <>
       <h3 className="oss-h3">{t('add.heading')}</h3>
       <div className="osw-choices" role="group" aria-label={t('add.heading')}>
-        {CHOICES.map(c => (
-          <button key={c} type="button" className="osw-choice" aria-pressed={choice === c} data-os-optics-setup-choice={c} onClick={() => { setChoice(c) }}>
+        {choices.map(c => (
+          <button key={c} type="button" className="osw-choice" aria-pressed={choice === c} data-os-optics-setup-choice={c} onClick={() => { setChosen(c) }}>
             <span className="osw-choice-title">{t(`add.${c}` as keyof StartDict)}</span>
             <span className="osw-choice-hint">{t(`add.${c}Hint` as keyof StartDict)}</span>
           </button>

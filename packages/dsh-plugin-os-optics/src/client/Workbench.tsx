@@ -213,6 +213,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const focus = useObservable(controls.focus)
   const follow = useObservable(controls.layoutFollow)
   const design = useObservable(controls.designMode)
+  const modeNotSaved = design.state === 'ready' && design.notSaved
   const start = useObservable(controls.onboarding.start)
   const showStart = startVisible(start)
   const sessionId = focus.target?.sessionId
@@ -714,6 +715,9 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
           : null}
       </header>
       {controls.memory === undefined ? null : <MemoryNotice controls={controls.memory} t={t} />}
+      <div role="status" data-os-optics-design-mode-notice="" className={modeNotSaved ? 'osw-memory' : undefined}>
+        {modeNotSaved ? <span className="osw-memory-text">{t('design.notSaved')}</span> : null}
+      </div>
       <div className="osw-stage" ref={stageRef} data-os-optics-stage="">
         <aside className="osw-chat" ref={chatRef} data-os-optics-chat="" data-presentation={cardMode} aria-label={t('chat.title')} onKeyDown={onChatKey}>
           <div className="osw-chat-header" data-os-optics-chat-header="" onPointerDown={e => { startFloatGesture(e, 'move') }} title={cardMode === 'floating' ? t('mode.move') : undefined}>

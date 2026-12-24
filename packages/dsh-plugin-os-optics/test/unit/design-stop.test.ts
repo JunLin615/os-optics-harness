@@ -99,6 +99,20 @@ function runtime() {
   }
 }
 
+test('a lead that the notice of its ended command wakes for a moment is reported as stopped', async () => {
+  const rt = runtime()
+  const lead = rt.agent('lead')
+  let waits = 0
+  lead.whenIdle = async () => {
+    waits += 1
+    if (waits > 1) return
+    lead.status = 'running'
+    setTimeout(() => { lead.status = 'idle' }, 5)
+  }
+  const answer = (await stopDesign({ ...rt.deps, settleMs: 2000 }, 'lead')).body as DesignStopAnswer
+  assert.equal(answer.root, 'stopped')
+})
+
 test('the record: written by a stop, gates the tree, lifted only by the user\'s new message to the lead', () => {
   const stops = new DesignStops(() => 42)
   stops.stop('lead', ['c1', 'g1'], ['queued-1'])
@@ -133,6 +147,10 @@ test('the record: written by a stop, gates the tree, lifted only by the user\'s 
   assert.equal(stops.gate(['late']), 'reject')
   assert.equal(stops.lift('lead'), true)
   assert.equal(stops.lift('lead'), false)
+  // An answer to a question left open is the user's word too, unless it was already waiting at the stop.
+  stops.stop('lead', [], ['answer-1'])
+  assert.equal(stops.observeInserted(['lead'], { id: 'answer-1', source: { kind: 'user-question-reply' } }), 'none')
+  assert.equal(stops.observeInserted(['lead'], { id: 'answer-2', source: { kind: 'user-question-reply' } }), 'lifted')
 })
 
 test('isDesignStopped reads the process-wide record', () => {
@@ -241,6 +259,66 @@ test('honest outcomes: a refused interrupt is failed, one still running after th
   const status = (await designStatus(rt.deps, 'lead')).body as DesignStatusAnswer
   assert.equal(status.activeCount, 2)
   assert.equal(status.stopped, true)
+})
+
+test('a command moved to the background at its time limit is stopped; one started there on purpose keeps running and is counted', async () => {
+  const rt = runtime()
+  const log = (...calls: [callId: string, args: string, jobId?: string][]) => async () => calls.flatMap(([callId, args, jobId]) => [
+    { type: 'tool/call', data: { callId, name: 'bash', arguments: args } },
+    ...(jobId === undefined ? [] : [{ type: 'job/registered', data: { jobId, toolCall: { callId } } }]),
+  ])
+  const started = '{"command":"os-optics-kit view","run_in_background":true}'
+  const ordinary = '{"command":"python optimize.py"}'
+  // `c1` numbers its calls anew in every turn: the job belongs to the call just before it.
+  Object.assign(rt.agent('lead').session, { readEvents: log(['call_0', started, 'view'], ['call_1', '{oops', 'odd']) })
+  Object.assign(rt.child('lead', 'c1').session, { readEvents: log(['call_0', started], ['call_0', ordinary, 'moved'], ['call_1', ordinary, 'stuck']) })
+  rt.agent('other')
+  const jobs = [
+    { id: 'view', kind: 'bash', owner: 'lead', status: 'running' }, { id: 'odd', kind: 'bash', owner: 'lead', status: 'running' },
+    { id: 'moved', kind: 'bash', owner: 'c1', status: 'running' }, { id: 'stuck', kind: 'pwsh', owner: 'c1', status: 'running' },
+    { id: 'old', kind: 'bash', owner: 'c1', status: 'completed' }, { id: 'nobody', kind: 'bash', status: 'running' },
+    { id: 'foreign', kind: 'bash', owner: 'other', status: 'running' },
+  ]
+  const killed: string[] = []
+  const deps: StopDeps = { ...rt.deps, jobs: {
+    list: caller => jobs.filter(j => j.owner === undefined || j.owner === caller),
+    kill: (id, caller) => {
+      if (id === 'stuck') throw new Error('refused')
+      killed.push(`${caller} ${id}`)
+      jobs.find(j => j.id === id)!.status = 'killed'
+    },
+  } }
+  assert.equal((await stopDesign(deps, 'lead')).status, 200)
+  assert.deepEqual(killed, ['c1 moved'])
+  const after = (await designStatus(deps, 'lead')).body
+  assert.equal((after as DesignStatusAnswer).backgroundJobs, 3)
+  const view = designStopView(parseDesignStopAnswer(after) as DesignStatusAnswer, undefined, false, false)
+  assert.equal((view as { backgroundJobs?: number }).backgroundJobs, 3, 'the bar says so')
+})
+
+test('a Viewer that is open keeps running however it was started; a command that has not come to its Viewer yet is stopped', async () => {
+  const page = '{"kind":"viewer","url":"http://127.0.0.1:40123/"}\n'
+  const rows: [id: string, kind: 'bash' | 'pwsh', command: string, output: string, stopped: boolean][] = [
+    ['kit', 'bash', 'os-optics-kit view run --no-open', page, false],
+    ['quiet', 'bash', 'cd lens && os-optics-kit view run > view.log 2>&1', '', false],
+    ['windows', 'pwsh', '& "C:\\kit\\os-optics-kit.exe" view run', '', false],
+    ['engine', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', '{"view_kind": "optical", "url": "http://127.0.0.1:40124/x/"}', false],
+    ['calculating', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', 'running', true],
+    ['other-url', 'bash', 'python serve.py', page, true],
+    ['named', 'bash', 'grep -r "os-optics-kit view" .', '', true],
+  ]
+  const rt = runtime()
+  Object.assign(rt.agent('lead').session, { readEvents: async () => rows.flatMap(([id, , command]) => [
+    { type: 'tool/call', data: { callId: id, arguments: JSON.stringify({ command }) } },
+    { type: 'job/registered', data: { jobId: id, toolCall: { callId: id } } },
+  ]) })
+  const killed: string[] = []
+  await stopDesign({ ...rt.deps, jobs: {
+    list: () => rows.map(([id, kind]) => ({ id, kind, owner: 'lead', status: 'running' })),
+    kill: (id) => { killed.push(id) },
+    readAt: id => ({ chunks: [{ text: rows.find(row => row[0] === id)![3] }] }),
+  } }, 'lead')
+  assert.deepEqual(killed, rows.filter(row => row[4]).map(row => row[0]))
 })
 
 test('only a conversation\'s own lead can be stopped: a helper id or an unknown id is refused and nothing stops', async () => {
@@ -477,6 +555,54 @@ test('a failed stop request says so and keeps the button', async () => {
     const v = view.getSnapshot()
     assert.equal(v.state === 'working' && v.error, true)
     assert.ok(calls >= 3)
+  } finally {
+    bound.dispose()
+  }
+})
+
+test('a stop in flight belongs to its conversation: another one opened meanwhile shows its own state', async () => {
+  let answerStop: (r: Response) => void = () => undefined
+  const stops: string[] = []
+  const fetcher = (async (_input: string, init?: RequestInit) => {
+    const { action, rootSessionId } = JSON.parse(String(init?.body))
+    if (action === 'stop') { stops.push(rootSessionId); return await new Promise<Response>((resolve) => { answerStop = resolve }) }
+    return Response.json(status({ rootSessionId, ...(rootSessionId !== 'solo' ? { activeCount: 1, active: [{ id: 'c1', depth: 1 }] } : {}) }))
+  }) as unknown as typeof fetch
+  const view = cell<DesignStopView>(HIDDEN)
+  const root = cell<string | undefined>('lead')
+  const bound = bindDesignStop({ fetcher, root, activity: cell({ key: '', running: false }), activeMs: 1000 }, view)
+  try {
+    await until(() => view.getSnapshot().state === 'working')
+    const stopping = bound.stop()
+    root.set('solo')
+    await bound.refresh()
+    assert.deepEqual(view.getSnapshot(), HIDDEN)
+    answerStop(new Response('{}', { status: 503 }))
+    await stopping
+    assert.deepEqual(view.getSnapshot(), HIDDEN)
+    // Back on it: the stop that failed meanwhile is said.
+    root.set('lead')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { error: boolean }).error, true)
+    // Back on it before the answer: still stopping, and not asked twice.
+    const again = bound.stop()
+    root.set('solo')
+    root.set('lead')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { busy: boolean }).busy, true)
+    await bound.stop()
+    assert.deepEqual(stops, ['lead', 'lead'])
+    answerStop(new Response('{}', { status: 503 }))
+    await again
+    assert.equal((view.getSnapshot() as { busy: boolean }).busy, false)
+    assert.equal((view.getSnapshot() as { error: boolean }).error, true)
+    // The failure is the first conversation's own: not shown on another one, still there on the way back.
+    root.set('busy')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { error: boolean }).error, false)
+    root.set('lead')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { error: boolean }).error, true)
   } finally {
     bound.dispose()
   }

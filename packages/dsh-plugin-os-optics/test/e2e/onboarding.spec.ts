@@ -26,6 +26,8 @@ const PROBE_CLASSES: Readonly<Record<string, FailureClass | 'ok'>> = {
   auth: 'auth',
   nomodel: 'unknown-model',
   notools: 'no-tool-calls',
+  toolsrefused: 'no-tool-calls',
+  webpage: 'wrong-address',
   [SLOW]: 'timeout',
   ratelimit: 'rate-limit',
   refused: 'unreachable',
@@ -107,6 +109,24 @@ test.describe('without a usable model route', () => {
     await page.locator('[data-os-optics-start-close]').click()
     await expect(start).toHaveCount(0)
     expect(turnRequests(rt), 'onboarding sent no model turn').toEqual([])
+    await page.context().close()
+  })
+})
+
+test.describe('a LAN-only installation', () => {
+  let rt: Runtime
+  test.beforeAll(async () => { rt = await startRuntime('onboarding-lan', { modelRoute: false, composition: ['common', 'gui', 'lanOnly', 'lanOnlyGui'] }) })
+  test.afterAll(async () => { await rt?.stop() })
+
+  test('the setup starts with a local server and names no DeepSeek card', async ({ browser }) => {
+    const page = await startPage(browser, rt)
+    await page.locator('[data-os-optics-model-setup-toggle]').click()
+    const setup = page.locator('[data-os-optics-model-setup]')
+    await expect(setup.locator('[data-os-optics-setup-guide]')).toHaveAttribute('data-os-optics-setup-guide', 'local')
+    await expect(setup.locator('[data-os-optics-setup-choice]')).toHaveCount(2)
+    await setup.locator('[data-os-optics-models-advanced] > summary').click()
+    await expect(page.locator('[data-os-optics-models-embed]')).not.toBeEmpty()
+    await expect(setup).not.toContainText('DeepSeek')
     await page.context().close()
   })
 })
@@ -277,6 +297,12 @@ test.describe('entry points', () => {
     await page.locator('[data-os-optics-entry="new"]').click()
     await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
     await expect(composer).toContainText(firstLine(draftText('new', t)))
+    // Pressed again: the draft is there once.
+    await open()
+    await page.locator('[data-os-optics-entry="new"]').click()
+    await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
+    await page.waitForTimeout(1000)
+    expect((await composer.innerText()).split(firstLine(draftText('new', t))).length - 1).toBe(1)
 
     await open()
     await page.locator('.oss-more > summary').click()

@@ -243,7 +243,7 @@
     const to = params.get('to') ?? ''
     const via = params.get('via') ?? 'location'
     setTimeout(async () => {
-      // Delivered first: the workbench removes a blocked frame at once, which can cancel the report.
+      // The report first: a frame that is removed for leaving can take a request on its way with it.
       await report({ kind: 'navigate-attempt', via, to })
       if (via === 'meta') {
         const m = document.createElement('meta')

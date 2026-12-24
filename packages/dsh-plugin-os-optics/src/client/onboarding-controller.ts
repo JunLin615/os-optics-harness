@@ -8,14 +8,16 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ConnectionTestRequest } from '../connection-check.ts'
 import { cell, type Observable } from './observable.ts'
 import {
-  EXAMPLES_CAPABILITY, INITIAL_START, draftText, modelGroupsOf, requestConnectionTest, routeViewOf, startVisible,
+  EXAMPLES_CAPABILITY, INITIAL_START, draftText, holdsDraft, modelGroupsOf, requestConnectionTest, routeViewOf, startVisible,
   usableSelection, withRoute,
   type DraftKind, type ModelGroup, type StartState, type TestOutcome,
 } from './onboarding.ts'
@@ -322,9 +324,28 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
     },
     draft: (kind, workspaceId, vars) => {
       if (navigation === undefined) return 'unavailable'
-      // `append` never discards text the user already typed into that Session's composer.
       deps.showWorkbench()
-      navigation.startSession(known(workspaceId), { prompt: draftText(kind, deps.t, vars), whenDraftExists: 'append' })
+      const prompt = draftText(kind, deps.t, vars)
+      const target = known(workspaceId)
+      // `append` never discards text the user already typed into that Session's composer.
+      const options = { prompt, whenDraftExists: 'append' } as const
+      const conversation = ctx.get('conversation')
+      if (target === undefined || conversation === undefined) navigation.startSession(target, options)
+      else {
+        // As `startSession` does it, except that a chat box that holds this draft already is only shown.
+        const runtime = navigation
+        let refused = false
+        void runtime.openWorkspace(target, (sessionId) => {
+          const binding = (ctx.sessions as unknown as ISessions).binding(sessionId)
+          if (binding !== undefined && holdsDraft(conversation.input.for(binding.ctx).state.getSnapshot().draft, prompt)) return
+          refused = binding === undefined || conversation.input.requestDraftInitialization(binding, options) === 'blocked'
+          if (refused) throw new Error('the chat box takes no text now')
+        }).catch((error: unknown) => {
+          console.warn('[os-optics] draft not prepared', error)
+          // The runtime tries once more, or tells the user that the draft could not be prepared.
+          if (refused) runtime.startSession(target, options)
+        })
+      }
       start.update(s => ({ ...s, open: false }))
       return 'drafted'
     },

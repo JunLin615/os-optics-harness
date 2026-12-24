@@ -50,6 +50,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings-models/client'
 import { installOnboarding, type OnboardingControls, type StartPanel, type StartT } from './onboarding-controller.ts'
 import { PI_AI_CARD_KEY, startVisible, type StartState, type TestOutcome } from './onboarding.ts'
 import { ProviderCardTest } from './StartView.tsx'
+import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
+import { TurnErrorRow } from './TurnError.tsx'
 import { ImportMenuRow, ImportSettingsSection } from './ImportView.tsx'
 import type { ConnectionTestRequest } from '../connection-check.ts'
 import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
@@ -81,6 +83,9 @@ const IMPORT_MENU_ID = 'os-optics-import'
 
 /** Shadowing rank of the provider-card Test connection: above the default, so an adapter's own entry wins. */
 const CARD_PRIORITY = 100
+
+/** The chat's failed-turn row: below the runtime's own row at 0 (lowest renders). */
+const TURN_ERROR_PRIORITY = -1
 
 /** Package version, stamped at build time. */
 declare const __OS_OPTICS_WORKBENCH_VERSION__: string
@@ -636,6 +641,15 @@ export function apply(ctx: Context): void {
     const off = onboarding.providers.subscribe(registerCards)
     return () => { off(); disposeCards(); cardKeys = '' }
   }, 'os-optics: provider card test')
+
+  // ---- A failed turn in the chat says what to do, as Test connection does ----
+  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+    name: 'conversation.chat.node',
+    key: 'turn-error',
+    priority: TURN_ERROR_PRIORITY,
+    locale: 'chat',
+    inject: () => ({ controls: onboarding, tos: t }),
+  }, TurnErrorRow))
 
   // ---- In-app import: the Start view shows itself for a pending request or a result not seen yet ----
   ctx.effect(() => {

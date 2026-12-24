@@ -8,7 +8,8 @@
  *
  * The last turn alone would not do: after a Stop or an error a helper's report or a background job's notice still wakes
  * the lead for a short turn of its own, which completes. Stopped or failed work therefore stays so until a turn carries
- * a request to work: the user's message or Continue, a schedule, a goal round, or in a helper its lead's message.
+ * a request to work: the user's message, answer to an open question or Continue, a schedule, a goal round, or in a
+ * helper its lead's message.
  */
 
 export const RUN_OUTCOME_KEY = 'osOpticsRunOutcome'
@@ -32,7 +33,7 @@ interface LogEvent {
 }
 
 /** `session-auto-resume` (not in the product's composition) continues a turn a closed app cut off. */
-const REQUESTS: ReadonlySet<unknown> = new Set(['user', 'retry', 'schedule', 'goal', 'session-auto-resume'])
+const REQUESTS: ReadonlySet<unknown> = new Set(['user', 'user-question-reply', 'retry', 'schedule', 'goal', 'session-auto-resume'])
 
 function ended(state: RunOutcomeState, kind: unknown): RunOutcome | null {
   switch (kind) {
@@ -69,7 +70,7 @@ function parseState(value: unknown): RunOutcomeState {
 export const runOutcomeProjection = {
   key: RUN_OUTCOME_KEY,
   /** Raise it when the state or the rules change: the runtime then folds the log again. */
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: { parse: parseState },
   init: (header: { readonly origin?: string }): RunOutcomeState => ({ helper: header.origin === 'subagent', requested: false, outcome: null }),
   apply(state: RunOutcomeState, event: LogEvent): RunOutcomeState {
