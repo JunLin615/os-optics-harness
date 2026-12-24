@@ -12,7 +12,8 @@ import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type Delive
 import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { readManagedRun } from '../../src/team-control/install.ts'
-import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
+import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellRefusal } from '../../src/team-control/shell-rules.ts'
+import { shellCommands } from '../../src/team-control/shell-parse.ts'
 import { jobInputs, teamTools } from '../../src/team-control/tools.ts'
 
 const MANIFEST: RunManifest = {
