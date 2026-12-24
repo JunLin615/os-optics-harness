@@ -123,12 +123,19 @@ test('PowerShell: continued lines, variables, Join-Path, loops and blocks', () =
   assert.deepEqual(ps("foreach ($n in @('a', \"b\")) {\n  os-optics project run \"$n.json\" `\n    --out-dir runs/$n\n}"), three)
   assert.deepEqual(ps('foreach ($i in 1..2) { os-optics project run p.json --out-dir (Join-Path runs "r$i") }'),
     [1, 2].map(i => ({ runDir: `C:\\Work Space\\runs\\r${i}`, project: p })))
+  assert.deepEqual(ps('for ($i = 1; $i -lt 3; $i++) { os-optics project run p.json --out-dir "runs\\r$i" }'),
+    [1, 2].map(i => ({ runDir: `C:\\Work Space\\runs\\r${i}`, project: p })))
+  // The folder that was left comes back.
+  assert.deepEqual(ps("Push-Location sub; os-optics project run a.json --out-dir r; Pop-Location; os-optics project run p.json --out-dir run"), [{ runDir: 'C:\\Work Space\\sub\\r', project: 'C:\\Work Space\\sub\\a.json' }, ...run])
   // A project the line does not show is left out; the Kit reads it from the run.
   assert.deepEqual(ps('foreach ($f in Get-ChildItem *.json) { os-optics project run $f.FullName --out-dir run }'), [{ runDir: 'C:\\Work Space\\run' }])
   // A folder the line does not show names no run.
   for (const command of [
     'os-optics project run p.json --out-dir $env:OUT', 'os-optics project run p.json --out-dir $out', 'os-optics project run p.json --out-dir "$(Get-Date)"',
     '$out = Get-Content dir.txt; os-optics project run p.json --out-dir $out', "$out = 'a'; $out += 'b'; os-optics project run p.json --out-dir $out",
+    // Which way the text went, it does not show.
+    "if ($a) { $out = 'a' } else { $out = 'b' }; os-optics project run p.json --out-dir $out", "$out = 'a'; try { $out = 'b' } catch { }; os-optics project run p.json --out-dir $out", 'if ($a) { cd sub }; os-optics project run p.json --out-dir run',
+    "$i = 0; while ($i -lt 3) { os-optics project run p.json --out-dir \"r$i\"; $i++ }",
     'cd $env:TEMP; os-optics project run p.json --out-dir run', "'os-optics project run p.json --out-dir run'",
     "@'\nos-optics project run p.json --out-dir run\n'@ | Set-Content x.ps1", 'foreach ($i in 1..9999) { os-optics project run p.json --out-dir "r$i" }',
   ]) assert.deepEqual(ps(command), [], command)
@@ -148,6 +155,7 @@ test('bash: runs behind other words, continued lines, here-documents, comments, 
     'nohup nice -n 5 os-optics project run p.json --out-dir r > r.log 2>&1',
     'env A=1 B=2 os-optics project run p.json --out-dir r',
     'uv run os-optics project run p.json --out-dir r',
+    'pushd sub && ls; popd; os-optics project run p.json --out-dir r',
     'os-optics project run p.json \\\n  --progress none \\\n  --out-dir r',
     'timeout 600 os-optics project run p.json \\\r\n  --out-dir \\\r\n  r',
     `cat > p.json <<'EOF'\n${document}\nEOF\nos-optics project run p.json --out-dir r`,
