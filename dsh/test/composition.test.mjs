@@ -109,6 +109,10 @@ for (const { profile, groups } of CASES) {
       assert.equal(preset.sandbox, row(baseRows, 'permission').config.presets[name].sandbox, `preset ${name} keeps its sandbox`)
     }
 
+    // The runtime uploads session logs to DeepSeek by default; no OS Optics profile does.
+    assert.equal(isDisabled(row(baseRows, 'session-log-deepseek')), false)
+    assert.equal(isDisabled(row(rows, 'session-log-deepseek')), true)
+
     // Account sign-in is omitted unless opted in; DeepSeek API-key access and the
     // credential store stay either way.
     const account = groups.includes('optionalAccount')
@@ -131,6 +135,9 @@ for (const { profile, groups } of CASES) {
       // A patch row replaces the whole config, so any other value the runtime's row sets must survive unchanged.
       assert.deepEqual(row(rows, 'ui-settings-models').config, { ...row(baseRows, 'ui-settings-models').config, credentialOnboarding: false },
         'the automatic credential step is off and the rest of the Models row is the runtime\'s')
+      // A computer with no network still reaches its own Host; whatever else the runtime's row sets survives.
+      const connection = row(baseRows, 'connection')
+      assert.deepEqual(row(rows, 'connection'), { ...connection, config: { ...connection.config, recovery: { followBrowserNetwork: false } } })
     }
 
     const lan = groups.includes('lanOnly')
