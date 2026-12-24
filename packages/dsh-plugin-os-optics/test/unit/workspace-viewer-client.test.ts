@@ -66,3 +66,21 @@ test('a Host without the route leaves the status unknown (the pane keeps its own
   await h.settle()
   assert.equal(h.calls.length, 1)
 })
+
+test('retry asks the Host once to have the launcher try again, and then follows the start closely', async () => {
+  const h = harness([{ service: 'running', state: 'failed', code: 'VIEWER_FAILED' }, { service: 'running', state: 'requested' }, { service: 'running', state: 'running' }])
+  h.lease.retry() // nothing is shown yet
+  assert.equal(h.calls.length, 0)
+  h.lease.focus({ workspacePath: '/p/w1' })
+  await h.settle()
+  const renewal = h.timers.at(-1)!
+  assert.equal(renewal.ms, LEASE_RENEW_MS)
+  h.lease.retry()
+  await h.settle()
+  assert.equal(renewal.cleared, true)
+  assert.deepEqual(h.calls.at(-1)!.body, { workspace_path: '/p/w1', holder: 'holder-test-1', want: true, retry: true })
+  assert.deepEqual(h.lease.status.getSnapshot(), { workspacePath: '/p/w1', service: 'running', state: 'requested' })
+  assert.equal(h.timers.at(-1)!.ms, LEASE_POLL_MS)
+  h.timers.at(-1)!.fn(); await h.settle()
+  assert.equal('retry' in h.calls.at(-1)!.body, false)
+})
