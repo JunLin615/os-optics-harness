@@ -38,7 +38,7 @@ function patchedRunner(t) {
   return join(folder, 'src', 'runner.ts')
 }
 
-test('a read-only PowerShell keeps its full language and UTF-8 output, and may still write nothing but its own temporary files', {
+test('a read-only PowerShell keeps its full language and UTF-8 output, and may still write nothing', {
   skip: process.platform !== 'win32' ? 'Windows only' : !existsSync(PUBLISHED) ? 'the workbench plugin is not installed' : false,
 }, (t) => {
   const runner = patchedRunner(t)
@@ -59,12 +59,10 @@ test('a read-only PowerShell keeps its full language and UTF-8 output, and may s
   const before = shell('$ExecutionContext.SessionState.LanguageMode', 'read-only', join(PUBLISHED, 'lib', 'runner.js'))
   assert.equal(before.stdout.trim(), 'ConstrainedLanguage', 'the published runner: when this changes, the patch can go')
 
-  const after = shell("$ExecutionContext.SessionState.LanguageMode; (Get-ChildItem -Name); $env:TEMP; $env:TMP; [System.IO.Path]::GetExtension('a.b')")
+  const after = shell("$ExecutionContext.SessionState.LanguageMode; (Get-ChildItem -Name); $env:TEMP; $env:TMP; (Get-FileHash 说明.txt).Algorithm; @(Get-ChildItem env:OSO_AMBIENT*).Count; $ExecutionContext.SessionState.LanguageMode")
   assert.equal(after.status, 0, after.stderr)
   assert.equal(after.stderr, '', 'no preamble error')
-  const [language, name, own, tmp, extension] = after.stdout.trim().split(/\r?\n/)
-  assert.deepEqual([language, name, tmp, extension], ['FullLanguage', '说明.txt', own, '.b'])
-  assert.ok(own.startsWith(join(temp, 'dsh-ps-')), own)
+  assert.deepEqual(after.stdout.trim().split(/\r?\n/), ['FullLanguage', '说明.txt', temp, temp, 'SHA256', '0', 'FullLanguage'])
   assert.deepEqual(readdirSync(temp).filter(entry => entry.startsWith('dsh-ps-')), [], 'the folder goes with the command')
 
   const seven = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe')
@@ -75,17 +73,17 @@ test('a read-only PowerShell keeps its full language and UTF-8 output, and may s
     assert.deepEqual([done.stdout.trim().split(/\r?\n/), done.stderr], [['FullLanguage', '说明.txt'], ''])
   }
 
-  // What stays refused: the workspace, the temp root, folders in its own temp.
+  // What stays refused: the workspace and temp, also for the programs the command starts.
   const writes = shell([
-    ['workspace', '(Join-Path $PWD new.txt)'], ['existing', '(Join-Path $PWD 说明.txt)'], ['root', `'${join(temp, 'new.txt')}'`], ['own', '(Join-Path $env:TEMP new.txt)'],
+    ['workspace', '(Join-Path $PWD new.txt)'], ['existing', '(Join-Path $PWD 说明.txt)'], ['temp', '(Join-Path $env:TEMP new.txt)'],
   ].map(([label, path]) => `try { [IO.File]::WriteAllText(${path}, 'y'); '${label} written' } catch { '${label} refused' }`).join('; ')
     + "; try { [void][IO.Directory]::CreateDirectory((Join-Path $env:TEMP sub)); 'folder written' } catch { 'folder refused' }")
-  assert.deepEqual(writes.stdout.trim().split(/\r?\n/), ['workspace refused', 'existing refused', 'root refused', 'own written', 'folder refused'])
+  assert.deepEqual(writes.stdout.trim().split(/\r?\n/), ['workspace refused', 'existing refused', 'temp refused', 'folder refused'])
   assert.deepEqual(readdirSync(workspace), ['说明.txt'])
   assert.equal(readFileSync(join(workspace, '说明.txt'), 'utf8'), 'x')
   assert.deepEqual(readdirSync(temp).filter(entry => entry !== 'dsh-acl-locks'), [])
 
-  // Python before the `TMP_MAX` limit looks for a free name for ever in a temp where it may make files but no folders.
+  // Python may look for a free name for ever in a temp that takes files but no folders.
   if (spawnSync('python', ['-c', ''], { timeout: 60_000 }).status === 0) {
     const python = shell('python -c "import sys, tempfile; print(sys.version); tempfile.mkdtemp()"; exit $LASTEXITCODE')
     assert.deepEqual([python.status, /No usable temporary directory/.test(python.stderr)], [1, true], `${python.error}`)
