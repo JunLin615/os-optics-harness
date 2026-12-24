@@ -288,10 +288,10 @@ function publisherIn(options: Partial<RunPublishOptions> & { answer?: string; de
     listeners: [] as ((event: any) => void)[],
     get: (id: string) => jobs.views.get(id) ?? { id, status: 'running' },
     events: { subscribe: (_filter: unknown, listener: (event: any) => void) => { jobs.listeners.push(listener) } },
-    end: (id: string, status: string, exitCode?: number) => {
+    end: (id: string, status: string, exitCode?: number, cause = 'producer') => {
       const job = { id, status, ...(exitCode === undefined ? {} : { exitCode }) }
       jobs.views.set(id, job)
-      for (const listener of jobs.listeners) listener({ type: 'settled', job })
+      for (const listener of jobs.listeners) listener({ type: 'settled', job, cause })
     },
   }
   const publisher = installRunPublish({
@@ -525,13 +525,31 @@ test('a run that goes on in the background is published when its job ends', asyn
   // Started there, and ended before the call's result came.
   await p.run(command, { value: { kind: 'background', jobId: 'bash-2', exitCode: undefined }, during: () => { writeRun(r); p.jobs.end('bash-2', 'completed', 0) } })
   assert.equal(handed(p.dir).length, 2)
-  // Stopped, failed, or without a new run: nothing.
-  for (const [id, status, exit, write] of [['bash-3', 'killed', undefined, true], ['bash-4', 'completed', 3, true], ['bash-5', 'completed', 0, false]] as const) {
+  // Failed, or without a new run: nothing.
+  for (const [id, status, exit, write] of [['bash-3', 'killed', undefined, false], ['bash-4', 'completed', 3, true], ['bash-5', 'completed', 0, false]] as const) {
     await p.run(command, { value: { kind: 'background', jobId: id, exitCode: undefined } })
     if (write) writeRun(r)
     p.jobs.end(id, status, exit)
     await p.publisher.idle()
   }
+  assert.equal(handed(p.dir).length, 2)
+})
+
+test('of a stopped job the completed runs are published, and nothing while the app closes', async () => {
+  const p = publisherIn()
+  const [done, cut, contract] = ['done', 'cut', 'contract'].map(name => join(p.ws, name)) as [string, string, string]
+  const command = 'for r in done cut; do os-optics project run p.json --out-dir $r; done; os-optics project run p.json --status-contract aggregate --out-dir contract'
+  await p.run(command, { value: { kind: 'promoted', jobId: 'bash-1', exitCode: undefined } })
+  writeRun(done)
+  writeRun(cut, 'PARTIAL')
+  writeRun(contract)
+  p.jobs.end('bash-1', 'killed', undefined, 'kill')
+  await p.publisher.idle()
+  assert.deepEqual(handed(p.dir), [done, contract])
+  await p.run(command, { value: { kind: 'promoted', jobId: 'bash-2', exitCode: undefined } })
+  writeRun(done)
+  p.jobs.end('bash-2', 'killed', undefined, 'teardown')
+  await p.publisher.idle()
   assert.equal(handed(p.dir).length, 2)
 })
 

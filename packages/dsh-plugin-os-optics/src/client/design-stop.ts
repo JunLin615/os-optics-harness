@@ -42,6 +42,8 @@ export type DesignStopView =
     readonly stoppedHelpers: number | undefined
     /** When the Host recorded the stop (a durable stop names it; absent from an earlier Host). */
     readonly stoppedAt?: string | undefined
+    /** Background jobs of the conversation that still run (absent: none). */
+    readonly backgroundJobs?: number
   }
 
 /**
@@ -96,6 +98,7 @@ export function designStopView(status: StatusWithTime | undefined, stop: DesignS
     return {
       state: 'stopped', rootSessionId: status.rootSessionId, stoppedHelpers: lastStop?.counts.stopped,
       ...(status.stoppedAt === undefined ? {} : { stoppedAt: status.stoppedAt }),
+      ...((status.backgroundJobs ?? 0) > 0 ? { backgroundJobs: status.backgroundJobs! } : {}),
     }
   }
   return HIDDEN
@@ -327,7 +330,7 @@ export function installDesignStopClient(faces: DesignStopClientFaces): DesignSto
 
 export type DesignStopT = (key: keyof DesignStopDict) => string
 
-export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount', n: number): string =>
+export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount' | 'stop.background', n: number): string =>
   t(`${base}.${n === 1 ? 'one' : 'other'}` as keyof DesignStopDict).replace('{n}', String(n))
 
 /** The bar's sentence for a view (exported for tests). */

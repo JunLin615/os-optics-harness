@@ -243,6 +243,41 @@ test('honest outcomes: a refused interrupt is failed, one still running after th
   assert.equal(status.stopped, true)
 })
 
+test('a command moved to the background at its time limit is stopped; one started there on purpose keeps running and is counted', async () => {
+  const rt = runtime()
+  const log = (...calls: [callId: string, args: string, jobId?: string][]) => async () => calls.flatMap(([callId, args, jobId]) => [
+    { type: 'tool/call', data: { callId, name: 'bash', arguments: args } },
+    ...(jobId === undefined ? [] : [{ type: 'job/registered', data: { jobId, toolCall: { callId } } }]),
+  ])
+  const started = '{"command":"os-optics-kit view","run_in_background":true}'
+  const ordinary = '{"command":"python optimize.py"}'
+  // `c1` numbers its calls anew in every turn: the job belongs to the call just before it.
+  Object.assign(rt.agent('lead').session, { readEvents: log(['call_0', started, 'view'], ['call_1', '{oops', 'odd']) })
+  Object.assign(rt.child('lead', 'c1').session, { readEvents: log(['call_0', started], ['call_0', ordinary, 'moved'], ['call_1', ordinary, 'stuck']) })
+  rt.agent('other')
+  const jobs = [
+    { id: 'view', kind: 'bash', owner: 'lead', status: 'running' }, { id: 'odd', kind: 'bash', owner: 'lead', status: 'running' },
+    { id: 'moved', kind: 'bash', owner: 'c1', status: 'running' }, { id: 'stuck', kind: 'pwsh', owner: 'c1', status: 'running' },
+    { id: 'old', kind: 'bash', owner: 'c1', status: 'completed' }, { id: 'nobody', kind: 'bash', status: 'running' },
+    { id: 'foreign', kind: 'bash', owner: 'other', status: 'running' },
+  ]
+  const killed: string[] = []
+  const deps: StopDeps = { ...rt.deps, jobs: {
+    list: caller => jobs.filter(j => j.owner === undefined || j.owner === caller),
+    kill: (id, caller) => {
+      if (id === 'stuck') throw new Error('refused')
+      killed.push(`${caller} ${id}`)
+      jobs.find(j => j.id === id)!.status = 'killed'
+    },
+  } }
+  assert.equal((await stopDesign(deps, 'lead')).status, 200)
+  assert.deepEqual(killed, ['c1 moved'])
+  const after = (await designStatus(deps, 'lead')).body
+  assert.equal((after as DesignStatusAnswer).backgroundJobs, 3)
+  const view = designStopView(parseDesignStopAnswer(after) as DesignStatusAnswer, undefined, false, false)
+  assert.equal((view as { backgroundJobs?: number }).backgroundJobs, 3, 'the bar says so')
+})
+
 test('only a conversation\'s own lead can be stopped: a helper id or an unknown id is refused and nothing stops', async () => {
   const rt = runtime()
   rt.agent('lead')

@@ -14,16 +14,20 @@
  * - a second stop is idempotent; a helper's id is refused (`not-a-root`);
  * - the user's next message to the lead continues the design: the held result and the queued message are read then.
  *
+ * Then, in another conversation, commands that outlive their calls: those moved to the background at their time limit
+ * (the lead's and a helper's) end with their child processes, one started in the background on purpose goes on.
+ *
  * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it.
  */
 import { after, before, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
-import { sh, SHELL } from '../support/agent-shell.ts'
+import { program, sh, SHELL } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
@@ -36,7 +40,7 @@ interface Runtime {
   cookie: string
   api(namespace: string, method: string, request?: unknown, options?: { args?: unknown }): Promise<any>
   registration: { workspace: { workspaceId: string } }
-  addWorkspace(options: { name: string }): Promise<{ workspaceId: string }>
+  addWorkspace(options: { name: string }): Promise<{ workspaceId: string; path: string }>
   sessionTrace(sessionId: string): Rec[]
   childTraces(sessionId: string): { sessionId: string; parentSessionId: string; trace: Rec[] }[]
   waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number }): Promise<Rec[]>
@@ -195,6 +199,41 @@ describe('Stop all work in this conversation in the product composition', { time
     assert.ok(read.includes('QUEUED-BY-USER'), 'the queued message was kept and is read now')
     assert.ok(read.includes('SLEEPER') || read.includes('sleeper'), `the helper's held result is read now: ${read.slice(0, 2000)}`)
     assert.equal((await route(rt, 'status', lead)).body.stopped, false)
+  })
+
+  test('a command moved to the background at its time limit ends with its child process; one started there on purpose goes on', async () => {
+    const { workspaceId, path: dir } = await rt.addWorkspace({ name: 'moved-commands' })
+    const { sessionId: lead } = await rt.api('session', 'create', { workspaceId, agentPreset: LEAD_PRESET })
+    // A shell command whose child process, not the command itself, writes the marks.
+    const mark = (name: string): string => join(dir, name)
+    writeFileSync(join(dir, 'mark.mjs'), "import { appendFileSync } from 'node:fs'\nsetInterval(() => appendFileSync(process.argv[2], '.'), 100)\n")
+    writeFileSync(join(dir, 'work.mjs'), "import { spawn } from 'node:child_process'\nimport { join } from 'node:path'\n"
+      + "spawn(process.execPath, [join(import.meta.dirname, 'mark.mjs'), process.argv[2]], { stdio: 'ignore' })\nsetInterval(() => {}, 1000)\n")
+    const work = (name: string, extra: Record<string, unknown>) =>
+      sh(`${program(process.execPath)} "${join(dir, 'work.mjs')}" "${mark(name)}"`, extra)
+    const size = (name: string): number => (existsSync(mark(name)) ? statSync(mark(name)).size : 0)
+    const child = scriptMarker({ steps: [[work('helper', { timeoutMs: 2000 })], [sh('sleep 300')]], final: 'HELPER DONE.' })
+    await prompt(rt, lead, `Optimize. ${scriptMarker({
+      steps: [[{ tool: 'subagent', args: { description: 'Team helper optimizer', name: 'optimizer', agent_preset: 'os-optics-commander', prompt: `Optimize. ${child}` } }],
+        [work('viewer', { run_in_background: true })], [work('lead', { timeoutMs: 2000 })], [sh('sleep 300')]],
+      final: 'LEAD DONE.',
+    })}`)
+    const names = ['helper', 'viewer', 'lead']
+    await until(() => [rt.sessionTrace(lead), ...rt.childTraces(lead).map(c => c.trace)],
+      traces => traces.filter(t => t.some(r => r.type === 'tool/call' && r.data?.arguments?.includes('sleep 300'))).length === 2, 'both went on to their next command')
+    await until(() => names.map(size), sizes => sizes.every(n => n > 0), 'all three commands work')
+
+    const stop = await route(rt, 'stop', lead)
+    assert.equal(stop.body.root, 'stopped', JSON.stringify(stop.body))
+    const after = await until(() => route(rt, 'status', lead), s => s.body.backgroundJobs === 1, 'only the job started on purpose still runs', 30_000)
+    assert.equal(after.body.stopped, true)
+    const before = names.map(size)
+    await until(() => size('viewer'), n => n > before[1]!, 'the job started on purpose still works')
+    await new Promise(r => setTimeout(r, 1000))
+    assert.deepEqual([size('helper'), size('lead')], [before[0], before[2]], 'the child processes ended too')
+    // The next message starts from the truth: the lead is told that its command was stopped.
+    await prompt(rt, lead, 'CONTINUE-BY-USER: carry on.')
+    await until(() => userTexts(rt.sessionTrace(lead), 0).join('\n'), texts => /the user stopped all work in this conversation/.test(texts), 'the lead reads that its command was stopped')
   })
 
   test('Harness #38: Stop, then Stop and archive, undo and reopen: the stop holds, no observer wake, never a completed design', async () => {

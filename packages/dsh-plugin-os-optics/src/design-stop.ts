@@ -27,8 +27,10 @@
  *    a conversation), collects its helpers from the parent-owned catalogs (`subagents.listDescendants`) and the live
  *    Agents whose subagent ancestry leads to it, interrupts every running helper deepest first with the runtime's user
  *    interrupt (`subagents.interrupt(id, { kind: 'user' })`, what the helper's own Stop button calls), stops the lead
- *    with the user's own Stop, waits a few seconds for them to end, and answers per helper. Background jobs and
- *    schedules are not touched: they make no model request, and a job such as the Kit Viewer is the user's to keep.
+ *    with the user's own Stop, waits a few seconds for them to end, and answers per helper. A shell command that began
+ *    as an ordinary call and that the shell tool moved to the background at its time limit is stopped too
+ *    (`stopMovedCommands`). Jobs started in the background on purpose and schedules are not touched: they make no
+ *    model request, and a job such as the Kit Viewer is the user's to keep; the status says how many still run.
  *    Their completion notices wake nothing while the record holds. Unrelated conversations are never touched.
  * 4. **The route** (`design-stop-contract.ts`): one exact route on the runtime's authenticated `/api` channel.
  */
@@ -227,11 +229,13 @@ export function isDesignStopped(rootSessionId: string): boolean {
 // ---- runtime shapes (the subset this module uses) ----
 
 interface Header { readonly id?: string; readonly origin?: string; readonly parentSession?: string }
+/** One event of a Session's log. */
+interface LogEvent { readonly type: string; readonly data?: unknown }
 interface UserMessageLike { readonly id: string; readonly source?: { readonly kind?: unknown } }
 export interface StopAgent {
   readonly id: string
   readonly status: string
-  readonly session: { readonly header: Header }
+  readonly session: { readonly header: Header; readEvents?(): Promise<readonly LogEvent[]> }
   readonly inbox: {
     readonly nextTurn: readonly UserMessageLike[]
     readonly nextStep: readonly UserMessageLike[]
@@ -248,6 +252,8 @@ interface DescendantEntry {
   readonly name?: string
   readonly label?: string
 }
+/** A background job as the runtime shows it (`dsh-jobs` `JobView`). */
+interface JobLike { readonly id: string; readonly kind: string; readonly owner?: string; readonly status: string }
 export interface StopDeps {
   readonly agents: { get(id: string): StopAgent | undefined; list(): readonly StopAgent[] }
   readonly subagents: {
@@ -259,6 +265,8 @@ export interface StopDeps {
   readonly sessions?: { get(id: string): { readonly header: Header } | undefined }
   /** Stored Sessions (to tell a stored helper id from an unknown one). */
   readonly persistence?: { stat(id: string): Promise<{ readonly header?: Header } | undefined> }
+  /** The runtime's background jobs, when it has them. */
+  readonly jobs?: { list(caller: string): readonly JobLike[]; kill(id: string, caller: string, reason: string): unknown }
   readonly stops: DesignStops
   readonly settleMs?: number
   readonly sleep?: (ms: number) => Promise<void>
@@ -340,6 +348,53 @@ const inboxIds = (agent: StopAgent | undefined): string[] =>
   agent === undefined ? [] : [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(m => m.id).filter(id => typeof id === 'string')
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 300)
 
+/** The jobs of one agent that have not ended (the runtime lists unowned jobs to every caller). */
+const liveJobs = (deps: StopDeps, owner: string): JobLike[] => (deps.jobs?.list(owner) ?? [])
+  .filter(job => job.owner === owner && (job.status === 'running' || job.status === 'stopping'))
+
+/** The shell tools: they wait for a command and move it to the background at its time limit. */
+const SHELLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
+
+/**
+ * The jobs in an agent's log that began as an ordinary shell call. The runtime's job does not say how it was started,
+ * but the log names the call that created it, and only a call that asks for the background says `run_in_background`.
+ */
+function ordinaryJobs(events: readonly LogEvent[]): Set<string> {
+  // Some models number their calls anew in every turn: a job belongs to the last call of that id before it.
+  const calls = new Map<unknown, unknown>()
+  const ordinary = new Set<string>()
+  for (const { type, data } of events) {
+    if (type === 'tool/call') {
+      const call = data as { callId?: unknown; arguments?: unknown }
+      calls.set(call.callId, call.arguments)
+    } else if (type === 'job/registered') {
+      const job = data as { jobId: string; toolCall?: { callId?: unknown } }
+      const text = calls.get(job.toolCall?.callId)
+      if (typeof text !== 'string') continue
+      try {
+        if ((JSON.parse(text) as { run_in_background?: unknown } | null)?.run_in_background !== true) ordinary.add(job.jobId)
+      } catch { /* not known: left alone */ }
+    }
+  }
+  return ordinary
+}
+
+/** Stop the commands of these agents that went on in the background only because they passed their time limit. */
+async function stopMovedCommands(deps: StopDeps, owners: readonly string[]): Promise<void> {
+  const shells = (owner: string): JobLike[] => liveJobs(deps, owner).filter(job => SHELLS.has(job.kind) && job.status === 'running')
+  await Promise.all(owners.map(async (owner) => {
+    if (shells(owner).length === 0) return
+    // One that cannot be stopped is counted as still running (`backgroundJobs`).
+    try {
+      const ordinary = ordinaryJobs(await deps.agents.get(owner)?.session.readEvents?.() ?? [])
+      for (const job of shells(owner)) {
+        if (!ordinary.has(job.id)) continue
+        try { deps.jobs!.kill(job.id, owner, 'the user stopped all work in this conversation') } catch { /* it still runs */ }
+      }
+    } catch { /* no log to tell by */ }
+  }))
+}
+
 /**
  * The conversation's state for the workbench.
  * @returns the answer, or a refusal with its HTTP status.
@@ -348,7 +403,8 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
   Promise<{ status: 200; body: DesignStatusAnswer } | { status: number; body: DesignStopError }> {
   const root = await resolveRoot(deps, rootSessionId)
   if (root.kind === 'error') return { status: root.status, body: root.body }
-  const active = deepestFirst((await membersOf(deps, rootSessionId)).filter(m => running(m.agent)))
+  const members = await membersOf(deps, rootSessionId)
+  const active = deepestFirst(members.filter(m => running(m.agent)))
   const stoppedAt = deps.stops.stoppedAt(rootSessionId)
   return {
     status: 200,
@@ -356,7 +412,10 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
       schema: DESIGN_STOP_SCHEMA, v: 1, kind: 'status', rootSessionId, rootRunning: running(root.agent),
       active: active.slice(0, DESIGN_STOP_MAX_ROWS).map(helperRow), activeCount: active.length,
       stopped: deps.stops.isStopped(rootSessionId),
-      ...(stoppedAt === undefined ? {} : { stoppedAt: new Date(stoppedAt).toISOString() }),
+      ...(stoppedAt === undefined ? {} : {
+        stoppedAt: new Date(stoppedAt).toISOString(),
+        backgroundJobs: [rootSessionId, ...members.map(m => m.id)].reduce((n, id) => n + liveJobs(deps, id).length, 0),
+      }),
     },
   }
 }
@@ -396,6 +455,7 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
       rootError = errorText(error)
     }
   }
+  await stopMovedCommands(deps, [rootSessionId, ...members.map(m => m.id)])
 
   // Wait (bounded) for what was stopped to end, and for any member a late wake set running (its step is gated, so it
   // ends at once); whatever still runs then is reported as `stopping`, never as stopped.
@@ -501,6 +561,7 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
       subagents: child.subagents,
       sessions: ctx.get('sessions') as StopDeps['sessions'],
       persistence: ctx.get('sessionPersistence') as StopDeps['persistence'],
+      jobs: ctx.get('jobs') as StopDeps['jobs'],
       stops,
     })
     const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
