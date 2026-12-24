@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import {
   CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_GRACE_STEPS, CORRECTIVE_KIND, CORRECTIVE_LABEL, FIRST_MESSAGE_SOURCE, NOTICE_KINDS, REVIEW_CHECK_KIND,
   STAFF_PRESET, bindingOf, checkpointText, conversationFocus, ownKitHelp, childFailedText, classify, correctiveDecision, correctiveText, dispatchDecision,
-  PACKAGED_KIT_PREFIX, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
+  PACKAGED_KIT_PREFIX, boundedProcess, branchesOf, commitsBoundSolution, deliveredProject, deliveryTarget, findOnPath, kitAnswer, kitLacksCommand, kitProcessEnv, limitReason, resolveKitCommand, runKitProcess, limitText, presetChoices, installTeamObserver, isolationDenial, journalFacts,
   finalAnswer, recordedEnd, turnFinalAnswer, reviewCheckText, storedShellCalls, targetsVerdict, wantsCheckpoint, type BoundHelper, type CorrectiveFacts,
   type BindingSource, type CorrectiveLimit, type KitRun, type ObserverContext, type ObserverOptions, type ShellCall, type Signal,
 } from '../../src/team-observer.ts'
@@ -2458,4 +2458,14 @@ test('FAREMA initial reviewer history access follows the assigned kind and timin
       arguments: { command: 'os-optics-kit team status' } })
     assert.equal(decision.kind, expected, JSON.stringify(trial.effective))
   }
+})
+
+test('a Kit call that is stopped for taking too long says so', async () => {
+  const run = (code: string, timeoutMs: number, maxBuffer?: number) => boundedProcess(timeoutMs, maxBuffer)(process.execPath, ['-e', code], { cwd: process.cwd(), env: process.env })
+  const late = await run('process.stderr.write("warming up"); setTimeout(() => {}, 60_000)', 1_000)
+  assert.notEqual(late.exit, 0)
+  assert.equal(late.stderr.split('\n').at(-1), 'it took longer than 1 s and was stopped')
+  // Neither its own exit nor too much output is taken for a time limit.
+  assert.deepEqual(await run('process.stderr.write("no"); process.exitCode = 4', 60_000), { exit: 4, stdout: '', stderr: 'no' })
+  assert.ok(!(await run('process.stdout.write("x".repeat(100)); setTimeout(() => {}, 60_000)', 60_000, 10)).stderr.includes('longer'))
 })
