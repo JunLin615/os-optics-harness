@@ -133,6 +133,19 @@ export function modelCardState(route: RouteView, defaultChosen: boolean | undefi
   return route.state
 }
 
+/**
+ * The model a conversation uses for its next step, when a route can serve it now.
+ * @param selection - the conversation's `modelSelection` projection.
+ * @param groups - the routes that can serve a model now.
+ * @returns the model, or undefined when it has none of its own or its route is gone.
+ */
+export function usableSelection(selection: unknown, groups: readonly ModelGroup[]): { provider: string; model: string } | undefined {
+  const next = (selection as { next?: { provider?: unknown; model?: unknown } | null } | undefined)?.next
+  const group = groups.find(g => g.id === next?.provider)
+  const model = group?.models.find(m => m.id === next?.model)
+  return group === undefined || model === undefined ? undefined : { provider: group.id, model: model.id }
+}
+
 /** What an undo's result says about the model for new chats (see {@link undoModelLine}). */
 export type UndoModelLine =
   /** The launcher reported that the undo left a default it made unusable, and the live default is still that one. */
