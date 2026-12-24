@@ -131,6 +131,28 @@ test.describe('the product composition', () => {
   })
   test.afterAll(async () => { await product?.stop() })
 
+  test('a request the policy refuses is not shown, to the agent or the person, as the user refusing', async ({ page }) => {
+    const sessionId = await openWorkbench(page, product)
+    const script = scriptMarker({
+      steps: [
+        [{ tool: 'plugin_manager', args: { action: 'list_plugins' } }],
+        [sh('echo hi', { sandbox_permissions: 'danger-full-access', justification: 'To print it.' })],
+      ],
+      final: 'MOCK-FINAL: went on without them.',
+    })
+    await submitBrief(page, `List what is installed. ${script}`)
+    const body = page.locator('[data-os-optics-chat-body]')
+    await expect(body).toContainText('MOCK-FINAL: went on without them.', { timeout: 60_000 })
+    const results = product.sessionTrace(sessionId).filter(r => r.type === 'tool/result').slice(-2).map(r => r.data?.message?.content?.[0]?.text)
+    expect(results).toEqual([NOBODY_ASKED_TOOL, NOBODY_ASKED])
+    // The person who opens the steps reads the same words.
+    const folded = body.locator('button[aria-expanded="false"]:not([aria-haspopup])')
+    while (await folded.count() > 0) await folded.first().click()
+    await expect(body).toContainText(NOBODY_ASKED_TOOL)
+    await expect(body).toContainText(NOBODY_ASKED)
+    await expect(body).not.toContainText('user rejected')
+  })
+
   test('a brief whose lead has a helper calculate reaches its result with zero further human actions', async ({ page }, testInfo) => {
     test.setTimeout(180_000)
     let calculate = writeText('result.txt', 'stand-in', 'CALCULATED')
@@ -174,27 +196,5 @@ test.describe('the product composition', () => {
     else expect(answer).toMatch(/execution[^}]*COMPLETED/)
     const statuses = evidence.workbench.runStatusHistory.filter(s => s.sessionId === sessionId).map(s => s.status)
     expect(statuses).not.toContain('needs-input')
-  })
-
-  test('a request the policy refuses is not shown, to the agent or the person, as the user refusing', async ({ page }) => {
-    const sessionId = await openWorkbench(page, product)
-    const script = scriptMarker({
-      steps: [
-        [{ tool: 'plugin_manager', args: { action: 'list_plugins' } }],
-        [sh('echo hi', { sandbox_permissions: 'danger-full-access', justification: 'To print it.' })],
-      ],
-      final: 'MOCK-FINAL: went on without them.',
-    })
-    await submitBrief(page, `List what is installed. ${script}`)
-    const body = page.locator('[data-os-optics-chat-body]')
-    await expect(body).toContainText('MOCK-FINAL: went on without them.', { timeout: 60_000 })
-    const results = product.sessionTrace(sessionId).filter(r => r.type === 'tool/result').slice(-2).map(r => r.data?.message?.content?.[0]?.text)
-    expect(results).toEqual([NOBODY_ASKED_TOOL, NOBODY_ASKED])
-    // The person who opens the steps reads the same words.
-    const folded = body.locator('button[aria-expanded="false"]')
-    while (await folded.count() > 0) await folded.first().click()
-    await expect(body).toContainText(NOBODY_ASKED_TOOL)
-    await expect(body).toContainText(NOBODY_ASKED)
-    await expect(body).not.toContainText('user rejected')
   })
 })
