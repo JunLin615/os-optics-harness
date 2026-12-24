@@ -9,6 +9,6 @@
   },
   "scripts": {
     "check:pin": "node scripts/check-pin.mjs",
-    "test": "node --test --test-concurrency=1 'test/*.test.mjs'"
+    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\""
   }
 }

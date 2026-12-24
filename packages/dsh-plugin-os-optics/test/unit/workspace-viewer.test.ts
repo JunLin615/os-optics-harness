@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { ProjectLeases, leaseRequest } from '../../src/workspace-viewer.ts'
 import {
   LEASE_TTL_MS, VIEWER_REQUEST_MAX, VIEWER_REQUESTS_REL, VIEWER_REQUESTS_SCHEMA, VIEWER_STATUS_REL, VIEWER_STATUS_SCHEMA, samePlace,
@@ -161,14 +161,14 @@ test('a Host that adopted an earlier start\'s list writes it again once the new 
 test('the OS Optics workspace never takes a project slot: it keeps the launcher\'s own Viewer', async () => {
   const f = fixture()
   try {
-    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: '/data/workspace', workspaces: [] })
-    const registry = { get: () => undefined, resolveByPath: async (path: string) => ({ id: path === '/data/workspace' ? 'w0' : 'w1', path }) }
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: resolve('/data/workspace'), workspaces: [] })
+    const registry = { get: () => undefined, resolveByPath: async (path: string) => ({ id: path === resolve('/data/workspace') ? 'w0' : 'w1', path }) }
     const post = (path: string) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: JSON.stringify({ workspace_path: path, holder: 'holderAAAA', want: true }) })
-    const response = await leaseRequest(f.leases, registry, post('/data/workspace'))
+    const response = await leaseRequest(f.leases, registry, post(resolve('/data/workspace')))
     assert.deepEqual(await response.json(), { service: 'running', state: 'startup' })
     assert.equal(f.requests(), undefined)
-    await leaseRequest(f.leases, registry, post('/p/one'))
-    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+    await leaseRequest(f.leases, registry, post(resolve('/p/one')))
+    assert.deepEqual(f.requests()!.workspaces, [{ path: resolve('/p/one'), workspace_id: 'w1' }])
   } finally { f.done() }
 })
 
@@ -186,15 +186,15 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
     const registry = {
       get: () => undefined,
       resolveByPath: async (path: string) => {
-        if (path === '/p/missing') throw new Error('ENOENT')
-        return path === '/p/one/' || path === '/p/one' ? { id: 'w1', path: '/p/one' } : undefined
+        if (path === resolve('/p/missing')) throw new Error('ENOENT')
+        return resolve(path) === resolve('/p/one') ? { id: 'w1', path: resolve('/p/one') } : undefined
       },
     }
     const post = (body: unknown) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })
     let response = await leaseRequest(f.leases, registry, post({ workspace_path: '/p/one/', holder: 'holderAAAA', want: true, workspace_id: 'other' }))
     assert.equal(response.status, 200)
     assert.deepEqual((await response.json() as { service: string }).service, 'none')
-    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }]) // the record's spelling and id
+    assert.deepEqual(f.requests()!.workspaces, [{ path: resolve('/p/one'), workspace_id: 'w1' }]) // the record's spelling and id
     for (const unknown of ['/etc', '/p/missing']) {
       response = await leaseRequest(f.leases, registry, post({ workspace_path: unknown, holder: 'holderAAAA', want: true }))
       assert.equal(response.status, 404)
@@ -204,7 +204,7 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
       assert.equal((await leaseRequest(f.leases, registry, post(bad))).status, 400)
     }
     assert.equal((await leaseRequest(f.leases, undefined, post({ workspace_path: '/p/one', holder: 'holderAAAA', want: true }))).status, 409)
-    assert.deepEqual(f.requests()!.workspaces, [{ path: '/p/one', workspace_id: 'w1' }])
+    assert.deepEqual(f.requests()!.workspaces, [{ path: resolve('/p/one'), workspace_id: 'w1' }])
     response = await leaseRequest(f.leases, registry, post({ workspace_path: '/p/one', holder: 'holderAAAA', want: false }))
     assert.equal(response.status, 200)
     assert.equal(f.requests(), undefined)
