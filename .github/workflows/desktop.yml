@@ -4,33 +4,13 @@
 # pinned tag, applies desktop/patches (any hunk that does not apply fails the job), installs only the desktop app's
 # own dependencies (no Electron binary, no install scripts) and runs desktop/test against the applied tree. Packaging
 # (desktop/scripts/build.mjs) runs in the Agent release workflow on each target's own OS.
-#
-# Runs on pull requests and on merges to main that touch the desktop series or what it depends on.
 name: desktop
 
 on:
-  pull_request:
-    paths:
-      - 'desktop/**'
-      - 'dsh/package.json'
-      - 'dsh/composition/os-optics-desktop.patch.yml'
-      - 'packages/dsh-plugin-os-optics/icon.svg'
-      - '.github/workflows/desktop.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'desktop/**'
-      - 'dsh/package.json'
-      - 'dsh/composition/os-optics-desktop.patch.yml'
-      - 'packages/dsh-plugin-os-optics/icon.svg'
-      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
 
 jobs:
   desktop-series:

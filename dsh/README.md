@@ -108,7 +108,7 @@ To make the change:
 3. `node scripts/check-runtime-pins.mjs --require-installed dsh --require-installed plugin` from the repository root. It also reports a plugin devDependency outside a runtime peer range and a Node floor below the runtime's.
 4. Read the regenerated layers' diff, fix the real failures of `npm test`, `npm run test:netns` and the plugin suites, and record behaviour that changed as "observed on <version>" where a test or document depends on it.
 5. If the desktop tag moved, rebase the desktop patch series onto it ([desktop/README.md, "Re-pinning and rebasing the series"](../desktop/README.md#re-pinning-and-rebasing-the-series)); `node desktop/scripts/check-pin.mjs` is its guard.
-6. Open one pull request for both packages and the desktop record; a change to either package runs both workflows, and both run the pin check.
+6. Open one pull request for both packages and the desktop record; the `workbench` and `model-access` workflows both run the pin check when you start them.
 
 The OS Optics Agent then moves what ships (its own `versions.lock.json` `dsh` and `harness` pins).
 

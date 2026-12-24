@@ -367,8 +367,8 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   `pnpm install --frozen-lockfile --ignore-scripts --filter @deepseek-ai/dsh-desktop` for the builder-config tests.
   Set `OSO_DESKTOP_UPSTREAM_GIT=<clone>` for the upstream-brand comparison, and `OSO_DESKTOP_REQUIRE_TREE=1` to turn
   skips into failures.
-- [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) runs on pull requests and merges to `main` that
-  touch the series. It checks the pin, fetches the tag, applies the series, installs the desktop app's own
+- [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) runs only when someone
+  starts it. It checks the pin, fetches the tag, applies the series, installs the desktop app's own
   dependencies (no Electron download, no install scripts) and runs `npm test` with the tree required. It does not
   build the app.
 - The smoke runs on Linux only:
