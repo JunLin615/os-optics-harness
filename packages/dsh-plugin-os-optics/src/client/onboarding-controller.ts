@@ -333,12 +333,18 @@ export function installOnboarding(ctx: Context, deps: OnboardingDeps): Onboardin
       if (target === undefined || conversation === undefined) navigation.startSession(target, options)
       else {
         // As `startSession` does it, except that a chat box that holds this draft already is only shown.
-        void navigation.openWorkspace(target, (sessionId) => {
+        const runtime = navigation
+        let refused = false
+        void runtime.openWorkspace(target, (sessionId) => {
           const binding = (ctx.sessions as unknown as ISessions).binding(sessionId)
-          if (binding === undefined) throw new Error('the conversation is not open')
-          if (holdsDraft(conversation.input.for(binding.ctx).state.getSnapshot().draft, prompt)) return
-          if (conversation.input.requestDraftInitialization(binding, options) === 'blocked') throw new Error('the chat box is busy')
-        }).catch((error: unknown) => { console.warn('[os-optics] draft not prepared', error) })
+          if (binding !== undefined && holdsDraft(conversation.input.for(binding.ctx).state.getSnapshot().draft, prompt)) return
+          refused = binding === undefined || conversation.input.requestDraftInitialization(binding, options) === 'blocked'
+          if (refused) throw new Error('the chat box takes no text now')
+        }).catch((error: unknown) => {
+          console.warn('[os-optics] draft not prepared', error)
+          // The runtime tries once more, or tells the user that the draft could not be prepared.
+          if (refused) runtime.startSession(target, options)
+        })
       }
       start.update(s => ({ ...s, open: false }))
       return 'drafted'

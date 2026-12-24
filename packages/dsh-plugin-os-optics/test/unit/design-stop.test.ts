@@ -282,6 +282,31 @@ test('a command moved to the background at its time limit is stopped; one starte
   assert.equal((view as { backgroundJobs?: number }).backgroundJobs, 3, 'the bar says so')
 })
 
+test('a Viewer that is open keeps running however it was started; a command that has not come to its Viewer yet is stopped', async () => {
+  const page = '{"kind":"viewer","url":"http://127.0.0.1:40123/"}\n'
+  const rows: [id: string, kind: 'bash' | 'pwsh', command: string, output: string, stopped: boolean][] = [
+    ['kit', 'bash', 'os-optics-kit view run --no-open', page, false],
+    ['quiet', 'bash', 'cd lens && os-optics-kit view run > view.log 2>&1', '', false],
+    ['windows', 'pwsh', '& "C:\\kit\\os-optics-kit.exe" view run', '', false],
+    ['engine', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', '{"view_kind": "optical", "url": "http://127.0.0.1:40124/x/"}', false],
+    ['calculating', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', 'running', true],
+    ['other-url', 'bash', 'python serve.py', page, true],
+    ['named', 'bash', 'grep -r "os-optics-kit view" .', '', true],
+  ]
+  const rt = runtime()
+  Object.assign(rt.agent('lead').session, { readEvents: async () => rows.flatMap(([id, , command]) => [
+    { type: 'tool/call', data: { callId: id, arguments: JSON.stringify({ command }) } },
+    { type: 'job/registered', data: { jobId: id, toolCall: { callId: id } } },
+  ]) })
+  const killed: string[] = []
+  await stopDesign({ ...rt.deps, jobs: {
+    list: () => rows.map(([id, kind]) => ({ id, kind, owner: 'lead', status: 'running' })),
+    kill: (id) => { killed.push(id) },
+    readAt: id => ({ chunks: [{ text: rows.find(row => row[0] === id)![3] }] }),
+  } }, 'lead')
+  assert.deepEqual(killed, rows.filter(row => row[4]).map(row => row[0]))
+})
+
 test('only a conversation\'s own lead can be stopped: a helper id or an unknown id is refused and nothing stops', async () => {
   const rt = runtime()
   rt.agent('lead')

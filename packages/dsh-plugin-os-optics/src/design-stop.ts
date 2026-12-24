@@ -29,13 +29,15 @@
  *    interrupt (`subagents.interrupt(id, { kind: 'user' })`, what the helper's own Stop button calls), stops the lead
  *    with the user's own Stop, waits a few seconds for them to end, and answers per helper. A shell command that began
  *    as an ordinary call and that the shell tool moved to the background at its time limit is stopped too
- *    (`stopMovedCommands`). Jobs started in the background on purpose and schedules are not touched: they make no
- *    model request, and a job such as the Kit Viewer is the user's to keep; the status says how many still run.
+ *    (`stopMovedCommands`). Jobs started in the background on purpose, an open Viewer (however it was started) and
+ *    schedules are not touched: they make no model request, and the page the user looks at is theirs to keep; the
+ *    status says how many jobs still run.
  *    Their completion notices wake nothing while the record holds. Unrelated conversations are never touched.
  * 4. **The route** (`design-stop-contract.ts`): one exact route on the runtime's authenticated `/api` channel.
  */
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { MAX_TOKENS, commandText, programArgs, segments, tokenize } from './command-line.ts'
 import { writeJsonAtomic } from './import-files.ts'
 import {
   DESIGN_STOP_MAX_ROWS, DESIGN_STOP_PATH, DESIGN_STOP_SCHEMA, STOP_OUTCOMES, parseDesignStopRequest,
@@ -269,7 +271,8 @@ export interface StopDeps {
   /** Stored Sessions (to tell a stored helper id from an unknown one). */
   readonly persistence?: { stat(id: string): Promise<{ readonly header?: Header } | undefined> }
   /** The runtime's background jobs, when it has them. */
-  readonly jobs?: { list(caller: string): readonly JobLike[]; kill(id: string, caller: string, reason: string): unknown }
+  readonly jobs?: { list(caller: string): readonly JobLike[]; kill(id: string, caller: string, reason: string): unknown
+    readAt?(id: string, from: number, caller: string): { readonly chunks: readonly { readonly text: string }[] } }
   readonly stops: DesignStops
   readonly settleMs?: number
   readonly sleep?: (ms: number) => Promise<void>
@@ -361,11 +364,12 @@ const SHELLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
 /**
  * The jobs in an agent's log that began as an ordinary shell call. The runtime's job does not say how it was started,
  * but the log names the call that created it, and only a call that asks for the background says `run_in_background`.
+ * @returns their command lines by job id.
  */
-function ordinaryJobs(events: readonly LogEvent[]): Set<string> {
+function ordinaryJobs(events: readonly LogEvent[]): Map<string, string> {
   // Some models number their calls anew in every turn: a job belongs to the last call of that id before it.
   const calls = new Map<unknown, unknown>()
-  const ordinary = new Set<string>()
+  const ordinary = new Map<string, string>()
   for (const { type, data } of events) {
     if (type === 'tool/call') {
       const call = data as { callId?: unknown; arguments?: unknown }
@@ -375,14 +379,31 @@ function ordinaryJobs(events: readonly LogEvent[]): Set<string> {
       const text = calls.get(job.toolCall?.callId)
       if (typeof text !== 'string') continue
       try {
-        if ((JSON.parse(text) as { run_in_background?: unknown } | null)?.run_in_background !== true) ordinary.add(job.jobId)
+        const args = JSON.parse(text) as { command?: unknown; run_in_background?: unknown } | null
+        if (args?.run_in_background !== true) ordinary.set(job.jobId, String(args?.command ?? ''))
       } catch { /* not known: left alone */ }
     }
   }
   return ordinary
 }
 
-/** Stop the commands of these agents that went on in the background only because they passed their time limit. */
+/**
+ * Whether a command shows a Viewer now: the Kit's or the Engine's `view` serves its page until it is stopped, and says
+ * the page's address once it is up. An agent often starts it as an ordinary call.
+ */
+function showsViewer(deps: StopDeps, job: JobLike, owner: string, command: string): boolean {
+  const { tokens, truncated } = tokenize(commandText(command, job.kind === 'pwsh'), MAX_TOKENS)
+  const commands = segments(tokens, truncated).map(s => s.words)
+  const views = (words: string[]): boolean => (programArgs(words, 'os_optics_kit') ?? programArgs(words, 'os_optics'))?.[0] === 'view'
+  if (!commands.some(views)) return false
+  // Nothing but the Viewer: its output may go to a file.
+  if (commands.every(words => views(words) || words[0] === 'cd')) return true
+  try {
+    return /"url": ?"http:\/\//.test((deps.jobs?.readAt?.(job.id, 0, owner).chunks ?? []).map(c => c.text).join(''))
+  } catch { return false }
+}
+
+/** Stop the commands of these agents that went on in the background only because they passed their time limit, but no open Viewer. */
 async function stopMovedCommands(deps: StopDeps, owners: readonly string[]): Promise<void> {
   const shells = (owner: string): JobLike[] => liveJobs(deps, owner).filter(job => SHELLS.has(job.kind) && job.status === 'running')
   await Promise.all(owners.map(async (owner) => {
@@ -391,7 +412,8 @@ async function stopMovedCommands(deps: StopDeps, owners: readonly string[]): Pro
     try {
       const ordinary = ordinaryJobs(await deps.agents.get(owner)?.session.readEvents?.() ?? [])
       for (const job of shells(owner)) {
-        if (!ordinary.has(job.id)) continue
+        const command = ordinary.get(job.id)
+        if (command === undefined || showsViewer(deps, job, owner, command)) continue
         try { deps.jobs!.kill(job.id, owner, 'the user stopped all work in this conversation') } catch { /* it still runs */ }
       }
     } catch { /* no log to tell by */ }
