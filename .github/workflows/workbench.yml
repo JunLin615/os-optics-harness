@@ -3,6 +3,12 @@ name: workbench
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'linux: everything below on Linux. windows: build, unit and integration tests on Windows. all: both.'
+        type: choice
+        options: [linux, windows, all]
+        default: linux
 
 permissions:
   contents: read
@@ -10,6 +16,7 @@ permissions:
 jobs:
   plan:
     name: plan
+    if: inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -105,6 +112,40 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
+
+  windows:
+    # What starts a process behaves differently on Windows: folder names, `.cmd` wrappers, line endings, file locks.
+    name: windows build, unit, integration
+    if: inputs.platform != 'linux'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/dsh-plugin-os-optics
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+          cache: npm
+          cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Integration tests (Kit parts skip)
+        if: success() || failure()
+        run: npm run test:integration
 
   browser:
     # Not after `checks`: the two run side by side, so a browser failure is known as early as a unit failure.
