@@ -200,7 +200,7 @@ nothing is pending. If that boundary was left out, the host has to report anothe
 Membership edits are never proposed. `membership` runs the Kit's replay and returns ledger positions, not member keys.
 `differences` lists facts on which the run and the ledger disagree, also a budget that is another one or not recorded.
 
-This needs a Kit with `node portfolio replay`. Without it the command answers `KIT_UNSUPPORTED`.
+This needs a Kit with `node portfolio replay` (0.10.0 or later). Without it the command answers `KIT_UNSUPPORTED`.
 
 ## Limits
 
