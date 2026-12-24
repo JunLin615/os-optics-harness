@@ -98,10 +98,12 @@ describe('PowerShell in a managed run', () => {
       assert.equal(rule(command, true)?.code, 'KIT_IN_BACKGROUND', command)
     }
     for (const command of ['cd w; & os-optics-kit node log', 'cd w && & os-optics-kit node log', 'ls & os-optics-kit node log', '$j = os-optics-kit optimize s.json &; $j | Receive-Job -Wait', 'os-optics-kit node log > a 2>&1', 'ls &']) assert.equal(rule(command, true), undefined, command)
-    for (const command of ['os-optics-kit node log &', 'cd w && nohup os-optics-kit optimize s.json > log 2>&1 &', 'os-optics-kit optimize s.json | tee log & echo started', '(cd w; os-optics-kit optimize s.json) &', 'bash -c "os-optics-kit optimize s.json" &', 'wait; os-optics-kit node log &']) {
+    for (const command of ['os-optics-kit node log &', 'cd w && nohup os-optics-kit optimize s.json > log 2>&1 &', 'os-optics-kit optimize s.json | tee log & echo started', '(cd w; os-optics-kit optimize s.json) &', 'bash -c "os-optics-kit optimize s.json" &', 'wait; os-optics-kit node log &',
+      '{ cd w; os-optics-kit optimize s.json; } &', 'for s in a b; do\n  if [ -f $s ]; then os-optics-kit optimize $s; fi\ndone > log 2>&1 &']) {
       assert.equal(rule(command, false)?.code, 'KIT_IN_BACKGROUND', command)
     }
-    for (const command of ['os-optics-kit optimize a.json & os-optics-kit optimize b.json & wait', 'os-optics-kit node log 2>&1 && ls', 'sleep 1 & os-optics-kit node log', 'os-optics-kit node log; ls &', 'os-optics-kit node log &> log', "os-optics-kit node commit p.json -m 'a & b'"]) assert.equal(rule(command, false), undefined, command)
+    for (const command of ['os-optics-kit optimize a.json & os-optics-kit optimize b.json & wait', 'os-optics-kit node log 2>&1 && ls', 'sleep 1 & os-optics-kit node log', 'os-optics-kit node log; ls &', 'os-optics-kit node log &> log', 'os-optics-kit node log |& tee log', 'os-optics-kit node log <&-',
+      'os-optics-kit node log; for s in a b; do sleep 1; done &', 'for s in a b; do os-optics-kit optimize $s & done; wait', "os-optics-kit node commit p.json -m 'a & b'"]) assert.equal(rule(command, false), undefined, command)
     assert.match(rule('os-optics-kit node log &', false, true)!.reason, /without the `&`/)
     assert.equal(rule('os-optics-kit optimize s.json &', false, true)!.code, 'NUMERICAL_ROUTE_REQUIRED')
   })

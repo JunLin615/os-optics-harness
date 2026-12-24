@@ -19,6 +19,8 @@ const KIT_RECORDS: ReadonlySet<string> = new Set(['mode', 'team', 'requirement',
 const KIT_NODE: ReadonlySet<string> = new Set(Object.keys(KIT_COMMANDS.node).filter(name => name !== 'reproduce'))
 const KIT_CASES: ReadonlySet<string> = new Set(['list', 'show', 'copy', 'vocabulary'])
 const KEYWORDS: ReadonlySet<string> = new Set(['command', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'time', '!', '{', '}'])
+const OPENS: ReadonlySet<string> = new Set(['{', 'if', 'while', 'until', 'for'])
+const CLOSES: ReadonlySet<string> = new Set(['}', 'fi', 'done'])
 /** Changes to the delivery portfolio, which only the owner may make. `event` is the host's alone. */
 const PORTFOLIO_CHANGES: ReadonlySet<string> = new Set(Object.entries(KIT_COMMANDS.node.portfolio)
   .filter(([, kind]) => kind === 'write').map(([name]) => name))
@@ -191,6 +193,8 @@ export function parse(source: string): Parsed {
   const out: Parsed = { commands: [], bodies: [], background: [] }
   /** Where the statement at hand starts among the commands, one for each open subshell. */
   const statements = [0]
+  /** The same for each open `{`, `if` and loop. */
+  const groups: number[] = []
   /** Commands of a statement that ended in `&`, and how many commands stand before what follows it. */
   const sent: { readonly words: string[]; readonly before: number }[] = []
   let docs: Heredoc[] = []
@@ -216,7 +220,13 @@ export function parse(source: string): Parsed {
   }
   const endCommand = (): void => {
     endWord()
-    if (words.length > 0) out.commands.push(words)
+    if (words.length > 0) {
+      const opened = words.findIndex(word => OPENS.has(word))
+      if (opened >= 0 && words.slice(0, opened).every(word => KEYWORDS.has(word))) groups.push(out.commands.length)
+      // What follows `}`, `fi` or `done` is about the whole group.
+      else if (CLOSES.has(words[0]!)) statements[statements.length - 1] = groups.pop() ?? out.commands.length
+      out.commands.push(words)
+    }
     words = []
   }
   for (let i = 0; i < source.length; i++) {
@@ -290,9 +300,11 @@ export function parse(source: string): Parsed {
         continue
       }
     }
-    if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && source[i - 1] !== '>' && source[i + 1] !== '>')) {
+    if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && !/[<>]/.test(source[i - 1] ?? '') && source[i + 1] !== '>')) {
       endCommand()
       const count = out.commands.length
+      // `|&` pipes the error output as well.
+      if (c === '|' && source[i + 1] === '&') i++
       if (c === '(') statements.push(count)
       else if (c === ')') { if (statements.length > 1) statements.pop() }
       else if (c === '&' && source[i + 1] !== '&' && source[i - 1] !== '&') {
