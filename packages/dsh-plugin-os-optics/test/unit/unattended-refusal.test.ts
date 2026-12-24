@@ -37,7 +37,7 @@ test('nothing else changes: other results, a file that contains the words, and a
   let listener: ((exec: typeof bash, result: typeof ran, next: () => Promise<typeof accept>) => Promise<{ kind: string }>) | undefined
   installUnattendedRefusal({ inject: (names, callback) => {
     assert.deepEqual(names, ['approval'])
-    callback({ approval: { effectivePolicy: session => (session === 's' ? 'never' : 'ask') }, on: (_event, given) => { listener = given as typeof listener } })
+    callback({ approval: { effectivePolicy: session => (session === 's' ? 'never' : 'ask') }, on: (_event, given, options) => { assert.equal(options?.prepend, true); listener = given as typeof listener } })
   } } satisfies RefusalContext)
   assert.notEqual(await listener!(bash, ran, async () => accept), accept)
   assert.equal(await listener!({ ...bash, agent: { session: 'asks' } }, ran, async () => accept), accept)

@@ -27,7 +27,8 @@ interface Result {
 export interface RefusalContext {
   inject(names: string[], callback: (ctx: {
     approval: { effectivePolicy(session: unknown): string }
-    on(event: 'tools/post-execute', listener: (exec: Execution, result: Result, next: () => Promise<Decision>) => Promise<Decision>): unknown
+    on(event: 'tools/post-execute', listener: (exec: Execution, result: Result, next: () => Promise<Decision>) => Promise<Decision>,
+       options?: { prepend?: boolean }): unknown
   }) => void): unknown
 }
 
@@ -58,13 +59,13 @@ export function refusalDecision(exec: Execution, result: Result, decision: Decis
   return content === undefined ? decision : { ...decision, content }
 }
 
-/** Register before the plugin's other `tools/post-execute` listeners: it words what they leave of the runtime's texts. */
+/** Prepended, so it gets the decision of the other listeners (the requirement choice reads the runtime's own result). */
 export function installUnattendedRefusal(ctx: RefusalContext): void {
   ctx.inject(['approval'], (child) => {
     child.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
       if (exec.agent === undefined || child.approval.effectivePolicy(exec.agent.session) !== 'never') return decision
       return refusalDecision(exec, result, decision)
-    })
+    }, { prepend: true })
   })
 }
