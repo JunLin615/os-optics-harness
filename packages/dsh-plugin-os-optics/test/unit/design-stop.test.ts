@@ -482,6 +482,54 @@ test('a failed stop request says so and keeps the button', async () => {
   }
 })
 
+test('a stop in flight belongs to its conversation: another one opened meanwhile shows its own state', async () => {
+  let answerStop: (r: Response) => void = () => undefined
+  const stops: string[] = []
+  const fetcher = (async (_input: string, init?: RequestInit) => {
+    const { action, rootSessionId } = JSON.parse(String(init?.body))
+    if (action === 'stop') { stops.push(rootSessionId); return await new Promise<Response>((resolve) => { answerStop = resolve }) }
+    return Response.json(status({ rootSessionId, ...(rootSessionId !== 'solo' ? { activeCount: 1, active: [{ id: 'c1', depth: 1 }] } : {}) }))
+  }) as unknown as typeof fetch
+  const view = cell<DesignStopView>(HIDDEN)
+  const root = cell<string | undefined>('lead')
+  const bound = bindDesignStop({ fetcher, root, activity: cell({ key: '', running: false }), activeMs: 1000 }, view)
+  try {
+    await until(() => view.getSnapshot().state === 'working')
+    const stopping = bound.stop()
+    root.set('solo')
+    await bound.refresh()
+    assert.deepEqual(view.getSnapshot(), HIDDEN)
+    answerStop(new Response('{}', { status: 503 }))
+    await stopping
+    assert.deepEqual(view.getSnapshot(), HIDDEN)
+    // Back on it: the stop that failed meanwhile is said.
+    root.set('lead')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { error: boolean }).error, true)
+    // Back on it before the answer: still stopping, and not asked twice.
+    const again = bound.stop()
+    root.set('solo')
+    root.set('lead')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { busy: boolean }).busy, true)
+    await bound.stop()
+    assert.deepEqual(stops, ['lead', 'lead'])
+    answerStop(new Response('{}', { status: 503 }))
+    await again
+    assert.equal((view.getSnapshot() as { busy: boolean }).busy, false)
+    assert.equal((view.getSnapshot() as { error: boolean }).error, true)
+    // The failure is the first conversation's own: not shown on another one, still there on the way back.
+    root.set('busy')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { error: boolean }).error, false)
+    root.set('lead')
+    await until(() => view.getSnapshot().state === 'working')
+    assert.equal((view.getSnapshot() as { error: boolean }).error, true)
+  } finally {
+    bound.dispose()
+  }
+})
+
 // ---- Harness #38: the stop is durable, "Stop and archive" is a stop, and the status says since when
 
 test('the record is durable: a restart (a new Host process) still holds the stop, its time, and the put-back messages', async () => {
