@@ -277,6 +277,12 @@ test.describe('entry points', () => {
     await page.locator('[data-os-optics-entry="new"]').click()
     await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
     await expect(composer).toContainText(firstLine(draftText('new', t)))
+    // Pressed again: the draft is there once.
+    await open()
+    await page.locator('[data-os-optics-entry="new"]').click()
+    await expect(page.locator('[data-os-optics-start]')).toHaveCount(0)
+    await page.waitForTimeout(1000)
+    expect((await composer.innerText()).split(firstLine(draftText('new', t))).length - 1).toBe(1)
 
     await open()
     await page.locator('.oss-more > summary').click()
