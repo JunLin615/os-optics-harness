@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } fr
 import { join, relative, sep } from 'node:path'
 import { canonicalDigest } from '../../src/team-control/canonical.ts'
 import type { RunEvent, RunManifest, RunReport } from '../../src/team-control/contract.ts'
-import { sh, SHELL } from '../support/agent-shell.ts'
+import { either, PYTHON, sh, SHELL } from '../support/agent-shell.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -106,6 +106,25 @@ function overlap(log: readonly RunEvent[]): { total: number; role: number } {
 
 const toolResults = (trace: readonly Row[]): string[] => trace.filter(row => row.type === 'tool/result')
   .map(row => row.data.message.content.map((block: { text?: string }) => block.text ?? '').join(''))
+
+test('ordinary file work in the shell runs in a metered run, and a program inside it is refused', async t => {
+  const { start } = await managed(t, { arm: 'B0' })
+  const run = await start(script([
+    [sh(either("cat > notes.md <<'EOF'\nWe ran python here.\nEOF", "@'\nWe ran python here.\n'@ | Set-Content -Encoding utf8 notes.md")),
+      sh(either(`echo '{"components": [1, 2]}' > lens.json && cp lens.json copy.json`, `Set-Content lens.json '{"components": [1, 2]}'\nCopy-Item lens.json \`\n  -Destination copy.json`))],
+    [sh(either('for f in *.json; do echo "file $f"; done | sort', 'Get-ChildItem *.json | Where-Object { $_.Length -gt 5 } | Sort-Object Name | ForEach-Object { "file $($_.Name)" }')),
+      sh(either('grep -c components copy.json', '"$((Get-Content copy.json -Raw | ConvertFrom-Json).components.Count)"')), sh(either('grep python notes.md', "Select-String -Path *.md -Pattern 'python' | % { $_.Line }"))],
+    [sh(either('for f in *.json; do python3 solve.py "$f"; done', 'Get-ChildItem *.json | ForEach-Object { python solve.py $_.Name }')), sh(either(`bash -c "${PYTHON} solve.py"`, `cmd /c "${PYTHON} solve.py"`)),
+      sh(either('rm copy.json && ls', 'if (Test-Path copy.json) { Remove-Item copy.json }; (Get-ChildItem).Name'))],
+  ], 'Done.'))
+  run.ok()
+  assert.deepEqual(run.denied(), Array(2).fill(`tool:${SHELL} NUMERICAL_ROUTE_REQUIRED`), toolResults(run.trace).join('\n---\n'))
+  const results = toolResults(run.trace)
+  assert.match(results[2]!, /file copy\.json\r?\nfile lens\.json/)
+  assert.equal(results[3]!.trim()[0], either('1', '2'))
+  assert.match(results[4]!, /We ran python here\./)
+  assert.ok(results[7]!.includes('lens.json') && results[7]!.includes('notes.md') && !results[7]!.includes('copy.json'), results[7])
+})
 
 test('B0 works alone: denied delegation, parallel jobs under serial calls, a neutral answer to a question', async t => {
   const { start } = await managed(t, { arm: 'B0' })
