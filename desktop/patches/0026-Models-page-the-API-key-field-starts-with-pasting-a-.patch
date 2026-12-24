@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 24 Dec 2026 12:00:00 +0300
+Subject: [PATCH 26/27] Models page: the API key field starts with pasting a
+ key, not with environment variables
+
+---
+ .../src/client/ProviderEditor.tsx             |  2 +-
+ .../ui-settings-models/src/client/index.ts    |  4 +-
+ .../ui-settings-models/src/client/oso-copy.ts | 93 +++++++++++++++++++
+ 3 files changed, 97 insertions(+), 2 deletions(-)
+ create mode 100644 packages/client/ui-settings-models/src/client/oso-copy.ts
+
+diff --git a/packages/client/ui-settings-models/src/client/ProviderEditor.tsx b/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
+index f1f76f16803a994912b9dbb46bbfbac77f1ac999..86afeccf1543aa2e1d90c6e890e6ddcf115cf80d 100644
+--- a/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
++++ b/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
+@@ -560,7 +560,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+               disabled={disabled || keyRemoval?.removed === true}
+               onChange={changeKey}
+             />
+-            {credentialHint !== undefined && <p id={`${props.provider}-credential-hint`} className={styles[keyRemoval !== undefined || missingRefs ? 'notice' : detectedRef === undefined ? 'advancedHint' : 'savedNotice']}>{credentialHint}</p>}
++            {credentialHint !== undefined && <p id={`${props.provider}-credential-hint`} className={styles[keyRemoval !== undefined ? 'notice' : detectedRef === undefined ? 'advancedHint' : 'savedNotice']}>{credentialHint}</p>}
+             {/* A key the protocol requires is a requirement still to meet, and a fault once a save was refused for it. */}
+             {shownKeyFailure !== undefined
+               && <p className={styles[keyRequirementQuiet ? 'advancedHint' : 'error']}>{t(shownKeyFailure)}</p>}
+diff --git a/packages/client/ui-settings-models/src/client/index.ts b/packages/client/ui-settings-models/src/client/index.ts
+index 9030ba621df5572164af1765e7630e9b5b9227e6..35a98309b99d1c217564f1e74cf1539298ec3b85 100644
+--- a/packages/client/ui-settings-models/src/client/index.ts
++++ b/packages/client/ui-settings-models/src/client/index.ts
+@@ -29,6 +29,7 @@ import { ModelsSettingsStore } from './store.ts'
+ import { createModelsOperations } from './operations.ts'
+ import { createSettingsSchemaOperations } from './schema-operations.ts'
+ import { en, ja, es, fr, de, ru, pt, zh, type ModelsKey } from './locales.ts'
++import { osoModelsDictionaries } from './oso-copy.ts'
+ import { WELCOME_NOTICE_SETTINGS_NAMESPACE } from '../onboarding-copy.ts'
+ import type { ModelsConfig } from '../types.ts'
+ 
+@@ -88,7 +89,8 @@ export function apply(ctx: ClientContext, config: SyncedConfig<ModelsConfig>): v
+     getSnapshot: () => !nativeShell && (config.credentialOnboarding.get() ?? ABSENT_CREDENTIAL_ONBOARDING),
+     subscribe: listener => config.credentialOnboarding.subscribe(listener),
+   }
+-  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-settings-models: copy dictionaries')
++  // OS Optics: the API key field starts with pasting a key, not with environment variables (oso-copy.ts).
++  ctx.effect(() => ctx.locale.register(NS, osoModelsDictionaries({ zh, en, ja, es, fr, de, ru, pt })), 'ui-settings-models: copy dictionaries')
+ 
+   const schema = createSettingsSchemaOperations(ctx.settingsSchema)
+   // Bound once here, where the Remote namespaces are declared in this plugin's
+diff --git a/packages/client/ui-settings-models/src/client/oso-copy.ts b/packages/client/ui-settings-models/src/client/oso-copy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..45c457f37744f6302375f81f9d1fbd3f42751076
+--- /dev/null
++++ b/packages/client/ui-settings-models/src/client/oso-copy.ts
+@@ -0,0 +1,93 @@
++/**
++ * OS Optics copy over the Models page dictionaries (OS Optics patch series, see os-optics-harness desktop/README.md).
++ *
++ * Upstream's API key field speaks for a developer's shell: its placeholder is "Leave blank to use env as auth (NAME)"
++ * and the line below warns "Env var not detected". An OS Optics user starts by pasting a key, so the placeholder asks
++ * for the key, the line below says where the key comes from and where it is kept, and an environment variable is
++ * mentioned there only when one was found. The variable names stay in the field's "?" help. How the page finds and
++ * stores a key is upstream's.
++ */
++
++interface KeyCopy {
++  /** No environment key was found, or it could not be checked. */
++  readonly paste: string
++  /** An environment key was found; `{hint}` is its name. */
++  readonly found: string
++  /** The same, when the page does not show the name. */
++  readonly foundHidden: string
++}
++
++const KEY_COPY: Readonly<Record<string, KeyCopy>> = {
++  en: {
++    paste: 'Paste the key from your provider account. It is saved on this computer.',
++    found: 'A key was found in the environment ({hint}). Leave this blank to use it.',
++    foundHidden: 'A key was found in the environment. Leave this blank to use it.',
++  },
++  zh: {
++    paste: '粘贴你在提供商账户中获取的密钥。密钥保存在这台电脑上。',
++    found: '已在环境变量（{hint}）中找到密钥，留空即可使用。',
++    foundHidden: '已在环境变量中找到密钥，留空即可使用。',
++  },
++  ja: {
++    paste: 'プロバイダーのアカウントで取得したキーを貼り付けてください。キーはこのコンピューターに保存されます。',
++    found: '環境変数（{hint}）にキーが見つかりました。空欄のままにするとそのキーを使います。',
++    foundHidden: '環境変数にキーが見つかりました。空欄のままにするとそのキーを使います。',
++  },
++  es: {
++    paste: 'Pegue la clave de su cuenta del proveedor. Se guarda en este equipo.',
++    found: 'Se encontró una clave en el entorno ({hint}). Deje el campo en blanco para usarla.',
++    foundHidden: 'Se encontró una clave en el entorno. Deje el campo en blanco para usarla.',
++  },
++  fr: {
++    paste: 'Collez la clé de votre compte chez le fournisseur. Elle est enregistrée sur cet ordinateur.',
++    found: "Une clé a été trouvée dans l'environnement ({hint}). Laissez ce champ vide pour l'utiliser.",
++    foundHidden: "Une clé a été trouvée dans l'environnement. Laissez ce champ vide pour l'utiliser.",
++  },
++  de: {
++    paste: 'Fügen Sie den Schlüssel aus Ihrem Anbieterkonto ein. Er wird auf diesem Computer gespeichert.',
++    found: 'In der Umgebung wurde ein Schlüssel gefunden ({hint}). Lassen Sie das Feld leer, um ihn zu verwenden.',
++    foundHidden: 'In der Umgebung wurde ein Schlüssel gefunden. Lassen Sie das Feld leer, um ihn zu verwenden.',
++  },
++  ru: {
++    paste: 'Вставьте ключ из своей учётной записи у провайдера. Он сохраняется на этом компьютере.',
++    found: 'Ключ найден в переменной окружения ({hint}). Оставьте поле пустым, чтобы использовать его.',
++    foundHidden: 'Ключ найден в переменной окружения. Оставьте поле пустым, чтобы использовать его.',
++  },
++  pt: {
++    paste: 'Cole a chave da sua conta no provedor. Ela é salva neste computador.',
++    found: 'Uma chave foi encontrada no ambiente ({hint}). Deixe em branco para usá-la.',
++    foundHidden: 'Uma chave foi encontrada no ambiente. Deixe em branco para usá-la.',
++  },
++}
++
++/** The upstream strings this module replaces. */
++interface KeyStrings {
++  readonly keyPlaceholder: string
++  readonly keyPlaceholderFallback: string
++  readonly keyFallbackMissing: string
++  readonly keyFallbackUnchecked: string
++  readonly keyFallbackDetected: string
++  readonly keyFallbackDetectedHidden: string
++}
++
++/**
++ * The Models page dictionaries with the OS Optics API key copy. The input is not modified; every other string, and a
++ * language without copy here, stays upstream's.
++ * @param dictionaries - upstream dictionaries by language.
++ * @returns the same languages and keys.
++ */
++export function osoModelsDictionaries<T extends Readonly<Record<string, KeyStrings>>>(dictionaries: T): T {
++  const result: Record<string, KeyStrings> = {}
++  for (const [language, dictionary] of Object.entries(dictionaries)) {
++    const copy = KEY_COPY[language]
++    result[language] = copy === undefined ? dictionary : {
++      ...dictionary,
++      keyPlaceholderFallback: dictionary.keyPlaceholder,
++      keyFallbackMissing: copy.paste,
++      keyFallbackUnchecked: copy.paste,
++      keyFallbackDetected: copy.found,
++      keyFallbackDetectedHidden: copy.foundHidden,
++    }
++  }
++  return result as T
++}
