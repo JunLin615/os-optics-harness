@@ -203,6 +203,14 @@ export const WORKBENCH_CSS = `
   .osw-header .osw-layout-reason .osw-btn-text { display: none; }
 }
 
+/* The low-memory notice, between the header and the stage. */
+.osw-memory {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; flex: none; padding: 8px 20px;
+  border-bottom: 0.5px solid var(--osw-rule); font-size: 13px; line-height: 20px; color: var(--osw-label);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d98a00) 12%, var(--osw-surface));
+}
+.osw-memory-text { flex: 1 1 24em; min-width: 0; overflow-wrap: anywhere; }
+
 .osw-stage {
   position: relative; flex: 1; min-height: 0; min-width: 0;
   display: grid; grid-template-rows: minmax(0, 1fr);

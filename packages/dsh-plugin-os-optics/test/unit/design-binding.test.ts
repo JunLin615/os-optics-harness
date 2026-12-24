@@ -90,11 +90,12 @@ test('a command may read the binding variables but never set, export or clear th
   for (const command of [
     'DSH_OSO_DESIGN_ID=d-000000000001 os-optics-kit node commit p.json', 'export DSH_OSO_DESIGN_VARIANT=x',
     'unset DSH_OSO_DESIGN_ID; os-optics-kit node log', 'env -u DSH_OSO_DESIGN_WORKSPACE os-optics-kit team status',
-    '$env:DSH_OSO_DESIGN_ID = "d-1"', 'Remove-Item Env:DSH_OSO_DESIGN_ID', 'declare -x DSH_OSO_DESIGN_BASE',
+    '$env:DSH_OSO_DESIGN_ID = "d-1"', '$env:DSH_OSO_DESIGN_ID += "x"', '${env:DSH_OSO_DESIGN_ID}="d-1"', 'Remove-Item Env:DSH_OSO_DESIGN_ID', 'Set-Item env:\\DSH_OSO_DESIGN_ID d-1', 'declare -x DSH_OSO_DESIGN_BASE',
   ]) assert.equal(overridesBindingEnv(command), true, command)
   for (const command of [
     'echo "$DSH_OSO_DESIGN_ID"', 'test "$DSH_OSO_DESIGN_VARIANT" = wide', '[ $DSH_OSO_DESIGN_ID = d-1 ]',
     'echo ${DSH_OSO_DESIGN_WORKSPACE}', 'printenv DSH_OSO_DESIGN_ID', 'export PATH=$PATH:/x; echo $DSH_OSO_DESIGN_ID',
+    '$env:DSH_OSO_DESIGN_DIR', 'cd $env:DSH_OSO_DESIGN_DIR; ls', 'echo "${env:DSH_OSO_DESIGN_ID}: ok"', 'if ($env:DSH_OSO_DESIGN_ID -eq "d-1") { ls }',
   ]) assert.equal(overridesBindingEnv(command), false, command)
 })
 

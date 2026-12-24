@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -376,13 +376,25 @@ test('a real supervisor process: scrubbed environment, exact non-ASCII ready lin
 /**
  * A payload whose "Python" is a Node script running `body` with `send(kind, value)` (an ASCII machine line, as the
  * launcher writes it), `ready` (a valid ready payload carrying the script's pid) and `note(text)` (appends to the
- * returned events file); it exits when its stdin closes, after `stopDelayMs`.
+ * returned events file); it exits when its stdin closes, after `stopDelayMs`. A failed start is reported while that
+ * process is still stopping, and it may still write its notes: the test's folders are removed only once it has gone.
  */
 function scriptedPayload(t, body, { stopDelayMs = 0 } = {}) {
+  let events
+  // Registered before the folders' own removal, so it runs before it.
+  t.after(async () => {
+    const pid = Number(/ start (\d+)$/mu.exec(existsSync(events) ? readFileSync(events, 'utf8') : '')?.[1])
+    // No PID: the process was stopped before it ran a line of the script, and it writes nothing.
+    if (Number.isNaN(pid)) return
+    for (const deadline = Date.now() + 10_000; ; await new Promise((resolve) => { setTimeout(resolve, 10) })) {
+      try { process.kill(pid, 0) } catch { return }
+      assert.ok(Date.now() < deadline, 'the stand-in launcher stops')
+    }
+  })
   const payload = temporaryDirectory(t, 'oso-desktop-payload-')
   const bin = join(payload, 'runtime', 'python', 'bin')
   mkdirSync(bin, { recursive: true })
-  const events = join(payload, 'events.log')
+  events = join(payload, 'events.log')
   const script = join(bin, 'python3')
   writeFileSync(script, `#!${process.execPath}
 const { appendFileSync } = require('node:fs')
@@ -390,8 +402,8 @@ const ascii = value => JSON.stringify(value).replace(/[\\u007f-\\uffff]/g, unit 
 const send = (kind, value) => { process.stdout.write(kind + ' ' + ascii(value) + '\\n') }
 const note = text => { appendFileSync(${JSON.stringify(events)}, Date.now() + ' ' + text + '\\n') }
 const ready = { ...${JSON.stringify(ready)}, env: { ...${JSON.stringify(ready.env)}, PID: String(process.pid) } }
+note('start ' + process.pid)
 process.on('SIGTERM', () => { note('SIGTERM'); process.exit(143) })
-note('start')
 process.stdin.resume()
 process.stdin.on('end', () => { note('stdin closed'); setTimeout(() => { note('exit'); process.exit(0) }, ${String(stopDelayMs)}) })
 ${body}
@@ -425,15 +437,16 @@ const realProcess = skip || (process.platform === 'win32' ? 'the fake runtime is
 test('a long import keeps the start alive: the deadline counts from the last progress line, never a SIGTERM',
   { skip: realProcess }, async (t) => {
     const { OsoSupervisor } = await supervisorModule(t)
-    const timeoutMs = 400
-    // Progress every 150 ms for about four deadlines, then ready; one progress line after ready is not progress.
+    // The first deadline also covers the stand-in's own start, which a busy machine makes slow.
+    const timeoutMs = 1_000
+    // Progress every 375 ms for about four deadlines, then ready; one progress line after ready is not progress.
     const { payload, events } = scriptedPayload(t, `
 let beats = 0
 const began = Date.now()
 const beat = setInterval(() => {
   send('OSO_DESKTOP_IMPORTING', { action: 'import', elapsed_s: Math.floor((Date.now() - began) / 1000) })
   if (++beats === 11) { clearInterval(beat); send('OSO_DESKTOP_READY', ready); send('OSO_DESKTOP_IMPORTING', { action: 'import', elapsed_s: 9 }) }
-}, 150)`)
+}, 375)`)
     const progress = []
     const began = Date.now()
     const supervisor = await OsoSupervisor.start(payload, process.env, {
@@ -452,10 +465,10 @@ const beat = setInterval(() => {
 
 test('an import that goes silent still times out, counted from its last progress line', { skip: realProcess }, async (t) => {
   const { OsoSupervisor } = await supervisorModule(t)
-  const timeoutMs = 300
+  const timeoutMs = 1_000
   const { payload, events } = scriptedPayload(t, `
 let beats = 0
-const beat = setInterval(() => { send('OSO_DESKTOP_IMPORTING', { action: 'rollback', elapsed_s: beats }); note('beat'); if (++beats === 4) clearInterval(beat) }, 150)`)
+const beat = setInterval(() => { send('OSO_DESKTOP_IMPORTING', { action: 'rollback', elapsed_s: beats }); note('beat'); if (++beats === 4) clearInterval(beat) }, 250)`)
   const listener = []
   const failure = await OsoSupervisor.start(payload, process.env, {
     parentOrigin: 'dsh-app://app', logDirectory: temporaryDirectory(t, 'oso-desktop-logs-'), timeoutMs,
@@ -468,7 +481,7 @@ const beat = setInterval(() => { send('OSO_DESKTOP_IMPORTING', { action: 'rollba
   const beats = [...events().matchAll(/^(\d+) beat$/gmu)].map(match => Number(match[1]))
   assert.equal(beats.length, 4)
   assert.ok(failedAt - beats.at(-1) >= timeoutMs - 30, `the deadline ran from the last line (${String(failedAt - beats.at(-1))} ms)`)
-  assert.ok(failedAt - beats[0] >= timeoutMs + 3 * 100, 'not from the first one')
+  assert.ok(failedAt - beats[0] >= timeoutMs + 3 * 200, 'not from the first one')
 })
 
 test('a relaunch request quits through will-quit: the app exits only after the supervisor has gone',
