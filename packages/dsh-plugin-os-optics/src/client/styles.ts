@@ -83,7 +83,8 @@ export const WORKBENCH_CSS = `
 .osw-hlead { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; gap: 12px; }
 /* Fills the row between the lead and the tools; never narrower than its content, so it wraps instead of clipping. */
 .osw-hstatus { flex: 1 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
-.osw-htools { flex: none; margin-left: auto; }
+/* One row where it fits; in a very narrow workbench the tools take two. */
+.osw-htools { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
 .osw-brand { display: flex; align-items: center; gap: 8px; flex: none; color: var(--osw-label); }
 .osw-brand > svg { flex: none; }
 .osw-brand-name { font-weight: 500; font-size: 14px; line-height: 20px; white-space: nowrap; }
@@ -135,12 +136,10 @@ export const WORKBENCH_CSS = `
 .osw-hbtn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
 .osw-hbtn[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, rgba(38,49,72,.1)); }
 .osw-hbtn:focus-visible, .osw-modes button:focus-visible, .osw-views button:focus-visible, .osw-design select:focus-visible { outline: 2px solid var(--osw-accent); outline-offset: 1px; }
-/* Chat Only has no chat card to arrange: its controls keep their place, unseen, so the view switch never moves. */
-.osw-modes[hidden], .osw-hbtn[hidden] { display: inline-flex; visibility: hidden; }
 .osw-follow[data-held="true"] { box-shadow: inset 0 0 0 1px var(--osw-accent); }
 .osw-follow, .osw-reset { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--osw-border); background: transparent; color: var(--osw-label); cursor: pointer; white-space: nowrap; }
 .osw-header .osw-follow { padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm, 8px); }
-/* Below 1240px (with the view switch's icons) Follow agent shows the agent icon; its words are its name and tooltip. */
+/* Below 1240px Follow agent shows the agent icon; its words are its name and tooltip. */
 .osw-header .osw-follow { width: 28px; padding: 0; }
 .osw-header .osw-follow .osw-btn-text { display: none; }
 .osw-follow:hover, .osw-reset:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
@@ -160,9 +159,11 @@ export const WORKBENCH_CSS = `
   font: inherit; font-size: 12px; line-height: 18px; color: var(--osw-label-2); background: transparent; cursor: pointer; white-space: nowrap;
 }
 .osw-modes .osw-btn-text { display: none; }
-/* The view switch: icons (each name is its accessible label and tooltip) in a narrow workbench; the current view's name
-   from 1240px, every name from 1400px (below). */
+/* The view switch: the current view is named at every width, the others show their icon (the name is the accessible
+   label and tooltip) until every name fits, from 1400px (below). */
 .osw-views .osw-btn-text { display: none; }
+.osw-views button[aria-pressed="true"] { padding: 0 10px; }
+.osw-views button[aria-pressed="true"] .osw-btn-text { display: inline; }
 .osw-modes button[aria-pressed="true"], .osw-views button[aria-pressed="true"] { background: var(--dsw-alias-bg-layer-1, #fff); color: var(--osw-label); box-shadow: 0 0 0 0.5px var(--osw-rule), 0 1px 2px rgba(0,0,0,.08); }
 .osw-modes button:hover:not([aria-pressed="true"]), .osw-views button:hover:not([aria-pressed="true"]) { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
 .osw-iconbtn, .osw-pill button {
@@ -177,25 +178,27 @@ export const WORKBENCH_CSS = `
 @container osw (min-width: 1240px) {
   .osw-header .osw-follow { width: auto; padding: 0 10px; }
   .osw-header .osw-follow .osw-btn-text { display: inline; }
-  .osw-views button[aria-pressed="true"] { padding: 0 10px; }
-  .osw-views button[aria-pressed="true"] .osw-btn-text { display: inline; }
   .osw-htools > .osw-hbtn-icon { width: auto; padding: 0 10px; }
   .osw-htools > .osw-hbtn-icon .osw-btn-text { display: inline; }
 }
 @container osw (min-width: 1400px) {
   .osw-views button { padding: 0 10px; }
   .osw-views .osw-btn-text { display: inline; }
-  .osw-modes button { padding: 0 10px; }
-  .osw-modes .osw-btn-text { display: inline; }
   .osw-selection-label { display: inline; }
 }
 @container osw (min-width: 1560px) {
+  .osw-modes button { padding: 0 10px; }
+  .osw-modes .osw-btn-text { display: inline; }
   .osw-brand-sub { display: inline; }
   .osw-header [data-os-optics-viewer-badge="connected"] { width: auto; padding: 0 8px; }
   .osw-header [data-os-optics-viewer-badge="connected"] .osw-badge-text { display: inline; }
 }
-/* Narrow workbench: the agent's reason control keeps its icon; its name, tooltip and panel carry the words. */
+/* Narrow workbench: the agent's reason control keeps its icon; its name, tooltip and panel carry the words. A long
+   selection id leaves room for the current view's name: it takes two small lines, whole. */
 @container osw (max-width: 1079px) {
+  .osw-selection { max-width: 136px; padding: 0 8px; }
+  .osw-views button[aria-pressed="true"] { padding: 0 8px; }
+  .osw-selection-value { font-size: 11px; line-height: 14px; }
   .osw-header .osw-layout-reason { width: 28px; padding: 0; }
   .osw-header .osw-layout-reason .osw-btn-text { display: none; }
 }

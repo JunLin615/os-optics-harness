@@ -32,8 +32,9 @@
  * 4. **One host-started review when the checkpoint is ignored.** In Autonomous mode, when the root lead got the
  *    checkpoint, made no decision (no helper, no Kit task or review, no in-flight dispatch, no
  *    `team ledger add strategy`) and then does further costly work (another non-terminal signal once
- *    `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, so the lead has time to organise; or,
- *    without waiting, it is about to write the outcome), the host starts ONE independent optical review itself,
+ *    `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, so the lead has time to organise, and
+ *    not while the design's last evaluation missed its own targets, `targetsVerdict`; or, without waiting, it is
+ *    about to write the outcome), the host starts ONE independent optical review itself,
  *    through the same paths a lead would use: the
  *    Kit (`os-optics-kit team init --text <the user's first message, verbatim>` when there is no team record, then
  *    `team review start optical`, run in the conversation's workspace with the lead's attested identity; in the
@@ -424,6 +425,8 @@ export interface CorrectiveFacts {
   readonly kitHelp: number
   /** Lead steps completed after the step that delivered the checkpoint (the step in progress not counted). */
   readonly steps: number
+  /** The lead's last evaluation of the design missed the design's own targets (`targetsVerdict`). */
+  readonly targetsUnmet: boolean
 }
 
 /**
@@ -433,16 +436,39 @@ export interface CorrectiveFacts {
  */
 export const CORRECTIVE_GRACE_STEPS = 3
 
+/** A search (`OPTIMISE_OR_SWEEP`) reports many candidates: one that meets the targets is enough. */
+const SEARCH_MET = /"feasible_count"\s*:\s*[1-9]|"outcome"\s*:\s*"PASS"/
+/** One evaluated design: the Kit's run summary or the workspace script (the Engine itself: `ENGINE_RUN`). */
+const EVALUATION = new RegExp(`${KIT}summary\\b|\\bevaluate\\.py\\b`)
+const MET = /"(?:outcome|requirement_outcome)"\s*:\s*"PASS"|"(?:assessment|status)"\s*:\s*"MET"/
+
+/**
+ * What a shell call says about the design's own targets, or undefined when it evaluates no design or reports no verdict.
+ * A run that misses its targets also exits non-zero, so the exit code does not matter here, only the reported outcome.
+ */
+export function targetsVerdict(call: ShellCall): 'met' | 'unmet' | undefined {
+  const command = withoutHelp(call.command)
+  if (OPTIMISE_OR_SWEEP.test(command)) {
+    if (SEARCH_MET.test(call.output)) return 'met'
+    return NOT_MET.test(call.output) || /"NO_FEASIBLE"/.test(call.output) ? 'unmet' : undefined
+  }
+  if (!EVALUATION.test(command) && !ENGINE_RUN.test(command)) return undefined
+  if (NOT_MET.test(call.output)) return 'unmet'
+  return MET.test(call.output) ? 'met' : undefined
+}
+
 export type CorrectiveVerdict =
   | { act: true }
   | { act: false; why: 'mode' | 'preset' | 'not-root' | 'no-signal' | 'no-checkpoint' | 'not-delivered' | 'attempted'
-      | 'decided' | 'help-exists' | 'grace' }
+      | 'decided' | 'help-exists' | 'grace' | 'targets-unmet' }
 
 /**
  * Whether the host starts the one corrective review now. Only for the root lead in Autonomous mode, after a delivered
  * checkpoint and a further costly signal, once, and only when the lead neither organised help nor recorded a decision.
- * A costly signal waits until `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step; the outcome
- * about to be written (`terminal`) never waits.
+ * A costly signal waits until `CORRECTIVE_GRACE_STEPS` lead steps completed after the checkpoint step, and while the
+ * design misses its own targets: such a design is about to change, so a review would judge a state nobody delivers.
+ * The outcome about to be written (`terminal`) never waits, and a design answered without an outcome gets the delivery
+ * check, so waiting never leaves a delivered design without its review.
  */
 export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.mode !== 'autonomous') return { act: false, why: 'mode' }
@@ -456,6 +482,7 @@ export function correctiveDecision(f: CorrectiveFacts): CorrectiveVerdict {
   if (f.decided) return { act: false, why: 'decided' }
   if (f.helpers > 0 || f.kitHelp > 0) return { act: false, why: 'help-exists' }
   if (f.signal.kind !== 'terminal' && f.steps < CORRECTIVE_GRACE_STEPS) return { act: false, why: 'grace' }
+  if (f.signal.kind !== 'terminal' && f.targetsUnmet) return { act: false, why: 'targets-unmet' }
   return { act: true }
 }
 
@@ -965,7 +992,8 @@ export interface ObserverContext {
   get(name: string): unknown
   on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<PreDecision>) => Promise<PreDecision>): unknown
   on(event: 'tools/post-execute', listener: (exec: ExecutionLike, result: ResultLike, next: () => Promise<unknown>) => Promise<unknown>): unknown
-  on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal; turn?: number; step?: number },
+  on(event: 'session/event', listener: (session: { readonly header: HeaderLike }, event: SessionEventLike) => void): unknown
+  on(event: 'agent/pre-step', listener: (payload: { agent: LiveAgent; signal?: AbortSignal },
                                         next: () => Promise<StepDecision>) => Promise<StepDecision>,
      options?: { prepend?: boolean }): unknown
   on(event: 'subagent/end', listener: (info: { id: string; parentSessionId: string; stopReason?: string }) => void): unknown
@@ -1228,6 +1256,8 @@ interface RootState {
   corrective: 'none' | 'running' | 'done'
   /** The lead recorded `team ledger add strategy` after its checkpoint. */
   decided: boolean
+  /** The lead's last evaluation of the design missed the design's own targets (`targetsVerdict`). */
+  targetsUnmet: boolean
   /** Consequential design signals so far (the lead's and non-reviewer helpers'), and the last one's step, named
    *  neutrally (`Signal.step`). */
   work: number
@@ -1276,8 +1306,8 @@ export class TeamObserver {
   private readonly workCount = new Map<string, number>()
   private readonly checkpointWork = new Map<string, number>()
   /**
-   * Steps the root lead began after the step that delivered its checkpoint (promise 4's grace), per root; set when the
-   * checkpoint is delivered, rebuilt from the stored `step/start` events after a restart.
+   * Steps the root lead began after the step that delivered its checkpoint (promise 4's grace), per root: counted from
+   * the Session's `step/start` events as they are recorded (`recorded`), after a restart from the stored ones (`seed`).
    */
   private readonly leadSteps = new Map<string, number>()
 
@@ -1361,7 +1391,7 @@ export class TeamObserver {
   private async seed(root: string): Promise<RootState> {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
-      work: 0, workStep: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
+      targetsUnmet: false, work: 0, workStep: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
       deliveryMarks: new Set(), boundSolutions: new Set(),
     }
     const own = await this.ownEvents(root)
@@ -1400,6 +1430,8 @@ export class TeamObserver {
     for (const id of sessions) {
       const reviewer = id !== root && (await this.binding(id))?.review !== undefined
       for (const call of storedShellCalls(await this.ownEvents(id))) {
+        const verdict = id === root ? targetsVerdict(call) : undefined
+        if (verdict !== undefined) state.targetsUnmet = verdict === 'unmet'
         const { signal, branches } = classify(call, state.branches)
         for (const branch of branches) state.branches.add(branch)
         if (signal === undefined) continue
@@ -1640,6 +1672,8 @@ export class TeamObserver {
         }
       } catch { bound = [] }
     }
+    const verdict = isSubagent(agent.session.header) ? undefined : targetsVerdict(call)
+    if (verdict !== undefined) state.targetsUnmet = verdict === 'unmet'
     const { signal, branches } = classify(call, state.branches, bound)
     for (const branch of branches) state.branches.add(branch)
     // The lead's own decision after its checkpoint (continue alone, or how it organises the work) is respected.
@@ -1727,6 +1761,7 @@ export class TeamObserver {
         kitHelp: ownKitHelp(journal, root),
         // the step in progress (this signal's) has not completed
         steps: Math.max(0, (this.leadSteps.get(root) ?? 0) - 1),
+        targetsUnmet: state.targetsUnmet,
       })
       act = verdict.act
       if (!act) return
@@ -2125,29 +2160,35 @@ export class TeamObserver {
 
   // ---- agent/pre-step
 
-  /**
-   * Hand the notices queued for `agentId` to its step; a stopped tree (`root`) gets none, and they are dropped. Counts
-   * the root lead's steps after its checkpoint step (`position.step`: the step's number in its turn, when known).
-   */
-  deliver(agentId: string, decision: StepDecision, root: string = agentId, position: { step?: number } = {}): StepDecision {
+  /** Hand the notices queued for `agentId` to its step; a stopped tree (`root`) gets none, and they are dropped. */
+  deliver(agentId: string, decision: StepDecision, root: string = agentId): StepDecision {
     if (decision.kind !== 'enter') return decision
     const queued = this.pending.get(agentId) ?? []
     if (queued.length > 0) this.pending.delete(agentId)
     const notices = queued.length > 0 && this.stopped(root) ? [] : queued
-    const checkpoint = notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)
-    if (checkpoint) {
+    if (notices.some(notice => (notice as { source?: { kind?: unknown } }).source?.kind === CHECKPOINT_KIND)) {
       this.delivered.add(agentId)
       if (!this.checkpointWork.has(agentId)) this.checkpointWork.set(agentId, this.workCount.get(agentId) ?? 0)
-      if (!this.leadSteps.has(agentId)) this.leadSteps.set(agentId, 0)
-    } else if (agentId === root) {
-      // A wake whose messages were all removed spends no step.
-      const steps = this.leadSteps.get(root)
-      if (steps !== undefined && !(position.step === 1 && decision.messages.length + notices.length === 0)) {
-        this.leadSteps.set(root, steps + 1)
-      }
     }
     if (notices.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...notices] }
+  }
+
+  // ---- session/event
+
+  /**
+   * Count the root lead's steps after its checkpoint step from the events the runtime records, by the rule `seed` uses on
+   * the stored ones. A pre-step alone does not say whether a step follows: with no message left the runtime either
+   * continues after tool results or ends the turn, and only a step it really starts is recorded.
+   */
+  recorded(sessionId: string, event: SessionEventLike): void {
+    if (event.type === 'step/start') {
+      const steps = this.leadSteps.get(sessionId)
+      if (steps !== undefined) this.leadSteps.set(sessionId, steps + 1)
+    } else if (event.type === 'user/message' && !this.leadSteps.has(sessionId)
+      && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind === CHECKPOINT_KIND) {
+      this.leadSteps.set(sessionId, 0)
+    }
   }
 
   // ---- agent/turn-stopping (promise 5)
@@ -2278,8 +2319,9 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     if (payload.signal?.aborted === true) return decision
     let root = payload.agent.id
     try { root = rootSessionId(payload.agent.session.header, id => observer.header(id)) } catch { /* the agent's own id */ }
-    return observer.deliver(payload.agent.id, decision, root, { step: payload.step })
+    return observer.deliver(payload.agent.id, decision, root)
   }, { prepend: true })
+  ctx.on('session/event', (session, event) => { observer.recorded(session.header.id, event) })
   // Before the root lead's answer stands: one delivery check per scope of unreviewed work (promise 5). A notice is
   // steered into the turn, so the lead reads it before the turn closes.
   ctx.on('agent/turn-stopping', async (payload) => {

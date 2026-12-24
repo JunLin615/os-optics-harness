@@ -238,7 +238,7 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.equal(checkpoints.length, 1, 'exactly one checkpoint')
     noScopeDenial(trace)
     const bash = results(trace, 'bash')
-    assert.equal(bash.length, 11)
+    assert.equal(bash.length, 12)
     assert.ok(bash.every(r => r.ok), JSON.stringify(bash))
     // Delivered right after the second branch's result, before the next call's result.
     assert.ok(checkpoints[0]!.seq > bash[1]!.seq && checkpoints[0]!.seq < bash[2]!.seq, 'checkpoint after --branch b')
@@ -246,14 +246,15 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     assert.match(text, /a second solution \(b\)/)
     assert.match(text, /os-optics-staff/)
     // The lead ignored it (no helper, no review, no strategy) and kept doing costly work (an unmet optimisation,
-    // tolerance, sensitivity, a criterion): after its grace (three completed steps after the checkpoint step) the next
-    // costly signal, the third route, made the host act, once.
+    // tolerance, sensitivity, a criterion). After its grace (three completed steps after the checkpoint step) the host
+    // still waited at the third route, while the design missed its own target; once a run summary showed the target met,
+    // the next costly signal, the DFX check, made the host act, once.
     const corrective = notices(trace, CORRECTIVE_KIND)
     assert.equal(corrective.length, 1, 'exactly one corrective notice')
-    assert.ok(corrective[0]!.seq > bash[6]!.seq && corrective[0]!.seq < bash[7]!.seq, 'at the step after the third route, not before')
+    assert.ok(corrective[0]!.seq > bash[8]!.seq && corrective[0]!.seq < bash[9]!.seq, 'at the step after the DFX check, not before')
     const said = JSON.stringify(corrective[0]!.data.content)
     assert.match(said, /checkpoint got no decision/)
-    assert.match(said, /another solution \(c\)/)
+    assert.match(said, /manufacturing-side work started \(dfx work\)/)
     assert.match(said, /Kit review R1, reviewer `optical-reviewer`/)
     assert.match(said, /You keep strategic control/)
     // Exactly one real child Session: the staff preset, the Kit's prompt verbatim as its task.
