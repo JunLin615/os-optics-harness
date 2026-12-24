@@ -91,6 +91,10 @@ test('OS Optics identity, one composer, and the docked column resizes the Viewer
   await page.locator('[data-os-optics-mode-button="docked"]').click()
   const seen = (await readInputSentinel(page)).map(e => e.type)
   expect(seen).toEqual(expect.arrayContaining(['pointerdown', 'mousedown', 'click']))
+  // Input inside the Viewer counts as well, although it never reaches the DSH document.
+  await armInputSentinel(page)
+  await frame(page).click()
+  await expect.poll(async () => (await readInputSentinel(page)).map(e => e.type)).toEqual(expect.arrayContaining(['pointerdown', 'click']))
 })
 
 test('floating card moves and resizes inside the panel; the Viewer gets the whole stage and side insets', async ({ page }) => {

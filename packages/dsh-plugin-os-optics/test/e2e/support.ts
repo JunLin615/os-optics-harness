@@ -60,15 +60,17 @@ export function pluginTarball(): string {
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
 export async function startRuntime(label: string,
-  { profileRows, designMode, modelRoute, probes, env }: {
+  { profileRows, designMode, modelRoute, probes, env, composition }: {
     profileRows?: string; designMode?: 'autonomous' | 'user-directed'
     /** `false`: no model route at all (a first start before model setup); `'keyless'`: the mock route without its key. */
     modelRoute?: boolean | 'keyless'
     /** Extra mock routes `probe-<name>`, one per connection probe of the mock (`refused`: a closed loopback port). */
     probes?: string[]
     env?: Record<string, string>
+    /** Start with the product's composition overlays (common and gui), as the launcher does. */
+    composition?: boolean
   } = {}): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env }) as Runtime
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env, composition }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */
@@ -214,37 +216,52 @@ export async function openWorkbench(page: Page, rt: Runtime, { viewer = 'connect
   return sessionId!
 }
 
+interface InputEvent { readonly type: string; readonly target: string; readonly at: number }
+/** Per page: when the sentinel was armed (epoch milliseconds) and every trusted input event reported so far. */
+const inputSentinels = new WeakMap<Page, { armedAt: number; events: InputEvent[] }>()
+
+/** Runs in every document of the page: report trusted input events to the test. */
+function watchInput(): void {
+  const w = window as unknown as { __osInputWatched?: boolean; __osInputEvent?: (event: { type: string; target: string; at: number }) => void }
+  if (w.__osInputWatched === true) return
+  w.__osInputWatched = true
+  const types = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu', 'keydown', 'keyup', 'beforeinput', 'input', 'paste', 'drop', 'wheel', 'touchstart', 'compositionstart', 'submit']
+  for (const type of types) {
+    window.addEventListener(type, (event) => {
+      if (!event.isTrusted) return
+      const t = event.target as Element | null
+      w.__osInputEvent?.({ type, target: t?.tagName ?? String(t), at: Date.now() })
+    }, { capture: true })
+  }
+}
+
 /**
  * Install a capturing listener for trusted user-input events in the DSH
- * document (where every approval, question and permission control lives).
+ * document (where every approval, question and permission control lives) and in
+ * every frame in it, the Viewer's included, also one that loads later.
  * Playwright's mouse and keyboard input arrives as trusted events, so after
- * `armInputSentinel` any further test (or human) action on the DSH page shows
- * up here. Script-dispatched (untrusted) events and input inside the Viewer
- * iframe are not counted; the runtime-side checks cover those paths.
+ * `armInputSentinel` any further test (or human) action on the page shows
+ * up here. Script-dispatched (untrusted) events are not counted; the
+ * runtime-side checks cover those paths.
  */
 export async function installInputSentinel(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const w = window as unknown as { __osInput?: { armed: boolean; events: { type: string; target: string; at: number }[] } }
-    if (w.__osInput !== undefined) return
-    const state = { armed: false, events: [] as { type: string; target: string; at: number }[] }
-    w.__osInput = state
-    const types = ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu', 'keydown', 'keyup', 'beforeinput', 'input', 'paste', 'drop', 'wheel', 'touchstart', 'compositionstart', 'submit']
-    for (const type of types) {
-      window.addEventListener(type, (event) => {
-        if (!state.armed || !event.isTrusted) return
-        const t = event.target as Element | null
-        state.events.push({ type, target: t?.tagName ?? String(t), at: Date.now() })
-      }, { capture: true })
-    }
-  })
+  if (inputSentinels.has(page)) return
+  const state = { armedAt: Infinity, events: [] as InputEvent[] }
+  inputSentinels.set(page, state)
+  await page.exposeBinding('__osInputEvent', (_source, event: InputEvent) => { state.events.push(event) })
+  await page.addInitScript(watchInput)
+  await Promise.all(page.frames().map(frame => frame.evaluate(watchInput)))
 }
 
 export async function armInputSentinel(page: Page): Promise<void> {
-  await page.evaluate(() => { (window as unknown as { __osInput: { armed: boolean } }).__osInput.armed = true })
+  inputSentinels.get(page)!.armedAt = await page.evaluate(() => Date.now())
 }
 
-export async function readInputSentinel(page: Page): Promise<{ type: string; target: string }[]> {
-  return await page.evaluate(() => [...(window as unknown as { __osInput: { events: { type: string; target: string }[] } }).__osInput.events])
+/** The input since `armInputSentinel`. An event of the page is reported before a later round trip to the page answers. */
+export async function readInputSentinel(page: Page): Promise<InputEvent[]> {
+  await page.evaluate(() => undefined)
+  const { armedAt, events } = inputSentinels.get(page)!
+  return events.filter(event => event.at > armedAt)
 }
 
 /**
