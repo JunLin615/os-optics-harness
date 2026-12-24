@@ -31,7 +31,7 @@
  *    as an ordinary call and that the shell tool moved to the background at its time limit is stopped too
  *    (`stopMovedCommands`). Jobs started in the background on purpose, an open Viewer (however it was started) and
  *    schedules are not touched: they make no model request, and the page the user looks at is theirs to keep; the
- *    status says how many jobs still run.
+ *    status says how many jobs still run, and how many moved commands there are to stop.
  *    Their completion notices wake nothing while the record holds. Unrelated conversations are never touched.
  * 4. **The route** (`design-stop-contract.ts`): one exact route on the runtime's authenticated `/api` channel.
  */
@@ -235,12 +235,12 @@ export function isDesignStopped(rootSessionId: string): boolean {
 
 interface Header { readonly id?: string; readonly origin?: string; readonly parentSession?: string }
 /** One event of a Session's log. */
-interface LogEvent { readonly type: string; readonly data?: unknown }
+interface LogEvent { readonly type: string; readonly data?: unknown; readonly surfaceOp?: unknown }
 interface UserMessageLike { readonly id: string; readonly source?: { readonly kind?: unknown } }
 export interface StopAgent {
   readonly id: string
   readonly status: string
-  readonly session: { readonly header: Header; readEvents?(): Promise<readonly LogEvent[]> }
+  readonly session: { readonly header: Header; readEvents?(fromSeq?: number): Promise<readonly LogEvent[]> }
   readonly inbox: {
     readonly nextTurn: readonly UserMessageLike[]
     readonly nextStep: readonly UserMessageLike[]
@@ -361,63 +361,131 @@ const liveJobs = (deps: StopDeps, owner: string): JobLike[] => (deps.jobs?.list(
 /** The shell tools: they wait for a command and move it to the background at its time limit. */
 const SHELLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
 
-/**
- * The jobs in an agent's log that began as an ordinary shell call. The runtime's job does not say how it was started,
- * but the log names the call that created it, and only a call that asks for the background says `run_in_background`.
- * @returns their command lines by job id.
- */
-function ordinaryJobs(events: readonly LogEvent[]): Map<string, string> {
-  // Some models number their calls anew in every turn: a job belongs to the last call of that id before it.
-  const calls = new Map<unknown, unknown>()
-  const ordinary = new Map<string, string>()
-  for (const { type, data } of events) {
-    if (type === 'tool/call') {
-      const call = data as { callId?: unknown; arguments?: unknown }
-      calls.set(call.callId, call.arguments)
-    } else if (type === 'job/registered') {
-      const job = data as { jobId: string; toolCall?: { callId?: unknown } }
-      const text = calls.get(job.toolCall?.callId)
-      if (typeof text !== 'string') continue
-      try {
-        const args = JSON.parse(text) as { command?: unknown; run_in_background?: unknown } | null
-        if (args?.run_in_background !== true) ordinary.set(job.jobId, String(args?.command ?? ''))
-      } catch { /* not known: left alone */ }
-    }
+/** A job that began as an ordinary shell call. */
+interface OrdinaryJob {
+  readonly command: string
+  readonly kind: string
+  /** Its call has ended while it still runs: the shell tool moved it to the background. */
+  moved: boolean
+  /** Whether it shows a Viewer now (see {@link showsViewer}); `maybe`: once its output has the page's address. */
+  viewer: 'yes' | 'maybe' | 'no'
+}
+/** What was read of one Session's log so far, so that a status every two seconds reads only what was added since. */
+interface ShellLog {
+  next: number
+  reading: Promise<void>
+  /** The arguments of the calls that have not ended, by call id. */
+  readonly calls: Map<unknown, string>
+  /** Jobs whose call has not ended, by call id. */
+  readonly waiting: Map<unknown, OrdinaryJob>
+  readonly jobs: Map<string, OrdinaryJob>
+}
+const shellLogs = new WeakMap<object, ShellLog>()
+
+function noteEvent(log: ShellLog, { type, data, surfaceOp }: LogEvent): void {
+  if (type === 'tool/call') {
+    // Some models number their calls anew in every turn: a job belongs to the last call of that id before it.
+    const call = data as { callId?: unknown; arguments?: unknown }
+    log.waiting.delete(call.callId)
+    if (typeof call.arguments === 'string') log.calls.set(call.callId, call.arguments)
+  } else if (type === 'job/registered') {
+    const job = data as { jobId: string; kind?: unknown; toolCall?: { callId?: unknown } }
+    const text = log.calls.get(job.toolCall?.callId)
+    if (text === undefined) return
+    try {
+      const args = JSON.parse(text) as { command?: unknown; run_in_background?: unknown } | null
+      if (args?.run_in_background === true) return
+      const command = String(args?.command ?? '')
+      const ordinary: OrdinaryJob = { command, kind: String(job.kind ?? 'bash'), moved: false, viewer: viewerIn(command, job.kind === 'pwsh') }
+      log.jobs.set(job.jobId, ordinary)
+      log.waiting.set(job.toolCall!.callId, ordinary)
+    } catch { /* not known: left alone */ }
+  } else if (type === 'tool/result' && (surfaceOp === undefined || surfaceOp === 'append')) {
+    const id = (data as { message?: { toolCallId?: unknown } }).message?.toolCallId
+    const job = log.waiting.get(id)
+    if (job !== undefined) job.moved = true
+    log.waiting.delete(id)
+    log.calls.delete(id)
+  } else if (type === 'job/settled') {
+    log.jobs.delete((data as { jobId: string }).jobId)
   }
-  return ordinary
 }
 
 /**
- * Whether a command shows a Viewer now: the Kit's or the Engine's `view` serves its page until it is stopped, and says
+ * The jobs of an agent that began as an ordinary shell call. The runtime's job does not say how it was started, but the
+ * log names the call that created it, and only a call that asks for the background says `run_in_background`.
+ * @returns them by job id.
+ */
+async function ordinaryJobs(session: StopAgent['session']): Promise<ReadonlyMap<string, OrdinaryJob>> {
+  let log = shellLogs.get(session)
+  if (log === undefined) {
+    log = { next: 0, reading: Promise.resolve(), calls: new Map(), waiting: new Map(), jobs: new Map() }
+    shellLogs.set(session, log)
+  }
+  const mine = log
+  const read = mine.reading.then(async () => {
+    const events = await session.readEvents?.(mine.next) ?? []
+    mine.next += events.length
+    for (const event of events) noteEvent(mine, event)
+  })
+  mine.reading = read.catch(() => undefined)
+  await read
+  return mine.jobs
+}
+
+/**
+ * Whether a command line opens a Viewer: the Kit's or the Engine's `view` serves its page until it is stopped, and says
  * the page's address once it is up. An agent often starts it as an ordinary call.
  */
-function showsViewer(deps: StopDeps, job: JobLike, owner: string, command: string): boolean {
-  const { tokens, truncated } = tokenize(commandText(command, job.kind === 'pwsh'), MAX_TOKENS)
+function viewerIn(command: string, pwsh: boolean): OrdinaryJob['viewer'] {
+  const { tokens, truncated } = tokenize(commandText(command, pwsh), MAX_TOKENS)
   const commands = segments(tokens, truncated).map(s => s.words)
   const views = (words: string[]): boolean => (programArgs(words, 'os_optics_kit') ?? programArgs(words, 'os_optics'))?.[0] === 'view'
-  if (!commands.some(views)) return false
+  if (!commands.some(views)) return 'no'
   // Nothing but the Viewer: its output may go to a file.
-  if (commands.every(words => views(words) || words[0] === 'cd')) return true
-  try {
-    return /"url": ?"http:\/\//.test((deps.jobs?.readAt?.(job.id, 0, owner).chunks ?? []).map(c => c.text).join(''))
-  } catch { return false }
+  return commands.every(words => views(words) || words[0] === 'cd') ? 'yes' : 'maybe'
 }
 
-/** Stop the commands of these agents that went on in the background only because they passed their time limit, but no open Viewer. */
+/** Whether a job shows a Viewer now. */
+function showsViewer(deps: StopDeps, id: string, owner: string, job: OrdinaryJob): boolean {
+  if (job.viewer === 'maybe') {
+    try {
+      if (/"url": ?"http:\/\//.test((deps.jobs?.readAt?.(id, 0, owner).chunks ?? []).map(c => c.text).join(''))) job.viewer = 'yes'
+    } catch { /* no output to tell by */ }
+  }
+  return job.viewer === 'yes'
+}
+
+/** The running commands of an agent that began as ordinary shell calls, but no open Viewer. */
+async function ordinaryCommands(deps: StopDeps, owner: string): Promise<{ readonly id: string; readonly moved: boolean }[]> {
+  const shells = (): JobLike[] => liveJobs(deps, owner).filter(job => SHELLS.has(job.kind) && job.status === 'running')
+  const session = deps.agents.get(owner)?.session
+  if (session === undefined || shells().length === 0) return []
+  const ordinary = await ordinaryJobs(session)
+  return shells().flatMap(({ id }) => {
+    const job = ordinary.get(id)
+    return job === undefined || showsViewer(deps, id, owner, job) ? [] : [{ id, moved: job.moved }]
+  })
+}
+
+/** Stop the commands of these agents that began as ordinary calls: those that went on in the background passed their time limit. */
 async function stopMovedCommands(deps: StopDeps, owners: readonly string[]): Promise<void> {
-  const shells = (owner: string): JobLike[] => liveJobs(deps, owner).filter(job => SHELLS.has(job.kind) && job.status === 'running')
   await Promise.all(owners.map(async (owner) => {
-    if (shells(owner).length === 0) return
     // One that cannot be stopped is counted as still running (`backgroundJobs`).
     try {
-      const ordinary = ordinaryJobs(await deps.agents.get(owner)?.session.readEvents?.() ?? [])
-      for (const job of shells(owner)) {
-        const command = ordinary.get(job.id)
-        if (command === undefined || showsViewer(deps, job, owner, command)) continue
-        try { deps.jobs!.kill(job.id, owner, 'the user stopped all work in this conversation') } catch { /* it still runs */ }
+      for (const { id } of await ordinaryCommands(deps, owner)) {
+        try { deps.jobs!.kill(id, owner, 'the user stopped all work in this conversation') } catch { /* it still runs */ }
       }
     } catch { /* no log to tell by */ }
   }))
+}
+
+/** How many commands of these agents still run after the shell tool moved them to the background at their time limit. */
+async function movedCommands(deps: StopDeps, owners: readonly string[]): Promise<number> {
+  const counts = await Promise.all(owners.map(async (owner) => {
+    try { return (await ordinaryCommands(deps, owner)).filter(({ moved }) => moved).length } catch { return 0 }
+  }))
+  return counts.reduce((sum, n) => sum + n, 0)
 }
 
 /**
@@ -431,6 +499,7 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
   const members = await membersOf(deps, rootSessionId)
   const active = deepestFirst(members.filter(m => running(m.agent)))
   const stoppedAt = deps.stops.stoppedAt(rootSessionId)
+  const moved = await movedCommands(deps, [rootSessionId, ...members.map(m => m.id)])
   return {
     status: 200,
     body: {
@@ -441,6 +510,7 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
         stoppedAt: new Date(stoppedAt).toISOString(),
         backgroundJobs: [rootSessionId, ...members.map(m => m.id)].reduce((n, id) => n + liveJobs(deps, id).length, 0),
       }),
+      ...(moved === 0 ? {} : { movedCommands: moved }),
     },
   }
 }

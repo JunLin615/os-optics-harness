@@ -15,7 +15,8 @@
  * - the user's next message to the lead continues the design: the held result and the queued message are read then.
  *
  * Then, in another conversation, commands that outlive their calls: those moved to the background at their time limit
- * (the lead's and a helper's) end with their child processes, one started in the background on purpose goes on.
+ * (the lead's and a helper's) end with their child processes, one started in the background on purpose goes on. The
+ * status counts such a command of a lead that works alone, but not its running call or its job started on purpose.
  *
  * The plugin tarball comes from `OS_OPTICS_WB_TARBALL`, else this test builds and packs it.
  */
@@ -223,11 +224,12 @@ describe('Stop all work in this conversation in the product composition', { time
       traces => traces.filter(t => t.some(r => r.type === 'tool/call' && r.data?.arguments?.includes('sleep 300'))).length === 2, 'both went on to their next command')
     await until(() => names.map(size), sizes => sizes.every(n => n > 0), 'all three commands work')
 
+    assert.equal((await route(rt, 'status', lead)).body.movedCommands, 2)
     const stop = await route(rt, 'stop', lead)
     assert.equal(stop.body.root, 'stopped', JSON.stringify(stop.body))
     const after = await until(() => route(rt, 'status', lead), s => !s.body.rootRunning && s.body.backgroundJobs === 1,
       'the lead ended, and only the job started on purpose still runs', 30_000)
-    assert.equal(after.body.stopped, true)
+    assert.deepEqual([after.body.stopped, after.body.movedCommands], [true, undefined])
     const before = names.map(size)
     await until(() => size('viewer'), n => n > before[1]!, 'the job started on purpose still works')
     await new Promise(r => setTimeout(r, 1000))
@@ -235,6 +237,21 @@ describe('Stop all work in this conversation in the product composition', { time
     // The next message starts from the truth: the lead is told that its command was stopped.
     await prompt(rt, lead, 'CONTINUE-BY-USER: carry on.')
     await until(() => userTexts(rt.sessionTrace(lead), 0).join('\n'), texts => /the user stopped all work in this conversation/.test(texts), 'the lead reads that its command was stopped')
+  })
+
+  test('a lead that works alone: its command counts once it was moved to the background, and the stop ends it', async () => {
+    const lead = await create(rt, 'alone')
+    await prompt(rt, lead, `Optimize. ${scriptMarker({ steps: [[sh('sleep 300', { run_in_background: true })], [sh('sleep 300', { timeoutMs: 5000 })]], final: 'LEAD DONE.' })}`)
+    const registered = (trace: Rec[]) => trace.filter(r => r.type === 'job/registered').length
+    await rt.waitForTrace(lead, t => registered(t) === 2, { timeoutMs: 60_000 })
+    const during = await route(rt, 'status', lead)
+    assert.deepEqual([during.body.rootRunning, during.body.movedCommands], [true, undefined], 'an ordinary call')
+    await rt.waitForTrace(lead, t => ends(t).length === 1, { timeoutMs: 60_000 })
+    const after = await route(rt, 'status', lead)
+    assert.deepEqual([after.body.rootRunning, after.body.activeCount, after.body.movedCommands], [false, 0, 1])
+    await route(rt, 'stop', lead)
+    const stopped = await until(() => route(rt, 'status', lead), s => s.body.backgroundJobs === 1, 'the command ended')
+    assert.deepEqual([stopped.body.stopped, stopped.body.movedCommands], [true, undefined])
   })
 
   test('Harness #38: Stop, then Stop and archive, undo and reopen: the stop holds, no observer wake, never a completed design', async () => {

@@ -8,8 +8,8 @@
  * in that conversation's tree, and every few seconds while something in it runs or the stop is in force (rarely
  * otherwise), only while the page is visible.
  *
- * The bar shows only while a helper works (or right after a stop): a conversation without helpers keeps the runtime's
- * one-click Stop and nothing else.
+ * The bar shows only while a helper works, while a command runs that the shell tool moved to the background at its time
+ * limit (or right after a stop): a lead that works alone keeps the runtime's one-click Stop and nothing else.
  */
 import {
   DESIGN_STOP_ROUTE, parseDesignStopAnswer, type DesignHelper, type DesignStatusAnswer, type DesignStopAnswer,
@@ -21,12 +21,14 @@ import type { DesignStopDict } from './design-stop-locales.ts'
 export type DesignStopView =
   | { readonly state: 'hidden' }
   | {
-    /** Helpers are working: the bar offers "Stop all work in this conversation". */
+    /** Helpers are working, or a command they or the lead left in the background: the bar offers "Stop all work in this conversation". */
     readonly state: 'working'
     readonly rootSessionId: string
     readonly rootRunning: boolean
     readonly activeCount: number
     readonly names: readonly string[]
+    /** Commands still running that the shell tool moved to the background at their time limit (absent: none). */
+    readonly commands?: number
     /** The stop request is in flight. */
     readonly busy: boolean
     /** The last stop left this many helpers running (still stopping or refused). */
@@ -87,10 +89,12 @@ export function designStopView(status: StatusWithTime | undefined, stop: DesignS
   busy: boolean, error: boolean): DesignStopView {
   if (status === undefined) return HIDDEN
   const lastStop = stop !== undefined && stop.rootSessionId === status.rootSessionId ? stop : undefined
-  if (status.activeCount > 0 || busy) {
+  const commands = status.movedCommands ?? 0
+  if (status.activeCount > 0 || commands > 0 || busy) {
     return {
       state: 'working', rootSessionId: status.rootSessionId, rootRunning: status.rootRunning,
       activeCount: status.activeCount, names: helperNames(status.active), busy, error,
+      ...(commands === 0 ? {} : { commands }),
       notStopped: lastStop === undefined ? 0 : lastStop.counts.stopping + lastStop.counts.failed,
     }
   }
@@ -220,7 +224,7 @@ export function bindDesignStop(deps: DesignStopDeps, target: Cell<DesignStopView
   const tick = (): void => {
     if (disposed || deps.root.getSnapshot() === undefined || !(deps.visible?.() ?? true)) return
     const hot = stops.get(deps.root.getSnapshot()!)?.busy === true || deps.activity.getSnapshot().running || status?.rootRunning === true
-      || (status?.activeCount ?? 0) > 0 || status?.stopped === true
+      || (status?.activeCount ?? 0) > 0 || (status?.movedCommands ?? 0) > 0 || status?.stopped === true
     if (hot || now() - lastRead >= (deps.idleMs ?? IDLE_REFRESH_MS)) void refresh()
   }
   const timer = setInterval(tick, deps.activeMs ?? ACTIVE_REFRESH_MS)
@@ -330,14 +334,17 @@ export function installDesignStopClient(faces: DesignStopClientFaces): DesignSto
 
 export type DesignStopT = (key: keyof DesignStopDict) => string
 
-export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount' | 'stop.background', n: number): string =>
+export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount' | 'stop.background' | 'stop.commands', n: number): string =>
   t(`${base}.${n === 1 ? 'one' : 'other'}` as keyof DesignStopDict).replace('{n}', String(n))
 
 /** The bar's sentence for a view (exported for tests). */
 export function designStopText(view: DesignStopView, t: DesignStopT): string {
   switch (view.state) {
     case 'hidden': return ''
-    case 'working': return plural(t, view.rootRunning ? 'stop.teamWorking' : 'stop.helpersStill', view.activeCount)
+    case 'working':
+      if (view.activeCount > 0) return plural(t, view.rootRunning ? 'stop.teamWorking' : 'stop.helpersStill', view.activeCount)
+      // (nothing left while the stop is still answering)
+      return view.commands === undefined ? t('stop.stopping') : plural(t, 'stop.commands', view.commands)
     case 'stopped': return view.stoppedHelpers === undefined || view.stoppedHelpers === 0
       ? t('stop.stopped')
       : plural(t, 'stop.stoppedCount', view.stoppedHelpers)

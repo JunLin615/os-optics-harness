@@ -2,12 +2,13 @@
  * The "Stop all work in this conversation" bar of the focused conversation (state: `design-stop.ts`).
  *
  * - `banner`: in the chat card, right under its header (docked, floating, Chat Only): "N helpers are still working"
- *   (or "The lead and N helpers are working") with **Stop all work in this conversation**; after a stop, "All work in
+ *   (or "The lead and N helpers are working") with **Stop all work in this conversation**; without working helpers, "1 command
+ *   is still running in the background" while the shell tool has moved one there at its time limit; after a stop, "All work in
  *   this conversation stopped: N helpers stopped. Send a message to continue.", and how many background jobs still run.
  *   It is a polite live region, so a screen reader hears it appear.
  * - `pill`: the minimized pill's compact **Stop all** (its accessible name starts with that label and names the whole scope).
  *
- * Nothing shows while no helper works: the runtime's one-click Stop stays the only control then.
+ * Nothing else shows it: for a lead that works alone the runtime's one-click Stop stays the only control then.
  */
 import { useSyncExternalStore, type ReactNode } from 'react'
 import { designStopText, plural, type DesignStopControls, type DesignStopT, type DesignStopView } from './design-stop.ts'
