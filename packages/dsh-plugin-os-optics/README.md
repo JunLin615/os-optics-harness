@@ -299,7 +299,7 @@ The runtime's own **Stop generating** stops only the turn of the Session it belo
 
 A desktop Host or window that runs out of memory stops every conversation, so the workbench says so before: "The computer running OS Optics is almost out of memory ...", under the header, with what to do and **Dismiss**.
 
-- **What is measured.** What a program can still get, not what is free. On Windows that is the commit limit (physical memory and page files) less what is committed: allocations fail there while physical memory is still free. On Linux it is available memory and free swap. macOS has no notice: it grows its swap as it needs, and no cheap reading there tells a shortage from normal use.
+- **What is measured.** What a program can still get, not what is free. On Windows that is the commit limit (physical memory and page files) less what is committed: allocations fail there while physical memory is still free. On Linux it is available memory and free swap. macOS has no notice: it grows its swap as it needs, and the free memory Node reports there is low on a healthy system.
 - **When it shows.** Less than 5% of the total and less than 1 GiB is left, in two readings 5 s apart (Windows can enlarge its page file in between). It goes when twice that is available. After **Dismiss** it stays away until memory has recovered and runs short again.
 - **Cost.** `GET /api/os-optics.memory` every 30 s, only while the page is visible; the Host then makes one system call (through the runtime's own Koffi) or reads `/proc/meminfo`. A program that takes the last gigabytes within seconds is faster than this.
 - Code: `src/memory.ts`, `src/memory-contract.ts`, `src/client/memory-notice.ts`, `src/client/MemoryNotice.tsx`.
