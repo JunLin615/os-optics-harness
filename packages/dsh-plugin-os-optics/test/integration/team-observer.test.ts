@@ -40,10 +40,10 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
-import { pathWith, SHELL } from '../support/agent-shell.ts'
+import { pathWith, SHELL, WINDOWS } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 import { scriptRunner } from '../support/script-runner.ts'
-import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
+import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, PACKAGED_KIT_PREFIX, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
 import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
 import { HARD_TEXT, packagedRoot } from '../support/packaged-kit.ts'
@@ -125,11 +125,15 @@ async function prompt(rt: Runtime, sessionId: string, script: string, text = bri
   })
 }
 
-/** What the packaged Kit stand-in (`<OS_OPTICS_ROOT>/bin/os-optics-kit`) was given in this workspace. */
+/** What the packaged Kit stand-in was given in this workspace, without the Python options the Windows start needs. */
 function packagedLog(ws: Workspace): { argv: string[]; cwd: string; env: Record<string, string> }[] {
   const file = join(ws.path, '.oso-shim/packaged.jsonl')
   if (!existsSync(file)) return []
-  return readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const prefix = WINDOWS ? PACKAGED_KIT_PREFIX : []
+  return readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).map(entry => {
+    assert.deepEqual(entry.argv.slice(0, prefix.length), prefix)
+    return { ...entry, argv: entry.argv.slice(prefix.length) }
+  })
 }
 
 /** Wait until the conversation's root said `final` and every helper's turn ended. */
