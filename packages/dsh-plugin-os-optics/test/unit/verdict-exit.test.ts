@@ -49,6 +49,12 @@ test('a finished calculation that missed its requirement gives the signal of its
     [{ command: `# try it\nexport A=1; timeout -k 5 600 ${RUN} 2>&1;`, exit: 1, stdout: engine() }, 'engine'],
     [{ command: `python make.py > p.json || exit 1; ${RUN}`, exit: 1, stdout: engine() }, 'engine'],
     [{ command: `cat > s.json <<'EOF'\n{"a": "it's; x | y"}\nEOF\n${OPTIMIZE.replace(' --out', ' \\\n  --out')}`, exit: 1, stdout: kit('NO_FEASIBLE') }, 'unmet-after-optimisation'],
+    [{ command: `# Let's try it\n${RUN}`, exit: 1, stdout: engine() }, 'engine'],
+    // An earlier command printed something before the document (also when the runtime cut the text after or inside it).
+    [{ command: `python make.py && ${RUN}`, exit: 1, stdout: `wrote p.json\n${engine()}` }, 'engine'],
+    [{ command: `python make.py && ${OPTIMIZE}`, exit: 1, stdout: `wrote s.json\n${kit('NO_FEASIBLE')}` }, 'unmet-after-optimisation'],
+    [{ command: `python make.py && ${OPTIMIZE}`, exit: 1, stdout: `${'x\n'.repeat(25_000)}${kit('NO_FEASIBLE')}` }, 'unmet-after-optimisation'],
+    [{ command: `python make.py && ${OPTIMIZE}`, exit: 1, stdout: `wrote s.json\n${kit('NO_FEASIBLE', { closest: 'x'.repeat(50_000) })}` }, 'unmet-after-optimisation'],
   ]
   for (const [done, kind] of cases) assert.deepEqual(classified(done), { kind, branches: [] }, `${done.command} ${done.exit}`)
   // A line that hides the exit code still shows the unmet requirement.
@@ -72,6 +78,8 @@ test('a failed call never counts: refusals, crashes, incomplete runs, and an exi
     { command: `${RUN} --status-contract execution`, exit: 1, stdout: engine(false, 'execution') },
     { command: `${RUN} --status-contract execution`, exit: 1, stdout: engine(false, 'execution', 'x'.repeat(100_000)) },
     { command: RUN, exit: 1, stdout: `${engine()}Segmentation fault\n` },
+    { command: OPTIMIZE, exit: 1, stdout: `${kit('NO_FEASIBLE')}Segmentation fault\n` },
+    { command: `python make.py && ${OPTIMIZE}`, exit: 1, stdout: 'wrote s.json\n', stderr: 'Traceback\n' },
     // A document on stderr only.
     { command: RUN, exit: 1, stdout: '', stderr: engine() },
     // Another command's document or exit code.
