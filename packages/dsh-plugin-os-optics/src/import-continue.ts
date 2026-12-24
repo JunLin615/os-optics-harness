@@ -386,7 +386,11 @@ export async function continueImport(
     return { importId: record.id, outcomes: {}, reason: 'no-workspace' }
   }
   const journal = readJournal(record.dir)
-  if (explicit && only !== undefined) delete journal.failed[only]
+  if (explicit && only !== undefined && journal.failed[only] !== undefined) {
+    // Written before the retry: one that is cut off is then finished at the next start, like a first try.
+    delete journal.failed[only]
+    writeJournal(record.dir, journal)
+  }
   const outcomes: Record<string, ContinueOutcome> = {}
   for (const original of targets) {
     // A failure is retried only when the user asks again.

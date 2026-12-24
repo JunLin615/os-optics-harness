@@ -300,6 +300,27 @@ test('one asked for whose run was cut off is finished at the next start, so its 
   assert.equal(needsContinuation(s.data), false)
 })
 
+test('a retry that was cut off is finished at the next start too', async (t) => {
+  const failFork = new Set(['session-e1'])
+  const f = fakeRuntime({ failFork })
+  const s = withElsewhere(t, f, false)
+  await continueImport(f.rt, s.data, undefined, 'session-e1', true)
+  assert.equal(needsContinuation(s.data), false, 'a failure is not retried by itself')
+  failFork.clear()
+  // The app dies before the new conversation's working directory is set.
+  const { set } = f.rt.workingDirectory
+  const died = new Promise<void>((resolve) => {
+    f.rt.workingDirectory.set = () => { resolve(); return new Promise<string>(() => undefined) }
+  })
+  void continueImport(f.rt, s.data, undefined, 'session-e1', true)
+  await died
+  f.rt.workingDirectory.set = set
+  assert.equal(needsContinuation(s.data), true)
+  const outcome = (await continueImport(f.rt, s.data)).outcomes['session-e1']
+  assert.equal(outcome?.state === 'continued' && f.agentDirs.get(outcome.child), s.ws)
+  assert.equal(f.log.filter(l => l.startsWith('fork')).length, 1)
+})
+
 test('one the runtime has listed since the import is not offered any more; a continued one keeps its row', async (t) => {
   const f = fakeRuntime()
   const s = withElsewhere(t, f)
