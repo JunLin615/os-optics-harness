@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+import { sh, SHELL } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
@@ -80,7 +81,6 @@ async function route(rt: Runtime, action: 'status' | 'stop', rootSessionId: stri
   return { status: response.status, body: await response.json() }
 }
 
-const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
 /** A helper (subagent of the lead) whose only step is a long shell call, then a final report. */
 function helperCall(name: string, seconds: number, final: string) {
   const child = scriptMarker({ steps: [[sh(`sleep ${seconds}`)]], final })
@@ -114,12 +114,12 @@ describe('Stop all work in this conversation in the product composition', { time
     const background = await create(rt, 'unrelated-team')
     await prompt(rt, background, `Unrelated team. ${scriptMarker({ steps: [[helperCall('worker', 25, 'WORKER DONE.')]], final: 'BACKGROUND LEAD DONE.' })}`)
 
-    const child = await until(() => rt.childTraces(lead).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'bash')),
+    const child = await until(() => rt.childTraces(lead).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === SHELL)),
       c => c !== undefined, 'the helper is in its shell call')
-    await until(() => rt.sessionTrace(lead), t => t.filter(r => r.type === 'tool/call' && r.data?.name === 'bash').length === 1, 'the lead is in its shell call')
-    const worker = await until(() => rt.childTraces(background).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'bash')),
+    await until(() => rt.sessionTrace(lead), t => t.filter(r => r.type === 'tool/call' && r.data?.name === SHELL).length === 1, 'the lead is in its shell call')
+    const worker = await until(() => rt.childTraces(background).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === SHELL)),
       c => c !== undefined, 'the unrelated helper is in its shell call')
-    await until(() => rt.sessionTrace(busy), t => t.some(r => r.type === 'tool/call' && r.data?.name === 'bash'), 'the unrelated conversation is in its shell call')
+    await until(() => rt.sessionTrace(busy), t => t.some(r => r.type === 'tool/call' && r.data?.name === SHELL), 'the unrelated conversation is in its shell call')
     // The user queued a message while the lead works.
     await prompt(rt, lead, 'QUEUED-BY-USER: also check the stop.')
 
@@ -207,9 +207,9 @@ describe('Stop all work in this conversation in the product composition', { time
         prompt: `Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it. ${child}` } }], [sh('sleep 300')]],
       final: 'LEAD DONE.',
     })}`)
-    const helper = await until(() => rt.childTraces(lead).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'bash')),
+    const helper = await until(() => rt.childTraces(lead).find(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === SHELL)),
       c => c !== undefined, 'the helper is in its shell call')
-    await until(() => rt.sessionTrace(lead), t => t.filter(r => r.type === 'tool/call' && r.data?.name === 'bash').length === 1, 'the lead is in its shell call')
+    await until(() => rt.sessionTrace(lead), t => t.filter(r => r.type === 'tool/call' && r.data?.name === SHELL).length === 1, 'the lead is in its shell call')
     // 1. The runtime's own Stop on the lead: its turn ends, the helper keeps working.
     const stopMark = lastSeqOf(rt.sessionTrace(lead))
     await rt.api('session', 'cancel', { sessionId: lead })

@@ -1842,8 +1842,9 @@ const ENV_OVERRIDE = new RegExp([
   String.raw`(?<![$\w{])DSH_OSO_DESIGN_\w*\+?=`,
   String.raw`\b(?:unset|export|declare|typeset|readonly|local)\b[^;&|\n]*\bDSH_OSO_DESIGN_`,
   String.raw`\benv\b[^;&|\n]*\s-u\s*DSH_OSO_DESIGN_`,
-  String.raw`\$env:DSH_OSO_DESIGN_\w*\s*=`,
-  String.raw`env:[\\/]?DSH_OSO_DESIGN_`,
+  // PowerShell: an assignment to `$env:NAME` or `${env:NAME}`, and any cmdlet on the `Env:` drive.
+  String.raw`\$\{?env:DSH_OSO_DESIGN_\w*\}?\s*[-+*/%]?=`,
+  String.raw`(?<!\$\{?)env:[\\/]?DSH_OSO_DESIGN_`,
 ].join('|'), 'i')
 
 export function overridesBindingEnv(command: string): boolean { return ENV_OVERRIDE.test(command) }

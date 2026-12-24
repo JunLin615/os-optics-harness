@@ -221,7 +221,9 @@ export function gate(needs) {
   if (result('plan') !== 'success') problems.push(`plan: ${result('plan')}, so nothing says what had to run`)
   if (result('checks') !== 'success') problems.push(`checks: ${result('checks')}, expected success`)
   // On Windows only when the run asked for it.
-  if (!['success', 'skipped'].includes(result('windows'))) problems.push(`windows: ${result('windows')}, expected success or skipped`)
+  for (const job of ['windows', 'windows-kit']) {
+    if (!['success', 'skipped'].includes(result(job))) problems.push(`${job}: ${result(job)}, expected success or skipped`)
+  }
   const integration = needs?.plan?.outputs?.integration
   if (integration !== 'true' && integration !== 'false') problems.push(`plan: its integration output is ${JSON.stringify(integration)}`)
   const browser = needs?.plan?.outputs?.browser

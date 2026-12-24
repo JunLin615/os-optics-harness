@@ -3,9 +3,9 @@
 Usage: python project-viewers.py AGENT_REPO KIT_VENV DATA_DIR PARENT_ORIGIN BUNDLE_ROOT [STARTUP_WORKSPACE]
 
 Loads the real launcher from AGENT_REPO (packaging/launcher/oso_launcher.py) and lays out BUNDLE_ROOT as a bundle
-whose runtime/python is the Kit virtual environment KIT_VENV (its base interpreter, pyvenv.cfg and site-packages), so
-the launcher starts the real Kit exactly as a bundle's (``python -s -P -m os_optics_kit view ...``). Then it runs the
-launcher's 1 s loop (here every 0.25 s) on DATA_DIR for the workbench origin PARENT_ORIGIN until its stdin ends, and
+whose runtime/python is the Kit virtual environment KIT_VENV (its base interpreter, pyvenv.cfg and site-packages; on
+Windows KIT_VENV is a whole Python installation and becomes that folder), so the launcher starts the real Kit exactly
+as a bundle's (``python -s -P -m os_optics_kit view ...``). Then it runs the launcher's 1 s loop (here every 0.25 s) on DATA_DIR for the workbench origin PARENT_ORIGIN until its stdin ends, and
 stops every Viewer it started. STARTUP_WORKSPACE is the workspace the launcher serves with its own Viewer (skipped). Prints one JSON line when it is ready."""
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from pathlib import Path
 
 
 def bundle_root(root: Path, venv: Path) -> None:
+    if sys.platform == "win32":  # the bundle's Python there is a whole installation: this one
+        import _winapi
+        (root / "runtime").mkdir(parents=True, exist_ok=True)
+        _winapi.CreateJunction(str(venv), str(root / "runtime" / "python"))
+        return
     cfg = venv / "pyvenv.cfg"
     home = next(line.split("=", 1)[1].strip() for line in cfg.read_text().splitlines()
                 if line.split("=", 1)[0].strip() == "home")
