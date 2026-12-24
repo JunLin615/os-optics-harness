@@ -241,6 +241,9 @@ ledger would allow the lead more, such as a job of its own. This runtime refuses
   still while a shell command uses the Kit. Once the lead has closed the portfolio, further jobs, tasks, team changes and reviews are
   refused (`DELIVERY_CLOSED`) and only the lead's closing answer follows. A provider that fails or cannot settle its ledger at the end
   does not stop the work, but the run is not `qualified`. A job asked for while the lead closes the portfolio waits for the outcome.
+- **Shell calls that use the Kit**, in a run with a delivery, return when their command has ended, also when it takes longer than the
+  runtime's limit of one minute or the agent asked for the background. A command that the shell line itself sends to the background
+  (`... &`) is stopped with its shell.
 
 A plugin row of the same profile connects through the `osOpticsRunControl` service: `observe(listener)`,
 `provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. A plugin that cannot do
@@ -255,7 +258,6 @@ required numerical provider is missing or a provider cannot get ready. The workb
 Known limits:
 
 - Without connected providers nothing is metered and no Kit ledger is kept.
-- A shell command that goes on in the background after its tool call has returned no longer keeps the delivery ledger still.
 - `physical_cores` and `capacity` are passed on, not enforced.
 - A shell or a numerical program can still reach the network. Close it off outside this plugin when that matters.
 - Shell rules read the command text, including text handed to another shell. They are no sandbox: a script file, a program's

@@ -102,6 +102,7 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
     [sh(`${KIT} close --expect 1`)],
   ], final: 'Two designs are delivered.' } })
   run.ok()
+  assert.deepEqual(results(run.trace).filter(text => /\[exit code: |moved to background/.test(text)), [], 'every shell step took effect before the next one')
   assert.equal(run.report?.status, 'settled', run.why)
   assert.deepEqual([run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['closed', 'closed', 'settled'], run.why)
   assert.deepEqual(run.delivery?.membership.differences, [])
@@ -125,6 +126,23 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
   const again = spawnSync(process.execPath, [HOST, 'report', at('stream.ndjson')], { encoding: 'utf8', env: base as NodeJS.ProcessEnv })
   const { numerical: _numerical, delivery: _delivery, ...observed } = run.report!
   assert.deepEqual(JSON.parse(again.stdout), observed)
+})
+
+test('a Kit command that outlasts the time limit of the shell, or is sent to the background, still ends before its call', { skip }, async (t) => {
+  const { start } = await managed(t)
+  const slow = (command: string, more: object) => ({ tool: 'bash', args: { command: `sleep 2; ${command}`, description: 'Use the Kit', ...more } })
+  const run = await start({ lead: { steps: [
+    [slow(`${KIT} snapshot`, { timeoutMs: 500 })],
+    [slow(`${KIT} close --expect 7`, { run_in_background: true })],
+    [slow(`${KIT} close --expect 0`, { timeoutMs: 500 })],
+  ], final: 'Closed.' } })
+  run.ok()
+  const [snapshot, refused, closed] = results(run.trace)
+  assert.match(snapshot!, /"snapshots"/)
+  assert.match(refused!, /REVISION_CHANGED[^]*\[exit code: \d+\]/)
+  assert.match(closed!, /"action":\s*"close"/)
+  assert.deepEqual([run.report?.status, run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['settled', 'closed', 'closed', 'settled'], run.why)
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
 })
 
 test('a team with a mission review reads the ledger\'s own packets, the disclosure after its first judgement', { skip }, async (t) => {
