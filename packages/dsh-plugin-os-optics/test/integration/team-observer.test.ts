@@ -40,10 +40,13 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, startWorkbenchRuntime } from '../harness/runtime.mjs'
+// @ts-expect-error -- plain ESM fixture without declarations
+import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 import { pathWith, SHELL, WINDOWS } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 import { scriptRunner } from '../support/script-runner.ts'
 import { CHECKPOINT_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND, DELIVERY_KIND, PACKAGED_KIT_PREFIX, REVIEW_CHECK_KIND } from '../../src/team-observer.ts'
+import { REVIEW_VIEW_KIND } from '../../src/review-view.ts'
 import { DESIGN_BINDING_PATH } from '../../src/design-binding-contract.ts'
 import { unattendedViolations } from '../support/unattended-audit.ts'
 import { HARD_TEXT, packagedRoot } from '../support/packaged-kit.ts'
@@ -668,7 +671,8 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
   let rt: Runtime
   before(async () => {
     // The real Kit first on PATH, no shim: the lead's design steps are stand-in evaluate.py branches.
-    rt = await startWorkbenchRuntime({ label: 'team-observer-real-kit', pluginTarball: tarball(), composition: true, env: { PATH: pathWith(KIT_BIN_DIR) } })
+    rt = await startWorkbenchRuntime({ label: 'team-observer-real-kit', pluginTarball: tarball(), composition: true,
+                                       env: { PATH: pathWith(KIT_BIN_DIR), OS_OPTICS_DATA_DIR: mkdtempSync(join(tmpdir(), 'oso-team-observer-data-')) } })
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
 
@@ -746,6 +750,75 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     assert.deepEqual(prompts.map(p => /reviews\/(R\d)\//.exec(String(p))?.[1]).sort(), ['R1', 'R2'])
     for (const review of ['R1', 'R2']) assert.ok(existsSync(join(ws.path, teamRel(ws.path), `reviews/${review}/brief-initial.md`)))
     assert.deepEqual(await audit(rt, id), [])
+  })
+
+  test('a review opened with --inputs: its reviewer judges the frozen view, then the released history, across a restart', async () => {
+    const ws = await workspace(rt, 'real-kit-view')
+    for (const [folder, file] of [['blind', 'p.json'], ['reveal', 'key.csv']] as const) {
+      mkdirSync(join(ws.path, folder))
+      writeFileSync(join(ws.path, folder, file), `${folder} evidence\n`)
+    }
+    const sh = (command: string) => [{ tool: 'bash', args: { description: 'Design step', command } }]
+    const read = (file_path: string) => [{ tool: 'read', args: { file_path } }]
+    const staff = (name: string, prompt: string, tool = 'subagent') => [{ tool, args: { description: name, name, prompt, ...(tool === 'subagent' ? { agent_preset: 'os-optics-staff' } : {}) } }]
+    const say = (final: string, ...steps: { tool: string; args: unknown }[][]) => scriptMarker({ steps, final })
+    const turn = async (id: string, text: string, final: RegExp, children: number) => {
+      await prompt(rt, id, '', text)
+      return quiet(rt, id, records => final.test(JSON.stringify(records)), children)
+    }
+    const journal = () => readFileSync(join(ws.path, teamRel(ws.path), 'journal.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    const viewOf = (type: string) => join(ws.path, journal().find(e => e.type === type && e.packet)?.packet.view)
+
+    const id = await start(rt, ws, '', `Design a relay. ${say('opened one', sh('os-optics-kit team init --text "Design a relay."'), sh('os-optics-kit team review start optical --inputs blind'))}`)
+    await settled(rt, id, /opened one/)
+    const opened = results(rt.sessionTrace(id), 'bash').at(-1)!
+    assert.match(opened.text, /Read brief-initial\.md in the supplied view\./)
+    const view = viewOf('review')
+    const live = join(ws.path, 'designs')
+    const first = say('initial judgement given', read(`${view}/brief-initial.md`), read(`${view}/inputs/p.json`), sh('pwd'), read(join(ws.path, 'blind/p.json')),
+      [{ tool: 'glob', args: { pattern: '**/*' } }], sh(`ls ${live}`), sh('os-optics-kit team status'),
+      sh("cat > initial.md <<'EOF'\nMore samples are needed.\nEOF\nos-optics-kit team review submit R1 --stage initial initial.md"))
+    const given = `Read brief-initial.md in the supplied view. Stop after your initial judgement. ${first}`
+    let trace = await turn(id, `Get it reviewed. ${say('dispatched', staff('fork', given, 'subagent_fork'), staff('reviewer', given), staff('second', given))}`, /dispatched/, 1)
+    assert.deepEqual(results(trace, 'subagent_fork').map(r => r.code), ['REVIEW_NOT_INDEPENDENT'])
+    const [started, second] = results(trace, 'subagent')
+    assert.equal(started!.ok, true, JSON.stringify(started))
+    assert.match(second!.code ?? '', /^(ALREADY_RUNNING|HELPER_KEEPS_CONTEXT)$/)
+    let reviewer = rt.childTraces(id)[0]!
+    assert.equal(notices(reviewer.trace, REVIEW_VIEW_KIND).length, 1)
+    const reads = results(reviewer.trace, 'read')
+    assert.deepEqual(reads.map(r => r.code ?? r.ok), [true, true, 'REVIEW_VIEW_ONLY'], JSON.stringify(reads))
+    assert.match(reads[1]!.text, /blind evidence/)
+    const shells = results(reviewer.trace, 'bash')
+    assert.deepEqual(shells.map(r => r.code ?? r.ok), [true, 'REVIEW_VIEW_ONLY', 'REVIEW_VIEW_ONLY', true], JSON.stringify(shells))
+    assert.ok(shells[0]!.text.includes(join(view, '..', 'inbox')), shells[0]!.text)
+    assert.doesNotMatch(results(reviewer.trace, 'glob')[0]!.text, /p\.json|journal/, 'an unqualified search stays in the inbox')
+    assert.match(shells[3]!.text, /COMPLETED/)
+
+    // A second open review: the Kit's prompt now fits two, and none is chosen.
+    trace = await turn(id, `One more. ${say('asked twice', sh('os-optics-kit team review start mission --inputs blind'), staff('other', 'Read brief-initial.md in the supplied view.'))}`, /asked twice/, 1)
+    assert.equal(results(trace, 'subagent').at(-1)!.code, 'REVIEW_VIEW_AMBIGUOUS')
+
+    // The lead releases more evidence; the same reviewer goes on after a restart and is still held to its views.
+    trace = await turn(id, `Release. ${say('released', sh('os-optics-kit team review history R1 --inputs reveal'))}`, /released/, 1)
+    assert.match(results(trace, 'bash').at(-1)!.text, /COMPLETED/)
+    const history = viewOf('review-history')
+    await rt.restart()
+    const last = say('final judgement given', sh('os-optics-kit team review history R1'), read(`${history}/brief-history.md`), read(`${history}/inputs/key.csv`), sh(`ls ${live}`),
+      sh("cat > final.md <<'EOF'\nThe samples were provided.\nEOF\nos-optics-kit team review submit R1 --stage final final.md"))
+    await turn(id, `Finish. ${say('asked for the final', [{ tool: 'send_message', args: { agent: 'reviewer', message: `Your second view is released. ${last}` } }])}`, /asked for the final/, 1)
+    await rt.waitForTrace(reviewer.sessionId, r => /final judgement given/.test(JSON.stringify(r.filter(e => e.type === 'assistant/message'))) && closed(r), { timeoutMs: 120_000 })
+    reviewer = rt.childTraces(id)[0]!
+    assert.equal(notices(reviewer.trace, REVIEW_VIEW_KIND).length, 1)
+    assert.deepEqual(results(reviewer.trace, 'read').slice(3).map(r => r.code ?? r.ok), [true, true])
+    assert.deepEqual(results(reviewer.trace, 'bash').slice(4).map(r => r.code ?? r.ok), [true, 'REVIEW_VIEW_ONLY', true], JSON.stringify(results(reviewer.trace, 'bash').slice(4)))
+
+    // The Kit's own verdict: one fresh reviewer did every step, and the frozen evidence is intact.
+    trace = await turn(id, `Status. ${say('status read', sh('os-optics-kit team status'))}`, /status read/, 1)
+    const status = results(trace, 'bash').at(-1)!.text.replace(/\\+"/g, '"')
+    // Only R1 is finished, so these can only be its values.
+    assert.match(status, /"independent":\s*true/, status)
+    assert.match(status, /"input_state":\s*"unchanged"/, status)
   })
 })
 
@@ -833,10 +906,7 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     await call('os-optics-kit node commit --branch b')
     assert.equal((await step()).length, 1, 'the checkpoint')
     await call('os-optics project run deliverable/p.json --out-dir results/runs/a')
-    /** The lead's dispatch of a helper with `prompt`, as the runtime offers it to the guard. */
-    const dispatch = async (prompt: string) => listeners.get('tools/pre-execute')!({ name: 'subagent', agent: agents.get('S-lead'),
-      arguments: { name: 'reviewer', agent_preset: 'os-optics-staff', prompt }, definition: { parameters: { agent_preset: { enum: ['os-optics-staff'] } } } }, async () => ({ kind: 'allow' }))
-    return { stop, kitCalls, dispatch }
+    return { stop, kitCalls }
   }
 
   function workspaceDir(label: string): string {
@@ -928,24 +998,6 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     assert.equal(said.length, 1)
     assert.match(said[0]!.content[0]!.text, /optical review R1: its brief or a judgement changed after it was recorded/)
     assert.doesNotMatch(said[0]!.content[0]!.text, /mission review R2/)
-  })
-
-  test('a review opened with frozen --inputs is refused at dispatch; the same review without them is dispatched', async (t) => {
-    const ws = workspaceDir('inputs')
-    const { dispatch } = await observerIn(ws, false)
-    kit(ws, lead(), ['team', 'init', '--text', 'Design a 4f relay for 532 nm.', '--source', 'user'])
-    mkdirSync(join(ws, 'delivery'))
-    writeFileSync(join(ws, 'delivery', 'p.json'), '{}\n')
-    if (!execFileSync(KIT, ['team', 'review', 'start', '--help'], { encoding: 'utf8' }).includes('--inputs')) { t.skip('this Kit freezes no review inputs'); return }
-    const frozen = kit(ws, lead(), ['team', 'review', 'start', 'optical', '--inputs', 'delivery'])
-    for (const prompt of [frozen.prompt, `Read ${frozen.path} and follow it.`]) {
-      const decision = await dispatch(prompt)
-      assert.deepEqual([decision.kind, decision.info?.code], ['deny', 'REVIEW_VIEW_UNSUPPORTED'], prompt)
-    }
-    // What the refusal tells the lead to do works.
-    const plain = kit(ws, lead(), ['team', 'review', 'start', 'optical'])
-    assert.notEqual(plain.id, frozen.id)
-    assert.equal((await dispatch(plain.prompt)).kind, 'allow')
   })
 
   test('a team status the Kit fails or answers without observations covers nothing and says the record could not be read', async () => {

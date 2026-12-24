@@ -34,7 +34,8 @@
  *     (`DesignBindingAnswer.choice`), so the person can settle it there. The last resort: a lead whose writes were
  *     refused or blocked in `CHOICE_REFUSALS_AUTONOMOUS` (3) or `CHOICE_REFUSALS_USER_DIRECTED` (6) separate model
  *     steps and writes again gets a new requirement started by the runtime (fallback fields), which never changes an
- *     existing one, and the lead and the person are told. The count is kept in memory: a restart starts it again.
+ *     existing one, and the lead and the person are told. The pending choice and its count are kept with the
+ *     bindings (`PendingChoice`), so both are still there after a restart.
  *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
  *   `KIT_COMMANDS`), never creates a requirement. A registration or working folder
  *   that cannot be made refuses the call (`DESIGN_UNAVAILABLE`); nothing runs in the workspace root.
@@ -74,7 +75,6 @@
  * A binding never changes under running work: rebinding a conversation whose lead or helpers are inside a turn (other
  * than the caller's own step) is refused `DESIGN_BUSY`. Browsing, listing and `show` never change a binding.
  */
-import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
@@ -87,7 +87,7 @@ import { writeJsonAtomic } from './import-files.ts'
 import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
 import { currentMode, type DesignMode } from './policy.ts'
 import { resolveKitPython } from './run-publish.ts'
-import { kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
+import { boundedProcess, kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
 import {
   CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED,
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
@@ -571,18 +571,6 @@ export type DesignSeeder = (request: SeedRequest) => Promise<SeedResult>
 export const SEED_MODULE = 'os_optics_kit.design_seed'
 export const SEED_TIMEOUT_MS = 120_000
 
-function boundedRun(timeoutMs: number): KitRunner {
-  return (bin, args, options) => new Promise((done) => {
-    execFile(bin, [...args], { cwd: options.cwd, env: options.env, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true,
-                               shell: false, encoding: 'utf8' }, (error, stdout, stderr) => {
-      const failure = error as (NodeJS.ErrnoException & { code?: number | string; signal?: string | null }) | null
-      const exit = failure === null ? 0 : typeof failure.code === 'number' ? failure.code
-        : failure.signal ?? (typeof failure.code === 'string' ? failure.code : null)
-      done({ exit, stdout: String(stdout ?? ''), stderr: String(stderr ?? (failure?.message ?? '')) })
-    })
-  })
-}
-
 /**
  * The Kit seeder: `<Kit Python> -m os_optics_kit.design_seed --workspace WS --design ID --node NODE --out-dir DIR`, run
  * with the Kit's own Python (`resolveKitPython`), without any binding or Session variable (it reads the design store
@@ -599,7 +587,7 @@ export function kitSeeder(env: NodeJS.ProcessEnv, options: { platform?: NodeJS.P
     const childEnv = kitProcessEnv(base, { ...python, via: 'path' }, platform)
     const args = [...python.args, '-m', SEED_MODULE, '--workspace', request.workspace, '--design', request.design,
       '--node', request.node, '--out-dir', request.outDir]
-    const done = await (options.run ?? boundedRun(options.timeoutMs ?? SEED_TIMEOUT_MS))(python.file, args, { cwd: request.workspace, env: childEnv })
+    const done = await (options.run ?? boundedProcess(options.timeoutMs ?? SEED_TIMEOUT_MS))(python.file, args, { cwd: request.workspace, env: childEnv })
     const answer = kitAnswer(done.stdout)
     if (done.exit === 0 && answer?.status === 'COMPLETED') {
       const files = Array.isArray(answer.files) ? answer.files.filter((f): f is string => typeof f === 'string') : []
@@ -947,6 +935,23 @@ export interface SandboxHold {
   readonly before: SandboxMode | null
 }
 
+/**
+ * A conversation (by its lead's Session id) that has no requirement and was refused a write until the lead chooses.
+ * `refusals` and `mode` are kept with the bindings file, so after a restart the workbench still offers the choice and
+ * the last resort comes when it would have; both go once the conversation is bound.
+ */
+export interface PendingChoice {
+  /** The separate steps of the lead that were refused (0: only a helper was). */
+  readonly refusals: number
+  /** The design mode of the last refusal: the count is per mode, so a change of mode starts it again and the lead
+   *  reads the text of the mode in force before the last resort comes. */
+  readonly mode?: DesignMode | undefined
+  /** This process only: the last refused step (every write of that step gets the same refusal). */
+  readonly step?: number | undefined
+  /** This process only: the choice sent to the lead when a helper was refused (once; after a restart, once more). */
+  readonly notice?: unknown
+}
+
 /** Whether two bindings name the same requirement (same workspace and id; the solution may differ). */
 function sameDesign(a: DesignBinding, b: DesignBinding): boolean {
   return a.workspace === b.workspace && a.design === b.design
@@ -1029,6 +1034,8 @@ export class DesignBindings {
   private readonly holds = new Map<string, SandboxHold>()
   /** Conversations (lead Session ids) whose person changed the mode the plugin had set: it is never switched again. */
   private readonly ownMode = new Set<string>()
+  /** The conversations that must choose a requirement (`PendingChoice`, by their lead's Session id). */
+  private readonly choices = new Map<string, PendingChoice>()
 
   /** How working folders are seeded and linked. */
   useWorkingCopies(options: WorkingCopyOptions): this { this.copies = options; return this }
@@ -1047,6 +1054,7 @@ export class DesignBindings {
     this.last.clear()
     this.holds.clear()
     this.ownMode.clear()
+    this.choices.clear()
     this.file = options.dataDir === undefined ? undefined : join(options.dataDir, ...BINDINGS_FILE)
     if (this.file !== undefined) this.load(this.file)
     return this
@@ -1091,6 +1099,29 @@ export class DesignBindings {
       }
     }
     for (const root of Array.isArray(sandbox?.own_mode) ? sandbox.own_mode : []) if (typeof root === 'string') this.ownMode.add(root)
+    // The choices still pending (absent in earlier files).
+    const choices = (doc as { choices?: unknown }).choices
+    for (const [root, value] of Object.entries(choices !== null && typeof choices === 'object' && !Array.isArray(choices) ? choices as Record<string, unknown> : {})) {
+      const row = value as { refusals?: unknown; mode?: unknown } | null
+      if (row === null || typeof row !== 'object' || !Number.isSafeInteger(row.refusals) || (row.refusals as number) < 0 || this.own.has(root)) continue
+      const mode = row.mode === 'autonomous' || row.mode === 'user-directed' ? row.mode : undefined
+      this.choices.set(root, { refusals: row.refusals as number, ...(mode === undefined ? {} : { mode }) })
+    }
+  }
+
+  /** The choice a conversation has pending, if any. */
+  choiceOf(root: string): PendingChoice | undefined { return this.choices.get(root) }
+
+  /** Record a conversation's pending choice (its count and mode persisted). */
+  noteChoice(root: string, choice: PendingChoice): void {
+    const before = this.choices.get(root)
+    this.choices.set(root, choice)
+    if (before?.refusals !== choice.refusals || before.mode !== choice.mode) this.save()
+  }
+
+  /** Forget a conversation's pending choice (it is made); persisted. */
+  settleChoice(root: string): void {
+    if (this.choices.delete(root)) this.save()
   }
 
   /** The plugin's read-only hold of a Session, if it has one. */
@@ -1147,7 +1178,9 @@ export class DesignBindings {
       })]))
       const sandbox = this.holds.size === 0 && this.ownMode.size === 0 ? {}
         : { sandbox: { holds: Object.fromEntries(this.holds), own_mode: [...this.ownMode] } }
-      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last, ...sandbox })
+      const choices = this.choices.size === 0 ? {}
+        : { choices: Object.fromEntries([...this.choices].map(([root, { refusals, mode }]) => [root, { refusals, ...(mode === undefined ? {} : { mode }) }])) }
+      writeJsonAtomic(this.file, { schema: BINDINGS_SCHEMA, v: 1, sessions: Object.fromEntries(this.own), last, ...sandbox, ...choices })
     } catch (error) {
       this.options.warn?.(`os-optics design binding: could not write ${this.file}: ${errorText(error)}`)
     }
@@ -2578,6 +2611,14 @@ function writeRecord(workspace: string, record: DesignRecord): void {
   registrations++
 }
 
+/** Remove a registration whose binding was given up, unless something was written to it or a conversation works in it. */
+function discardRecord(deps: ActionDeps, workspace: string, id: string): void {
+  if (hasWrites(workspace, id)) return
+  for (const [, bound] of deps.store.entries()) if (bound.workspace === workspace && bound.design === id) return
+  try { rmSync(designDir(workspace, id), { recursive: true, force: true }) } catch { /* it stays listed */ }
+  registrations++
+}
+
 /**
  * Change a requirement's name and/or statement (its `design.json`, atomically; every other field kept, unknown ones
  * included). A changed statement moves the earlier one to `revisions` (dated now, oldest first, at most
@@ -2700,7 +2741,7 @@ export class BoundMeanwhile extends Error {
 function unavailable(action: ToolAction, error: unknown): Fail {
   if (error instanceof BoundMeanwhile) {
     const by = error.binding.origin === 'user' ? 'the user, in the workbench' : error.binding.origin === 'auto' ? 'the runtime' : 'another call of this conversation'
-    return fail(action, 'DESIGN_BUSY', `while this call ran, ${by} bound this conversation to requirement ${error.binding.design}, solution ${solutionOf(error.binding)}; `
+    return fail(action, 'CHOICE_SETTLED', `while this call ran, ${by} bound this conversation to requirement ${error.binding.design}, solution ${solutionOf(error.binding)}; `
       + 'this call changed nothing. Work there, or call again to move the conversation')
   }
   return fail(action, 'UNAVAILABLE', `${errorText(error)}; nothing changed. The same call would fail the same way: tell the user what could not be made, or choose another start point or name`)
@@ -2769,8 +2810,9 @@ async function runningElsewhere(deps: ActionDeps, caller: Caller, workspace: str
   return undefined
 }
 
-/** Solution names the Host is registering itself right now (`<workspace>\n<requirement>\n<name>`). */
+/** Solution names being started right now (`<workspace>\n<requirement>\n<name>`), until they are bound or given up. */
 const startingSolutions = new Set<string>()
+const startingSlot = (workspace: string, design: string, name: string): string => `${workspace}\n${design}\n${name}`
 
 /** The next unused generated solution name: `s2`, `s3`, ... */
 function nextSolutionName(taken: ReadonlySet<string>): string {
@@ -2779,28 +2821,52 @@ function nextSolutionName(taken: ReadonlySet<string>): string {
 }
 
 /**
- * Register a new solution of the caller's requirement: through the Kit (`node solution start`, which gives a taken
- * name a suffix), else by the Host itself (a Kit without that command, or no Kit: the first free of `NAME`, `NAME-2`,
- * `NAME-3`, ..., reserved in this process until `release` is called).
+ * Whether the Host holds a solution name that the Kit may not know (the Kit sees its records and branches only): the
+ * solution's working folder exists (made before its first commit, or with a Kit that could not register it), a
+ * conversation is bound to it, or it is being started now.
+ */
+function heldByHost(deps: ActionDeps, workspace: string, design: string, name: string): boolean {
+  if (startingSolutions.has(startingSlot(workspace, design, name))) return true
+  for (const [, bound] of deps.store.entries()) {
+    if (bound.workspace === workspace && bound.design === design && solutionOf(bound) === name) return true
+  }
+  const workdir = readDesign(workspace, design)?.workdir
+  return workdir !== undefined && [solutionRel(workdir, name), workingCopyRel(workdir, name)].some(rel => occupied(join(workspace, ...rel.split('/'))))
+}
+
+/**
+ * Register a new solution of the caller's requirement under the first free of `NAME`, `NAME-2`, `NAME-3`, ...: neither
+ * in the tree nor held by the Host ({@link heldByHost}), so no two conversations get one folder. The Kit registers it
+ * (`node solution start`, which gives a name taken meanwhile a suffix); without a Kit that can, the Host's own folder
+ * does. The name is reserved in this process until `release` is called.
  */
 async function startSolution(deps: ActionDeps, caller: Caller, current: DesignBinding, requested: string, from: string | undefined,
                              taken: ReadonlySet<string>): Promise<{ name: string; via: 'kit' | 'host'; release(): void } | { refused: string }> {
-  let answer: KitSolutionAnswer | undefined
   // A caller bound to a solution whose name the Kit refuses (a binding made before the name rule) could never leave
   // it through the Kit: the Kit is then asked under the requirement alone.
   const context = solutionRule(solutionOf(current)) === undefined ? current : requirementOnly(current)
-  try { answer = await deps.kitSolution?.(context, requested, from, caller) } catch { answer = undefined }
-  if (answer !== undefined && 'refused' in answer) {
-    return { refused: `the Kit refused to start solution ${requested}: ${answer.refused.code === undefined ? '' : `${answer.refused.code}: `}${answer.refused.message}` }
+  const held = (name: string): boolean => heldByHost(deps, current.workspace, current.design, name)
+  const reserve = (name: string): (() => void) => {
+    const slot = startingSlot(current.workspace, current.design, name)
+    startingSolutions.add(slot)
+    return () => { startingSolutions.delete(slot) }
   }
-  if (answer !== undefined && solutionNameProblem(answer.solution) === undefined) return { name: answer.solution, via: 'kit', release: () => undefined }
-  const slot = (name: string): string => `${current.workspace}\n${current.design}\n${name}`
   for (let n = 1; n < 1000; n++) {
-    const candidate = n === 1 ? requested : `${requested}-${n}`
-    if (taken.has(candidate) || startingSolutions.has(slot(candidate))) continue
-    if (solutionNameProblem(candidate) !== undefined) break
-    startingSolutions.add(slot(candidate))
-    return { name: candidate, via: 'host', release: () => { startingSolutions.delete(slot(candidate)) } }
+    // The stem is cut, as the Kit does, so that a long name still gets a suffix.
+    const suffix = n === 1 ? '' : `-${n}`
+    const candidate = n === 1 ? requested : `${requested.slice(0, 63 - suffix.length).replace(/[._-]+$/, '')}${suffix}`
+    if (taken.has(candidate) || held(candidate) || solutionNameProblem(candidate) !== undefined) continue
+    const release = reserve(candidate)
+    let answer: KitSolutionAnswer | undefined
+    try { answer = await deps.kitSolution?.(context, candidate, from, caller) } catch { answer = undefined }
+    if (answer !== undefined && 'refused' in answer) {
+      release()
+      return { refused: `the Kit refused to start solution ${candidate}: ${answer.refused.code === undefined ? '' : `${answer.refused.code}: `}${answer.refused.message}` }
+    }
+    if (answer === undefined || solutionNameProblem(answer.solution) !== undefined) return { name: candidate, via: 'host', release }
+    if (answer.solution === candidate) return { name: candidate, via: 'kit', release }
+    release()
+    if (!held(answer.solution)) return { name: answer.solution, via: 'kit', release: reserve(answer.solution) }
   }
   return { refused: `no free name for solution ${requested}; choose a shorter or another name` }
 }
@@ -2961,11 +3027,17 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       plan = { kind: 'empty' }
     }
     // The same start asked again for a solution that was registered and got no folder (its working folder could not
-    // be made the first time): it is entered, not registered a second time under NAME-2.
+    // be made the first time): it is entered, not registered a second time under NAME-2. Not one that somebody else is
+    // starting at this moment.
     const unfinished = asked === undefined ? undefined : rows.find(row => row.name === asked && row.registered === true && row.head === undefined && row.dir === undefined)
-    const again = unfinished !== undefined && start !== undefined && plan?.kind !== 'copy' && solutionStart(current.workspace, current.design, unfinished.name) === base
-    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over).
-    if (asked !== undefined && (start === undefined || again) && taken.has(asked)) {
+    const again = unfinished !== undefined && start !== undefined && plan?.kind !== 'copy'
+      && (unfinished.name === mine || !heldByHost(deps, current.workspace, current.design, unfinished.name))
+      && solutionStart(current.workspace, current.design, unfinished.name) === base
+    // An existing solution and no start point: the caller returns to it (and takes it back when it was taken over). One
+    // that is being started at this moment does not exist yet (the Kit may have recorded it already): the caller asked
+    // for a new one too.
+    const starting = asked !== undefined && startingSolutions.has(startingSlot(current.workspace, current.design, asked))
+    if (asked !== undefined && !starting && (start === undefined || again) && taken.has(asked)) {
       const own = deps.store.ownBinding(caller.id)
       const keep = own !== undefined && own.origin !== 'inherited' && own.design === current.design && own.workspace === current.workspace
         && solutionOf(own) === asked && await deps.store.takenOver(caller.id) === undefined
@@ -3037,6 +3109,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     // The same request again before anything was written: the same requirement (a retried call, not a second one).
     const same = records.filter(r => r.created_by.root === caller.root && key(nameOf(r)) === key(name)
       && (key(statementOf(r)) === key(statement) || key(r.spec) === key(statement)) && !hasWrites(workspace, r.id)).at(-1)
+    let made: DesignRecord | undefined
     try {
       if (same !== undefined) {
         const solution = firstSolution ?? (current?.design === same.id ? solutionOf(current) : defaultSolution(workspace, same))
@@ -3044,9 +3117,11 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
           ? current : await bindTo(deps, caller.id, workspace, same, origin, { variant: solution }, { placeholder })
         return done(binding, { reused: true })
       }
-      const record = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
-      return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { placeholder }))
+      // Registered at once, so the same call made twice in one step finds it; removed again when nothing is bound.
+      made = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
+      return done(await bindTo(deps, caller.id, workspace, made, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { placeholder }))
     } catch (error) {
+      if (made !== undefined) discardRecord(deps, workspace, made.id)
       return unavailable(action, error)
     }
   }
@@ -3826,8 +3901,8 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     // The conversation is bound now: what the plugin held read-only gets its mode back, the lead first.
     try { restoreHeld(change.sessionId) } catch (error) { ctx.logger?.warn(`os-optics design binding: mode of ${change.sessionId}: ${errorText(error)}`) }
     // The choice is made (by the lead, by the person, or by the last resort): nothing of it stays pending.
-    const asked = choices.get(change.sessionId)
-    choices.delete(change.sessionId)
+    const asked = store.choiceOf(change.sessionId)
+    store.settleChoice(change.sessionId)
     if (asked?.notice !== undefined) {
       const left = (notices.get(change.sessionId) ?? []).filter(notice => notice !== asked.notice)
       if (left.length > 0) notices.set(change.sessionId, left)
@@ -3850,20 +3925,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   }
   /** The language of a marker: the workbench's, else that of the name it shows. */
   const localeFor = (name: string | undefined): MarkerLocale => markerLocale ?? (/[\u3400-\u9fff]/.test(name ?? '') ? 'zh' : 'en')
-  /**
-   * Conversations (by their lead's Session id) that have no requirement and were refused a write until the lead
-   * chooses: `refusals` counts the separate steps of the lead that were refused, `step` is the last of them (every
-   * write of that step gets the same refusal), `notice` is the choice sent to the lead when a helper was refused
-   * (once), `mode` the design mode of the last refusal: the count is per mode, so a change of mode starts it again and
-   * the lead reads the text of the mode in force before the last resort comes. Removed when the conversation is bound.
-   * In memory only: after a restart the count starts again, so the last resort comes that much later; nothing else is
-   * lost.
-   */
-  const choices = new Map<string, { refusals: number; step: number | undefined; mode?: DesignMode | undefined; notice?: unknown }>()
   const steps = new Map<string, number>()
   /** The pending choice of a conversation without a requirement, as the route tells the workbench. */
   const pendingChoice = async (root: string): Promise<RequirementChoice | undefined> => {
-    const asked = choices.get(root)
+    const asked = store.choiceOf(root)
     if (asked === undefined || store.bindingFor(root) !== undefined) return undefined
     let mode: DesignMode | undefined
     try { mode = await deps.mode() } catch { mode = undefined }
@@ -4119,12 +4184,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
    * per design mode. `last-resort`: the lead was refused in `choiceLimit` separate steps and writes again.
    */
   const refuseWrite = (agent: LiveAgent, caller: Caller, rows: readonly DesignSummary[], mode: DesignMode | undefined): 'helper' | 'lead' | 'last-resort' => {
-    const asked = choices.get(caller.root) ?? { refusals: 0, step: undefined }
-    choices.set(caller.root, asked)
+    let asked: PendingChoice = store.choiceOf(caller.root) ?? { refusals: 0 }
     if (caller.id !== caller.root) {
       if (asked.notice === undefined) {
-        asked.notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), constrained)
-        notices.set(caller.root, [...(notices.get(caller.root) ?? []), asked.notice].slice(-MAX_PENDING_MARKERS))
+        const notice = choiceNotice(rows, mode, localeFor(rows[0]?.title), constrained)
+        store.noteChoice(caller.root, { ...asked, notice })
+        notices.set(caller.root, [...(notices.get(caller.root) ?? []), notice].slice(-MAX_PENDING_MARKERS))
         ctx.logger?.info?.(`os-optics design binding: a helper of conversation ${caller.root} was refused a write; its lead is sent the choice of a requirement`)
       }
       return 'helper'
@@ -4133,16 +4198,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     // count starts again and the lead reads this mode's text at least once before the last resort.
     if (asked.refusals > 0 && asked.mode !== mode) {
       ctx.logger?.info?.(`os-optics design binding: the design mode of conversation ${caller.root} changed since its lead was refused; the count of refusals starts again`)
-      asked.refusals = 0
-      asked.step = undefined
+      asked = { ...asked, refusals: 0, step: undefined }
     }
     const step = steps.get(agent.id)
     const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
     if (sameStep || asked.refusals < choiceLimit(mode)) {
       if (!sameStep) {
-        asked.refusals++
-        asked.step = step
-        asked.mode = mode
+        asked = { ...asked, refusals: asked.refusals + 1, step, mode }
+        store.noteChoice(caller.root, asked)
         ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
       }
       return 'lead'
@@ -4420,8 +4483,9 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
 
   ctx.inject(['connection'], (child) => {
     const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
-    const refuse = (status: number, code: DesignBindingErrorCode, message: string, candidates?: readonly DesignSummary[]): Response =>
-      json(status, { schema: DESIGN_BINDING_SCHEMA, v: 1, error: { code, message }, ...(candidates === undefined ? {} : { candidates }) } satisfies DesignBindingError)
+    const refuse = (status: number, code: DesignBindingErrorCode, message: string, candidates?: readonly DesignSummary[],
+                    state: Pick<DesignBindingError, 'binding' | 'design'> = {}): Response =>
+      json(status, { schema: DESIGN_BINDING_SCHEMA, v: 1, error: { code, message }, ...(candidates === undefined ? {} : { candidates }), ...state } satisfies DesignBindingError)
     child.effect(() => {
       const dispose = child.connection.fetch.register({
         path: DESIGN_BINDING_PATH,
@@ -4461,6 +4525,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       // requirement of a conversation that has none: nothing changes under running work, and a person who answers
       // the pending choice must not have to wait for the turn to end.
       const mutating = request.action !== 'status' && request.action !== 'list' && request.action !== 'rename'
+      const wasUnbound = store.bindingFor(id) === undefined
       // The last resort is registering a requirement for this conversation right now: the request is answered against
       // the binding that registration leaves (a click never overwrites it, nor it the click).
       const inFlight = mutating ? registering.get(id) : undefined
@@ -4468,10 +4533,23 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
         try { await inFlight } catch { /* the registration failed: the conversation is still unbound */ }
       }
       const unbound = store.bindingFor(id) === undefined
-      if (mutating && !unbound && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
-        return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns')
-      }
       const name = request.name ?? request.title
+      /** What the conversation is bound to now, as the answers and the refusals tell the page. */
+      const state = (): Pick<DesignBindingAnswer, 'binding' | 'design'> => {
+        const binding = store.bindingFor(id)
+        if (binding === undefined) return {}
+        return { binding, design: summaryOf(binding.workspace, readDesign(binding.workspace, binding.design)
+          ?? { schema: DESIGN_SCHEMA, v: 1, id: binding.design, title: binding.design, spec: '', created_at: binding.bound_at,
+               updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps, true) }
+      }
+      // A click made for a conversation without a requirement that has one now: it came after the last resort's
+      // registration, or it is the nameless "Start a new requirement" of a page that has not seen the binding yet.
+      if (mutating && !unbound && (wasUnbound || (request.action === 'new' && name === undefined))) {
+        return refuse(409, 'CHOICE_SETTLED', 'this conversation got a requirement before this request; nothing else was changed', undefined, state())
+      }
+      if (mutating && !unbound && (live?.status === 'running' || deps.running().some(other => other !== id && store.descendsFrom(other, id)))) {
+        return refuse(409, 'DESIGN_BUSY', 'the conversation is working; change its requirement or solution between turns', undefined, state())
+      }
       const statement = request.statement ?? request.spec
       const action: ActionRequest = request.action === 'status' ? { action: 'current' }
         : request.action === 'variant' ? { action: 'variant', solution: request.variant ?? request.solution, from: request.from ?? request.base }
@@ -4480,7 +4558,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
               : request.action === 'rename' ? { action: 'rename', requirement: request.design, name, statement }
                 : { action: request.action, requirement: request.design, name, statement, solution: request.solution,
                     // "Start a new requirement" as the person's answer to a pending choice: named from the first message.
-                    ...(request.action === 'new' && name === undefined && unbound && choices.has(id) ? { fallbackName: true } : {}) }
+                    ...(request.action === 'new' && name === undefined && unbound && store.choiceOf(id) !== undefined ? { fallbackName: true } : {}) }
       // While an unbound conversation's binding is chosen here, its last resort waits (see `routing`).
       const pending = mutating && unbound ? runAction(deps, caller, action, 'user', true) : undefined
       if (pending !== undefined) {
@@ -4489,16 +4567,14 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       }
       const result = await (pending ?? runAction(deps, caller, action, 'user', true))
       if (!result.ok) {
-        const status = result.error.code === 'DESIGN_NOT_FOUND' ? 404 : result.error.code === 'DESIGN_BUSY' || result.error.code === 'DESIGN_AMBIGUOUS' ? 409 : 400
-        return refuse(status, result.error.code, result.error.message, result.candidates)
+        const { code, message } = result.error
+        const settled = code === 'CHOICE_SETTLED'
+        const status = code === 'DESIGN_NOT_FOUND' ? 404 : settled || code === 'DESIGN_BUSY' || code === 'DESIGN_AMBIGUOUS' ? 409 : 400
+        return refuse(status, code, message, result.candidates, settled || code === 'DESIGN_BUSY' ? state() : {})
       }
-      const binding = store.bindingFor(id)
-      const design = binding === undefined ? undefined : summaryOf(binding.workspace, readDesign(binding.workspace, binding.design)
-        ?? { schema: DESIGN_SCHEMA, v: 1, id: binding.design, title: binding.design, spec: '', created_at: binding.bound_at,
-             updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps, true)
       const answer: DesignBindingAnswer = {
         schema: DESIGN_BINDING_SCHEMA, v: 1, kind: request.action, rootSessionId: id,
-        ...(binding === undefined ? {} : { binding }), ...(design === undefined ? {} : { design }),
+        ...state(),
         ...(request.action === 'list' ? { designs: result.designs ?? [] } : {}),
       }
       const choice = await pendingChoice(id)

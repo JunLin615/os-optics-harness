@@ -102,6 +102,7 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
     [sh(`${KIT} close --expect 1`)],
   ], final: 'Two designs are delivered.' } })
   run.ok()
+  assert.deepEqual(results(run.trace).filter(text => /\[exit code: |moved to background/.test(text)), [], 'every shell step took effect before the next one')
   assert.equal(run.report?.status, 'settled', run.why)
   assert.deepEqual([run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['closed', 'closed', 'settled'], run.why)
   assert.deepEqual(run.delivery?.membership.differences, [])
@@ -125,6 +126,23 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
   const again = spawnSync(process.execPath, [HOST, 'report', at('stream.ndjson')], { encoding: 'utf8', env: base as NodeJS.ProcessEnv })
   const { numerical: _numerical, delivery: _delivery, ...observed } = run.report!
   assert.deepEqual(JSON.parse(again.stdout), observed)
+})
+
+test('a Kit command that outlasts the time limit of the shell, or is sent to the background, still ends before its call', { skip }, async (t) => {
+  const { start } = await managed(t)
+  const slow = (command: string, more: object) => ({ tool: 'bash', args: { command: `sleep 2; ${command}`, description: 'Use the Kit', ...more } })
+  const run = await start({ lead: { steps: [
+    [slow(`${KIT} snapshot`, { timeoutMs: 500 })],
+    [slow(`${KIT} close --expect 7`, { run_in_background: true })],
+    [slow(`${KIT} close --expect 0`, { timeoutMs: 500 })],
+  ], final: 'Closed.' } })
+  run.ok()
+  const [snapshot, refused, closed] = results(run.trace)
+  assert.match(snapshot!, /"snapshots"/)
+  assert.match(refused!, /REVISION_CHANGED[^]*\[exit code: \d+\]/)
+  assert.match(closed!, /"action":\s*"close"/)
+  assert.deepEqual([run.report?.status, run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['settled', 'closed', 'closed', 'settled'], run.why)
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
 })
 
 test('a team with a mission review reads the ledger\'s own packets, the disclosure after its first judgement', { skip }, async (t) => {
@@ -244,16 +262,19 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   assert.deepEqual(run.stream.filter(row => row.action === 'record').map(row => row.args.kind), ['brief', 'decisions'])
 })
 
-test('a post that is at work while the lead closes the delivery does not spoil the ledger', { skip }, async (t) => {
+test('the lead closes the delivery while one post waits for a command and another one thinks, and both stop', { skip }, async (t) => {
   const { start } = await managed(t, { arm: 'B1' })
   const run = await start(scriptMarker({ steps: [
-    [delegate('lens-designer', 't1', [[PREPARE], [job(0.2)], [sh('sleep 3')], [finish('t1')]])],
-    // By now the post sleeps in a shell call, and wakes while this command runs.
-    [sh(`sleep 3; os-optics-kit node log > /dev/null; sleep 2; ${KIT} close --expect 0; sleep 2`)],
+    [delegate('lens-designer', 't1', [[PREPARE], [job(0.2)], [sh('sleep 40')], [finish('t1')]]),
+      delegate('imaging-optimizer', 't2', [[{ ...finish('t2'), delayMs: 9000 }]])],
+    [{ ...sh(`os-optics-kit node log > /dev/null; ${KIT} close --expect 0`), delayMs: 6000 }],
   ], final: 'Handed over.' }))
+  run.ok()
   assert.equal(run.delivery?.refused, undefined, run.why)
-  assert.deepEqual([run.report?.first_stop, run.delivery?.state, wrong(run.ledger).filter(event => event.action !== 'close')], ['closed', 'settled', []], run.why)
+  assert.deepEqual([run.report?.first_stop, run.delivery?.state, wrong(run.ledger)], ['closed', 'settled', []], run.why)
   assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
+  assert.equal(run.trace.filter(row => row.type === 'turn/start').length, 1, 'nothing wakes the lead after its closing answer')
+  assert.ok(run.stream.findLast(row => row.action === 'run-state')!.at_us < 35_000_000, 'the run does not wait for the command')
 })
 
 test('a flexible team without reviews adds a post and moves a task in the ledger', { skip }, async (t) => {

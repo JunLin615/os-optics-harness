@@ -182,7 +182,7 @@ function substitutions(text: string): Parsed {
   return out
 }
 
-function parse(source: string): Parsed {
+export function parse(source: string): Parsed {
   const out: Parsed = { commands: [], bodies: [] }
   let docs: Heredoc[] = []
   let words: string[] = []
