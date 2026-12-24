@@ -228,7 +228,8 @@ test('Chat Only closes the Viewer: no frame, no Viewer request, no endpoint read
   const control = watchEndpointReads(page)
   await expect.poll(() => control.count(), { timeout: 15_000 }).toBeGreaterThan(0)
   control.stop()
-  expect(await frameCounts(page)).toEqual(ONE_VIEWER)
+  // The liveness probe adds a third frame for about 50 ms, up to once a second.
+  await expect.poll(() => frameCounts(page)).toEqual(ONE_VIEWER)
   const shown = await pageMetrics(page)
 
   await button(page, 'chat').click()
