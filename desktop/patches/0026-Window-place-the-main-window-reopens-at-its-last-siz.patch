@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Thu, 24 Dec 2026 17:27:05 +0300
+Subject: [PATCH 26/26] Window place: the main window reopens at its last size, place
+ and maximized state
+
+---
+ apps/desktop/src/main.ts             |   8 ++
+ apps/desktop/src/oso-window-state.ts | 131 +++++++++++++++++++++++++++
+ 2 files changed, 139 insertions(+)
+ create mode 100644 apps/desktop/src/oso-window-state.ts
+
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index a2926721aed30faa2c094d4b7ece0932d2d8db18..2c3e26d6ffe57afb6b70c41bf35f949ba79ef105 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -26,6 +26,7 @@ import {
+   nativeImage,
+   nativeTheme,
+   protocol,
++  screen,
+   session,
+   shell,
+   type IpcMainEvent,
+@@ -74,6 +75,7 @@ import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
+ import { readDesktopSettings } from './settings.ts'
+ import { readDesktopLocaleCache, writeDesktopLocaleCache } from './locale-cache.ts'
+ import { markOsoWelcomeSeen, osoWelcomeSeen } from './oso-welcome.ts'
++import { keepOsoWindowState, osoWindowPlacement, readOsoWindowState } from './oso-window-state.ts'
+ import {
+   isOsoThemeSource, OSO_STARTUP_COLORS, OsoStartupFeedback, OsoStartupTiming, readOsoThemeCache, writeOsoThemeCache,
+   type OsoThemeSource,
+@@ -300,9 +302,14 @@ function osoUpdatesConfigured(): boolean {
+ }
+ 
+ function createWindow(preload: string, show = false, primary = false): BrowserWindow {
++  // OS Optics: the main window reopens where it was (oso-window-state.ts).
++  const state = primary ? readOsoWindowState(app.getPath('userData')) : undefined
++  const placement = state === undefined ? undefined
++    : osoWindowPlacement(state, screen.getAllDisplays().map(display => display.workArea), { width: 520, height: 600 })
+   const window = new BrowserWindow({
+     width: 1280,
+     height: 820,
++    ...placement,
+     minWidth: 520,
+     minHeight: 600,
+     show,
+@@ -338,6 +345,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+       additionalArguments: osoUpdatesConfigured() ? [OSO_UPDATES_ARGUMENT] : [],
+     },
+   })
++  if (primary) keepOsoWindowState(window, { userData: app.getPath('userData'), state, placement })
+   window.webContents.setWindowOpenHandler(({ url }) => {
+     if (['http:', 'https:'].includes(new URL(url).protocol)) void shell.openExternal(url)
+     return { action: 'deny' }
+diff --git a/apps/desktop/src/oso-window-state.ts b/apps/desktop/src/oso-window-state.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d360a9bf5853627c38fe307e95172a1ad2d42b6
+--- /dev/null
++++ b/apps/desktop/src/oso-window-state.ts
+@@ -0,0 +1,131 @@
++/**
++ * OS Optics: the main window reopens where it was.
++ *
++ * Upstream opens it at 1280×820 in the middle of the primary display at every start. The app keeps the window's
++ * normal bounds and whether it was maximized beside the locale cache, and gives them to the next start's window.
++ * A display that is gone, or a file that cannot be read, only gives the upstream size and place.
++ */
++import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
++import { join } from 'node:path'
++
++/** A rectangle in Electron's screen coordinates. */
++export interface OsoWindowBounds { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
++
++/** What is kept: the bounds the window has when it is not maximized, and whether it was. */
++export interface OsoWindowState extends OsoWindowBounds { readonly maximized: boolean }
++
++/** `<userData>/desktop/oso-window-state.json`, beside the locale cache. */
++const FOLDER = 'desktop'
++const FILE = 'oso-window-state.json'
++/** The part of the window's top edge (its title bar) that must be on a display, so that it can be grabbed. */
++const GRIP = { width: 120, height: 32 }
++/** Moving and resizing report every step; the state is written once they pause. */
++const SAVE_DELAY_MS = 500
++
++/**
++ * @param userData - Electron userData directory.
++ * @returns The state the last run left, or undefined when there is none or it is not usable.
++ */
++export function readOsoWindowState(userData: string): OsoWindowState | undefined {
++  try {
++    const value = JSON.parse(readFileSync(join(userData, FOLDER, FILE), 'utf8')) as Partial<OsoWindowState> | null
++    const { x, y, width, height, maximized } = value ?? {}
++    if (![x, y, width, height].every(Number.isSafeInteger) || typeof maximized !== 'boolean') throw new Error('unexpected contents')
++    return { x: x!, y: y!, width: width!, height: height!, maximized }
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
++      console.warn('desktop window: opening at the default size because the last one could not be read', error)
++    }
++    return undefined
++  }
++}
++
++/**
++ * Keep the state for the next start; a write failure only opens the next window at an older or the default place.
++ * @param userData - Electron userData directory.
++ * @param state - Normal bounds and whether the window is maximized.
++ */
++export function writeOsoWindowState(userData: string, state: OsoWindowState): void {
++  try {
++    const directory = join(userData, FOLDER)
++    mkdirSync(directory, { recursive: true, mode: 0o700 })
++    // Written beside and renamed, so a start never reads half a file.
++    const temporary = join(directory, `${FILE}.${String(process.pid)}.tmp`)
++    writeFileSync(temporary, `${JSON.stringify(state)}\n`, { mode: 0o600 })
++    renameSync(temporary, join(directory, FILE))
++  } catch (error) {
++    console.warn('desktop window: its place could not be saved for the next start', error)
++  }
++}
++
++/**
++ * Fit the kept bounds to the displays there are now.
++ * @param state - The kept state.
++ * @param workAreas - Every display's work area.
++ * @param minimum - The window's minimum size.
++ * @returns The bounds to open with, or undefined when the title bar would be on no display.
++ */
++export function osoWindowPlacement(state: OsoWindowState, workAreas: readonly OsoWindowBounds[],
++  minimum: { readonly width: number; readonly height: number }): OsoWindowBounds | undefined {
++  const overlap = (from: number, length: number, start: number, size: number): number =>
++    Math.min(from + length, start + size) - Math.max(from, start)
++  let area: OsoWindowBounds | undefined
++  let widest = 0
++  for (const candidate of workAreas) {
++    const across = overlap(state.x, state.width, candidate.x, candidate.width)
++    if (across < GRIP.width || overlap(state.y, GRIP.height, candidate.y, candidate.height) < GRIP.height / 2) continue
++    if (across > widest) { widest = across; area = candidate }
++  }
++  if (area === undefined) return undefined
++  return {
++    x: state.x,
++    y: Math.max(state.y, area.y),
++    width: Math.max(minimum.width, Math.min(state.width, area.width)),
++    height: Math.max(minimum.height, Math.min(state.height, area.height)),
++  }
++}
++
++/** The part of Electron's BrowserWindow this module uses. */
++export interface OsoStateWindow {
++  on(event: 'resize' | 'move' | 'maximize' | 'unmaximize' | 'close', listener: () => void): unknown
++  once(event: 'show' | 'closed', listener: () => void): unknown
++  isDestroyed(): boolean
++  isMaximized(): boolean
++  getNormalBounds(): OsoWindowBounds
++  setBounds(bounds: OsoWindowBounds): void
++  maximize(): void
++}
++
++/**
++ * Put a new, still hidden window where the last run left it, and keep its place from its first show on.
++ * @param window - The main window.
++ * @param options - userData, the kept state and the bounds the window was created with, when there are any.
++ */
++export function keepOsoWindowState(window: OsoStateWindow, options: {
++  readonly userData: string
++  readonly state: OsoWindowState | undefined
++  readonly placement: OsoWindowBounds | undefined
++}): void {
++  // On Windows a window created for a display with another scale gets its size from the primary display's.
++  if (options.placement !== undefined) window.setBounds(options.placement)
++  let timer: ReturnType<typeof setTimeout> | undefined
++  const save = (): void => {
++    clearTimeout(timer)
++    timer = undefined
++    if (window.isDestroyed()) return
++    const { x, y, width, height } = window.getNormalBounds()
++    writeOsoWindowState(options.userData, { x, y, width, height, maximized: window.isMaximized() })
++  }
++  const later = (): void => {
++    clearTimeout(timer)
++    timer = setTimeout(save, SAVE_DELAY_MS)
++    timer.unref()
++  }
++  window.once('show', () => {
++    // maximize() shows a hidden window, so it waits until the app shows this one.
++    if (options.state?.maximized === true) window.maximize()
++    for (const event of ['resize', 'move', 'maximize', 'unmaximize'] as const) window.on(event, later)
++    window.on('close', save)
++  })
++  window.once('closed', () => { clearTimeout(timer) })
++}
+-- 
+2.53.0
+

@@ -8,6 +8,7 @@ import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, t
 import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner, type KitHostRunner } from './design-binding.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
 import { installWindowsShellNote } from './windows-shell-note.ts'
+import { installUnattendedRefusal, type RefusalContext } from './unattended-refusal.ts'
 
 interface SkillsService {
   registerProvider(factory: (control: Control) => ProjectSkillProvider): unknown
@@ -70,6 +71,8 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   installProgressUpdates(ctx as unknown as ProgressHostContext)
   // On Windows: what the agent's PowerShell does to files and output.
   installWindowsShellNote(ctx as unknown as ProgressHostContext)
+  // What an agent reads when the sandbox blocked it and nobody can approve more.
+  installUnattendedRefusal(ctx as unknown as RefusalContext)
   // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,
   // route, the choice or the automatic registration before the first write); its shell calls and the host's Kit calls
   // carry it (`DSH_OSO_DESIGN_*`) and run in its working folder (`working-directory/access`).

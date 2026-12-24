@@ -1,7 +1,7 @@
 /**
  * Two small copy patches: the Models page's API key field starts with pasting a key and mentions an environment
- * variable only when one was found (patch 26, ui-settings-models `oso-copy.ts`), and the recommended automations name
- * OS Optics (patch 27, ui-schedule `oso-copy.ts`). With the applied tree (OSO_DESKTOP_TREE) the upstream dictionaries
+ * variable only when one was found (patch 27, ui-settings-models `oso-copy.ts`), and the recommended automations name
+ * OS Optics (patch 28, ui-schedule `oso-copy.ts`). With the applied tree (OSO_DESKTOP_TREE) the upstream dictionaries
  * of every language are checked as shipped.
  */
 import assert from 'node:assert/strict'

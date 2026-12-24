@@ -49,12 +49,11 @@ import { DesignBindingControl, RequirementSwitchLine } from './DesignBindingCont
 import { DesignStopBar } from './DesignStopBar.tsx'
 import type { ProjectViewerStatus, WorkspaceViewerLease } from './workspace-viewer-client.ts'
 import { PROJECT_SLOW_MS, projectViewerPane } from './project-viewer-pane.ts'
+import { conversationRunStatus, sessionRunStatus, type RunStatus } from './run-status.ts'
+import { RUN_OUTCOME_KEY, type RunOutcome } from '../run-outcome.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
-
-/** Run status shown in the chat header and the minimized pill. */
-export type RunStatus = 'no-session' | 'ready' | 'running' | 'needs-input' | 'finished' | 'failed' | 'stopped'
 
 /** Translate function over the workbench dictionary. */
 export type WorkbenchT = (key: keyof WorkbenchDict) => string
@@ -216,11 +215,8 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const start = useObservable(controls.onboarding.start)
   const showStart = startVisible(start)
   const sessionId = focus.target?.sessionId
-  // While the conversation's helpers still work, its run is not over, whatever the lead's own turn did (design-stop.ts).
   const helpers = useObservable(controls.designStop?.view ?? NO_DESIGN_STOP)
-  // A design the user stopped stays "Stopped" (held until the user's next message), never "Finished" (Harness #38).
-  const idle = focus.status === 'finished' || focus.status === 'ready'
-  const status: RunStatus = helpers.state === 'working' && idle ? 'running' : helpers.state === 'stopped' && idle ? 'stopped' : focus.status
+  const status = conversationRunStatus(focus.status, helpers.state)
   const team = useObservable(controls.designStop?.activity ?? NO_ACTIVITY)
   // ---- The conversation's design (header control) and what the Viewer is asked to show ----
   const binding = useObservable(controls.designBinding?.view ?? NO_BINDING)
@@ -823,19 +819,17 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   const hero = sessionId === undefined || (shell === 'blank' && (session?.openState === 'open' || summaryBlank === true))
   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
 
-  const status: RunStatus = sessionId === undefined
-    ? 'no-session'
-    : pending !== undefined
-      ? 'needs-input'
-      : session?.running === true
-        ? 'running'
-        : session?.lastAgentError != null
-          ? 'failed'
-          : session !== undefined && !session.blank && !session.awaitingFirstTurn ? 'finished' : 'ready'
-
-  // Optional context: the working directory projection, and the experimental
+  // How the work ended (run-outcome.ts), then optional context: the working directory projection, and the experimental
   // forge bundle's worktree projection (absent unless that bundle is enabled).
   const readProjection = useProjection as unknown as <S>(key: string, selector: (value: unknown) => S) => S
+  const outcome = readProjection(RUN_OUTCOME_KEY, v => v as RunOutcome | null | undefined)
+  const status = sessionRunStatus(sessionId === undefined ? undefined : {
+    needsInput: pending !== undefined,
+    running: session?.running === true,
+    error: session?.lastAgentError != null,
+    used: session !== undefined && !session.blank && !session.awaitingFirstTurn,
+    outcome,
+  })
   const workingDirectory = readProjection('workingDirectory', v => (typeof v === 'string' ? v : undefined))
   const branch = readProjection('forgeWorktree', v => {
     const b = (v as { branch?: unknown } | null | undefined)?.branch
