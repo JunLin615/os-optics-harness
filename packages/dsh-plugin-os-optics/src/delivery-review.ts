@@ -314,9 +314,6 @@ const COMMISSION = (kinds: readonly ReviewKind[]): string => `- Or commission ${
   + kinds.map(kind => `\`os-optics-kit team review start ${kind}\``).join(' and ') + ', then `subagent` with '
   + '`agent_preset: "os-optics-staff"` and only the returned prompt, one fresh helper per review.'
 
-const SURFACE = '- In your answer, state the unreviewed scope apart from the physical results, and never call the work '
-  + 'reviewed.'
-
 /** The notice comes after the lead wrote its answer: it asks for an addition, never a second answer. */
 const ADD_SCOPE = '- Your answer stands: add only one or two sentences that state this unreviewed scope apart from the '
   + 'physical results (do not repeat the answer), and never call the work reviewed.'
@@ -369,12 +366,12 @@ export function startedText(work: string, started: readonly StartedReview[], uns
       + 'reviews are still running; never call the work reviewed before then.')
   }
   for (const miss of unstarted) {
-    lines.push(`- Not started: the ${miss.kind} review (${miss.reason}). Until it exists, state it as unreviewed scope `
-      + 'apart from the physical results.')
+    lines.push(`- Not started: the ${miss.kind} review (${miss.reason}).${started.length === 0 ? ''
+      : ' Until it exists, state it as unreviewed scope apart from the physical results.'}`)
   }
   if (started.length === 0) {
     lines.push('Nothing was started, and OS Optics will not try again in this conversation.')
-    lines.push(SURFACE)
+    lines.push(ADD_SCOPE)
     lines.push(COMMISSION(unstarted.map(miss => miss.kind)))
   } else {
     lines.push('You keep strategic control. OS Optics starts no other helper in this conversation.')

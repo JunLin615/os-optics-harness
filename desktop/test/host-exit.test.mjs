@@ -2,15 +2,18 @@
  * An out-of-memory Host exit (series patch 25, apps/desktop/src/oso-host-exit.ts): the recovery dialog and the crash
  * report say that OS Optics ran out of memory and what to do, instead of quoting the Host's last stderr line (in the
  * kit#216 trial, "[llm-deepseek-api-key] model listing … loaded 2 model(s)") as if it were the cause. The exit code
- * and the stderr tail stay in the dialog's details and in the report; every other exit reads as before.
+ * and the stderr tail stay in the dialog's details and in the report; every other exit reads as before. The same holds
+ * for a renderer Electron ended with the reason `oom`, and for the startup window's error state (patch 21).
  *
  * oso-host-exit.ts runs from the series with Node's type stripping. With the applied tree (OSO_DESKTOP_TREE) the
  * tree's own fatal-recovery.ts runs with stand-in operations in English and Chinese, the tree's crash-report.ts
- * renders the report, every dictionary is checked, and the Host-process and main-process wiring is checked. Those
+ * renders the report, every dictionary is checked, the tree's host-process.ts runs its real close handler over a
+ * stand-in child process, and the main-process wiring is checked. Those
  * upstream modules use TypeScript parameter properties, so they are transformed (node:module stripTypeScriptTypes)
  * into a temporary folder first.
  */
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -41,7 +44,15 @@ async function hostExitModule(t) {
 }
 
 /** The tree's modules the dialog and the report use, transformed to JavaScript in one temporary folder. */
-const TREE_MODULES = ['fatal-recovery.ts', 'crash-report.ts', 'startup-error.ts', 'locale.ts', 'oso-locale.ts', 'oso-product.ts', 'oso-host-exit.ts']
+const TREE_MODULES = ['fatal-recovery.ts', 'crash-report.ts', 'startup-error.ts', 'locale.ts', 'oso-locale.ts', 'oso-product.ts', 'oso-host-exit.ts',
+  'oso-startup.ts', 'oso-mark.ts', 'host-process.ts', 'parent-authentication.ts', 'node-environment.ts']
+/** What host-process.ts loads beside its own modules, as stand-ins: spawn, and the two packages an uninstalled tree
+ * lacks (they only read Host messages, and these tests send none). */
+const HOST_STAND_INS = {
+  'node:child_process': ['child-process.mjs', 'export const stub = { child: undefined }\nexport const spawn = () => stub.child\n'],
+  'zod': ['zod.mjs', 'export const z = { uuid: () => ({}) }\n'],
+  '@deepseek-ai/dsh-plugin-manager/diagnostic': ['diagnostic.mjs', 'export const parsePluginOperationRecord = () => undefined\n'],
+}
 let treeFolder
 function treeModule(name) {
   if (treeFolder === undefined) {
@@ -49,7 +60,14 @@ function treeModule(name) {
     process.once('exit', () => { rmSync(folder, { recursive: true, force: true }) })
     treeFolder = folder
     for (const file of TREE_MODULES) {
-      const source = readFileSync(join(appliedTree, ...SOURCE, file), 'utf8')
+      let source = readFileSync(join(appliedTree, ...SOURCE, file), 'utf8')
+      if (file === 'host-process.ts') {
+        for (const [name, [standIn, text]] of Object.entries(HOST_STAND_INS)) {
+          assert.ok(source.includes(`from '${name}'`), name)
+          source = source.replace(`from '${name}'`, `from './${standIn}'`)
+          writeFileSync(join(treeFolder, standIn), text)
+        }
+      }
       writeFileSync(join(treeFolder, file), stripTypeScriptTypes(source, { mode: 'transform' }))
     }
   }
@@ -95,6 +113,19 @@ test('the Host error is marked in place and found through aggregates and causes'
   for (const value of [ordinary, undefined, null, 'out of memory', new AggregateError([ordinary])]) {
     assert.equal(osoOutOfMemoryFailure(value), undefined)
   }
+})
+
+test('a renderer that Electron ended for memory is marked; every other reason and a broken Host channel are told apart', { skip }, async (t) => {
+  const { osoBrokenHostChannel, osoClassifyRendererExit, osoOutOfMemoryFailure } = await hostExitModule(t)
+  const exited = (reason, exitCode) => osoClassifyRendererExit(new Error(`Desktop renderer exited: ${reason}`), { reason, exitCode })
+  const error = exited('oom', -536870904)
+  assert.equal(error.message, 'Desktop renderer exited: oom', 'the raw message is kept')
+  assert.match(osoOutOfMemoryFailure(error), /renderer with the reason "oom" \(exit code -536870904\)/u)
+  for (const reason of ['crashed', 'killed', 'abnormal-exit', 'launch-failed', 'integrity-failure']) {
+    assert.equal(osoOutOfMemoryFailure(exited(reason, 1)), undefined, reason)
+  }
+  for (const code of ['EPIPE', 'ERR_IPC_CHANNEL_CLOSED']) assert.equal(osoBrokenHostChannel(Object.assign(new Error('x'), { code })), true)
+  assert.equal(osoBrokenHostChannel(new Error('dsh desktop host sent invalid shared-texture control')), false)
 })
 
 test('the copy says OS Optics ran out of memory and what to do, in English and Chinese', { skip }, async (t) => {
@@ -171,6 +202,98 @@ test('the tree\'s recovery dialog leads with out of memory and keeps the exit co
   assert.ok(dialog.detail.includes(messages.diagnosticTruncated))
 })
 
+test('the dialog for a V8 fatal report or a renderer keeps the advice, the evidence and the end of the error within its budget', { skip: skip || treeSkip }, async () => {
+  const { osoClassifyHostExit, osoClassifyRendererExit } = await treeModule('oso-host-exit.ts')
+  // The longest evidence: a fatal line cut at its limit, then a native stack that fills the eight-line tail.
+  const fatal = `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory ${'x'.repeat(400)}`
+  const stack = Array.from({ length: 12 }, (_, index) => ` ${String(index + 1)}: 0x7ff6 ${'node::Abort '.repeat(12)}`).join('\n')
+  const stderr = `starting\n${fatal}\n${stack}\nlast line`
+  const host = () => osoClassifyHostExit(new Error(`dsh desktop host exited with 134: ${stderr}`), 134, stderr)
+  const renderer = () => osoClassifyRendererExit(new Error('Desktop renderer exited: oom'), { reason: 'oom', exitCode: 5 })
+  for (const locale of ['en', 'zh-CN']) {
+    for (const [error, evidence, end] of [
+      [host(), 'exit code 134, the Host reported "FATAL ERROR: Reached heap limit', 'last line'],
+      [renderer(), 'the reason "oom" (exit code 5)', 'Desktop renderer exited: oom'],
+    ]) {
+      const { shown: [dialog], messages } = await recoveryDialogs(error, locale)
+      assert.equal(dialog.message, messages.osoOutOfMemorySummary)
+      assert.ok(dialog.detail.length <= 1200, `${locale} ${String(dialog.detail.length)}`)
+      assert.ok(dialog.detail.startsWith(messages.osoOutOfMemoryAdvice.replaceAll('{restart}', messages.restartApplication)))
+      assert.ok(dialog.detail.includes(evidence) && dialog.detail.includes(end), dialog.detail)
+      assert.ok(dialog.detail.includes('crash-host.log') && !dialog.detail.includes(messages.startupReinstallAdvice))
+    }
+  }
+})
+
+test('the startup window\'s error state leads with out of memory and keeps the evidence of a long failure', { skip: skip || treeSkip }, async () => {
+  const { osoClassifyHostExit, osoOutOfMemoryStartupError } = await treeModule('oso-host-exit.ts')
+  const { osoStartupFailure } = await treeModule('oso-startup.ts')
+  const { resolveDesktopLocale } = await treeModule('locale.ts')
+  const stderr = `${'log line\n'.repeat(2000)}[llm-deepseek-api-key] model listing loaded 2 model(s)`
+  for (const locale of ['en', 'zh-CN']) {
+    const { messages } = resolveDesktopLocale(locale)
+    const error = osoClassifyHostExit(new Error(`dsh desktop host exited with ${String(TRIAL_CODE)}: ${stderr}`), TRIAL_CODE, stderr)
+    const failure = osoStartupFailure(osoOutOfMemoryStartupError(new AggregateError([error], 'startup and cleanup failed'), messages), '/logs')
+    assert.equal(failure.summary, messages.osoOutOfMemorySummary)
+    assert.equal(failure.hint, messages.osoOutOfMemoryAdvice.replaceAll('{restart}', messages.restartApplication))
+    assert.match(failure.technical, /model listing loaded 2 model\(s\)\nexit code 3758096392 \(0xE0000008[^\n]*$/u)
+  }
+  const ordinary = new Error('dsh desktop host exited with 7: plugin crashed')
+  assert.equal(osoOutOfMemoryStartupError(ordinary, resolveDesktopLocale('en').messages), ordinary)
+})
+
+/** Starts the tree's DesktopHostProcess over a stand-in child; `channel` is what a message channel gets. */
+async function standInHost() {
+  const { DesktopHostProcess } = await treeModule('host-process.ts')
+  const { stub } = await treeModule('child-process.mjs')
+  const child = Object.assign(new EventEmitter(), { stderr: Object.assign(new EventEmitter(), { setEncoding: () => {} }), connected: true })
+  stub.child = child
+  const failures = []
+  let channel
+  const host = new DesktopHostProcess('/electron', '/runtime', '/profile', {
+    onFailure: (error) => { failures.push(error) },
+    channels: [{ attach: (_child, link) => { channel = link; return () => false } }],
+  })
+  const ready = host.start().then(() => assert.fail('never ready'), error => error)
+  return { child, failures, channel, ready }
+}
+
+test('the tree\'s Host process reports an out-of-memory exit with its cause, also when a send on its channel failed first', { skip: skip || treeSkip }, async (t) => {
+  const { osoOutOfMemoryFailure } = await treeModule('oso-host-exit.ts')
+  const plain = await standInHost()
+  plain.child.stderr.emit('data', TRIAL_STDERR)
+  plain.child.emit('close', TRIAL_CODE)
+  assert.equal(await plain.ready, plain.failures[0])
+  assert.equal(plain.failures[0].message, trialError().message)
+  assert.match(osoOutOfMemoryFailure(plain.failures[0]), /exit code 3758096392 \(0xE0000008/u)
+
+  const signalled = await standInHost()
+  signalled.child.stderr.emit('data', 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n')
+  signalled.child.emit('close', null)
+  assert.match(osoOutOfMemoryFailure(await signalled.ready), /^the Host reported "FATAL ERROR/u)
+
+  // The shared-texture channel notices the dead Host a moment before `close`.
+  const closed = () => Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' })
+  const raced = await standInHost()
+  raced.channel.fail(closed())
+  raced.child.emit('close', TRIAL_CODE)
+  assert.match(osoOutOfMemoryFailure(await raced.ready), /exit code 3758096392/u)
+  await new Promise(resolve => { setImmediate(resolve) })
+  assert.equal(raced.failures.length, 1)
+
+  // Any other channel failure is reported at once, and a failed send without an exit after a second.
+  const invalid = await standInHost()
+  invalid.channel.fail(new Error('dsh desktop host sent invalid shared-texture control'))
+  assert.equal(invalid.failures[0].message, 'dsh desktop host sent invalid shared-texture control')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const alive = await standInHost()
+  alive.channel.fail(closed())
+  assert.equal(alive.failures.length, 0)
+  t.mock.timers.tick(1_000)
+  assert.equal((await alive.ready).message, 'Channel closed')
+  assert.equal(alive.failures.length, 1)
+})
+
 test('the tree\'s recovery dialog for any other failure reads as upstream', { skip: skip || treeSkip }, async (t) => {
   const { osoClassifyHostExit } = await treeModule('oso-host-exit.ts')
   for (const locale of ['en', 'zh-CN']) {
@@ -228,13 +351,10 @@ test('the tree\'s crash report opens with the out-of-memory summary and keeps th
   assert.ok(!plain.includes('--- summary ---'))
 })
 
-test('the tree\'s Host process marks its exit and the main process passes the summary to the report', { skip: treeSkip }, () => {
-  const host = readFileSync(join(appliedTree, ...SOURCE, 'host-process.ts'), 'utf8')
-  assert.match(host, /import \{ osoClassifyHostExit \} from '\.\/oso-host-exit\.ts'/u)
-  assert.match(host, /this\.fail\(osoClassifyHostExit\(new Error\(`dsh desktop host exited with \$\{String\(code\)\}\$\{suffix\}`\), code, this\.stderr\)\)/u)
-  assert.match(host, /this\.fail\(osoClassifyHostExit\(new Error\(`dsh desktop host stopped\$\{suffix\}`\), code, this\.stderr\)\)/u)
+test('the tree\'s main process marks a renderer exit and passes the summary to the report', { skip: treeSkip }, () => {
   const main = readFileSync(join(appliedTree, ...SOURCE, 'main.ts'), 'utf8')
   const persist = main.slice(main.indexOf('function persistCrashReport('), main.indexOf('function reportFatal('))
   assert.match(persist, /const summary = osoOutOfMemoryReportSummary\(error, currentDesktopLocale\(\)\.messages, resolveDesktopLocale\('en'\)\.messages\)/u)
+  assert.match(main, /reportFatal\(osoClassifyRendererExit\(new Error\(`Desktop renderer exited: \$\{details\.reason\}`\), details\), 'renderer'\)/u)
   assert.match(persist, /\.\.\.\(summary === undefined \? \{\} : \{ summary \}\)/u)
 })

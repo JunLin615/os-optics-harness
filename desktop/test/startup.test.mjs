@@ -451,7 +451,7 @@ test('the app shows the startup window right after the lock and before the slow 
   assert.match(enter, /startupTiming\.mark\('workspace-shown'\)/u)
   assert.match(main, /if \(window === mainWindow && !enteredWorkspace\) \{ startupFeedback\?\.focus\(\); return \}/u)
   // A failure before the workspace shows on the window; a quit is never reported as a failure.
-  assert.match(main, /if \(!shuttingDown && !startupQuitRequested && source !== 'web-boot'\) startupFeedback\?\.fail\(error\)/u)
+  assert.match(main, /if \(!shuttingDown && !startupQuitRequested && source !== 'web-boot'\) \{\n\s+startupFeedback\?\.fail\(osoOutOfMemoryStartupError\(error, /u)
   assert.match(main, /\.catch\(async \(error: unknown\) => \{\n {2}\/\/ [^\n]*\n {2}if \(startupQuitRequested\) \{ console\.warn\(/u)
   // The theme the app uses is remembered; the boot page gets the app's language; the first usable frame is timed.
   assert.equal((main.match(/rememberTheme\((source|state\.themePreference)\)/gu) ?? []).length, 2)

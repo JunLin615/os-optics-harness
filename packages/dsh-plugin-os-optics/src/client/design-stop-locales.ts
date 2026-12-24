@@ -1,7 +1,8 @@
 /**
  * Strings of the "Stop all work in this conversation" bar (`DesignStopBar.tsx`; harness#53). Spread into the workbench
  * dictionary (`locales.ts`), so the bar keeps the workbench namespace; other locales fall back to English as the rest
- * of the workbench does. `{n}` is replaced by the bar.
+ * of the workbench does. `{n}` is replaced by the bar. The pill shows `stop.wholeShort`;
+ * its accessible name `stop.wholePill` starts with that visible label (WCAG 2.5.3, Label in Name).
  */
 export const designStopEn = {
   'stop.region': 'Design team',
@@ -11,6 +12,7 @@ export const designStopEn = {
   'stop.helpersStill.other': '{n} helpers are still working',
   'stop.whole': 'Stop all work in this conversation',
   'stop.wholeShort': 'Stop all',
+  'stop.wholePill': 'Stop all work in this conversation',
   'stop.wholeHint': 'Stops the lead and every helper still working in this conversation. Nothing is archived or deleted: the work so far stays, and your next message continues the design. "Stop generating" in the message box stops only the lead.',
   'stop.stopping': 'Stopping…',
   'stop.notStopped.one': '1 helper has not stopped yet.',
@@ -31,6 +33,7 @@ export const designStopZh: DesignStopDict = {
   'stop.helpersStill.other': '还有 {n} 个协作助手在工作',
   'stop.whole': '停止本对话的全部工作',
   'stop.wholeShort': '全部停止',
+  'stop.wholePill': '全部停止：停止本对话的全部工作',
   'stop.wholeHint': '停止此对话中的主助手和所有仍在工作的协作助手。不会归档或删除任何内容：已完成的工作都会保留，发送下一条消息即可继续设计。消息框中的“停止生成”只停止主助手。',
   'stop.stopping': '正在停止…',
   'stop.notStopped.one': '还有 1 个协作助手尚未停止。',
