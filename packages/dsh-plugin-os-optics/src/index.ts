@@ -10,6 +10,7 @@ import { RecentPasses, installDefaultModel, type DefaultModelHostContext } from 
 import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 import { installDesignStop, isDesignStopped, type DesignStopHostContext } from './design-stop.ts'
+import { installRunOutcome, type RunOutcomeHostContext } from './run-outcome.ts'
 import { RUN_ENV } from './team-control/contract.ts'
 import { installWorkspaceViewer, type WorkspaceViewerHostContext } from './workspace-viewer.ts'
 
@@ -66,6 +67,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // "Stop all work in this conversation": stop a conversation's lead and every helper it still runs, and hold late
   // wakes until the user writes again (`isDesignStopped` is the record the team observer reads).
   installDesignStop(ctx as unknown as DesignStopHostContext)
+  // How each conversation's work ended, for the run status of a reopened conversation.
+  installRunOutcome(ctx as unknown as RunOutcomeHostContext)
   // An ordinary successful Engine run (`os-optics project run --out-dir D`) is shown in the conversation's Viewer:
   // the Kit publishes it once, bound to the conversation's design (`python -m os_optics_kit.live.adopt`). Installed
   // before the design binding, so its pre-execute listener is outside the gate's: it captures a call after every gate
