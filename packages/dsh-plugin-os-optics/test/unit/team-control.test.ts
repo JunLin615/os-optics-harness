@@ -1077,6 +1077,20 @@ describe('controller', () => {
     assert.match(failing.starts[0]!.prompt, /Task t1:\nExplore\.[^]*Go on\./)
   })
 
+  test('a follow-up stays with its task when another instance or post takes it over', async () => {
+    const { controller, starts, failNextStart } = setup({ arm: 'Full' })
+    const follow = (brief: string) => controller.delegate('root', { post: 'lens-designer', task_id: 't1', brief }, never)
+    await follow('Explore.')
+    await follow('Keep the length below 80 mm.')
+    await controller.replace('root', { post: 'lens-designer' }, never)
+    assert.match(starts[1]!.prompt, /Task t1:\nExplore\.\n\nFollow-up:\nKeep the length below 80 mm\./)
+    await follow('Use two glasses.')
+    failNextStart()
+    await assert.rejects(controller.reorganize('root', { action: 'move-task', post: 'imaging-optimizer', task_id: 't1' }, never), /no start/)
+    await controller.delegate('root', { post: 'imaging-optimizer', task_id: 't1', brief: 'Go on.' }, never)
+    assert.match(starts[2]!.prompt, /Explore\.\n\nFollow-up:\nKeep the length below 80 mm\.\n\nFollow-up:\nUse two glasses\.\n\nFollow-up:\nGo on\.$/)
+  })
+
   test('review texts that are too long are refused, not cut', async () => {
     const { controller } = setup({ arm: 'Full' })
     await compute(controller, 'root', JOB, never)

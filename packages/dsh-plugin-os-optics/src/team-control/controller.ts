@@ -77,7 +77,7 @@ interface Instance {
   decided?: { readonly step: string | undefined; readonly basis: readonly string[] }
 }
 interface Post { instance: string | null; dissolved: boolean }
-interface Task { readonly id: string; post: DesignPost; readonly brief: string; done: boolean; event: string }
+interface Task { readonly id: string; post: DesignPost; readonly brief: string; /** What the lead added to it since. */ readonly followUps: string[]; done: boolean; event: string }
 interface Job { readonly id: string; readonly kind: JobKind; readonly event: string; readonly task: string | undefined; terminal: boolean; charged: number
   /** Whether the provider has reported anything of it. Until then it may still wait for a free place. */
   started: boolean
@@ -676,11 +676,12 @@ export class RunController {
         this.record(this.rights.owner, `follow-up on ${known.id} for ${input.post}`, input.brief)
         const holder = post.instance === null ? undefined : this.instances.get(post.instance)
         // A fresh instance has not seen the task itself.
-        await this.dispatch(actor, input.post, post, known, holder?.live === true ? text : `${taskText(known)}\n\nFollow-up:\n${input.brief}`, cause, signal)
+        await this.dispatch(actor, input.post, post, known, holder?.live === true ? text : taskText(known, input.brief), cause, signal)
+        known.followUps.push(input.brief)
         return `Sent to ${input.post} as a follow-up on ${known.id}.`
       }
       const event = this.emit('delegate', { task_id: input.task_id, post: input.post }, { actor, causes: [cause] })
-      const task: Task = { id: input.task_id, post: input.post, brief: input.brief, done: false, event }
+      const task: Task = { id: input.task_id, post: input.post, brief: input.brief, followUps: [], done: false, event }
       this.tasks.set(task.id, task)
       this.record(this.rights.owner, `task ${task.id} for ${input.post}`, input.brief)
       await this.dispatch(actor, input.post, post, task, text, event, signal)
@@ -1288,7 +1289,9 @@ const written = ({ initial, disclosure }: Packets): Review['packets'] =>
 const LEDGER = 'reconciled delivery ledger'
 const DELIVERY_FINISH_MS = 30_000
 
-const taskText = (task: Task): string => `Task ${task.id}:\n${task.brief}`
+/** A task as somebody who has not seen it needs it. */
+const taskText = (task: Task, ...more: string[]): string =>
+  [`Task ${task.id}:\n${task.brief}`, ...[...task.followUps, ...more].map(text => `Follow-up:\n${text}`)].join('\n\n')
 
 /** The whole system instruction of a reviewer. */
 export const REVIEWER_PERSONA = 'You are an independent reviewer. You judge the material you are given and you change nothing.'
