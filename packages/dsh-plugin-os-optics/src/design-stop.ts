@@ -43,6 +43,7 @@ import {
   DESIGN_STOP_MAX_ROWS, DESIGN_STOP_PATH, DESIGN_STOP_SCHEMA, STOP_OUTCOMES, parseDesignStopRequest,
   type DesignHelper, type DesignStatusAnswer, type DesignStopAnswer, type DesignStopError, type StopOutcome, type StopRow,
 } from './design-stop-contract.ts'
+import { MODEL_WAIT_KEY } from './run-outcome.ts'
 import { textLines } from './team-control/shell-rules.ts'
 
 /** How long a stop waits for the stopped agents to end before it answers (`stopping` past it). */
@@ -260,6 +261,7 @@ interface DescendantEntry {
 }
 /** A background job as the runtime shows it (`dsh-jobs` `JobView`). */
 interface JobLike { readonly id: string; readonly kind: string; readonly owner?: string; readonly status: string }
+interface ProjectionsLike { getProjections(session: unknown, keys: readonly string[]): { readonly values: Readonly<Record<string, unknown>> } }
 export interface StopDeps {
   readonly agents: { get(id: string): StopAgent | undefined; list(): readonly StopAgent[] }
   readonly subagents: {
@@ -274,6 +276,8 @@ export interface StopDeps {
   /** The runtime's background jobs, when it has them. */
   readonly jobs?: { list(caller: string): readonly JobLike[]; kill(id: string, caller: string, reason: string): unknown
     readAt?(id: string, from: number, caller: string): { readonly chunks: readonly { readonly text: string }[] } }
+  /** Whether an agent waits for a model that is away (`run-outcome.ts` `modelWaitProjection`). */
+  readonly waits?: (agent: StopAgent) => boolean
   readonly stops: DesignStops
   readonly settleMs?: number
   readonly sleep?: (ms: number) => Promise<void>
@@ -504,6 +508,7 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
   const active = deepestFirst(members.filter(m => running(m.agent)))
   const stoppedAt = deps.stops.stoppedAt(rootSessionId)
   const moved = await movedCommands(deps, [rootSessionId, ...members.map(m => m.id)])
+  const waitingCount = active.filter(m => deps.waits?.(m.agent!) === true).length
   return {
     status: 200,
     body: {
@@ -515,6 +520,7 @@ export async function designStatus(deps: StopDeps, rootSessionId: string):
         backgroundJobs: [rootSessionId, ...members.map(m => m.id)].reduce((n, id) => n + liveJobs(deps, id).length, 0),
       }),
       ...(moved === 0 ? {} : { movedCommands: moved }),
+      ...(waitingCount === 0 ? {} : { waitingCount }),
     },
   }
 }
@@ -667,6 +673,8 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
       sessions: ctx.get('sessions') as StopDeps['sessions'],
       persistence: ctx.get('sessionPersistence') as StopDeps['persistence'],
       jobs: ctx.get('jobs') as StopDeps['jobs'],
+      waits: agent => (ctx.get('sessionProjections') as ProjectionsLike | undefined)
+        ?.getProjections(agent.session, [MODEL_WAIT_KEY]).values[MODEL_WAIT_KEY] === true,
       stops,
     })
     const json = (status: number, body: unknown): Response => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })

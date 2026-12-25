@@ -61,6 +61,9 @@ describe('a model that is away for a while', { timeout: TIMEOUT }, () => {
   }
   const until = (id: string, ok: (trace: Rec[]) => boolean) => rt.waitForTrace(id, ok, { timeoutMs: 90_000 })
   const calls = (trace: Rec[]) => trace.filter(r => r.type === 'tool/call').length
+  const design = (action: 'status' | 'stop', rootSessionId: string) => fetch(`${rt.origin}${DESIGN_STOP_PATH}`, {
+    method: 'POST', headers: { cookie: rt.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ action, rootSessionId }),
+  })
   const projection = async (sessionId: string, key: string) => (await rt.api('session', 'projections', { sessionId })).values[key]
   /** Two commands; the first leaves time to take the model away. */
   const work = (name: string) => ({ steps: [[sh('sleep 3; echo one')], [sh('echo two')]], final: `MOCK-FINAL: ${name} is done.` })
@@ -106,6 +109,13 @@ describe('a model that is away for a while', { timeout: TIMEOUT }, () => {
     await until(broken, waits)
     const child = () => rt.childTraces(team)[0]!
     await until(child().sessionId, waits)
+    // The lead's conversation says that its helper waits. (Between two waits it asks, for a moment.)
+    let waiting: unknown
+    for (let i = 0; waiting === undefined && i < 20; i++) {
+      waiting = (await (await design('status', team)).json() as { waitingCount?: number }).waitingCount
+      if (waiting === undefined) await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    assert.equal(waiting, 1)
     await until(limited, t => retries(t).length > 0)
     rt.mock.outage(false)
 
@@ -126,9 +136,7 @@ describe('a model that is away for a while', { timeout: TIMEOUT }, () => {
     await until(crashed, t => retries(t).length === THEIRS + 2)
     assert.equal(await projection(crashed, MODEL_WAIT_KEY), true)
     const from = Date.now()
-    await fetch(`${rt.origin}${DESIGN_STOP_PATH}`, {
-      method: 'POST', headers: { cookie: rt.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'stop', rootSessionId: stopped }),
-    })
+    await design('stop', stopped)
     const trace = await until(stopped, t => endings(t).length === 1)
     assert.deepEqual(endings(trace), ['aborted'])
     assert.ok(trace.at(-1)!.time - from < 2000, 'at once')

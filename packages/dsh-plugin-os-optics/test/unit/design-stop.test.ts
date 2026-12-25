@@ -241,6 +241,23 @@ test('a live helper not yet in a catalog is found by its ancestry', async () => 
   assert.ok(rt.calls.includes('interrupt fresh user recorded=true'))
 })
 
+test('a helper that waits for the model is counted, in the answer, the view and the words', async () => {
+  const rt = runtime()
+  rt.agent('lead', undefined, 'idle')
+  for (const id of ['c1', 'c2']) rt.child('lead', id)
+  rt.child('lead', 'done', undefined, 'idle')
+  const seen = async (waits: string[]) => {
+    const answer = parseDesignStopAnswer((await designStatus({ ...rt.deps, waits: agent => waits.includes(agent.id) }, 'lead')).body) as DesignStatusAnswer
+    const view = designStopView(answer, undefined, false, false)
+    return [answer.waitingCount, designStopText(view, k => designStopEn[k]), designStopText(view, k => designStopZh[k])]
+  }
+  assert.deepEqual(await seen(['done']), [undefined, '2 helpers are still working', '还有 2 个协作助手在工作'])
+  assert.deepEqual(await seen(['c1']), [1, '2 helpers are still working (1 helper waits for the model)', '还有 2 个协作助手在工作（其中 1 个协作助手在等待模型恢复）'])
+  assert.deepEqual(await seen(['c1', 'c2']), [2, '2 helpers are waiting for the model', '2 个协作助手正在等待模型恢复'])
+  rt.agent('lead')
+  assert.deepEqual(await seen(['c1', 'c2']), [2, 'The lead and 2 helpers are working (2 helpers wait for the model)', '主助手和 2 个协作助手正在工作（其中 2 个协作助手在等待模型恢复）'])
+})
+
 test('honest outcomes: a refused interrupt is failed, one still running after the wait is stopping, never stopped', async () => {
   const rt = runtime()
   rt.agent('lead')

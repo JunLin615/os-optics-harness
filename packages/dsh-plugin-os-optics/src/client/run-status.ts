@@ -1,6 +1,6 @@
 /** The run status the chat header and the minimized pill show. */
 import type { RunOutcome } from '../run-outcome.ts'
-import type { DesignStopView } from './design-stop.ts'
+import { teamWaits, type DesignStopView } from './design-stop.ts'
 
 export type RunStatus = 'no-session' | 'ready' | 'running' | 'waiting' | 'needs-input' | 'finished' | 'failed' | 'stopped'
 
@@ -35,9 +35,10 @@ export function sessionRunStatus(session: SessionFacts | undefined): RunStatus {
 
 /**
  * The status of the conversation: while its helpers or a command moved to the background work it runs, whatever the
- * lead's own turn did; one the user stopped as a whole is stopped.
+ * lead's own turn did, or waits when all of them wait for the model; one the user stopped as a whole is stopped.
  */
-export function conversationRunStatus(session: RunStatus, team: DesignStopView['state']): RunStatus {
+export function conversationRunStatus(session: RunStatus, team: DesignStopView): RunStatus {
   if (session !== 'finished' && session !== 'ready' && session !== 'stopped') return session
-  return team === 'working' ? 'running' : team === 'stopped' ? 'stopped' : session
+  if (team.state === 'working') return teamWaits(team) && team.commands === undefined ? 'waiting' : 'running'
+  return team.state === 'stopped' ? 'stopped' : session
 }

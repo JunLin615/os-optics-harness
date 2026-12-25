@@ -17,7 +17,8 @@ import {
   DESIGN_BINDING_ACTIONS, DESIGN_BINDING_ROUTE, DESIGN_BINDING_SCHEMA, DESIGN_ID_PATTERN, solutionOf, type BindingOrigin,
   type DesignBinding, type DesignBindingAction, type DesignSource, type DesignSummary, type RequirementChoice,
 } from '../design-binding-contract.ts'
-import { treeActivity, type DesignStopClientFaces } from './design-stop.ts'
+import { teamText, treeActivity, type DesignStopClientFaces } from './design-stop.ts'
+import type { DesignStopDict } from './design-stop-locales.ts'
 import type { Cell, Observable } from './observable.ts'
 
 /** What the header shows for the focused conversation. */
@@ -468,10 +469,6 @@ export function otherDesigns(designs: readonly DesignSummary[] | undefined, boun
  * are doing now, from the Host's status answer only. Shown before the conversation's first scene; separate from the
  * Viewer's connection state and the simulation's own counters.
  */
-export function teamActivityText(activity: { readonly rootRunning: boolean; readonly activeCount: number },
-  t: (key: 'activity.lead' | 'stop.teamWorking.one' | 'stop.teamWorking.other' | 'stop.helpersStill.one' | 'stop.helpersStill.other') => string): string {
-  if (activity.activeCount === 0) return t('activity.lead')
-  const n = activity.activeCount
-  const key = activity.rootRunning ? (n === 1 ? 'stop.teamWorking.one' : 'stop.teamWorking.other') : (n === 1 ? 'stop.helpersStill.one' : 'stop.helpersStill.other')
-  return t(key).replace('{n}', String(n))
+export function teamActivityText(activity: Parameters<typeof teamText>[0], t: (key: 'activity.lead' | keyof DesignStopDict) => string): string {
+  return activity.activeCount === 0 ? t('activity.lead') : teamText(activity, t)
 }

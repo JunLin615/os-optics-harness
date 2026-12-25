@@ -64,6 +64,8 @@ export interface DesignStatusAnswer {
    * at its time limit, still running, without an open Viewer (additive; absent: none).
    */
   readonly movedCommands?: number
+  /** Helpers inside a turn that wait for a model that is away (`model-patience.ts`; additive; absent: none). */
+  readonly waitingCount?: number
 }
 
 /**
@@ -146,6 +148,7 @@ export function parseDesignStopAnswer(body: unknown): DesignStatusAnswer | Desig
         ? { stoppedAt: body.stoppedAt } : {}),
       ...(body.stopped && Number.isSafeInteger(body.backgroundJobs) ? { backgroundJobs: body.backgroundJobs as number } : {}),
       ...(Number.isSafeInteger(body.movedCommands) && (body.movedCommands as number) > 0 ? { movedCommands: body.movedCommands as number } : {}),
+      ...(Number.isSafeInteger(body.waitingCount) && (body.waitingCount as number) > 0 ? { waitingCount: body.waitingCount as number } : {}),
     }
   }
   if (body.kind === 'stop') {
