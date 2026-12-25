@@ -16,6 +16,8 @@
  * - the composer's text speaks about optics (contract C5), the Settings version row names OS Optics only (no "Built on
  *   DeepSeek Harness" line, no runtime version), and the default workspace is named in the user's language while a
  *   title the user chose stays;
+ * - Settings → Agent presets (the runtime's page) names OS Optics, not the runtime or its vendor, in English and
+ *   Chinese, Creator mode's guide included (issue #8, `src/client/preset-copy.ts`);
  * - every OS Optics mark in the app (header, sidebar brand, About) is the glyph of `icon.svg` (#06) in the text colour.
  *
  * Full-window screenshots go to OS_OPTICS_HO_EVIDENCE when set, else to the test's output folder.
@@ -30,6 +32,8 @@ import { EVENTS_PATH, LAYOUT_REASON_MAX } from '../../src/client/layout-events.t
 import { DEFAULT_WORKSPACE_TITLES } from '../../src/client/brand-logic.ts'
 import { DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY } from '../../src/client/viewer-layout.ts'
 import { OS_OPTICS_MARK_PATHS, OS_OPTICS_MARK_VIEWBOX } from '../../src/client/mark.ts'
+import { CHAT_DESCRIPTION } from '../../src/client/preset-copy.ts'
+import { PRODUCT_NAME } from '../../src/product-contract.ts'
 
 const PRODUCT_VERSION = '1.1.0-rc.1'
 /** The plugin's manifest: its version (About's details) and the runtime it is pinned to (`engines.dsh`, never shown). */
@@ -665,6 +669,41 @@ test.describe('header and Viewer layout', () => {
         await page.screenshot({ path: shotPath(`settings-version-${locale}-${colorScheme}`, info.outputDir) })
         await page.context().close()
       }
+    }
+  })
+
+  test('Settings → Agent presets names OS Optics, not the runtime or its vendor, in English and Chinese (issue #8)', async ({ browser }, info) => {
+    // The runtime's own Settings nav label for the section (`settings.agentPreset` `nav`, which names neither).
+    const NAV = { 'en-US': 'Agent presets', 'zh-CN': 'Agent 预设' } as const
+    const CREATOR = {
+      'en-US': `Customize ${PRODUCT_NAME} through conversation.`,
+      'zh-CN': `用对话定制 ${PRODUCT_NAME}：`,
+    } as const
+    for (const [locale, language] of [['en-US', 'en'], ['zh-CN', 'zh']] as const) {
+      const page = await newPage(browser, { locale })
+      await openWorkbench(page, rt, { viewer: 'any' })
+      await page.locator('button[data-signed-out]').click()
+      await page.getByRole('menuitem').first().click()
+      const dialog = page.locator('[role="dialog"]').last()
+      await dialog.getByText(NAV[locale], { exact: true }).first().click()
+      // The section itself: the dialog's other pages and nav rows are the runtime's (some are the composition's to drop).
+      const section = dialog.locator('section').filter({ has: page.getByRole('heading', { level: 2, name: NAV[locale] }) }).first()
+      const chat = section.locator('[data-agent-preset-id="chat"]')
+      await expect(chat).toBeVisible()
+      await expect(chat).toContainText(CHAT_DESCRIPTION[language]!)
+      const cordis = section.locator('[data-agent-preset-id="cordis"]')
+      await expect(cordis).toContainText(CREATOR[locale])
+      const text = await section.innerText()
+      for (const removed of [/\bDSH\b/, /DeepSeek/, /深度求索/]) expect(text, `Settings → Agent presets ${locale}`).not.toMatch(removed)
+      expect(text, locale).toContain(PRODUCT_NAME)
+      // Creator mode's guide, opened from its card's first help button (after the card's own button), names OS Optics
+      // too: the guide dialog reads the same copy.
+      await cordis.getByRole('button').nth(1).click()
+      const guide = page.locator('[role="dialog"]').last()
+      await expect(guide).toContainText(PRODUCT_NAME)
+      for (const removed of [/\bDSH\b/, /DeepSeek/]) expect(await guide.innerText(), `Creator mode guide ${locale}`).not.toMatch(removed)
+      await page.screenshot({ path: shotPath(`settings-agent-presets-${locale}`, info.outputDir) })
+      await page.context().close()
     }
   })
 })

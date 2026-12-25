@@ -63,6 +63,7 @@ import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
 import { startEn, startZh, type StartDict } from './start-locales.ts'
 import { START_CSS } from './start-styles.ts'
 import { registerBrand } from './brand.tsx'
+import { registerPresetCopy } from './preset-copy-slots.tsx'
 import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignActivity, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
 import { HIDDEN as DESIGN_BINDING_HIDDEN, boundDesignOf, installDesignBindingClient, type DesignBindingControls, type DesignBindingView } from './design-binding.ts'
 import { DESIGN_STOP_CSS } from './design-stop-styles.ts'
@@ -370,6 +371,8 @@ export function apply(ctx: Context): void {
   ctx.effect(() => focus.subscribe(() => { focusedPath.set(focus.getSnapshot().target?.workspacePath) }), 'os-optics: focused workspace')
   // OS Optics identity in the runtime's own surfaces (composer text, version row, default workspace name).
   const brand = registerBrand(ctx)
+  // Settings → Agent presets and the runtime's other agent-preset surfaces name OS Optics (preset-copy.ts).
+  registerPresetCopy(ctx)
   const onboarding: OnboardingControls = installOnboarding(ctx, {
     t: tStart,
     locale: hostLocale,
