@@ -252,7 +252,10 @@ export async function installInputSentinel(page: Page): Promise<void> {
   inputSentinels.set(page, state)
   await page.exposeBinding('__osInputEvent', (_source, event: InputEvent) => { state.events.push(event) })
   await page.addInitScript(watchInput)
-  await Promise.all(page.frames().map(frame => frame.evaluate(watchInput)))
+  // While the page starts, frames come and go: one that is gone needs no listener, and its successor has the init script.
+  await Promise.all(page.frames().map(frame => frame.evaluate(watchInput).catch((error: unknown) => {
+    if (!frame.isDetached()) throw error
+  })))
 }
 
 export async function armInputSentinel(page: Page): Promise<void> {
