@@ -112,7 +112,7 @@ The examples in [`dsh/examples/providers/`](../dsh/examples/providers) are pi-ai
 **Capacity, set explicitly on every model:**
 
 - `contextWindow`: the server's real context length. The runtime budgets compaction against it. A value larger than the server serves makes long sessions fail or be silently truncated by the server.
-- A first message already takes about 13,000 tokens (the instructions and all tool descriptions), so with the 4096 tokens kept free below, a conversation needs at least about 17,000. Use 32768 or more. Test connection fails below the minimum, and asks vLLM, SGLang, Ollama and LM Studio on plain `http` which length they really serve.
+- A first message already takes about 15,000 tokens (the workspace instructions and all tool descriptions), so with the 4096 tokens kept free below, a conversation needs at least about 19,000. Use 32768 or more. Test connection fails below the minimum, and asks vLLM, SGLang, Ollama and LM Studio on plain `http` which length they really serve.
 - `maxTokens`: the output cap, sent on every agent request. pi-ai lowers it per request when the prompt leaves less room: it keeps at least 4096 tokens, or 15% of the estimated input, free in `contextWindow`. Without an explicit `maxTokens`, the route default of 128000, clamped to the context, is sent instead, and the runtime reports no default output limit for the model.
 
 **`compat`** for vLLM, Ollama and SGLang:

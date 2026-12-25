@@ -38,11 +38,12 @@ export const MAX_STEP_TIMEOUT_MS = 120_000
 export const TIMEOUT_ENV = 'OS_OPTICS_CONNECTION_TEST_TIMEOUT_MS'
 
 /**
- * Tokens the first request of a conversation takes before the user has written much: the instructions and the
- * descriptions of all 38 tools. Counted for the product composition on Linux (54 KB of JSON): 12,800 with the
- * tokenizer of Qwen3, 12,700 with o200k (gpt-oss).
+ * Tokens the first request of a conversation takes before the user has written much: the system prompt, the
+ * descriptions of all 37 tools, the workspace instructions and the list of skills. An estimate: the product
+ * composition in the Agent's workspace sends 62,500 characters of JSON, and a request of the same kind counted with
+ * the tokenizers of Qwen3 and o200k (gpt-oss) had 4.2 characters per token.
  */
-export const FIRST_MESSAGE_TOKENS = 13_000
+export const FIRST_MESSAGE_TOKENS = 15_000
 /**
  * The shortest context a conversation can start in: the runtime keeps 4096 tokens of it free on every request
  * (pi-ai), so below this length nothing is left for an answer.
