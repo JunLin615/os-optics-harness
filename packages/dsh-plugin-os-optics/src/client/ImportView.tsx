@@ -11,7 +11,7 @@ import type {
   ReportSummary, UndoModelRepair,
 } from '../import-contract.ts'
 import {
-  HELPER_FAULT_STATUSES, localizeOlderTitle, refusalKey, rejectedKey, resultKey,
+  HELPER_FAULT_STATUSES, localizeOlderTitle, olderEntryListsConversations, refusalKey, rejectedKey, resultKey,
 } from '../import-contract.ts'
 import type { OnboardingControls, StartT } from './onboarding-controller.ts'
 import type { Observable } from './observable.ts'
@@ -439,7 +439,7 @@ function ReportParts({ latest, report, controls }: { latest: LatestImport; repor
       {readOnlyEntries.length > 0
         ? (
           <p className="oss-note" data-os-optics-older-records={readOnlyEntries.length}>
-            {fill(t(report.sessions.length > 0 ? 'res.olderEntry' : 'res.olderEntryNoConv'), {
+            {fill(t(olderEntryListsConversations(report.sessions, latest.continuation) ? 'res.olderEntry' : 'res.olderEntryNoConv'), {
               list: list(readOnlyEntries.map(r => `“${r.title === undefined ? r.path ?? t('res.convUntitled') : localizeOlderTitle(r.title, lang)}”`)),
             })}
           </p>

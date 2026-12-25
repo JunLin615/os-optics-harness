@@ -38,7 +38,7 @@
  *
  * Conversation scope (prd17 C2): a Viewer whose `ready` lists `capabilities: ["scope"]` (the Kit Live page) shows
  * the design of the conversation `os-optics.select` names: `session` (the focused Session's id) and `lineage` (at
- * most LINEAGE_MAX Sessions it was rewound from, nearest first). Its own cases are the runs that recorded one of
+ * most LINEAGE_MAX Sessions it was rewound from or continues after an import, nearest first). Its own cases are the runs that recorded one of
  * those ids; while it has none it shows a waiting card, never another conversation's result as its own. Its
  * selection echoes `scope`: 'off' | 'waiting' | 'own' | 'reference'. A Viewer without the capability ignores both
  * fields and shows every design of the workspace (the workbench says so).
@@ -485,9 +485,11 @@ export function liveConversation(sessionId: string, byId: Readonly<Record<string
 }
 
 /**
- * The Sessions `sessionId` was rewound from, nearest first: its parent while it is a rewind child, then that one's,
- * at most LINEAGE_MAX. A rewind child takes its source's place, so the Live page counts the source's runs as its
- * design (C2). Subagent and side children are conversations of their own and stop the walk.
+ * The Sessions `sessionId` took the place of, nearest first: its parent while it is a rewind child or continues an
+ * imported conversation, then that one's, at most LINEAGE_MAX. The Live page counts their runs as this conversation's
+ * (C2): both are the same conversation under a new id. The import's continuation is the only child with a parent and
+ * no origin (import-continue.ts; the runtime's own fork names no parent). Subagent and side children are
+ * conversations of their own and stop the walk.
  * @param sessionId - the focused Session.
  * @param byId - the session store's rows.
  * @returns the ids, nearest first (a source missing from the store ends the list after its id).
@@ -495,7 +497,7 @@ export function liveConversation(sessionId: string, byId: Readonly<Record<string
 export function rewindLineage(sessionId: string, byId: Readonly<Record<string, LineageRow | undefined>>): string[] {
   const out: string[] = []
   let row = byId[sessionId]
-  while (row !== undefined && row.origin === 'rewind' && typeof row.parentId === 'string' && row.parentId !== ''
+  while (row !== undefined && (row.origin === 'rewind' || row.origin === undefined) && typeof row.parentId === 'string' && row.parentId !== ''
     && out.length < LINEAGE_MAX && row.parentId !== sessionId && !out.includes(row.parentId)) {
     out.push(row.parentId)
     row = byId[row.parentId]

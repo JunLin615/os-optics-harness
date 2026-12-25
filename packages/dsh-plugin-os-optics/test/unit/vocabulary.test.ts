@@ -55,6 +55,7 @@ const ALLOWED: Readonly<Record<string, string>> = {
   'begin.newHint': 'zh: 由助手完成设计 (the assistant does the designing)',
   'act.newHint': 'zh: 由助手完成设计 (the assistant does the designing)',
   'mdl.none': 'zh: 进行设计 (designing needs a model)',
+  'mdl.noneViewer': 'zh: 进行设计 (designing needs a model)',
   'view.workspaceHint': 'the design controls of the Engineering View',
   // The optical design itself: what the Viewer shows and what a project file holds.
   'viewer.no-endpoint': 'the assistant runs or shows a design: the optical design in the Viewer',

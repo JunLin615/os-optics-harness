@@ -9,7 +9,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  LEFT_OUT_REASONS, OLDER_TITLE_SUFFIX, REJECTED_REL, UNDO_DEFAULT_MODEL_UNUSABLE, localizeOlderTitle, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
+  LEFT_OUT_REASONS, NOT_ORDINARY, OLDER_TITLE_SUFFIX, REJECTED_REL, UNDO_DEFAULT_MODEL_UNUSABLE, localizeOlderTitle, olderEntryListsConversations, parseRollbackRefusal, parseStatus, refusalKey, rejectedKey, reportWorkspace, resultKey, summarizeReport,
   unseenImportKey,
 } from '../../src/import-contract.ts'
 import { startEn, startZh } from '../../src/client/start-locales.ts'
@@ -198,4 +198,14 @@ test('older-record titles: the launcher\'s mark in either language is shown in t
   }
   assert.equal(localizeOlderTitle('telescope', 'zh-CN'), 'telescope')
   assert.equal(localizeOlderTitle(OLDER_TITLE_SUFFIX.en, 'zh-CN'), OLDER_TITLE_SUFFIX.en, 'a mark alone is no record title')
+})
+
+test('the older folder\'s entry lists conversations until each one is continued here and archived', () => {
+  const sessions = ['a', 'b'].map(id => ({ id }) as never)
+  const archived = { state: 'continued', child: 'c', archived: true } as const
+  assert.equal(olderEntryListsConversations(sessions, { a: archived }), true)
+  assert.equal(olderEntryListsConversations(sessions, { a: archived, b: { ...archived, archived: false } }), true)
+  assert.equal(olderEntryListsConversations(sessions, { a: archived, b: archived }), false)
+  assert.equal(olderEntryListsConversations(sessions, { a: archived, b: { state: 'failed', code: NOT_ORDINARY } }), false)
+  assert.equal(olderEntryListsConversations([], {}), false)
 })

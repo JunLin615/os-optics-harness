@@ -153,6 +153,7 @@ test.describe('first screen', () => {
       // Nothing on the page promises an example the Viewer does not have.
       await expect(start).toContainText(startEn['home.subtitleViewer'])
       await expect(start).not.toContainText(startEn['example.button'])
+      await expect(start).not.toContainText(startEn['mdl.none'])
       const b = await box(example)
       expect(b.y + b.height).toBeLessThanOrEqual(size.height)
       expect(await clipped(start)).toEqual([])
