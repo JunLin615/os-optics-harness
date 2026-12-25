@@ -126,7 +126,7 @@ A local model often has a context of 32,768 or 65,536 tokens, and makes mistakes
 - **An answer that does nothing**: a tool call written as text, or thoughts alone in reply to the person. It is asked again by the provider's retry policy, and then the turn ends with the cause, instead of looking finished.
 - **A tool name in another case** (`Bash`) calls the tool that is meant.
 
-Managed runs and FAREMA experiments use only the first two. Tests: `test/unit/model-context.test.ts`, `test/unit/weak-model.test.ts`, `test/integration/weak-model.test.ts`.
+Managed runs and FAREMA experiments use none of these: they keep the runtime's own rules, so that runs stay comparable. Tests: `test/unit/model-context.test.ts`, `test/unit/weak-model.test.ts`, `test/integration/weak-model.test.ts`.
 
 ## Command-line runtime
 

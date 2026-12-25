@@ -77,10 +77,10 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   installWindowsShellNote(ctx as unknown as ProgressHostContext)
   // What an agent reads when the sandbox blocked it and nobody can approve more.
   installUnattendedRefusal(ctx as unknown as RefusalContext)
-  // A long conversation with a model that has a short context.
-  installModelContext(ctx as unknown as ModelContextHost)
   // Work that is going on waits for a model that is away. An experiment keeps the runtime's own rule, and a managed run its own.
   if (!trial) {
+    // A long conversation with a model that has a short context. An experiment stays comparable with earlier runs without it.
+    installModelContext(ctx as unknown as ModelContextHost)
     installModelPatience(ctx as unknown as PatienceContext)
     // A model that loops, or whose answer does nothing, ends its turn with the cause.
     installWeakModel(ctx as unknown as WeakModelHost)
