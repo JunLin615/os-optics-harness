@@ -88,6 +88,11 @@ test('a named start opens that workspace once and leaves every other page where 
   await page.reload()
   await staysOn(page, fresh)
 
+  // The browser is still restoring that unsent conversation (a request to the Host) when the next start names B.
+  await page.goto('about:blank')
+  await page.goto(named(b))
+  await staysOn(page, latest)
+
   // B's unsent new conversation is what the browser shows last: kept, although B has others.
   const row = page.locator(`[data-row-key="workspace:${b.workspaceId}"]`)
   await row.hover()
