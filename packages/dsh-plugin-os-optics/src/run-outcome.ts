@@ -86,11 +86,34 @@ export const runOutcomeProjection = {
   wire: { viewSchema: { parse: parseOutcome }, view: (state: RunOutcomeState): RunOutcome | null => state.outcome, summary: false },
 }
 
-export interface RunOutcomeHostContext {
-  inject(names: string[], callback: (ctx: { sessionProjections: { register(definition: typeof runOutcomeProjection): unknown } }) => void): unknown
+/** Whether a Session waits to repeat a model request (`dsh-llm-retry`, `model-patience.ts`), for the run status. */
+export const MODEL_WAIT_KEY = 'osOpticsModelWait'
+/** A shorter pause passes before it can be read. */
+const SHOWN_FROM_MS = 2000
+const parseWait = (value: unknown): boolean => {
+  if (typeof value !== 'boolean') throw new TypeError('not a model wait')
+  return value
+}
+export const modelWaitProjection = {
+  key: MODEL_WAIT_KEY,
+  stateVersion: 1,
+  stateSchema: { parse: parseWait },
+  init: (): boolean => false,
+  apply(state: boolean, event: LogEvent): boolean {
+    if (event.type === 'llm/retry') return (event.data as { delayMs: number }).delayMs >= SHOWN_FROM_MS
+    return event.type === 'llm/retry-started' || event.type === 'turn/end' || event.type === 'turn/start' ? false : state
+  },
+  wire: { viewSchema: { parse: parseWait }, view: (state: boolean): boolean => state, summary: false },
 }
 
-/** Register the projection while the runtime's registry runs; it is released with the plugin. */
+export interface RunOutcomeHostContext {
+  inject(names: string[], callback: (ctx: { sessionProjections: { register(definition: typeof runOutcomeProjection | typeof modelWaitProjection): unknown } }) => void): unknown
+}
+
+/** Register the projections of the run status while the runtime's registry runs; they are released with the plugin. */
 export function installRunOutcome(ctx: RunOutcomeHostContext): void {
-  ctx.inject(['sessionProjections'], (child) => { void child.sessionProjections.register(runOutcomeProjection) })
+  ctx.inject(['sessionProjections'], (child) => {
+    void child.sessionProjections.register(runOutcomeProjection)
+    void child.sessionProjections.register(modelWaitProjection)
+  })
 }

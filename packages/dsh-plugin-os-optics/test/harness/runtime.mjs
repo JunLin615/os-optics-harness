@@ -84,7 +84,7 @@ async function closedPort() {
 }
 
 /** One pi-ai route of the mock (the default route, or a connection probe). */
-function mockRoute(id, displayName, baseURL, keyRef = MOCK_KEY_ENV) {
+function mockRoute(id, displayName, baseURL, keyRef = MOCK_KEY_ENV, runtimeRetry = false) {
   return `      ${id}:
         displayName: ${displayName}
         apiKeyEnv: ${keyRef}
@@ -94,10 +94,10 @@ function mockRoute(id, displayName, baseURL, keyRef = MOCK_KEY_ENV) {
           supportsDeveloperRole: false
           maxTokensField: max_tokens
           supportsStore: false
-        retryPolicy:
+${runtimeRetry ? '' : `        retryPolicy:
           mode: normal
           maxRetries: 0
-        models:
+`}        models:
           - id: ${MOCK_MODEL}
             name: OS Optics Mock Model
             contextWindow: 128000
@@ -111,11 +111,12 @@ function mockRoute(id, displayName, baseURL, keyRef = MOCK_KEY_ENV) {
  * The profile patch. `modelRoute: false` configures no model route at all (a first start before model setup);
  * `'keyless'` the mock route and default model with a credential reference nothing provides yet (LATE_KEY_REF);
  * `probes` adds one route per connection probe of the mock (`probe-<name>`, see PROBES in the mock), and `refused`
- * one at a loopback port nothing listens on.
+ * one at a loopback port nothing listens on. No route retries a failed request, unless `runtimeRetry` gives the mock
+ * route the retry policy the runtime has by itself.
  */
-export function profilePatch(mockBaseURL, { modelRoute = true, probes = [], refusedBaseURL, gui = true } = {}) {
+export function profilePatch(mockBaseURL, { modelRoute = true, probes = [], refusedBaseURL, gui = true, runtimeRetry = false } = {}) {
   const routes = [
-    ...(modelRoute === false ? [] : [mockRoute(MOCK_PROVIDER, 'OS Optics Mock', mockBaseURL, modelRoute === 'keyless' ? LATE_KEY_REF : MOCK_KEY_ENV)]),
+    ...(modelRoute === false ? [] : [mockRoute(MOCK_PROVIDER, 'OS Optics Mock', mockBaseURL, modelRoute === 'keyless' ? LATE_KEY_REF : MOCK_KEY_ENV, runtimeRetry)]),
     ...probes.map(name => mockRoute(`probe-${name}`, `Probe ${name}`,
       name === 'refused' ? refusedBaseURL : mockBaseURL.replace(/\/v1$/, `/probe/${name}/v1`))),
   ]
@@ -227,7 +228,7 @@ function baseEnv(root, dshHome) {
  * Start an isolated `dsh web` runtime with the mock model, the Viewer stub and the plugin tarball installed.
  * Every Viewer stub binds 127.0.0.1 on an OS-assigned port (port 0) and is advertised at that actual port.
  * @param {{ label?: string, pluginTarball: string, profileRows?: string, designMode?: string, modelRoute?: boolean | 'keyless',
- *   probes?: string[], env?: Record<string, string> }} options -
+ *   probes?: string[], env?: Record<string, string>, runtimeRetry?: boolean }} options -
  *   `profileRows`: extra rows appended to the profile patch (YAML list items), for a spec that needs more of the
  *   runtime composed. `designMode`: the user's saved design mode (`autonomous` or `user-directed`), written to the
  *   isolated home's Kit settings file before the runtime starts; omitted, none is saved and autonomous applies.
@@ -236,10 +237,11 @@ function baseEnv(root, dshHome) {
  *   connection probe (`probe-<name>`); `env`: extra environment for `dsh web`. `composition`: start `dsh web` with
  *   the product's `--patch` overlays (`compositionOverlays`), as the launcher does: `true` for the GUI product
  *   (common + gui), or a list of overlay groups; omitted, the bare runtime plus the plugin (every earlier spec).
+ *   `runtimeRetry`: the mock route has the runtime's own retry policy (`profilePatch`).
  */
 export async function startWorkbenchRuntime({
   label = 'run', pluginTarball, profileRows = '', designMode, modelRoute = true, probes = [], env: extraEnv = {},
-  composition = false,
+  composition = false, runtimeRetry = false,
 } = {}) {
   const overlays = compositionOverlays(composition)
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
@@ -284,7 +286,7 @@ export async function startWorkbenchRuntime({
 
     // (3) profile patch, written before `dsh plugin add` initializes the rest of the profile (it never overwrites).
     const refusedBaseURL = probes.includes('refused') ? `http://127.0.0.1:${await closedPort()}/v1` : undefined
-    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL, { modelRoute, probes, refusedBaseURL }) + profileRows)
+    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL, { modelRoute, probes, refusedBaseURL, runtimeRetry }) + profileRows)
 
     // (4) install the plugin tarball into the web profile with the package's own pnpm, fully inside root.
     const pnpmEnv = {

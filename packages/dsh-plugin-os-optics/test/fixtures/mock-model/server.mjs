@@ -726,7 +726,8 @@ export async function startMockModel({ logFile } = {}) {
   let overflowed = false
   let held
   let failures = 0
-  let outage = false
+  /** The outages now, by a text in the user messages of the conversations they are for ('' for all). */
+  const outages = new Map()
   const bodies = []
   /** The delayed answers that are not given yet. */
   const waiting = new Set()
@@ -763,9 +764,18 @@ export async function startMockModel({ logFile } = {}) {
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
         bodies.push(body)
         const c = classify(body, held)
-        if (outage) {
-          record({ ...base, classification: 'outage', scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: 503 })
-          sendJson(res, 503, { error: { message: 'os-optics mock: the model is away', type: 'server_error' } })
+        const outage = [...outages].find(([only]) => body?.messages?.some(m => m?.role === 'user' && contentText(m.content).includes(only)))
+        if (outage !== undefined) {
+          const { status = 503, message = 'os-optics mock: the model is away', headers = {}, partial } = outage[1]
+          record({ ...base, classification: 'outage', scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status, outage: outage[0], at: Date.now() })
+          if (partial !== undefined) {
+            // The answer starts, and the connection is lost.
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write(`data: ${JSON.stringify(textFrames(`chatcmpl-os-optics-${n}`, partial)[0])}\n\n`)
+            setTimeout(() => { res.destroy() }, 200)
+            return
+          }
+          sendJson(res, status, { error: { message, type: 'server_error' } }, headers)
           return
         }
         if (failures > 0 && REVIEW_PROMPT.test(contentText(body?.messages?.find(m => m?.role === 'user')?.content))) {
@@ -849,8 +859,16 @@ export async function startMockModel({ logFile } = {}) {
     bodies: () => bodies.slice(),
     /** Give the delayed final answers tagged `tag` now, so a test need not guess how long its checks take. */
     release(tag) { for (const answer of [...waiting]) if (answer.tag === tag) answer.done() },
-    /** While `on`, every chat request is answered 503, as by a model server that went away in the middle of the work. */
-    outage(on) { outage = on },
+    /**
+     * While `on`, chat requests are answered 503, as by a model server that went away in the middle of the work. `only`:
+     * those of the conversations with this text in a user message. `status`, `message` and `headers` change the
+     * answer; with `partial` the answer starts with that text and the connection is lost. Off without `only` ends all.
+     */
+    outage(on, { only = '', ...answer } = {}) {
+      if (on) outages.set(only, answer)
+      else if (only === '') outages.clear()
+      else outages.delete(only)
+    },
     /** Scripts by conversation (`heldScript`). `reviewerFailures`: how many requests of reviewers fail first. */
     script({ reviewerFailures = 0, ...scripts }) { held = scripts; failures = reviewerFailures },
     stop() {
