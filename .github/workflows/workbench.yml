@@ -165,7 +165,7 @@ jobs:
 
   windows-kit:
     # The installed app's own path on Windows: its launcher and its Kit, each from the current main.
-    name: windows project Viewer and agent shell with the real Kit
+    name: windows project Viewer, Kit Viewer and agent shell with the real Kit
     if: inputs.platform != 'linux'
     runs-on: windows-2025
     timeout-minutes: 15
@@ -214,7 +214,14 @@ jobs:
           $env:OSO_AGENT_REPO = "$env:GITHUB_WORKSPACE\agent"
           $env:OS_OPTICS_KIT_VENV = $env:pythonLocation
           $env:OS_OPTICS_KIT_BIN_DIR = "$env:pythonLocation\Scripts"
-          node --test test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts
+          # kit-viewer.test.ts: the Kit's own Python, and a Project it ships (an installed Kit has no checkout beside it).
+          $env:OS_OPTICS_KIT_PYTHON = "$env:pythonLocation\python.exe"
+          & "$env:OS_OPTICS_KIT_BIN_DIR\os-optics-kit.exe" cases copy detector-measurements --dest "$env:RUNNER_TEMP\cases"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:OS_OPTICS_KIT_PROJECT = @("$env:RUNNER_TEMP\cases\detector-measurements\project.json", "$env:RUNNER_TEMP\cases\project.json") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $env:OS_OPTICS_KIT_PROJECT) { throw 'the Kit copied no detector-measurements Project' }
+          node --test test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts
 
   browser:
     # Not after `checks`: the two run side by side, so a browser failure is known as early as a unit failure.
