@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Fri, 25 Dec 2026 13:21:16 +0300
+Subject: [PATCH 32/32] Starting the app again while it quits opens it again
+
+---
+ apps/desktop/src/main.ts       | 32 ++++++++++++++++---------
+ apps/desktop/src/oso-reopen.ts | 43 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 64 insertions(+), 11 deletions(-)
+ create mode 100644 apps/desktop/src/oso-reopen.ts
+
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 2705d28e47bd72c9df57de90a06fa5a70ebf0f6e..071a01a34f311c9d8dc0984e59f9c946c052c86a 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -69,6 +69,7 @@ import {
+   osoImportNoticeUrl, osoPayloadDirectory, osoRelaunchOptions, OsoSupervisor, registerOsoWorkspace, type OsoImportProgress,
+ } from './oso-supervisor.ts'
+ import { OsoSupervisorKeeper } from './oso-supervisor-keeper.ts'
++import { createOsoReopen } from './oso-reopen.ts'
+ import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
+ import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
+ import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
+@@ -116,6 +117,18 @@ startupTiming.mark('main-loaded')
+ let startupFeedback: OsoStartupFeedback<BrowserWindow> | undefined
+ /** OS Optics: a quit asked for before the app's own quit handling exists; it ends the start (see main). */
+ let startupQuitRequested = false
++/**
++ * The operating system is ending the session: the quit skips its confirmation. Windows sets it
++ * on the definitive session-end message. macOS sets it on the power-off notification, which
++ * another application can still cancel, so the next focus or show of the main window clears it.
++ */
++let sessionEnding = false
++/** OS Optics: how the app starts again after its exit; an AppImage restarts from its file, not its mount (gone by then). */
++const osoReopen = createOsoReopen({
++  relaunch: () => { app.relaunch(osoRelaunchOptions(process.platform, process.env, process.execPath, process.argv)) },
++  isSessionEnding: () => sessionEnding,
++  log: (message) => { console.info(message) },
++})
+ 
+ // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
+ // set before ready so the first fatal report already resolves under it.
+@@ -139,7 +152,7 @@ const recovery = new DesktopFatalRecovery({
+     console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
+   },
+   exit: () => { quitWithoutConfirmation() },
+-  restart: () => { app.relaunch(); quitWithoutConfirmation() },
++  restart: () => { osoReopen.relaunch(); quitWithoutConfirmation() },
+   writeReport: (error, source) => persistCrashReport(error, source),
+   revealReport: async (path) => { await access(path); shell.showItemInFolder(path) },
+ })
+@@ -482,7 +495,10 @@ async function main(): Promise<void> {
+   })
+   startupFeedback.show()
+   // A second launch during the start brings this window forward (main() replaces this once the app's windows exist).
+-  focusPrimaryWindow = (): void => { startupFeedback?.focus() }
++  focusPrimaryWindow = (): void => {
++    if (startupQuitRequested) osoReopen.reopen()
++    else startupFeedback?.focus()
++  }
+   // Until the app's own quit handling is in place, a quit (closing the startup window, the menu) ends the start.
+   const noteStartupQuit = (): void => { startupQuitRequested = true }
+   app.on('before-quit', noteStartupQuit)
+@@ -638,12 +654,6 @@ async function main(): Promise<void> {
+   let mandatoryUI: DesktopMandatoryUpdateWindow | undefined
+   let policyAuth: DesktopPolicyTestAuth | undefined
+   let tray: DesktopTray | undefined
+-  /**
+-   * The operating system is ending the session: the quit skips its confirmation. Windows sets it
+-   * on the definitive session-end message. macOS sets it on the power-off notification, which
+-   * another application can still cancel, so the next focus or show of the main window clears it.
+-   */
+-  let sessionEnding = false
+   const isQuitting = (): boolean => quitting
+   const currentMainWindow = (): BrowserWindow | undefined => mainWindow
+   const ordinaryDialogs = new Set<AbortController>()
+@@ -1795,7 +1805,8 @@ async function main(): Promise<void> {
+     }
+   }
+   focusPrimaryWindow = () => {
+-    if (quitting) return
++    // OS Optics: no window is left to show; the user started the app again, so it opens again after this exit.
++    if (quitting) { osoReopen.reopen(); return }
+     if (isMandatory()) { mandatoryUI?.focus(); return }
+     const window = welcomeWindow ?? mainWindow
+     if (window === undefined || window.isDestroyed()) {
+@@ -1876,8 +1887,7 @@ async function main(): Promise<void> {
+   oso.onRelaunch(createOsoRelaunchHandler({
+     isQuitting: () => quitting || shellInstallerOwnsQuit,
+     confirm: () => sessionEnding ? Promise.resolve(false) : quitConfirmation.confirm(),
+-    // An AppImage restarts from its file, not from its mount (gone after exit).
+-    relaunch: () => { app.relaunch(osoRelaunchOptions(process.platform, process.env, process.execPath, process.argv)) },
++    relaunch: () => { osoReopen.relaunch() },
+     quit: () => { quitWithoutConfirmation() },
+     log: (message) => { console.info(message) },
+   }))
+diff --git a/apps/desktop/src/oso-reopen.ts b/apps/desktop/src/oso-reopen.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b727320291f6d3102d95b224030a51400b13c04b
+--- /dev/null
++++ b/apps/desktop/src/oso-reopen.ts
+@@ -0,0 +1,43 @@
++/**
++ * Start OS Optics again while it is still quitting (OS Optics patch series, see os-optics-harness desktop/README.md).
++ *
++ * A quit takes a second or more after the window has gone: the Host, the Viewer and the launcher stop first. The app
++ * keeps its single-instance lock that long, so a second launch in between (the user starts the app again at once) ends
++ * silently, and the quitting app has no window left to bring forward: nothing would open. The quitting app therefore
++ * starts itself again once it has gone.
++ */
++
++/** What the app gives {@link createOsoReopen}. */
++export interface OsoReopenActions {
++  /** Schedule the start of a new instance after this one exits (Electron app.relaunch). */
++  readonly relaunch: () => void
++  /** Whether the user's session is ending (log-off, shutdown): nothing starts again then. */
++  readonly isSessionEnding: () => boolean
++  readonly log?: (message: string) => void
++}
++
++/** The app's restarts. */
++export interface OsoReopen {
++  /** Schedule the new start. Electron starts one instance per relaunch call, so later calls change nothing. */
++  readonly relaunch: () => void
++  /** A launch asked for the app while it quits: open it again after the exit. */
++  readonly reopen: () => void
++}
++
++/** @returns The app's restarts, at most one new instance in all. */
++export function createOsoReopen(actions: OsoReopenActions): OsoReopen {
++  let scheduled = false
++  const relaunch = (): void => {
++    if (scheduled) return
++    scheduled = true
++    actions.relaunch()
++  }
++  return {
++    relaunch,
++    reopen: () => {
++      if (actions.isSessionEnding()) return
++      if (!scheduled) actions.log?.('OS Optics desktop: started again while quitting; opening again after the exit')
++      relaunch()
++    },
++  }
++}

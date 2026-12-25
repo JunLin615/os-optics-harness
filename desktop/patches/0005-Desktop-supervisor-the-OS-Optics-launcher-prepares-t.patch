@@ -5,11 +5,11 @@ Subject: [PATCH 05/13] Desktop supervisor: the OS Optics launcher prepares the
  Host environment, overlays, plugin and workspace
 
 ---
- apps/desktop-host/src/index.ts                |  18 +-
- .../scripts/electron-builder-config.mjs       |  14 +
- apps/desktop/src/main.ts                      | 101 +-
- apps/desktop/src/oso-supervisor.ts            | 1071 ++++++++++++++++++
- 4 files changed, 1195 insertions(+), 9 deletions(-)
+ apps/desktop-host/src/index.ts                |   18 +-
+ .../scripts/electron-builder-config.mjs       |   14 +
+ apps/desktop/src/main.ts                      |  101 +-
+ apps/desktop/src/oso-supervisor.ts            | 1077 +++++++++++++++++
+ 4 files changed, 1201 insertions(+), 9 deletions(-)
  create mode 100644 apps/desktop/src/oso-supervisor.ts
 
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
@@ -237,10 +237,10 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
    if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
 diff --git a/apps/desktop/src/oso-supervisor.ts b/apps/desktop/src/oso-supervisor.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..5e9990bd650eb7eeabf884441f7d8aa4841b6f3f
+index 0000000000000000000000000000000000000000..b85d9ce5b6c79843258edec20f2589cab3528dbd
 --- /dev/null
 +++ b/apps/desktop/src/oso-supervisor.ts
-@@ -0,0 +1,1071 @@
+@@ -0,0 +1,1077 @@
 +/**
 + * OS Optics desktop supervisor (OS Optics patch series, see os-optics-harness desktop/README.md).
 + *
@@ -647,6 +647,8 @@ index 0000000000000000000000000000000000000000..5e9990bd650eb7eeabf884441f7d8aa4
 +/** A running supervisor: its ready payload and the way to stop it. */
 +export class OsoSupervisor {
 +  readonly ready: OsoDesktopReady
++  /** Resolves when the launcher process has ended, whoever ended it. */
++  readonly exited: Promise<void>
 +  private readonly child: ChildProcessWithoutNullStreams
 +  private stopping: Promise<void> | undefined
 +  private relaunchListener: ((request: OsoRelaunchRequest) => void) | undefined
@@ -655,6 +657,10 @@ index 0000000000000000000000000000000000000000..5e9990bd650eb7eeabf884441f7d8aa4
 +  private constructor(child: ChildProcessWithoutNullStreams, ready: OsoDesktopReady) {
 +    this.child = child
 +    this.ready = ready
++    this.exited = new Promise((resolve) => {
++      if (child.exitCode !== null || child.signalCode !== null) resolve()
++      else child.once('exit', () => { resolve() })
++    })
 +  }
 +
 +  /**
