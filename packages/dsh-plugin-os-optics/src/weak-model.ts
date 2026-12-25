@@ -10,7 +10,7 @@
  *   policy, and then the turn ends with the cause.
  * - **A tool name in another case**, such as `Bash` for `bash`: the one tool that is meant is called.
  *
- * Both work on the model's stream (`llm/stream`), for leads and helpers alike.
+ * All work on the model's stream (`llm/stream`), for leads and helpers alike.
  */
 import { createHash } from 'node:crypto'
 import { CALL_AS_TEXT, REPEATED_CALLS } from './connection-check.ts'
@@ -19,6 +19,8 @@ import { CALL_AS_TEXT, REPEATED_CALLS } from './connection-check.ts'
 export const IDLE_STEPS = 12
 /** A call that took this long waited for something. */
 const WAIT_MS = 5000
+/** A shell call that waits, whatever it took: short sleeps are how a model watches a log. */
+const SLEEPS = /(?:\b|\\n)(?:sleep|Start-Sleep)\b/i
 /** How the runtime ends its report on a background job that still runs. */
 const JOB_GOES_ON = /\[status: (?:running|stopping)\b/
 
@@ -62,7 +64,7 @@ export class LoopWatch {
       if (open === undefined) return
       watch.open.delete(message.toolCallId)
       const key = createHash('sha256').update(open.call).update(JSON.stringify(message.content)).digest('base64')
-      if (!watch.seen.has(key) || at - open.at >= WAIT_MS || JOB_GOES_ON.test(JSON.stringify(message.content))) watch.fresh = true
+      if (!watch.seen.has(key) || at - open.at >= WAIT_MS || SLEEPS.test(open.call) || JOB_GOES_ON.test(JSON.stringify(message.content))) watch.fresh = true
       watch.seen.add(key)
       watch.called = true
       watch.name = open.name

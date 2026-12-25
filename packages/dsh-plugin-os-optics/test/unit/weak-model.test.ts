@@ -77,6 +77,7 @@ test('a loop is steps that bring nothing new, not work and not waiting', () => {
   assert.equal(run(steps.map(i => [{ call: 'a', result: String(i) }])), undefined, 'the result changes')
   assert.equal(run(steps.map(i => [{ call: 'test' }, { call: `edit ${i}` }])), undefined, 'something else changes')
   assert.equal(run(steps.map(() => [{ call: 'a', ms: 30_000 }])), undefined, 'a wait')
+  assert.equal(run(steps.map(() => [{ call: 'cat run.log\nsleep 2', ms: 2000 }])), undefined, 'a wait in short sleeps')
   assert.equal(run(steps.map(() => [{ call: 'a', result: 'half done\n[status: running]' }])), undefined, 'a background job that still runs')
   const same = steps.map(() => [{ call: 'a' }])
   const notice = (kind: string, text: string) => ({ type: 'user/message', data: { source: { kind }, content: [{ type: 'text', text }] } })
