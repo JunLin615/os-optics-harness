@@ -1479,6 +1479,8 @@ export class TeamObserver {
         state.reviewDigests.add(digest ?? `unknown-${state.reviewDigests.size}`)
       }
     }
+    // Before the helpers' logs are read: a step that starts meanwhile is counted by `recorded`.
+    if (stepsAfterCheckpoint !== undefined && !this.leadSteps.has(root)) this.leadSteps.set(root, stepsAfterCheckpoint)
     // Helpers first, the root last: an outcome the root wrote is read as covering the helpers' work (after a restart
     // the order across Sessions is unknown, and the delivery check then errs towards not intervening).
     const sessions = [...(await this.descendants(root)).map(entry => entry.id as string), root]
@@ -1513,7 +1515,6 @@ export class TeamObserver {
     }
     this.workCount.set(root, state.work)
     if (this.delivered.has(root) && !this.checkpointWork.has(root)) this.checkpointWork.set(root, 0)
-    if (stepsAfterCheckpoint !== undefined && !this.leadSteps.has(root)) this.leadSteps.set(root, stepsAfterCheckpoint)
     return state
   }
 
@@ -2291,8 +2292,12 @@ export class TeamObserver {
    * the stored ones. A pre-step alone does not say whether a step follows: with no message left the runtime either
    * continues after tool results or ends the turn, and only a step it really starts is recorded.
    */
-  recorded(sessionId: string, event: SessionEventLike): void {
+  recorded({ header }: { readonly header: HeaderLike }, event: SessionEventLike): void {
+    const sessionId = header.id
     if (event.type === 'step/start') {
+      // Its first shell call after a restart needs what the helpers did, from all their logs (0.8 s for 36 MB, 4 s for
+      // 200 MB): read them while the model thinks.
+      if (!isSubagent(header)) this.state(sessionId).catch(() => undefined)
       const steps = this.leadSteps.get(sessionId)
       if (steps !== undefined) this.leadSteps.set(sessionId, steps + 1)
     } else if (event.type === 'user/message' && !this.leadSteps.has(sessionId)
@@ -2441,7 +2446,7 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     const folder = await next()
     return request.path === null ? await observer.reviewFolder(request.agent) ?? folder : folder
   }, { prepend: true })
-  ctx.on('session/event', (session, event) => { observer.recorded(session.header.id, event) })
+  ctx.on('session/event', (session, event) => { observer.recorded(session, event) })
   // Before the root lead's answer stands: one delivery check per scope of unreviewed work (promise 5). A notice is
   // steered into the turn, so the lead reads it before the turn closes.
   ctx.on('agent/turn-stopping', async (payload) => {

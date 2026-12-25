@@ -90,7 +90,7 @@ type HostOn = {
   (event: 'agent/status', listener: (payload: { agent: Agent; status: string }) => void): unknown
   (event: 'agent/disposed', listener: (payload: { agent: Agent }) => void): unknown
   (event: 'agent-preset/selected', listener: (sessionId: string, preset: string) => void): unknown
-  (event: 'settings/document-updated', listener: () => void): unknown
+  (event: 'settings/document-updated', listener: (ns: string) => void): unknown
 }
 
 export interface PolicyHostContext {
@@ -214,9 +214,9 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
       return typeof value === 'string' ? value : undefined
     }
     // `describe()` reads every settings form and the profile's YAML again (about 50 ms), too much for each check: what
-    // it said holds until the settings service reports a change or the default itself is another one.
+    // it said holds until the settings service reports a change of the registry or the default itself is another one.
     let known: { readonly selected: string | undefined; readonly defaultId: string | undefined } | undefined
-    child.on('settings/document-updated', () => { known = undefined })
+    child.on('settings/document-updated', (ns) => { if (ns === REGISTRY_ENTRY) known = undefined })
     const selectedNow = (): string | undefined | null => {
       const { defaultId } = child.agentPresets
       if (known === undefined || known.defaultId !== defaultId) {

@@ -102,6 +102,19 @@ test('who waits: not the first request after a person\'s message, and nobody for
   assert.equal(await w.fail(w.other, [1, 2]), undefined, 'not a conversation of OS Optics')
 })
 
+test('a request that is too long waits when its compaction found the model away, and only then', async () => {
+  const w = world()
+  w.open(w.lead, 1, 'user')
+  w.answer(w.lead)
+  const failure = { code: 'CONTEXT_WINDOW_EXCEEDED', message: '400: maximum context length' }
+  const after = (error?: string) => { w.lead.session.append('compaction/end', { ...(error === undefined ? {} : { error }) }); return w.fail(w.lead, [1, 2], { failure }) }
+  assert.equal(await w.fail(w.lead, [1, 2], { failure }), undefined, 'no compaction was tried')
+  assert.equal((await after('503: {"message":"overloaded"}'))?.kind, 'retry')
+  assert.deepEqual(retries(w.lead).map(r => r.failure), [{ code: 'SERVER', message: '503: {"message":"overloaded"}' }])
+  assert.equal((await after('Connection error.: connect ECONNREFUSED 127.0.0.1:1'))?.kind, 'retry')
+  for (const error of [undefined, '401: invalid api key', 'summary is not smaller than the shadowed content']) assert.equal(await after(error), undefined, error)
+})
+
 test('a message that stood in the queue for a minute belongs to the work, a newer one gets its answer at once', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const w = world()
