@@ -103,6 +103,7 @@ const RULES = [
     match: src('client/DesignBindingControl\\.tsx|client/design-binding(?:-locales|-styles)?\\.ts') },
   { area: 'low-memory notice', specs: ['low-memory'], match: src('memory(?:-contract)?\\.ts|client/MemoryNotice\\.tsx|client/memory-notice(?:-locales)?\\.ts') },
   { area: 'stop bar', specs: ['design-stop'], match: src('client/DesignStopBar\\.tsx|client/design-stop(?:-locales|-styles)?\\.ts') },
+  { area: 'waiting message', specs: ['waiting-message'], match: src('client/WaitingMessage\\.tsx|client/waiting-message\\.ts') },
   { area: 'design mode', specs: ['design-mode'], match: src('client/design-mode\\.ts') },
   { area: 'Viewer pane, pool and boundary', specs: VIEWER,
     match: src('client/(?:viewer-(?:auth|endpoint|frame|pool|protocol)|project-viewer-(?:pane|locales)|workspace-viewer-client|save-file)\\.ts') },

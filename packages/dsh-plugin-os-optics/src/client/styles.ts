@@ -360,6 +360,17 @@ export const WORKBENCH_CSS = `
 .osw-test-steps li { display: flex; justify-content: space-between; gap: 12px; }
 .osw-test-steps li[data-status="fail"] span:last-child { color: var(--dsw-alias-state-error-primary, #d64545); }
 .osw-test-steps li[data-status="pass"] span:last-child { color: var(--dsw-alias-state-success-primary, #2e9d5b); }
+/* The line above the composer for messages that were not read yet (outside the workbench's own scope, as the next). */
+.osw-waiting { box-sizing: border-box; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; flex: none; width: calc(100% - 48px); max-width: calc(var(--dsh-composer-card-max-width, 100%) - 32px); margin: 0 auto; padding: 0 4px;
+  font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, #555b66); }
+.osw-waiting > span { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+.osw-waiting-send { flex: none; font: inherit; font-weight: 500; padding: 3px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.25)); background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #1b1d21); }
+/* While a queued message is edited in the strip below, Send now would send its old text: the runtime hides its own icon then too. */
+[data-composer-seat]:has([data-queue-dock] textarea) .osw-waiting-send { display: none; }
+.osw-waiting-send:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
+.osw-waiting-send:disabled { cursor: progress; opacity: .7; }
+.osw-waiting-send:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary, #3b6fd8); outline-offset: 1px; }
 /* A failed turn in the chat. It is drawn outside the workbench's own scope, so it sets the variables it uses. */
 .osw-turn-error { --osw-border: var(--dsw-alias-border-l2, rgba(127,127,127,.25)); --osw-label: var(--dsw-alias-label-primary, #1b1d21); --osw-label-2: var(--dsw-alias-label-secondary, #555b66);
   margin: 2px 0; padding: 2px 0 2px 12px; border-left: 2px solid var(--dsw-alias-state-error-primary, #d64545); font-size: var(--dsh-content-font-size-secondary, 13px); line-height: 1.55; color: var(--osw-label); overflow-wrap: anywhere; }

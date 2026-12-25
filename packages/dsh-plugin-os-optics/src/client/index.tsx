@@ -20,11 +20,12 @@ import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
-import type {} from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import { cell } from './observable.ts'
 import {
   parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
@@ -54,6 +55,8 @@ import { ProviderCardTest } from './StartView.tsx'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
 import { ModelRetryRow } from './ModelRetry.tsx'
 import { TurnErrorRow } from './TurnError.tsx'
+import { READ_MEANWHILE } from './waiting-message.ts'
+import { WAITING_ORDER, WaitingMessage } from './WaitingMessage.tsx'
 import { ImportMenuRow, ImportSettingsSection } from './ImportView.tsx'
 import type { ConnectionTestRequest } from '../connection-check.ts'
 import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
@@ -679,6 +682,19 @@ export function apply(ctx: Context): void {
     locale: 'chat',
     inject: () => ({ tos: t }),
   }, ModelRetryRow))
+  // ---- A message the user sent during a turn waits in the queue: say so, and offer to send it now ----
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+    name: 'conversation.input.dock',
+    id: 'os-optics.waiting',
+    order: WAITING_ORDER,
+    inject: (sessionId: SessionId) => ({
+      tos: t,
+      steer: async (id: MessageId) => {
+        const result = await (ctx.sessions as unknown as ISessions).binding(sessionId)?.session.updateQueue(id, { kind: 'steer' })
+        return result !== undefined && (result.ok || READ_MEANWHILE.has(result.error.code))
+      },
+    }),
+  }, WaitingMessage))
 
   // ---- In-app import: the Start view shows itself for a pending request or a result not seen yet ----
   ctx.effect(() => {
