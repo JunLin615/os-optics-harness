@@ -73,6 +73,7 @@ import type { ViewerLayout } from './viewer-layout.ts'
 import { boundarySource, PROBE_TIMEOUT_MS, type ProbeResult, type ViewerFrameHandle } from './viewer-frame.ts'
 import { parseViewerEndpoint, sameViewer, type ViewerEndpoint, type ViewerEndpointRefusal } from './viewer-endpoint.ts'
 import {
+  DOWNLOADS_ANNOUNCED,
   acceptViewerMessage, DESIGN_SCOPE_CAPABILITY, selectMessage,
   type SelectionDetail, type ViewerContextMessage, type ViewerDownload, type ViewerExample, type ViewerInbound, type ViewerMessageLike,
   type ViewerOutbound, type ViewerRejection, type ViewerScope,
@@ -912,7 +913,10 @@ export class ViewerPool {
       const list = this.challenges.get(url) ?? []
       list.push({ nonce, endpoint, purpose: kind, frameKey: entry.frameKey, loadSeq: entry.loadSeq, epoch, issuedAt })
       this.challenges.set(url, list.slice(-4))
-      frame.post({ type: 'os-optics.auth.challenge', v: BRIDGE_VERSION, nonce, instance_id: endpoint.instanceId }, entry.origin)
+      frame.post({
+        type: 'os-optics.auth.challenge', v: BRIDGE_VERSION, nonce, instance_id: endpoint.instanceId,
+        ...(this.deps.save === undefined ? {} : { downloads: DOWNLOADS_ANNOUNCED }),
+      }, entry.origin)
     }
     this.challenges.delete(url)
     // The bridge answers only the latest challenge for its own instance, so the witness goes first.

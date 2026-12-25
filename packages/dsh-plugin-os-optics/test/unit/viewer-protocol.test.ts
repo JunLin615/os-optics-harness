@@ -188,7 +188,7 @@ test('C8: a download message is checked field by field, and may exceed the size 
   const big = b64(VIEWER_MESSAGE_MAX_BYTES * 4)
   const ok = acceptViewerMessage({ source: frame, origin, data: { type: 'os-optics.download', v: 1, instance_id: 'i', filename: 'Spot diagram.png', mime: 'image/png', data: big } }, expected)
   assert.deepEqual(ok, { ok: true, message: { type: 'os-optics.download', instanceId: 'i', file: { filename: 'Spot diagram.png', mime: 'image/png', data: big } } })
-  for (const [ext, mime] of [['csv', 'text/csv'], ['json', 'application/json'], ['txt', 'text/plain'], ['PNG', 'image/png']] as const) {
+  for (const [ext, mime] of [['csv', 'text/csv'], ['json', 'application/json'], ['txt', 'text/plain'], ['PNG', 'image/png'], ['zip', 'application/zip']] as const) {
     assert.equal(reason({ filename: `f.${ext}`, mime, data: b64(3) }), 'accepted', ext)
   }
   // From another origin or window: the same checks as every message.

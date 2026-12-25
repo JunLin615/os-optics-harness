@@ -1923,6 +1923,7 @@ test('C8: a download is saved only from the visible, authenticated Viewer at its
   h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
   await h.poll()
   assert.equal(await h.mountAndReady(urlA, 'a', ['context', DOWNLOAD_CAPABILITY]), true)
+  assert.deepEqual(h.challenges(urlA).at(-1)?.downloads, ['zip'], 'the challenge says which further types are saved')
   const file = { filename: 'ray fan (1).png', mime: 'image/png', data: Buffer.from('png bytes').toString('base64') }
   const download = (extra: Record<string, unknown> = {}) => ({ type: 'os-optics.download', v: 1, instance_id: 'a', ...file, ...extra })
   const send = (url: string, data: unknown, origin = new URL(url).origin) => h.receive({ source: h.frame(url), origin, data })

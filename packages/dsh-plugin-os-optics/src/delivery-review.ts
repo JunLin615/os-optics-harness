@@ -165,6 +165,9 @@ export interface KitReviewRow {
   /** How many of `commits_since_start` changed the Project (their Project hash differs from `basis.project_hash`);
    *  absent on Kits that do not count it. The others changed only records (reports, ledger entries, diagnostics). */
   readonly project_changes_since_start?: unknown
+  /** True when the newest node holds the reviewed Project, also after a change that was undone (then
+   *  `project_changes_since_start` stays above 0). Absent on Kits that do not compare it. */
+  readonly head_is_reviewed_project?: unknown
   readonly mandate_changes_since_start?: unknown
   /** `invalid`: a brief or judgement of this review no longer matches the hash the Kit recorded for it. Every other value
    *  (`changed` compares the caller's input folder, not the design) says nothing against the review. Absent on older Kits. */
@@ -194,9 +197,11 @@ const copyName = (solution: string): string => `solution ${solution}`
 /**
  * The design changes since a review started: the commits that changed the Project when the Kit counts them
  * (`project_changes_since_start` is a count), else every commit (`commits_since_start`, an earlier Kit or a Project the
- * Kit could not read). Undefined when neither is a count: the record lacks the evidence.
+ * Kit could not read). None when the newest version is the reviewed Project again: a change that was tried and undone.
+ * Undefined when neither is a count: the record lacks the evidence.
  */
 function designChanges(row: KitReviewRow): number | undefined {
+  if (row.head_is_reviewed_project === true && count(row.project_changes_since_start) !== undefined) return 0
   return count(row.project_changes_since_start) ?? count(row.commits_since_start)
 }
 
@@ -226,7 +231,7 @@ function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): stri
  * that was not already open at the conversation's last design work (`atWork`: uncommitted work such as an optimisation
  * run is not in the Kit's counts), and whose brief and judgements are still the recorded ones (`input_state`). The rule for "still covers the design" is the one the Kit documents for `team
  * status` and the workspace script `outcome.py` applies to a delivery: `project_changes_since_start == 0` when that
- * field is a valid count, else `commits_since_start == 0`, and `mandate_changes_since_start == 0`. A commit that kept
+ * field is a valid count (or the newest version is the reviewed Project again, `head_is_reviewed_project`), else `commits_since_start == 0`, and `mandate_changes_since_start == 0`. A commit that kept
  * the reviewed Project (a report, a ledger entry, a diagnostic variant's record) therefore does not stale a review; such
  * commits are returned apart (`records`, "records changed after review") and only for a kind that is not covered.
  *

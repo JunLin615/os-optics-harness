@@ -1790,6 +1790,12 @@ test('review coverage (pure): with the Kit\'s Project-change count, commits that
   assert.deepEqual(changed.gaps, ['1 design commit(s) after optical review R1'])
   assert.deepEqual(changed.records, ['2 commit(s) after optical review R1'])
   // Not covered for another reason (a mandate change, open at the last work): the record-only commits are listed too.
+  // A change that was tried and undone: the newest version is the reviewed Project again.
+  const undone = { commits_since_start: 2, project_changes_since_start: 1 }
+  const of = (over: Record<string, unknown>) => [...reviewCoverage([kitRow('R1', 'optical', { ...undone, ...over })], 'S-lead', undefined, undefined, ['optical']).covered]
+  assert.deepEqual(of({ head_is_reviewed_project: true }), ['optical'])
+  for (const other of [false, null, 'true']) assert.deepEqual(of({ head_is_reviewed_project: other }), [], String(other))
+  assert.deepEqual(of({ head_is_reviewed_project: true, mandate_changes_since_start: 1 }), [], 'the goal changed since')
   const mandate = reviewCoverage([kitRow('R1', 'optical', { commits_since_start: 2, project_changes_since_start: 0, mandate_changes_since_start: 1 })], 'S-lead')
   assert.deepEqual(mandate.gaps.slice(0, 1), ['the mandate changed after optical review R1 (1 change(s))'])
   assert.deepEqual(mandate.records, ['2 commit(s) after optical review R1'])
