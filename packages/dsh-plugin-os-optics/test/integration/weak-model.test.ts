@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { either, sh } from '../support/agent-shell.ts'
+import { SHELL, either, sh } from '../support/agent-shell.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
@@ -85,10 +85,10 @@ test('a turn that repeats its calls ends with the cause', async t => {
 
 test('an answer that does nothing ends the turn with the cause', async t => {
   const { run } = await fixture(t, { patch: local })
-  const call = '<tool_call>\n{"name": "bash", "arguments": {"command": "echo hi"}}\n</tool_call>'
+  const call = `<tool_call>\n{"name": "${SHELL}", "arguments": {"command": "echo hi"}}\n</tool_call>`
   const text = await run(scriptMarker({ steps: [[{ raw: { text: call } }]] }))
   assert.deepEqual([text.code, ends(text.trace), text.requests.length], [1, ['INVALID_TOOL_ARGUMENTS'], 3])
-  assert.match(text.stderr, /wrote a tool call as text \(bash\), so nothing ran/)
+  assert.match(text.stderr, /wrote a tool call as text \((?:bash|pwsh)\), so nothing ran/)
 
   const thought = await run(scriptMarker({ steps: [[{ raw: { reasoning: 'I should compute the lens now.' } }]] }))
   assert.deepEqual([thought.code, ends(thought.trace)], [1, ['EMPTY_RESPONSE']])
