@@ -304,6 +304,49 @@ test('dispatch guard: a review goes to a fresh staff helper, never through a for
   assert.deepEqual(guard({ binding: review, agentPreset: undefined, staffOffered: false }), { kind: 'allow' })
 })
 
+test('dispatch guard: a review is replaced only while it has no judgement, and is never done twice', () => {
+  const on = (stages: string[], bound: BoundHelper[], over = {}) => guard({ binding: review, agentPreset: STAFF_PRESET, bound,
+    record: { kind: 'mission', stages: new Set(stages), writers: new Set(stages.length ? ['S-c'] : []) }, ...over })
+  // Not judged yet: refused once, and the way on is one that works (the lead can record no judgement for its reviewer).
+  const idle = on([], [helper()])
+  assert.ok(idle.kind === 'deny' && idle.once === 'S-c' && /To replace it instead, call again/.test(idle.reason))
+  assert.deepEqual(on([], [helper()], { deniedOnce: new Set(['S-c']) }), { kind: 'allow' })
+  // Judged by one helper: only that helper can finish it.
+  const judged = on(['initial'], [helper()], { deniedOnce: new Set(['S-c']) })
+  assert.ok(judged.kind === 'deny' && judged.info.code === 'REVIEW_HAS_ITS_REVIEWER' && judged.once === undefined)
+  assert.match(judged.reason, /`send_message` to cmd, who wrote it.*`os-optics-kit team review start mission`/)
+  const gone = on(['initial'], [])
+  assert.ok(gone.kind === 'deny' && !gone.reason.includes('send_message') && gone.reason.includes('Open a new review'))
+  // Finished: the old brief names the old design.
+  const done = on(['initial', 'final'], [helper({ ended: true })])
+  assert.ok(done.kind === 'deny' && done.info.code === 'REVIEW_FINISHED' && done.reason.includes('`os-optics-kit team review start mission`'))
+  assert.deepEqual(on(['initial', 'final'], [], { hostGuard: false }), { kind: 'allow' })
+})
+
+test('runtime: each requirement numbers its own reviews: R1 of the second is not held by the reviewer of the first', async () => {
+  const events = [{ type: 'user/message', data: { source: { kind: 'subagent' }, content: [{ type: 'text', text: 'Read .os-optics/designs/d-one/team/reviews/R1/brief-initial.md and follow it.' }] } }]
+  let design = 'd-one'
+  const bindings = { bindingFor: () => ({ design, workspace, variant: 's1' }) as unknown as DesignBinding }
+  const workspace = mkdtempSync(join(tmpdir(), 'oso-team-'))
+  const f = fakeRuntime('autonomous', [], { workspace, options: { bindings }, services: {
+    subagents: { listDescendants: async () => [{ kind: 'child', id: 'S-r', path: 'optical-a' }], resolveName: async () => 'S-x', namesOf: () => ({ self: 'x' }) },
+    sessionQuery: { observeSession: async (id: string) => ({ events: id === 'S-r' ? events : [], inheritedEventCount: 0, [Symbol.dispose]() {} }) },
+  } })
+  for (const id of ['d-one', 'd-two']) {
+    mkdirSync(join(workspace, `.os-optics/designs/${id}/team`), { recursive: true })
+    writeFileSync(join(workspace, `.os-optics/designs/${id}/team/journal.jsonl`), `${event({ type: 'review', action: 'start', id: 'R1', kind: 'optical', actor: { session: 'S-lead', root: 'S-lead' } })}\n`)
+  }
+  const dispatch = async (id: string) => {
+    const args = { name: 'n', agent_preset: STAFF_PRESET, prompt: `Read .os-optics/designs/${id}/team/reviews/R1/brief-initial.md and follow it.` }
+    const decision = await f.listeners.get('tools/pre-execute')!({ name: 'subagent', agent: f.agents.get('S-lead'), arguments: args }, async () => ({ kind: 'allow' }))
+    return decision.info?.code ?? decision.kind
+  }
+  assert.equal(await dispatch('d-one'), 'HELPER_KEEPS_CONTEXT')
+  design = 'd-two'
+  assert.equal(await dispatch('d-two'), 'allow')
+  assert.equal(await dispatch('d-one'), 'REVIEW_OF_ANOTHER_DESIGN', 'its judgement would go to R1 of d-two')
+})
+
 test('the staff preset is read from either parameter shape', () => {
   assert.deepEqual(presetChoices({ agent_preset: { type: 'string', enum: [STAFF_PRESET] } }), [STAFF_PRESET])
   assert.deepEqual(presetChoices({ type: 'object', properties: { agent_preset: { enum: [STAFF_PRESET, 'x'] } } }), [STAFF_PRESET, 'x'])
@@ -332,8 +375,8 @@ test('the team record shows an end: a task instance end or close, a final review
 })
 
 /** A workspace record of reviews opened with `--inputs`, and the runtime around the lead and a helper S-r of it. */
-function viewRuntime() {
-  const f = fakeRuntime()
+function viewRuntime(workspace?: string) {
+  const f = fakeRuntime('autonomous', [], workspace === undefined ? {} : { workspace })
   const team = '.os-optics/team'
   const events: Record<string, unknown>[] = []
   const record = (event: Record<string, unknown>) => {
@@ -470,6 +513,27 @@ test('the reviewer of a frozen view is held to it in PowerShell too, with the pa
   }
 })
 
+test('a workspace whose path holds blanks: the frozen view is open, the live project is not, in either shell', async () => {
+  const f = viewRuntime(join(mkdtempSync(join(tmpdir(), 'oso-team-')), '我的 设计 (1)'))
+  const slash = (path: string) => path.replace(/\\/g, '/')
+  const view = slash(join(f.workspace, f.open('R1')))
+  const live = slash(join(f.workspace, 'designs/lens/s1'))
+  await f.dispatch(BARE)
+  await f.first('S-r', BARE)
+  const code = async (name: string, command: string) => { const d = await f.pre('S-r', name, { command }); return d.info?.code ?? d.kind }
+  const escaped = (path: string) => path.replace(/[ ()]/g, '\\$&')
+  const python = (path: string) => `python3 - <<'EOF'\nprint(open('${path}/p.json').read())\nEOF`
+  for (const [name, command] of [['bash', `cat "${view}/inputs/p.json"`], ['bash', `cat ${escaped(view)}/inputs/p.json`], ['bash', `cd '${view}/inputs' && ls ..`], ['bash', python(`${view}/inputs`)],
+    ['bash', `python3 -c "a = 1 / 2; print(a)"; awk '/a (b)/ {print}' notes.txt; mkdir -p "my notes" && cd "my notes"`], ['pwsh', `Get-Content '${view}/inputs/p.json'`], ['pwsh', `cd "${view}/inputs"; ls ..`]]) {
+    assert.equal(await code(name!, command!), 'allow', command)
+  }
+  for (const [name, command] of [['bash', `cat "${live}/p.json"`], ['bash', `cat '${live}/p.json'`], ['bash', `cat ${escaped(live)}/p.json`],
+    ['bash', `cd "${slash(f.workspace)}" && ls`], ['bash', python(live)], ['bash', `python3 -c "print(open('${live}/p.json').read())"`], ['pwsh', `Get-Content '${live}/p.json'`],
+    ['pwsh', `Set-Location "${slash(f.workspace)}"; ls`]]) {
+    assert.equal(await code(name!, command!), 'REVIEW_VIEW_ONLY', command)
+  }
+})
+
 test('after a restart the reviewer of a frozen view is found again by the notice in its Session', async () => {
   const f = viewRuntime()
   const view = f.open('R1')
@@ -480,6 +544,31 @@ test('after a restart the reviewer of a frozen view is found again by the notice
   ;(f.ctx.get('sessionQuery') as { observeSession: unknown }).observeSession = async (id: string) => ({ events: id === 'S-r' ? events : [], inheritedEventCount: 0, [Symbol.dispose]() {} })
   assert.equal(await f.folder('S-r'), join(f.workspace, f.team, 'reviews/R1/inbox'))
   assert.equal((await f.observer.binding('S-r'))?.key, 'review:R1')
+})
+
+test('two reviewers in one folder are told where their brief is and to name their judgement files apart', async () => {
+  const f = viewRuntime()
+  const prompt = (id: string) => `Read .os-optics/team/reviews/${id}/brief-initial.md and follow it. Work in ${f.workspace}.`
+  f.helper('S-m')
+  const told: string[] = []
+  for (const [agent, id] of [['S-r', 'R1'], ['S-m', 'R2']] as const) {
+    f.record({ type: 'review', action: 'start', id, kind: id === 'R1' ? 'optical' : 'mission' })
+    const messages = await f.first(agent, prompt(id))
+    assert.deepEqual(messages.slice(1).map((m: any) => m.source.kind), ['os-optics-review-files'])
+    told.push(messages[1].content[0].text)
+    const brief = join(f.workspace, `.os-optics/team/reviews/${id}/brief-initial.md`).replace(/\\/g, '/')
+    assert.ok(told.at(-1)!.includes(brief))
+    f.agents.get(agent).log = messages.map((data: unknown) => ({ type: 'user/message', data }))
+    assert.equal((await f.pre(agent, 'read', { file_path: join(f.workspace, '.os-optics/team/journal.jsonl') })).info?.code, 'REVIEW_STAGE_ONE')
+    assert.equal((await f.pre(agent, 'read', { file_path: brief })).kind, 'allow', 'the path it is given is open to it')
+    assert.equal((await f.first(agent, prompt(id))).length, 1, 'told once')
+  }
+  assert.ok(told[0]!.includes('R1-initial.md') && told[0]!.includes('R1-final.md') && told[1]!.includes('R2-initial.md'))
+  f.helper('S-t')
+  assert.equal((await f.first('S-t', 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it.')).length, 1, 'no reviewer')
+  // A later message that names a brief, such as a reviewer's result to the commander that started it, makes nobody its reviewer.
+  f.agents.get('S-t').log = [{ type: 'user/message', data: { source: { kind: 'subagent' }, content: [{ type: 'text', text: 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it.' }] } }]
+  assert.equal((await f.first('S-t', `optical-a finished: ${prompt('R1')} done.`)).length, 1, 'the commander reviews nothing')
 })
 
 test('before its first judgement a review helper cannot open the team record, but may read its own brief', () => {
@@ -515,6 +604,9 @@ test('a failed helper notice keeps the mandate open and names both ways on', () 
   for (const words of ['cmd', 'task relay', 'error', 'mandate stays open', 'send_message', 'task instance relay cmd --end']) {
     assert.ok(text.includes(words), words)
   }
+  const reviewer = childFailedText('staff', review, 'error')
+  assert.match(reviewer, /review R1.*mandate stays open.*send_message.*fresh helper.*first judgement.*open a new review/)
+  assert.doesNotMatch(reviewer, /record/)
 })
 
 test('the new notice kinds are not human input for the unattended audit', () => {
@@ -546,9 +638,9 @@ interface Fake {
 }
 
 function fakeRuntime(mode: 'autonomous' | 'user-directed' = 'autonomous', priorEvents: unknown[] = [],
-                     extra: { services?: Record<string, unknown>; options?: Partial<ObserverOptions> } = {}):
+                     extra: { services?: Record<string, unknown>; options?: Partial<ObserverOptions>; workspace?: string } = {}):
 Fake & { observer: ReturnType<typeof installTeamObserver> } {
-  const workspace = mkdtempSync(join(tmpdir(), 'oso-team-'))
+  const workspace = extra.workspace ?? mkdtempSync(join(tmpdir(), 'oso-team-'))
   const listeners = new Map<string, (...args: any[]) => any>()
   const agents = new Map<string, any>()
   const lead = { id: 'S-lead', status: 'running', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }
@@ -561,7 +653,7 @@ Fake & { observer: ReturnType<typeof installTeamObserver> } {
     subagents: { listDescendants: async () => [], resolveName: async () => 'S-x', namesOf: () => ({ self: 'x' }) },
     sessionQuery: {
       observeSession: async (id: string) => ({
-        events: id === 'S-lead' ? priorEvents : [], inheritedEventCount: 0, [Symbol.dispose]() {},
+        events: id === 'S-lead' ? priorEvents : agents.get(id)?.log ?? [], inheritedEventCount: 0, [Symbol.dispose]() {},
       }),
     },
     ...extra.services,
@@ -1527,6 +1619,24 @@ test('runtime: a lead that delegated a design branch and answers after more work
   assert.equal(f.starts.length, 2)
 })
 
+test('runtime: a reviewer name the lead already used is no reason to leave the design unreviewed', async () => {
+  const taken = new Set(['optical-reviewer', 'optical-reviewer-2'])
+  const f = deliveryRuntime({ start: async (spec: any) => {
+    if (taken.has(spec.name)) throw Object.assign(new Error(`Agent name "${spec.name}" is already in use`), { code: 'DUPLICATE_AGENT_NAME' })
+    return { name: spec.name, childId: `S-${spec.name}` }
+  } })
+  await delegateThenWork(f)
+  const [notice] = await stopTurn(f)
+  assert.equal(notice!.source.summary, 'Delivery check: reviews started (2)')
+  assert.match(notice!.content[0]!.text, /optical review R1 by `optical-reviewer-3`, mission review R2 by `mission-reviewer`/)
+  assert.deepEqual(f.kitCalls.filter(c => c.args[1] === 'review').map(c => c.args[3]), ['optical', 'mission'], 'one review of each kind')
+  // Any other refusal is reported at once.
+  const g = deliveryRuntime({ start: async () => { throw Object.assign(new Error('no'), { code: 'OTHER' }) } })
+  await delegateThenWork(g)
+  await stopTurn(g)
+  assert.equal(g.starts.length, 2)
+})
+
 /** The lead's answer of turn 1, as the runtime records it before the turn stops. */
 function answered(f: Fake, text: string): void {
   f.events.push({ type: 'assistant/message', data: { turn: 1, step: 9, message: { role: 'assistant', content: [{ type: 'text', text }] } } })
@@ -2288,6 +2398,49 @@ function boundDelivery(opts: { solution?: string; head?: string; legacy?: boolea
 
 const DELIVERED = { status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } }
 const COMMIT = ['node', 'commit', 'deliverable/project.json', '--mark', 'delivery', '-m', 'Delivered']
+
+test('runtime: an answer after a fix that no review saw names the finished reviews that judged the version before it, once', async () => {
+  let changes = 0
+  const row = (id: string, kind: string) => designReview(id, kind, { branch: 'b2', node: hex('a'), project_hash: 'osc1:a' }, 'S-lead', { commits_since_start: changes, project_changes_since_start: changes })
+  const kit = (args: readonly string[]): KitRun => (args[1] === 'status' ? statusOf([row('R1', 'optical'), row('R2', 'mission')]) : { exit: 0, stdout: '{"status":"COMPLETED"}\n', stderr: '' })
+  const { f, ref, tree, write } = boundDelivery({ head: hex('a'), kit })
+  const reviews = (...stages: string[]) => {
+    mkdirSync(join(tree, 'team'), { recursive: true })
+    const actor = { session: 'S-lead', root: 'S-lead' }
+    writeFileSync(join(tree, 'team/journal.jsonl'), [['R1', 'optical'], ['R2', 'mission']].flatMap(([id, kind]) => [
+      event({ type: 'review', action: 'start', id, kind, actor }), ...stages.map(stage => event({ type: 'review', action: 'submit', id, stage }))]).join('\n'))
+  }
+  const asked = () => f.kitCalls.filter(c => c.args[1] === 'status').length
+  const answers = async () => (await stopTurn(f)).map(m => m.content[0]!.text)
+  // No finished review: nothing to compare, and nothing is asked.
+  assert.deepEqual(await answers(), [])
+  reviews('initial')
+  assert.deepEqual(await answers(), [])
+  assert.equal(asked(), 0)
+  // Finished, and the design is the reviewed one: the Kit is asked once.
+  reviews('initial', 'final')
+  assert.deepEqual([await answers(), await answers()], [[], []])
+  assert.equal(asked(), 1)
+  // The lead corrects the design with a script that is no signal, and answers.
+  changes = 1
+  ref('b2', hex('b'))
+  await call(f, 'S-lead', 'python3 scripts/evaluate.py project.json')
+  const [notice, ...more] = await answers()
+  assert.equal(more.length, 0)
+  assert.match(notice!, /last: the newest version of the design.*\nUnreviewed: 1 design commit\(s\) after optical review R1; 1 design commit\(s\) after mission review R2\./)
+  assert.match(notice!, /`os-optics-kit team review start optical` and `os-optics-kit team review start mission`/)
+  assert.equal(f.starts.length, 0)
+  assert.deepEqual(await answers(), [], 'once per version')
+  // The next version, and an answer that says so itself; an outcome of the newest version is the review check's.
+  ref('b2', hex('c'))
+  answered(f, 'The corrected version has not been independently reviewed.')
+  assert.deepEqual(await answers(), [])
+  answered(f, 'Done.')
+  assert.deepEqual(await answers(), [])
+  ref('b2', hex('d'))
+  await write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(await answers(), [])
+})
 
 test('windows-and-kit-3: the delivery mark goes to the node that holds the delivered Project, not to whatever node is newest', async () => {
   const b = boundDelivery()

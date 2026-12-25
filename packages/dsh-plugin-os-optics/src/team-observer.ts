@@ -63,6 +63,9 @@
  *    after a restart (the stored answer of the last finished turn is read); the host's start of reviews still happens.
  *    The notice names the last design step neutrally (`Signal.step`), never the outcome of an earlier run. At most once
  *    per scope and `MAX_DELIVERY_CHECKS` per conversation; a design helper's work never counts as review.
+ *    A lead whose reviews are finished and that then answers with a newer version of the design (its solution's newest node
+ *    moved, also through a script that is no signal) gets the same notice for those reviews, when the Kit says that they no
+ *    longer cover the design. The host starts nothing then.
  *
  * Every intervention respects `ObserverOptions.isStopped`: a design tree the user stopped gets no checkpoint, review
  * check, failed-helper notice, host-started review or delivery check, and notices queued for it are dropped.
@@ -83,7 +86,7 @@ import { kitArguments, programOf, textLines } from './team-control/shell-rules.t
 import { UNKNOWN } from './powershell-line.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
-  DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
+  DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, MAX_DELIVERY_CHECKS, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
 import { REVIEW_VIEW_KIND, mountOf, viewDenial, viewOf, viewText, type RecordedReview, type ReviewMount } from './review-view.ts'
@@ -95,9 +98,10 @@ export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
 export const REVIEW_CHECK_KIND = 'os-optics-review-check'
 export const CHILD_FAILED_KIND = 'os-optics-team-child-failed'
 export const CORRECTIVE_KIND = 'os-optics-team-corrective'
+export const REVIEW_FILES_KIND = 'os-optics-review-files'
 /** Every message source kind this module writes: plugin notices, never human input. */
 export const NOTICE_KINDS: readonly string[] = Object.freeze([CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND,
-  DELIVERY_KIND, REVIEW_VIEW_KIND])
+  DELIVERY_KIND, REVIEW_VIEW_KIND, REVIEW_FILES_KIND])
 export { DELIVERY_KIND } from './delivery-review.ts'
 export const STAFF_PRESET = 'os-optics-staff'
 export const COMMANDER_PRESET = 'os-optics-commander'
@@ -113,6 +117,8 @@ const FAILED_STOPS: ReadonlySet<string> = new Set(['error', 'aborted', 'max-toke
 const JOURNAL = '.os-optics/team/journal.jsonl'
 const OUTCOME = 'deliverable/outcome.json'
 const JOURNAL_SCHEMA = 'os-optics-kit.team.event'
+/** The delivery decisions that say only that there was no consequential work to check. */
+const NO_WORK: ReadonlySet<string> = new Set(['no-checkpoint', 'no-work', 'outcome', 'before-checkpoint'])
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -126,6 +132,8 @@ declare module '@deepseek-ai/dsh-llm' {
     'os-optics-team-corrective': { kind: 'os-optics-team-corrective'; form: 'notice'; summary: string }
     /** Where the reviewer of a review opened with `--inputs` finds its frozen view. */
     'os-optics-review-view': { kind: 'os-optics-review-view'; form: 'notice'; summary: string }
+    /** Where the reviewer of any other review finds its brief, and how it names its judgement files. */
+    'os-optics-review-files': { kind: 'os-optics-review-files'; form: 'notice'; summary: string }
   }
 }
 
@@ -413,12 +421,23 @@ export function reviewCheckText(outcome: unknown, digest: string, kinds: readonl
 export function childFailedText(name: string, binding: Binding, stopReason: string): string {
   const what = binding.review !== undefined ? `review ${binding.review}` : binding.task !== undefined
     ? `task ${binding.task}` : `brief ${binding.path}`
-  const end = binding.task !== undefined
-    ? `\`os-optics-kit team task instance ${binding.task} ${name} --end --reason "..."\``
-    : 'its end in the team record'
+  const other = binding.review !== undefined
+    // Another writer of one review makes it no independent review (the Kit's `reviewer-changed`).
+    ? 'hand its prompt to a fresh helper. Once it has submitted its first judgement only it can finish this review: then resume it, or open a new review.'
+    : `record ${binding.task !== undefined ? `\`os-optics-kit team task instance ${binding.task} ${name} --end --reason "..."\`` : 'its end in the team record'} `
+      + 'and start a replacement with a fresh brief.'
   return `OS Optics team: helper ${name} (${what}) stopped (${stopReason}) before finishing. Its mandate stays open. `
-    + `Resume it with \`send_message\` to ${name} (it keeps its context), or record ${end} and start a replacement `
-    + 'with a fresh brief.'
+    + `Resume it with \`send_message\` to ${name} (it keeps its context), or ${other}`
+}
+
+/**
+ * What the reviewer of an ordinary review is told beside the Kit's prompt. Reviewers of one design run in one folder, often at
+ * the same moment, and the Kit's example calls every judgement `initial.md`: each then submits what the last one wrote.
+ * The prompt names the brief from the workspace, but the reviewer works in the design's folder.
+ */
+export function reviewFilesText(id: string, brief: string): string {
+  return `OS Optics: you write review ${id}. Its brief is ${brief.replace(/\\/g, '/')}. Other agents write in your working folder at the same time: name `
+    + `your judgement files after your review, \`${id}-initial.md\` and \`${id}-final.md\`, and give your own runs names with ${id} too.`
 }
 
 // ------------------------------------------------------------------------------------------------ corrective review
@@ -432,6 +451,8 @@ export const KIT_COMMAND = 'os-optics-kit'
 export const FRESH_PROVIDER = 'spawn'
 export const CORRECTIVE_NAME = REVIEWER_NAME.optical
 export const CORRECTIVE_LABEL = REVIEWER_LABEL.optical
+/** How many names the host tries for one reviewer. */
+const NAME_TRIES = 20
 /** The `--source` of a requirement the host records for the user. */
 export const FIRST_MESSAGE_SOURCE = "the user's first message (recorded by the OS Optics host)"
 
@@ -787,6 +808,11 @@ export function bindingOf(prompt: string): Binding | undefined {
   return { key: `brief:${m[1]!}`, path, role: m[2]! }
 }
 
+/** The team store a brief is in. Every design numbers its reviews and names its tasks for itself. */
+const storeOf = (binding: Binding): string => binding.path.slice(0, binding.path.indexOf('/team/'))
+/** What makes two briefs one mandate. */
+const mandateOf = (binding: Binding): string => `${storeOf(binding)}\n${binding.key}`
+
 /** One helper already bound to the same mandate. */
 export interface BoundHelper {
   readonly id: string
@@ -813,6 +839,8 @@ export function dispatchDecision(input: {
   tool: string; binding: Binding; agentPreset: string | undefined; staffOffered: boolean; inFlight: boolean
   roleIsolation?: boolean; taskPersistence?: boolean; hostGuard?: boolean
   bound: readonly BoundHelper[]; deniedOnce: ReadonlySet<string>
+  /** What the team record holds of the review the brief belongs to. */
+  record?: { readonly kind: string; readonly stages: ReadonlySet<string>; readonly writers?: ReadonlySet<string> } | undefined
 }): GuardDecision {
   const { binding } = input
   if (binding.review !== undefined && input.roleIsolation !== false) {
@@ -832,6 +860,11 @@ export function dispatchDecision(input: {
   if (input.hostGuard === false) return { kind: 'allow' }
   const what = binding.review !== undefined ? `review ${binding.review}` : binding.task !== undefined
     ? `task ${binding.task}` : `brief ${binding.path}`
+  const again = `open a new review of the design as it is now: \`os-optics-kit team review start ${input.record?.kind ?? 'optical|mission'}\`, then pass the prompt it returns to a fresh helper`
+  if (binding.review !== undefined && input.record?.stages.has('final')) {
+    return deny('REVIEW_FINISHED', `Review ${binding.review} is finished. Its brief names the design as it was when the review began, and the Kit takes no `
+      + `second judgement for it. If the design changed since, ${again}.`)
+  }
   if (input.inFlight) {
     return deny('ALREADY_DISPATCHED', `A helper for ${what} is being started by another call right now. Wait for its `
       + 'name, then use `send_message` to reach it.')
@@ -842,14 +875,17 @@ export function dispatchDecision(input: {
         + `it: use \`send_message\` to ${helper.name} to add or change instructions.`)
     }
   }
+  if (binding.review !== undefined && input.record?.stages.has('initial')) {
+    const writer = input.bound.find(helper => input.record!.writers?.has(helper.id))
+    return deny('REVIEW_HAS_ITS_REVIEWER', `Review ${binding.review} already holds a first judgement, and a review with two writers does not count as independent. `
+      + (writer === undefined ? `${again[0]!.toUpperCase()}${again.slice(1)}.` : `\`send_message\` to ${writer.name}, who wrote it, to finish the review; or ${again}.`))
+  }
   for (const helper of input.bound) {
     if (!helper.ended && !input.deniedOnce.has(helper.id)) {
-      const end = binding.task !== undefined
-        ? `\`os-optics-kit team task instance ${binding.task} ${helper.name} --end --reason "..."\``
-        : binding.review !== undefined ? 'its final judgement' : 'its end'
+      const replace = binding.review !== undefined ? 'call again' : `record ${binding.task !== undefined
+        ? `\`os-optics-kit team task instance ${binding.task} ${helper.name} --end --reason "..."\`` : 'its end'}, then call again`
       return deny('HELPER_KEEPS_CONTEXT', `${helper.name} already holds ${what} and keeps its context; \`send_message\` `
-        + `to ${helper.name} resumes it. To replace it instead, record ${end}, then call again (a repeated call is `
-        + 'allowed).', helper.id)
+        + `to ${helper.name} resumes it. To replace it instead, ${replace} (a repeated call is allowed).`, helper.id)
     }
   }
   return { kind: 'allow' }
@@ -886,6 +922,8 @@ export interface JournalFacts {
    */
   readonly reviewRoots: ReadonlyMap<string, string | undefined>
   readonly taskRoots: ReadonlyMap<string, ReadonlySet<string | undefined>>
+  /** The Sessions that submitted a judgement of each review (attested only). */
+  readonly reviewWriters: ReadonlyMap<string, ReadonlySet<string>>
   /** Whether the original requirement is recorded, and by which conversation (undefined: unattested). */
   readonly requirement: { readonly root: string | undefined } | undefined
 }
@@ -921,6 +959,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
   const tasks = new Set<string>()
   const reviews = new Map<string, { kind: string; stages: Set<string>; views: string[] }>()
   const reviewRoots = new Map<string, string | undefined>()
+  const reviewWriters = new Map<string, Set<string>>()
   const taskRoots = new Map<string, Set<string | undefined>>()
   let requirement: { root: string | undefined } | undefined
   for (const line of (text ?? '').split('\n')) {
@@ -944,7 +983,11 @@ export function journalFacts(text: string | undefined): JournalFacts {
         reviews.set(event.id, { kind: event.kind, stages: new Set(), views: [] })
         reviewRoots.set(event.id, actorRoot(event))
       }
-      if (event.action === 'submit' && typeof event.stage === 'string') reviews.get(event.id)?.stages.add(event.stage)
+      if (event.action === 'submit' && typeof event.stage === 'string') {
+        reviews.get(event.id)?.stages.add(event.stage)
+        const writer = (event.actor as { session?: unknown } | undefined)?.session
+        if (typeof writer === 'string') reviewWriters.set(event.id, (reviewWriters.get(event.id) ?? new Set()).add(writer))
+      }
     }
     // The frozen views of a review opened with `--inputs`: the first with its start, the history with its release.
     if ((event.type === 'review' || event.type === 'review-history') && typeof event.id === 'string') {
@@ -952,7 +995,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
       if (typeof view === 'string') reviews.get(event.id)?.views.push(view)
     }
   }
-  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews, reviewRoots, taskRoots, requirement }
+  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews, reviewRoots, reviewWriters, taskRoots, requirement }
 }
 
 /** Whether the team record shows the end of `helper`'s work on `binding`. */
@@ -1320,6 +1363,9 @@ interface RootState {
   deliveryChecks: number
   /** The reviews this conversation had opened at its last design work: they do not cover that work. */
   reviewsAtWork: ReadonlySet<string>
+  /** The bound solution's newest node when its reviews were last compared with it, and when the root last wrote an outcome. */
+  checkedHead?: string | undefined
+  headAtOutcome?: string | undefined
   /** A delivery check is being made now. */
   delivering: boolean
   /** What the delivery step already handled in this conversation (`node:<id>`, `project:<hash>`, `commit:<path>`). */
@@ -1513,6 +1559,10 @@ export class TeamObserver {
     if (checkpointAt !== undefined && statesUnreviewed(turnFinalAnswer(own.slice(checkpointAt + 1)))) {
       state.checkedWork = state.work
     }
+    const lead = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(root)
+    const head = lead === undefined ? undefined : await this.headOf(lead)
+    if (state.deliveryChecks > 0 || statesUnreviewed(turnFinalAnswer(own))) state.checkedHead = head
+    if (state.workAtOutcome >= 0) state.headAtOutcome = head
     this.workCount.set(root, state.work)
     if (this.delivered.has(root) && !this.checkpointWork.has(root)) this.checkpointWork.set(root, 0)
     return state
@@ -1544,8 +1594,7 @@ export class TeamObserver {
     let found = this.bindings.get(childId)
     if (found === undefined) {
       found = this.ownEvents(childId).then((events) => {
-        const first = events.find(event => event.type === 'user/message'
-          && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
+        const first = firstMessage(events)
         // Nothing said yet: the helper is just starting, so its mandate is not known to be missing.
         if (first === undefined && this.bindings.get(childId) === found) this.bindings.delete(childId)
         const textOf = (event: SessionEventLike | undefined): string => contentText((event?.data as { content?: unknown } | undefined)?.content)
@@ -1576,8 +1625,9 @@ export class TeamObserver {
   }
 
   /**
-   * The first step of a helper started on a frozen review: bind it to the review its dispatch was checked for, and add
-   * where its view is. The notice stays in its Session, so the binding is found again after a restart.
+   * The first step of a helper started on a review. Frozen: bind it to the review its dispatch was checked for, and add
+   * where its view is; the notice stays in its Session, so the binding is found again after a restart. Any other: add where its
+   * brief is and how to name its files.
    */
   async giveView(agent: LiveAgent, decision: StepDecision): Promise<StepDecision> {
     if (decision.kind !== 'enter' || !isSubagent(agent.session.header)) return decision
@@ -1595,6 +1645,14 @@ export class TeamObserver {
       const mount = await this.mount(agent, binding.review, (await this.journal(agent)).reviews.get(binding.review))
       if (mount === undefined) return decision
       return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_VIEW_KIND, `Frozen view of review ${binding.review}`, viewText(mount))] }
+    }
+    const ordinary = parts.map(({ text }) => bindingOf(String(text))).find(binding => binding?.review !== undefined)
+    // Only its first message makes a helper the reviewer: a later one may quote a brief, such as a reviewer's result to its commander.
+    if (ordinary?.review !== undefined && this.policy.host_guard && firstMessage(await this.ownEvents(agent.id)) === undefined) {
+      const workspace = (await this.designOf(agent))?.workspace ?? this.workspace(agent)
+      if (workspace === undefined) return decision
+      return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_FILES_KIND, `Files of review ${ordinary.review}`,
+        reviewFilesText(ordinary.review, join(workspace, ordinary.path)))] }
     }
     return decision
   }
@@ -1704,8 +1762,16 @@ export class TeamObserver {
     if (view !== undefined && 'code' in view) return deny(view.code, view.reason)
     const binding = view === undefined ? bindingOf(prompt) : { key: `review:${view.id}`, path: view.brief, review: view.id }
     if (binding === undefined) return { kind: 'allow' }
-    const slot = `${root}\n${binding.key}`
-    const kind = binding.review === undefined ? undefined : facts.reviews.get(binding.review)?.kind
+    // A helper works in the design its conversation works on: there the judgement would go to another review of that number.
+    const design = (await this.designOf(agent))?.design
+    const store = storeOf(binding)
+    if (binding.review !== undefined && design !== undefined && store.includes('/designs/') && !store.endsWith(`/${design}`)) {
+      return deny('REVIEW_OF_ANOTHER_DESIGN', `This brief belongs to review ${binding.review} of requirement ${store.split('/').at(-1)}, and this conversation works on ${design}. `
+        + 'Change to that requirement first with the `requirement` tool.')
+    }
+    const slot = `${root}\n${mandateOf(binding)}`
+    const record = binding.review === undefined ? undefined : facts.reviews.get(binding.review)
+    const kind = record?.kind
     if (this.policy.team_arch !== 'farema' || (binding.role === 'secretary' && !this.policy.secretary_handoff)
       || (binding.role === 'optical-staff' && !this.policy.optical_review)
       || (binding.role === 'mission-staff' && this.policy.mission_review === 'off')
@@ -1717,7 +1783,8 @@ export class TeamObserver {
     const bound: BoundHelper[] = []
     for (const entry of await this.descendants(root)) {
       const id = entry.id as string
-      if ((await this.binding(id))?.key !== binding.key) continue
+      const other = await this.binding(id)
+      if (other === null || mandateOf(other) !== mandateOf(binding)) continue
       const live = agents?.get(id)
       const busy = entry.activity === 'running' || live?.status === 'running'
         || (live?.inbox?.nextTurn?.length ?? 0) > 0 || (live?.inbox?.nextStep?.length ?? 0) > 0
@@ -1729,6 +1796,7 @@ export class TeamObserver {
       tool: exec.name, binding, staffOffered: offered,
       roleIsolation: this.policy.role_isolation, taskPersistence: this.policy.task_persistence,
       hostGuard: this.policy.host_guard,
+      ...(record === undefined ? {} : { record: { kind: record.kind, stages: record.stages, writers: facts.reviewWriters.get(binding.review!) ?? new Set() } }),
       agentPreset: (exec.arguments as { agent_preset?: unknown }).agent_preset as string | undefined,
       inFlight: (this.inFlight.get(slot) ?? 0) > 0, bound,
       deniedOnce: new Set([...this.deniedOnce].filter(k => k.startsWith(`${slot}\n`)).map(k => k.slice(slot.length + 1))),
@@ -1803,6 +1871,8 @@ export class TeamObserver {
     if (isSubagent(agent.session.header)) return
     if (signal.kind === 'terminal') {
       try { await this.markDelivered(agent, state) } catch (error) { this.ctx.logger?.warn(`os-optics team observer: delivery mark: ${errorText(error)}`) }
+      // (the mark may have committed the delivered Project)
+      state.headAtOutcome = await this.headOf(agent)
       if (this.policy.host_guard && this.required.length) await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
       return
     }
@@ -1999,10 +2069,10 @@ export class TeamObserver {
         ? this.service<{ defaultRoute?(): { provider?: string; model?: string } | undefined }>('subagentModelSelection')?.defaultRoute?.()
         : undefined
       try {
-        const child = await subagents.startActivation({
+        const start = (name: string) => subagents.startActivation!({
           provider: FRESH_PROVIDER,
           label: REVIEWER_LABEL[kind],
-          name: REVIEWER_NAME[kind],
+          name,
           prompt: [{ type: 'text', text: prompt }],
           parent: agent,
           agentPreset: STAFF_PRESET,
@@ -2011,6 +2081,14 @@ export class TeamObserver {
           ...(maxDepth === undefined ? {} : { maxDepth }),
           signal: abort ?? new AbortController().signal,
           delivery: 'parent',
+        })
+        // A name stays taken for the whole conversation, also by a finished helper, and a lead may have used this one.
+        const child = await start(REVIEWER_NAME[kind]).catch(async (error: unknown) => {
+          let taken = error
+          for (let n = 2; n <= NAME_TRIES && (taken as { code?: unknown } | null)?.code === 'DUPLICATE_AGENT_NAME'; n++) {
+            try { return await start(`${REVIEWER_NAME[kind]}-${n}`) } catch (next) { taken = next }
+          }
+          throw taken
         })
         const binding = bindingOf(prompt) ?? { key: `review:${id}`, path: `.os-optics/team/reviews/${id}/brief-initial.md`, review: id }
         if (typeof child.childId === 'string') this.bindings.set(child.childId, Promise.resolve(binding))
@@ -2095,7 +2173,7 @@ export class TeamObserver {
   private async afterDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string, result: ResultLike): Promise<void> {
     const binding = this.viewDispatches.get(exec) ?? bindingOf(prompt)
     if (binding === undefined) return
-    const slot = `${this.rootOf(agent)}\n${binding.key}`
+    const slot = `${this.rootOf(agent)}\n${mandateOf(binding)}`
     const count = (this.inFlight.get(slot) ?? 0) - 1
     if (count > 0) this.inFlight.set(slot, count)
     else this.inFlight.delete(slot)
@@ -2109,18 +2187,19 @@ export class TeamObserver {
     } catch { /* the binding is read from the helper's own first message instead */ }
   }
 
+  /** The newest node of the solution `agent` is bound to, or undefined: unbound, or none yet. */
+  private async headOf(agent: LiveAgent): Promise<string | undefined> {
+    const binding = await this.designOf(agent)
+    return binding === undefined ? undefined : nodeOfSolution(designDir(binding), solutionOf(binding))
+  }
+
   /**
    * What the delivery step needs of the bound requirement's tree and of the delivered file (`DeliveryTree`): read from
    * the tree's own files, bounded, never throwing (what cannot be read is left out).
    */
   private async deliveryTree(binding: DesignBinding, solution: string, dir: string, outcome: unknown): Promise<DeliveryTree> {
     const root = designDir(binding)
-    const refOf = async (name: string): Promise<string | undefined> => {
-      try {
-        const node = (await readFile(join(root, 'refs', 'heads', name), 'utf8')).trim()
-        return NODE_ID_PATTERN.test(node) ? node : undefined
-      } catch { return undefined }
-    }
+    const refOf = (name: string): Promise<string | undefined> => nodeOfSolution(root, name)
     const nodeOf = async (id: string): Promise<(DeliveryNode & { parent?: string }) | undefined> => {
       try {
         const identity = (JSON.parse(await readFile(join(root, 'nodes', `${id}.json`), 'utf8')) as { identity?: { project?: { hash?: unknown; sha256?: unknown }; parents?: unknown } }).identity
@@ -2318,11 +2397,13 @@ export class TeamObserver {
     if (isSubagent(agent.session.header) || cancelled()) return undefined
     const root = agent.id
     const state = await this.state(root)
-    if (state.work === 0 || state.delivering) return undefined
+    if (state.delivering) return undefined
     state.delivering = true
     try {
       const journal = await this.journal(agent)
       const own = ownReviewKinds(journal, root)
+      if (state.work === 0 && own.size === 0) return undefined
+      const head = own.size === 0 ? undefined : await this.headOf(agent)
       const events = await this.ownEvents(root)
       const facts: DeliveryFacts = {
         required: this.required,
@@ -2340,13 +2421,30 @@ export class TeamObserver {
       let records: string[] = []
       let covered: ReadonlySet<ReviewKind> = new Set()
       if (own.size > 0) {
-        const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
-        if (pre.act === 'none' && pre.why !== 'covered') return undefined
         // Bound: the design's reviews of this working copy's branch (`reviewCoverage` scope).
         const bound = await this.designOf(agent)
-        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork,
-          bound === undefined ? undefined : { design: bound.design, variant: bound.variant }, this.required)
+        const scope = bound === undefined ? undefined : { design: bound.design, variant: bound.variant }
+        const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
+        if (pre.act === 'none' && pre.why !== 'covered') {
+          // Only the reviews are asked about here: a new version (a script's evaluation of a corrected design) is no signal of
+          // consequential work, but the finished reviews judged the version before it.
+          const finished = this.required.filter(kind => [...own].some(([id, of]) => of === kind && journal.reviews.get(id)?.stages.has('final')))
+          if (!NO_WORK.has(pre.why) || facts.waiting || facts.checks >= MAX_DELIVERY_CHECKS || finished.length === 0
+            || head === undefined || head === state.checkedHead || head === state.headAtOutcome) return undefined
+          const rows = await this.reviewRows(agent)
+          if (rows === null || cancelled()) return undefined
+          const later = reviewCoverage(rows, root, new Set(), scope, finished)
+          const missing = finished.filter(kind => !later.covered.has(kind))
+          state.checkedHead = head
+          if (missing.length === 0 || facts.stated) return undefined
+          state.deliveryChecks++
+          this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: ${missing.join(', ')} review before the newest version`)
+          return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, missing), surfaceText('the newest version of the design', missing,
+            facts.teamsOff ? 'teams-off' : facts.decided ? 'decided' : 'own-reviews', true, later.gaps, later.records))
+        }
+        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork, scope, this.required)
         if (cancelled()) return undefined
+        state.checkedHead = head
         covered = coverage.covered
         gaps = coverage.gaps
         records = coverage.records
@@ -2397,6 +2495,18 @@ export class TeamObserver {
     }
     return false
   }
+}
+
+/** A Session's first message, the runtime's notice of its working folder aside. */
+const firstMessage = (events: readonly SessionEventLike[]): SessionEventLike | undefined => events.find(event => event.type === 'user/message'
+  && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
+
+/** The newest node of solution `name` in the design folder `root`, or undefined. */
+async function nodeOfSolution(root: string, name: string): Promise<string | undefined> {
+  try {
+    const node = (await readFile(join(root, 'refs', 'heads', name), 'utf8')).trim()
+    return NODE_ID_PATTERN.test(node) ? node : undefined
+  } catch { return undefined }
 }
 
 function errorText(error: unknown): string {
