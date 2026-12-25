@@ -98,6 +98,7 @@ import {
   type DesignBindingErrorCode, type DesignBindingRequest, type DesignGateCode, type DesignRecord, type DesignSource,
   type DesignSummary, type RequirementChoice, type RequirementOriginal, type RequirementRevision, type StatementAuthor,
 } from './design-binding-contract.ts'
+import { samePlace } from './workspace-viewer-contract.ts'
 
 export const BINDINGS_SCHEMA = 'os-optics.design-bindings'
 /** The store file, relative to the data folder. */
@@ -1052,6 +1053,13 @@ export function unavailableMessage(workspace: string, targets: readonly string[]
  *  or deleted, its drive is away, or another folder is in its place (the runtime makes a missing one again, empty). */
 export function requirementLost(binding: DesignBinding): boolean {
   return !(binding.dir && isDir(binding.dir)) && !isDir(designDir(binding.workspace, binding.design))
+}
+
+/** Whether a workspace lost its requirements: conversations are bound in it, and it is gone or holds none. */
+export function workspaceLost(store: DesignBindings, workspace: string): boolean {
+  if (isDir(join(workspace, DESIGN_STORE_DIR, DESIGNS_DIR))) return false
+  for (const [, bound] of store.entries()) if (samePlace(bound.workspace, workspace, process.platform === 'win32') && requirementLost(bound)) return true
+  return false
 }
 
 /** The denial text of a call whose requirement is lost ({@link requirementLost}). */

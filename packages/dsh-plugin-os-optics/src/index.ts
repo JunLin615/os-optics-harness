@@ -1,6 +1,6 @@
 /** Workbench-only routes, settings and controls around the shared optical design runtime. */
 import z from '@deepseek-ai/schemastery'
-import { designBindings } from './design-binding.ts'
+import { designBindings, workspaceLost } from './design-binding.ts'
 import { installRuntime, type RuntimeContext } from './runtime.ts'
 import { installMemory, type MemoryHostContext } from './memory.ts'
 import { MODES } from './policy.ts'
@@ -64,7 +64,7 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   // The system's memory, for the workbench's low-memory notice.
   installMemory(ctx as unknown as MemoryHostContext)
   // Project Viewers: the projects workbench windows show, listed for the OS Optics launcher (workspace-viewer.ts).
-  installWorkspaceViewer(ctx as unknown as WorkspaceViewerHostContext, process.env)
+  installWorkspaceViewer(ctx as unknown as WorkspaceViewerHostContext, process.env, workspace => workspaceLost(designBindings, workspace))
   // The one OS Optics policy: design-mode route, default preset, Agent Teams mode for new Autonomous lead sessions.
   installPolicy(ctx as unknown as PolicyHostContext, config, process.env)
   // "Stop all work in this conversation": stop a conversation's lead and every helper it still runs, and hold late
