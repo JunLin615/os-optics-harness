@@ -79,6 +79,8 @@ const USER_KINDS: ReadonlySet<unknown> = new Set(['user', 'user-question-reply']
 /** The Host's record of user-stopped design trees, by the conversation's top-level Session id. */
 export class DesignStops {
   private readonly records = new Map<string, StopRecord>()
+  /** The conversations whose record this process changed. The others are as the file has them. */
+  private readonly own = new Set<string>()
   private readonly now: () => number
   private file: string | undefined
   private warn: ((message: string) => void) | undefined
@@ -92,21 +94,31 @@ export class DesignStops {
     this.file = file
     this.warn = warn
     if (file === undefined) return
-    let doc: { schema?: unknown; v?: unknown; stops?: unknown } | undefined
-    try { doc = JSON.parse(readFileSync(file, 'utf8')) as typeof doc } catch { doc = undefined }
-    if (doc?.schema === DESIGN_STOPS_SCHEMA && doc.v === 1 && doc.stops !== null && typeof doc.stops === 'object') {
-      for (const [root, raw] of Object.entries(doc.stops as Record<string, unknown>)) {
-        const rec = raw as { at?: unknown; members?: unknown; known?: unknown; allowed?: unknown } | null
-        if (this.records.has(root) || rec === null || typeof rec !== 'object' || typeof rec.at !== 'number') continue
-        this.records.set(root, { members: new Set(ids(rec.members)), known: new Set(ids(rec.known)),
-                                 allowed: new Set(ids(rec.allowed)), at: rec.at })
-      }
-    }
     this.save()
   }
 
-  private save(): void {
+  /**
+   * Take over the records of conversations that another process on this data folder (a headless run beside the
+   * workbench) stopped or lifted. An unreadable file changes nothing.
+   */
+  private reread(file: string): void {
+    let doc: { schema?: unknown; v?: unknown; stops?: unknown } | undefined
+    try { doc = JSON.parse(readFileSync(file, 'utf8')) as typeof doc } catch { return }
+    if (doc?.schema !== DESIGN_STOPS_SCHEMA || doc.v !== 1 || doc.stops === null || typeof doc.stops !== 'object') return
+    for (const root of [...this.records.keys()]) if (!this.own.has(root)) this.records.delete(root)
+    for (const [root, raw] of Object.entries(doc.stops as Record<string, unknown>)) {
+      const rec = raw as { at?: unknown; members?: unknown; known?: unknown; allowed?: unknown } | null
+      if (this.own.has(root) || rec === null || typeof rec !== 'object' || typeof rec.at !== 'number') continue
+      this.records.set(root, { members: new Set(ids(rec.members)), known: new Set(ids(rec.known)),
+                               allowed: new Set(ids(rec.allowed)), at: rec.at })
+    }
+  }
+
+  /** @param changed - the conversation whose record this process changed. */
+  private save(changed?: string): void {
+    if (changed !== undefined) this.own.add(changed)
     if (this.file === undefined) return
+    this.reread(this.file)
     const stops: Record<string, unknown> = {}
     for (const [root, rec] of this.records) {
       stops[root] = { at: rec.at, members: [...rec.members], known: [...rec.known].slice(-KNOWN_MAX), allowed: [...rec.allowed] }
@@ -126,13 +138,13 @@ export class DesignStops {
    */
   stop(rootSessionId: string, members: Iterable<string>, known: Iterable<string>): void {
     this.records.set(rootSessionId, { members: new Set(members), known: new Set(known), allowed: new Set(), at: this.now() })
-    this.save()
+    this.save(rootSessionId)
   }
 
   /** The user sent the conversation a new message: its design is no longer stopped. */
   lift(rootSessionId: string): boolean {
     const lifted = this.records.delete(rootSessionId)
-    if (lifted) this.save()
+    if (lifted) this.save(rootSessionId)
     return lifted
   }
 
@@ -183,7 +195,7 @@ export class DesignStops {
     if (record === undefined) return
     const before = record.members.size
     for (const id of ids) record.members.add(id)
-    if (record.members.size !== before) this.save()
+    if (record.members.size !== before) this.save(root)
   }
 
   /** Message ids the gate puts back: they are not new user messages when they are inserted again. */
@@ -192,7 +204,7 @@ export class DesignStops {
     if (record === undefined) return
     const before = record.known.size
     for (const id of messageIds) record.known.add(id)
-    if (record.known.size !== before) this.save()
+    if (record.known.size !== before) this.save(root)
   }
 
   /**
@@ -212,11 +224,11 @@ export class DesignStops {
     const self = ancestry[0]
     if (self === undefined || self === root) {
       this.records.delete(root)
-      this.save()
+      this.save(root)
       return 'lifted'
     }
     record.allowed.add(self)
-    this.save()
+    this.save(root)
     return 'allowed'
   }
 }

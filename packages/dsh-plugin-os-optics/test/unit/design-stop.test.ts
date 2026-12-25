@@ -6,6 +6,9 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   DesignStops, designStatus, installDesignStop, isDesignStopped, designStops, stopDesign, ancestryOf,
   type StopAgent, type StopDeps,
@@ -737,6 +740,30 @@ test('the record is durable: a restart (a new Host process) still holds the stop
   assert.equal(fifth.isStopped('x'), true, 'kept in memory')
   assert.match(warned.at(-1) ?? '', /could not be written/)
   assert.equal(existsSync(join(broken, 'not-a-folder')), false)
+})
+
+test('two processes on one data folder keep each other\'s stops', (t) => {
+  const data = mkdtempSync(join(tmpdir(), 'oso-stops-'))
+  t.after(() => { rmSync(data, { recursive: true, force: true }) })
+  const file = join(data, 'design-stops.json')
+  const onDisk = (): string[] => Object.keys((JSON.parse(readFileSync(file, 'utf8')) as { stops: object }).stops).sort()
+  const [workbench, headless] = [new DesignStops(), new DesignStops()]
+  workbench.persistTo(file)
+  headless.persistTo(file)
+  workbench.stop('a', ['a1'], [])
+  headless.stop('b', [], [])
+  assert.deepEqual(onDisk(), ['a', 'b'])
+  workbench.stop('c', [], [])
+  assert.deepEqual(onDisk(), ['a', 'b', 'c'])
+  // Lifted where it runs: the other process neither brings it back nor loses its own.
+  assert.equal(headless.lift('b'), true)
+  workbench.addMembers('a', ['a2'])
+  assert.deepEqual(onDisk(), ['a', 'c'])
+  assert.equal(workbench.isStopped('b'), false)
+  // An unreadable file takes nothing away from the process that writes next.
+  writeFileSync(file, '{nope')
+  workbench.remember('a', ['q'])
+  assert.deepEqual(onDisk(), ['a', 'c'])
 })
 
 test('the status says since when a conversation is stopped; the answer parser keeps that additive field', async () => {
