@@ -8,6 +8,7 @@ import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, t
 import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner, type KitHostRunner } from './design-binding.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
 import { installWindowsShellNote } from './windows-shell-note.ts'
+import { installInstructionsOnce, type InstructionsContext } from './instructions-once.ts'
 import { installModelPatience, type PatienceContext } from './model-patience.ts'
 import { installUnattendedRefusal, type RefusalContext } from './unattended-refusal.ts'
 
@@ -80,6 +81,8 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   // route, the choice or the automatic registration before the first write); its shell calls and the host's Kit calls
   // carry it (`DSH_OSO_DESIGN_*`) and run in its working folder (`working-directory/access`).
   installDesignBinding(ctx as unknown as DesignBindingHostContext, process.env, { kitLog: kitNodeLog(process.env), kit: kitHost(process.env) })
+  // A conversation that goes on in its solution's folder does not get the workspace instructions a second time.
+  installInstructionsOnce(ctx as unknown as InstructionsContext)
   // Team observer and host identity: the mode in force is the one policy's (env > Kit settings file > autonomous).
   // A design tree the user stopped gets no checkpoint, delivery check, corrective review or helper-failed notice.
   const team = managed ? { reviewExpected: () => false } : installTeamObserver(ctx as unknown as ObserverContext, {

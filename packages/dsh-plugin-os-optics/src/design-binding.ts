@@ -57,7 +57,7 @@
  *   whose solution another conversation took over later by an explicit `continue`/`solution` may read but not write
  *   (`DESIGN_TAKEN_OVER`, derived from the bindings file) until its own explicit `continue`/`solution` takes it back.
  *   One solution has one writer at a time.
- * - **The model tool `requirement`** (alias `design`): current, list, new, continue, solution (alias variant), derive,
+ * - **The model tool `requirement`**: current, list, new, continue, solution (alias variant), derive,
  *   show, rename (`runAction`). `solution` starts a solution through the Kit (`os-optics-kit node solution start`, a
  *   host call) and binds to the name the Kit returned; a Kit without that command gets the Host's own fallback.
  *   `continue` without a solution lands on the solution the conversation last worked on in that requirement, else the
@@ -91,7 +91,7 @@ import { boundedProcess, kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunn
 import {
   CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED,
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
-  DESIGN_STORE_DIR, DESIGN_TOOL, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
+  DESIGN_STORE_DIR, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
   REQUIREMENT_TOOL, RESERVED_SOLUTIONS, REVISIONS_MAX, SPEC_MAX, STATEMENT_MAX, VARIANTS_DIR, WORK_ROOT, bindingEnv,
   designFolderName, parseDesignBindingRequest, solutionOf, solutionRel, workingCopyRel,
   type BindingEnvKey, type BindingOrigin, type DesignBinding, type DesignBindingAnswer, type DesignBindingError,
@@ -3686,48 +3686,27 @@ export const TOOL_PARAMETERS = {
 export const TOOL_DESCRIPTION = 'The requirement this conversation works on, and its solution. A requirement is what is to be '
   + 'designed (a short name and the full statement); it owns one design tree. A solution is a named line of development '
   + 'answering it, with its own working folder; a node is one recorded state of a solution. Every Kit, Engine and '
-  + 'workspace-script command you run already works in the bound requirement and writes the bound solution (the runtime '
-  + 'sets DSH_OSO_DESIGN_*; never set them yourself) and runs in the solution\'s working folder (binding.working_folder, '
-  + 'also DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that '
-  + 'folder. Reading the tree: a bare `os-optics-kit node log`, `HEAD` and `HEAD~n` mean your bound solution\'s own '
-  + 'line (before its first node: the node it starts from and that node\'s ancestors, which belong to the solution it was '
-  + 'started from; nothing when it starts from the requirement); name another solution to read it (`node log <solution>`). '
-  + 'Bind before the first write: in a workspace that already has requirements the writes of an unbound '
-  + 'conversation are refused with the list until its lead has chosen (file reads and the lookups the refusal names are '
-  + 'not; any other shell command counts as a write); in an empty workspace the first '
-  + 'write registers a requirement named from the user\'s first message. Answering a question needs no requirement. '
-  + 'Actions: current; list (the workspace\'s '
-  + 'requirements: name, statement, status); new {name, statement, solution?} (always a new requirement, even for a '
-  + 'familiar statement; you name it and record the statement in full); continue {requirement | query, solution?} (an '
-  + 'existing requirement the user means; without "solution" you get the solution you last worked on there, else the '
-  + 'chosen or most recently changed one, and when another conversation is working on that solution right now you get a '
-  + 'new solution of your own started from its newest node, as the answer says; when several requirements match nothing '
-  + 'is bound and you get the candidates: in User-Directed mode ask the user one short question, in Autonomous mode '
-  + 'continue the one the user means by its id, or start a new one when the user means none of them); solution '
-  + '{solution?, from?} (start a new solution of the bound requirement from "requirement", from "current" or from a node '
-  + 'id, or return to an existing one by its name; a taken name comes back with a suffix; one solution has one writer at a '
-  + 'time); derive {source, name, statement?} (a new requirement built on another one or on "legacy", the workspace\'s '
-  + 'History, keeping provenance); rename {name?, statement?, requirement?} (correct the name or the statement; an '
-  + 'earlier statement is kept as a dated revision); show {requirement?} (read-only summary, solutions and newest node; '
-  + 'never changes the binding).'
+  + 'workspace-script command you run already works in the bound requirement, writes the bound solution and runs in its '
+  + 'working folder (binding.working_folder, also DSH_OSO_DESIGN_DIR; never set DSH_OSO_DESIGN_* yourself): leave the '
+  + 'shell workdir out and write files only inside that folder. Reading the tree: a bare `os-optics-kit node log`, `HEAD` '
+  + 'and `HEAD~n` mean your bound solution\'s own line (before its first node: the line it was started from, nothing when '
+  + 'it starts from the requirement); name another solution to read it (`node log <solution>`). '
+  + 'Bind before the first write: in a workspace that already has requirements an unbound conversation can read but not '
+  + 'write until its lead has chosen; in an empty one the first write registers a requirement named from the user\'s first '
+  + 'message. Answering a question needs no requirement. '
+  + 'Actions: current; list (the workspace\'s requirements); show {requirement?} (statement, solutions and newest node; '
+  + 'never changes the binding); new {name, statement, solution?} (always a new requirement, even for a familiar '
+  + 'statement); continue {requirement | query, solution?} (an existing requirement the user means; without "solution" you '
+  + 'get the solution you last worked on there, else the chosen or most recently changed one, or a new one of your own from '
+  + 'its newest node while another conversation works on it; when several requirements match nothing is bound and you get '
+  + 'the candidates: in User-Directed mode ask the user one short question, in Autonomous mode continue the one the user '
+  + 'means by its id, or start a new one when the user means none of them); solution {solution?, from?} (start a new '
+  + 'solution of the bound requirement, or without "from" return to an existing one by its name; with "from" a taken name '
+  + 'gets a suffix; one solution has one writer at a time); derive {source, name, statement?} (a new requirement built on another one or '
+  + 'on the History, keeping provenance); rename {name?, statement?, requirement?} (an earlier statement is kept as a '
+  + 'dated revision).'
 
-/** The alias tool's parameters: the same, plus the earlier action and parameter names. */
-export const ALIAS_PARAMETERS = {
-  type: 'object',
-  properties: {
-    ...TOOL_PARAMETERS.properties,
-    action: { type: 'string', enum: [...ACCEPTED_ACTIONS], description: 'What to do (variant: the earlier name of solution with from "current").' },
-    design: { type: 'string', description: 'Earlier name of requirement.' },
-    title: { type: 'string', description: 'Earlier name of name (new/derive).' },
-    spec: { type: 'string', description: 'Earlier name of statement.' },
-    base: { type: 'string', description: 'Earlier name of from (a node id).' },
-  },
-  required: ['action'],
-} as const
-
-export const ALIAS_DESCRIPTION = `Earlier name of the \`${REQUIREMENT_TOOL}\` tool, kept for one release: the same actions and `
-  + `answers. Use \`${REQUIREMENT_TOOL}\`.`
-
+/** The earlier names of a parameter are still read: an older conversation may repeat its own calls. */
 const ARGUMENT_NAMES = ['requirement', 'design', 'query', 'name', 'title', 'statement', 'spec', 'solution', 'from', 'base', 'source'] as const
 
 function argsOf(args: unknown): ActionRequest | string {
@@ -3919,7 +3898,7 @@ export function kitLogHead(stdout: string): HeadNode | undefined {
 }
 
 /**
- * Register the store, the gate, the `requirement` tool (and its alias `design`), the session context and the route.
+ * Register the store, the gate, the `requirement` tool, the session context and the route.
  * @param ctx - the plugin's Host context.
  * @param env - the Host environment (`OS_OPTICS_DATA_DIR`).
  */
@@ -4537,8 +4516,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     prompt.context({ name: FOLDER_CONTEXT, order, interpolate: false, text: context => contextText(context.agent) })
   })
 
-  // The model tool, under its name `requirement` and its earlier name `design` (the same actions; what the model reads
-  // of an answer is `toolDocument`, in the words Requirement, Solution and Node).
+  // The model tool. What the model reads of an answer is `toolDocument`, in the words Requirement, Solution and Node.
   ctx.inject(['tools'], (child) => {
     const execute = async (args: unknown, exec: ExecutionLike): Promise<unknown> => {
       const agent = exec.agent
@@ -4550,8 +4528,6 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       return runAction(deps, callerOf(agent), parsed, 'agent')
     }
     const render = (_args: unknown, value: unknown): { type: 'text'; text: string }[] => [{ type: 'text', text: JSON.stringify(toolDocument(value)) }]
-    child.tools.register({ name: DESIGN_TOOL, description: ALIAS_DESCRIPTION, parameters: ALIAS_PARAMETERS as unknown as Record<string, unknown>,
-                           output: { schema: {}, render }, execute })
     child.tools.register({ name: REQUIREMENT_TOOL, description: TOOL_DESCRIPTION, parameters: TOOL_PARAMETERS as unknown as Record<string, unknown>,
                            output: { schema: {}, render }, execute })
   })

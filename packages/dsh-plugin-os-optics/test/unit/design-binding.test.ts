@@ -1,6 +1,6 @@
 /**
  * The requirement binding on the Host (`design-binding.ts`): the store, lineage inheritance, the write gate with its
- * automatic registration, the `requirement` tool (alias `design`) and the route, on synthetic temporary workspaces and
+ * automatic registration, the `requirement` tool and the route, on synthetic temporary workspaces and
  * fake runtime services. The owner's behaviour table: answer-only creates nothing; `new` is a new requirement even for
  * the same statement; one reliable match continues; a new solution leaves the one it started from untouched; derive
  * keeps provenance; show is read-only; an ambiguous continue binds nothing in either mode and gives the lead the

@@ -17,7 +17,7 @@
  *   root; a second requirement's conversation writing `project.json` relatively leaves the first one's file
  *   byte-identical; a regular file named `designs` refuses the first write (`DESIGN_UNAVAILABLE`) and nothing is
  *   written; the workspace's `AGENTS.md` still reaches a conversation that works in its solution's folder.
- * - The `requirement` tool (and its earlier name `design`, with the earlier parameter names): `new` registers and binds
+ * - The `requirement` tool: `new` registers and binds
  *   a new requirement (the same request again before any write is the same one; never the requirement of another
  *   conversation with a similar statement); a bound shell call with its folder as `workdir` runs and carries
  *   `DSH_OSO_DESIGN_ID` and `DSH_OSO_DESIGN_DIR`; a shell command that sets `DSH_OSO_DESIGN_ID` itself is denied; an
@@ -37,6 +37,7 @@ import { dirname, join } from 'node:path'
 // @ts-expect-error -- plain ESM harness without declarations
 import { startWorkbenchRuntime } from '../harness/runtime.mjs'
 import { either, envVar, PWD, PYTHON, sh, SHELL, writeText } from '../support/agent-shell.ts'
+import { NOTE } from '../../src/instructions-once.ts'
 import { pluginTarball } from '../support/plugin-tarball.ts'
 import { workspaceKit } from '../support/workspace-kit.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
@@ -65,8 +66,6 @@ function tarball(): string {
 }
 
 const requirement = (args: Record<string, string>) => ({ tool: 'requirement', args })
-/** The tool under its earlier name (a working alias). */
-const design = (args: Record<string, string>) => ({ tool: 'design', args })
 const ended = (trace: Rec[]) => trace.filter(r => r.type === 'turn/start').length > 0
   && trace.filter(r => r.type === 'turn/start').length === trace.filter(r => r.type === 'turn/end').length
 
@@ -130,9 +129,8 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     assert.equal(unbound.body.binding, undefined)
 
     // ---- the first write ----
-    // The helper uses the tool's earlier name and the earlier action name: both still work.
     const helper = scriptMarker({
-      steps: [[requirement({ action: 'current' })], [design({ action: 'variant', name: 'wide' })],
+      steps: [[requirement({ action: 'current' })], [requirement({ action: 'solution', solution: 'wide', from: 'current' })],
               [sh(`echo "HELPER2:${envVar('DSH_OSO_DESIGN_VARIANT')}:${PWD}:"`)]],
       final: 'HELPER DONE.',
     })
@@ -169,11 +167,10 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
       [[registered.id, 's1', mainDir], [registered.id, 's1', mainDir]], 'the lead keeps its solution after its helper started one')
     assert.equal(answers[0].requirement.name, registered.name)
     const child = rt.childTraces(lead)[0]!
-    const helperFirst = answersOf(child.trace)[0]
+    const [helperFirst, helperOwn] = answersOf(child.trace)
     assert.deepEqual([helperFirst.binding.requirement, helperFirst.binding.solution, helperFirst.binding.working_folder], [registered.id, 's1', mainDir],
       'the helper inherits the lead\'s requirement and solution')
     const wideDir = join(ws.path, ...registered.workdir.split('/'), 'wide')
-    const helperOwn = answersOf(child.trace, 'design')[0]
     assert.deepEqual([helperOwn.action, helperOwn.binding.solution, helperOwn.binding.working_folder, helperOwn.started], ['solution', 'wide', wideDir, true],
       'the helper\'s solution binds the helper')
     assert.ok(existsSync(wideDir))
@@ -204,20 +201,20 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: first, mode: 'queue', content: [{ type: 'text', text: `Start a design. ${scriptMarker({
       steps: [
         [requirement({ action: 'new', name: '50 mm portrait', statement: 'f=50 mm, F/1.4' })],
-        [design({ action: 'new', title: '50 mm portrait', spec: 'f=50 mm, F/1.4' })],
+        [requirement({ action: 'new', name: '50 mm portrait', statement: 'f=50 mm, F/1.4' })],
         [sh(either('DSH_OSO_DESIGN_ID=d-000000000000 echo "OVERRIDE"', '$env:DSH_OSO_DESIGN_ID = "d-000000000000"; echo "OVERRIDE"'), { workdir: firstDir })],
         [sh(`echo "FIRST:${envVar('DSH_OSO_DESIGN_ID')}:${envVar('DSH_OSO_DESIGN_DIR')}:"`, { workdir: firstDir })],
       ],
       final: 'FIRST DONE.',
     })}` }] })
     const firstTrace = await finished(first, 'FIRST DONE.')
-    const answers = [...answersOf(firstTrace), ...answersOf(firstTrace, 'design')]
+    const answers = answersOf(firstTrace)
     assert.equal(answers.length, 2, JSON.stringify(results(firstTrace)))
     assert.equal(answers[0].ok, true)
     const firstId = answers[0].binding.requirement
     assert.equal(firstId, started.body.binding.design)
     assert.equal(answers[0].reused, true, 'the same request as the workbench\'s, before any write: the same requirement')
-    // The earlier tool name with the earlier parameter names: the same requirement again.
+    // Asked again before any write: the same requirement.
     assert.equal(answers[1].binding.requirement, firstId)
     assert.equal(answers[1].reused, true)
     assert.equal(answers[1].binding.working_folder, firstDir)
@@ -362,9 +359,24 @@ describe('requirement binding in the product composition', { timeout: TIMEOUT },
       steps: [[sh(`echo "INSTR:${PWD}:"`)]], final: 'INSTR BOUND DONE.' })}` }] })
     const trace = await finished(sessionId, 'INSTR BOUND DONE.')
     assert.ok(results(trace, SHELL)[0]!.includes(`INSTR:${started.body.binding.dir}:`), results(trace, SHELL)[0])
-    const requests = (rt as any).mock.requests() as { text?: string; toolCall?: string; workspaceInstructions?: number; toolResult?: string | null }[]
-    const after = requests.filter(r => r.text === 'INSTR BOUND DONE.' || (typeof r.toolResult === 'string' && r.toolResult.includes('INSTR:')))
+    const requests = () => (rt as any).mock.requests() as { text?: string; toolCall?: string; workspaceInstructions?: number; toolResult?: string | null }[]
+    const after = requests().filter(r => r.text === 'INSTR BOUND DONE.' || (typeof r.toolResult === 'string' && r.toolResult.includes('INSTR:')))
     assert.ok(after.length > 0)
-    assert.ok(after.every(r => (r.workspaceInstructions ?? 0) >= 1), JSON.stringify(after.map(r => r.workspaceInstructions)))
+    assert.ok(after.every(r => r.workspaceInstructions === 1), JSON.stringify(after.map(r => r.workspaceInstructions)))
+
+    // Bound in its first turn, by the lead: it goes on in another folder, with the instructions it already has.
+    const { id } = await scripted(ws, 'Design a relay.', [[requirement({ action: 'new', name: 'Relay', statement: '1:1 relay' })],
+      [{ tool: 'read', args: { file_path: join(ws.path, 'AGENTS.md') } }], [sh('echo "INSTR LATER"')]], 'INSTR LATER DONE.')
+    const later = requests().find(r => r.text === 'INSTR LATER DONE.')
+    assert.equal(later?.workspaceInstructions, 2, 'the instructions and the file the lead read')
+    const texts = (): string[] => rt.sessionTrace(id).filter(r => r.type === 'user/message' && r.data.source?.kind === 'agent-instructions')
+      .map(r => r.data.content.map((block: { text?: string }) => block.text).join(''))
+    assert.deepEqual(texts().slice(1), [NOTE])
+    // A file that changed reaches the conversation, once.
+    writeFileSync(join(ws.path, 'AGENTS.md'), `# Workspace rules\n\n${WORKSPACE_MARKER} CHANGED\n`)
+    await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: id, mode: 'queue', content: [{ type: 'text', text: `Go on. ${scriptMarker({
+      steps: [[sh('echo "INSTR CHANGED"')]], final: 'INSTR CHANGED DONE.' })}` }] })
+    await finished(id, 'INSTR CHANGED DONE.')
+    assert.deepEqual(texts().slice(1).map(text => text.includes(`${WORKSPACE_MARKER} CHANGED`)), [false, true])
   })
 })

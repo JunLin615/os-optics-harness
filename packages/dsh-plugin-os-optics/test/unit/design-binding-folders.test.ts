@@ -429,11 +429,10 @@ test('gate: a bound Session runs shell calls in its folder (no workdir, relative
     allowed(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Add File: ${join(dir, 'a.json')}\n+{}\n*** End Patch` }))
     denied(await h.call(agent, 'str_replace_editor', { command: 'create', path: join(ws, 'x.md') }), 'DESIGN_SCOPE')
     allowed(await h.call(agent, 'str_replace_editor', { command: 'view', path: join(ws, 'x.md') }))
-    // Reads, other tools and the requirement tool (under both names) are never gated.
+    // Reads, other tools and the requirement tool are never gated.
     allowed(await h.call(agent, 'read', { file_path: join(ws, 'project.json') }))
     allowed(await h.call(agent, 'todo_write', { todos: [] }))
     allowed(await h.call(agent, 'requirement', { action: 'current' }))
-    allowed(await h.call(agent, 'design', { action: 'current' }))
   }
   // Another listener's denial still stands for an in-scope call.
   assert.equal((await h.call(lead, 'bash', { command: 'x', workdir: dir }, { kind: 'deny', reason: 'other' })).reason, 'other')
