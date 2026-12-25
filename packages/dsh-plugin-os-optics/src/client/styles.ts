@@ -366,6 +366,8 @@ export const WORKBENCH_CSS = `
 .osw-waiting > span { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
 .osw-waiting-send { flex: none; font: inherit; font-weight: 500; padding: 3px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap;
   border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.25)); background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #1b1d21); }
+/* While a queued message is edited in the strip below, Send now would send its old text: the runtime hides its own icon then too. */
+[data-composer-seat]:has([data-queue-dock] textarea) .osw-waiting-send { display: none; }
 .osw-waiting-send:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06)); }
 .osw-waiting-send:disabled { cursor: progress; opacity: .7; }
 .osw-waiting-send:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary, #3b6fd8); outline-offset: 1px; }

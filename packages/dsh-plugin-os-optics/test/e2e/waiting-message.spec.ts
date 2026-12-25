@@ -53,6 +53,13 @@ test('Send now: the lead reads a correction before its next step, not after the 
     await expect(line).toHaveCount(0)
     await submitBrief(page, 'The aperture is 5 mm.')
     await expect(line).toHaveAttribute('data-os-optics-waiting', 'turn')
+    // During an edit in the runtime's strip, Send now would send the old text.
+    const sendNow = line.locator('.osw-waiting-send')
+    await expect(sendNow).toBeVisible()
+    await page.getByRole('button', { name: 'Edit queued message' }).click()
+    await expect(sendNow).toBeHidden()
+    await page.getByRole('button', { name: 'Cancel editing' }).click()
+    await expect(sendNow).toBeVisible()
     await page.locator('[data-os-optics-chat]').getByRole('button', { name: 'Stop generating' }).click()
     await expect(line).toHaveText(en['waiting.heldOther'].replace('{n}', '2'))
     await submitBrief(page, 'Go on.')
