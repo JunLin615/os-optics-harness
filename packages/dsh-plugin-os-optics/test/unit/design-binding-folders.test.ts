@@ -429,11 +429,10 @@ test('gate: a bound Session runs shell calls in its folder (no workdir, relative
     allowed(await h.call(agent, 'apply_patch', { input: `*** Begin Patch\n*** Add File: ${join(dir, 'a.json')}\n+{}\n*** End Patch` }))
     denied(await h.call(agent, 'str_replace_editor', { command: 'create', path: join(ws, 'x.md') }), 'DESIGN_SCOPE')
     allowed(await h.call(agent, 'str_replace_editor', { command: 'view', path: join(ws, 'x.md') }))
-    // Reads, other tools and the requirement tool (under both names) are never gated.
+    // Reads, other tools and the requirement tool are never gated.
     allowed(await h.call(agent, 'read', { file_path: join(ws, 'project.json') }))
     allowed(await h.call(agent, 'todo_write', { todos: [] }))
     allowed(await h.call(agent, 'requirement', { action: 'current' }))
-    allowed(await h.call(agent, 'design', { action: 'current' }))
   }
   // Another listener's denial still stands for an in-scope call.
   assert.equal((await h.call(lead, 'bash', { command: 'x', workdir: dir }, { kind: 'deny', reason: 'other' })).reason, 'other')
@@ -774,6 +773,38 @@ test('take over: a later explicit continue of the same solution by another conve
   assert.equal(sided.binding.dir, dir)
   allowed(await h.call(side, 'bash', { command: 'true', workdir: dir }))
   denied(await h.call(a, 'bash', { command: 'true', workdir: dir }), 'DESIGN_TAKEN_OVER')
+})
+
+test('two OS Optics (two data folders) in one project: the later one\'s continue stops the first one\'s writes, with a word, until it continues back', async () => {
+  const ws = tmp()
+  const one = host({ data: tmp() })
+  const two = host({ data: tmp() })
+  const a = one.addAgent('S-a', ws)
+  const helper = one.addAgent('S-a-helper', ws, 'S-a')
+  const b = two.addAgent('S-b', ws)
+  const { design, dir } = (await one.design(a, { action: 'new', title: 'Shared', spec: '' })).binding
+  const write = { file_path: join(dir, 'project.json'), content: '{}' }
+  allowed(await one.call(a, 'write', write))
+  assert.equal((await two.design(b, { action: 'continue', design })).binding.dir, dir)
+  allowed(await two.call(b, 'write', write))
+  for (const agent of [a, helper]) {
+    assert.match(denied(await one.call(agent, 'write', write), 'DESIGN_TAKEN_OVER'), /Another conversation \(S-b, in another OS Optics with a data folder of its own\) took over/)
+  }
+  assert.equal(readFileSync(join(ws, '.os-optics', 'run', '.gitignore'), 'utf8'), '*\n') // never committed
+  // A solution of its own is written freely, and leaves the other one's alone.
+  const own = await one.design(a, { action: 'variant', name: 'mine' })
+  allowed(await one.call(a, 'write', { file_path: join(own.binding.dir, 'project.json'), content: '{}' }))
+  allowed(await two.call(b, 'write', write))
+  // Taken back explicitly: the second one is told now.
+  assert.equal((await one.design(a, { action: 'solution', solution: 's1' })).binding.dir, dir)
+  allowed(await one.call(a, 'write', write))
+  denied(await two.call(b, 'write', write), 'DESIGN_TAKEN_OVER')
+  // An import that brings an older conversation's binding is no new writer: the second one is still told.
+  one.store.bind('S-imported', { workspace: ws, design, variant: 's1', origin: 'agent', bound_at: '2020-01-01T00:00:00.000Z' })
+  denied(await two.call(b, 'write', write), 'DESIGN_TAKEN_OVER')
+  // The writer goes on in a solution of its own: the one it leaves is free again.
+  assert.equal((await one.design(a, { action: 'solution', solution: 'mine' })).ok, true)
+  allowed(await two.call(b, 'write', write))
 })
 
 test('a numerical job is bound like a write: registered first, in the solution folder, and refused after a takeover', async () => {

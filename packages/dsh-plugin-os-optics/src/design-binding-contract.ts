@@ -35,8 +35,6 @@ export const DESIGN_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}$/
 /** The model tool through which an agent names the requirement and solution it works on (the runtime validates and
  *  records it). */
 export const REQUIREMENT_TOOL = 'requirement'
-/** The tool's earlier name, kept as a working alias for one release (D7). */
-export const DESIGN_TOOL = 'design'
 /** A runtime-registered design id: `d-` and 12 lowercase hex digits (inside {@link DESIGN_ID_PATTERN}). */
 export const REGISTERED_ID_PATTERN = /^d-[0-9a-f]{12}$/
 /** A design tree node id (the Kit's grammar for `DSH_OSO_DESIGN_BASE` and the node of a source). */

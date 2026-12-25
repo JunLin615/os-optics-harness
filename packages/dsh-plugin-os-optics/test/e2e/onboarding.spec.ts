@@ -71,7 +71,7 @@ test.describe('without a usable model route', () => {
     await expect(start).toHaveAttribute('data-os-optics-route', 'none')
     await expect(page.locator('[data-os-optics-start-toggle]')).toHaveAttribute('aria-pressed', 'true')
     await expect(start.locator('[data-os-optics-model-status]')).toHaveAttribute('data-os-optics-model-status', 'none')
-    await expect(start.locator('[data-os-optics-model-status]')).toHaveText(ts(startEn, 'mdl.none'))
+    await expect(start.locator('[data-os-optics-model-status]')).toHaveText(ts(startEn, 'mdl.noneViewer'))
     // Progressive: the setup and the upstream Models page unfold only on demand.
     await expect(start.locator('[data-os-optics-model-setup]')).toHaveCount(0)
     await start.locator('[data-os-optics-model-setup-toggle]').click()

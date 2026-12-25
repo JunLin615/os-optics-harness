@@ -360,9 +360,11 @@ test('a real supervisor process: scrubbed environment, exact non-ASCII ready lin
       assert.equal(supervisor.ready.env.DSH_HOME, ready.env.DSH_HOME)
       const request = await new Promise((resolve) => { supervisor.onRelaunch(resolve) })
       assert.deepEqual(request, { reason: 'import' })
+      assert.equal(await Promise.race([supervisor.exited.then(() => 'ended'), Promise.resolve('running')]), 'running')
     } finally {
       await supervisor.stop(2_000)
     }
+    await supervisor.exited
     // The log is a write stream: the exit line lands shortly after the process has gone.
     let log = ''
     for (const deadline = Date.now() + 5_000; Date.now() < deadline; await new Promise((resolve) => { setTimeout(resolve, 20) })) {

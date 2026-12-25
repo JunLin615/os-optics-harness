@@ -4,7 +4,7 @@
  *
  * - P1.3 / P2.3: the registration's `name`, `requirement` and `revisions`, with `title` and `spec` kept in step; `new`
  *   takes a name and a statement; a record the Kit wrote outside the app lists and binds.
- * - P1.2 / D7: the tool `requirement` with its alias `design`; what the model reads uses Requirement, Solution, Node.
+ * - P1.2 / D7: the tool `requirement`; what the model reads uses Requirement, Solution, Node.
  * - P2.1: the choice before the first write is the lead's (the lead refused until it chooses, the exact texts, a helper
  *   refused without counting, the notice to the lead, the two limits and the last resort, the person's answer).
  * - P2.2: the session context lists the workspace's requirements and says to bind first.
@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { KIT_COMMANDS, type CommandTable } from '../../src/command-tables.ts'
 import {
-  ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, SWITCH_KIND, TOOL_ACTIONS,
+  BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, SWITCH_KIND, TOOL_ACTIONS,
   TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, createDesign, defaultSolution, deniedPaths, denials, designDir, folderContextText,
   gbkReadAsUtf8, helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
   shellDenial, solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
@@ -193,8 +193,8 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     return { pre, result, ...await finish(exec, result) }
   }
   /** The tool as the model calls it: the result value and the text the model reads. */
-  const tool = async (agent: FakeAgent, args: Record<string, string>, name = 'requirement'): Promise<{ value: any; read: any }> => {
-    const def = tools.get(name)
+  const tool = async (agent: FakeAgent, args: Record<string, string>): Promise<{ value: any; read: any }> => {
+    const def = tools.get('requirement')
     const value = await def.execute(args, { agent })
     return { value, read: JSON.parse(def.output.render(args, value)[0].text) }
   }
@@ -332,7 +332,7 @@ test('P2.3: new needs a name; the statement falls back to the first user message
   assert.equal(typed.body.binding.variant, 's1')
   // The earlier field names still work (title, spec), on the tool and on the route.
   const other = h.addAgent('S-other', ws)
-  const old = (await h.tool(other, { action: 'new', title: 'Old spelling', spec: 'f = 35 mm' }, 'design')).value
+  const old = (await h.tool(other, { action: 'new', title: 'Old spelling', spec: 'f = 35 mm' })).value
   assert.deepEqual([nameOf(readDesign(ws, old.binding.design)!), statementOf(readDesign(ws, old.binding.design)!)], ['Old spelling', 'f = 35 mm'])
   // Cut: 60 characters of name, 4000 of statement, 300 of one-line summary.
   const long = h.addAgent('S-long', ws)
@@ -372,10 +372,10 @@ test('P1.3: a record the Kit wrote outside the app (no workdir, created_by.root 
 
 // ------------------------------------------------------------------------------------------------ P1.2, D7: the tool
 
-test('D7: the tool is `requirement`, with `design` as a working alias; actions solution (alias variant) and rename', async () => {
+test('the tool is `requirement`; actions solution (alias variant) and rename', async () => {
   const ws = tmp()
   const h = host()
-  assert.deepEqual([...h.tools.keys()].sort(), ['design', 'requirement'])
+  assert.deepEqual([...h.tools.keys()], ['requirement'])
   const def = h.tools.get('requirement')
   assert.equal(def.description, TOOL_DESCRIPTION)
   assert.deepEqual(def.parameters, TOOL_PARAMETERS)
@@ -383,19 +383,14 @@ test('D7: the tool is `requirement`, with `design` as a working alias; actions s
   assert.deepEqual([...TOOL_ACTIONS], [...TOOL_PARAMETERS.properties.action.enum])
   assert.deepEqual(Object.keys(TOOL_PARAMETERS.properties), ['action', 'requirement', 'query', 'name', 'statement', 'solution', 'from', 'source'])
   assert.deepEqual(TOOL_PARAMETERS.required, ['action'])
-  const alias = h.tools.get('design')
-  assert.deepEqual(alias.parameters, ALIAS_PARAMETERS)
-  assert.ok(ALIAS_PARAMETERS.properties.action.enum.includes('variant'))
-  assert.match(alias.description, /Earlier name of the `requirement` tool/)
   // The route takes the new actions and field names too.
   for (const action of ['solution', 'rename', 'variant']) assert.ok(DESIGN_BINDING_ACTIONS.includes(action as never))
   assert.deepEqual(parseDesignBindingRequest({ action: 'solution', rootSessionId: 'S', solution: 'b2', from: 'current', locale: 'zh-CN' }),
     { action: 'solution', rootSessionId: 'S', solution: 'b2', from: 'current', locale: 'zh-CN' })
-  // Both names run the same actions on the same store.
   const lead = h.addAgent('S-lead', ws)
-  const made = await h.tool(lead, { action: 'new', name: 'Relay', statement: '1:1 relay' }, 'design')
+  const made = await h.tool(lead, { action: 'new', name: 'Relay', statement: '1:1 relay' })
   assert.equal(made.value.ok, true)
-  assert.equal((await h.tool(lead, { action: 'current' }, 'requirement')).value.binding.design, made.value.binding.design)
+  assert.equal((await h.tool(lead, { action: 'current' })).value.binding.design, made.value.binding.design)
   const unknown = await h.tool(lead, { action: 'drop' })
   assert.equal(unknown.value.error.code, 'DESIGN_INVALID')
   assert.match(unknown.value.error.message, /action must be one of current, list, new, continue, solution, derive, show, rename; for example `requirement` \{"action":"list"\}/)
@@ -413,7 +408,7 @@ test('P1.2: what the model reads of an answer names Requirement, Solution and No
     made.read, (await h.tool(lead, { action: 'current' })).read, (await h.tool(lead, { action: 'list' })).read,
     (await h.tool(lead, { action: 'show' })).read, (await h.tool(lead, { action: 'solution', solution: 'b', from: 'current' })).read,
     (await h.tool(lead, { action: 'continue', query: 'relay' })).read, (await h.tool(lead, { action: 'continue', requirement: 'd-ffffffffffff' })).read,
-    (await h.tool(lead, { action: 'variant', name: 'c' }, 'design')).read, (await h.tool(h.addAgent('S-new', tmp()), { action: 'current' })).read,
+    (await h.tool(lead, { action: 'variant', name: 'c' })).read, (await h.tool(h.addAgent('S-new', tmp()), { action: 'current' })).read,
   ]
   for (const doc of texts) {
     const keys = new Set<string>()
@@ -1256,8 +1251,7 @@ test('gate-intent: words are what the shell glues them into; a value the line do
 
 test('gate-intent: the tool description says what a bare node log lists before the solution\'s first node', () => {
   assert.ok(TOOL_DESCRIPTION.includes('a bare `os-optics-kit node log`, `HEAD` and `HEAD~n` mean your bound solution\'s own line (before its first node: '
-    + 'the node it starts from and that node\'s ancestors, which belong to the solution it was started from; nothing when it starts from the '
-    + 'requirement); name another solution to read it (`node log <solution>`).'), TOOL_DESCRIPTION)
+    + 'the line it was started from, nothing when it starts from the requirement); name another solution to read it (`node log <solution>`).'), TOOL_DESCRIPTION)
   assert.doesNotMatch(TOOL_DESCRIPTION, /empty log/)
   assert.doesNotMatch(TOOL_DESCRIPTION, /a new requirement is started and the originals stay untouched/)
   assert.ok(TOOL_DESCRIPTION.includes('when several requirements match nothing is bound and you get the candidates: in User-Directed mode ask the user one short question, '
@@ -1461,7 +1455,7 @@ test('P3.2: a Kit without `node solution start` (the installed one) falls back t
   const folder = join(ws, ...readDesign(ws, id)!.workdir!.split('/'))
   writeFileSync(join(folder, 's1', 'notes.md'), 'n')
   // The earlier action name, on an earlier Kit: a new solution from the current one, as a variant was.
-  const first = (await h.tool(lead, { action: 'variant', name: 'wide' }, 'design')).value
+  const first = (await h.tool(lead, { action: 'variant', name: 'wide' })).value
   assert.equal(first.ok, true, JSON.stringify(first))
   assert.deepEqual(first.solution, { name: 'wide', started: true, via: 'host' })
   assert.equal(first.binding.dir, join(folder, 'wide'))

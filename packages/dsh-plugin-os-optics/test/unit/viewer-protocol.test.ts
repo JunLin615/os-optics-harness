@@ -120,6 +120,9 @@ test('a rewind child takes its sources\' conversation as lineage; a subagent or 
     orphan: { parentId: 'gone', origin: 'rewind' },
     loop: { parentId: 'loop2', origin: 'rewind' },
     loop2: { parentId: 'loop', origin: 'rewind' },
+    imported: { parentId: 'older' },
+    older: { parentId: 'oldest' },
+    rewoundImport: { parentId: 'imported', origin: 'rewind' },
   }
   assert.deepEqual(rewindLineage('r3', byId), ['r2', 'r1', 'root'])
   assert.deepEqual(rewindLineage('root', byId), [])
@@ -128,6 +131,8 @@ test('a rewind child takes its sources\' conversation as lineage; a subagent or 
   assert.deepEqual(rewindLineage('orphan', byId), ['gone'], 'a source missing from the store still counts')
   assert.deepEqual(rewindLineage('loop', byId), ['loop2'])
   assert.deepEqual(rewindLineage('unknown', byId), [])
+  // An import continues a conversation under a new id (a parent, no origin): its earlier runs stay its own.
+  assert.deepEqual(rewindLineage('rewoundImport', byId), ['imported', 'older', 'oldest'])
   const chain: Record<string, { parentId: string; origin: string }> = {}
   for (let i = 0; i < 20; i++) chain[`c${i}`] = { parentId: `c${i + 1}`, origin: 'rewind' }
   assert.equal(rewindLineage('c0', chain).length, LINEAGE_MAX)

@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OS Optics <oso@invalid>
+Date: Fri, 25 Dec 2026 13:21:16 +0300
+Subject: [PATCH 31/31] The note under an interrupted turn names OS Optics
+
+---
+ packages/client/ui-chat/src/client/apply.ts   |  5 +++-
+ .../client/ui-chat/src/client/oso-copy.ts     | 23 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+ create mode 100644 packages/client/ui-chat/src/client/oso-copy.ts
+
+diff --git a/packages/client/ui-chat/src/client/apply.ts b/packages/client/ui-chat/src/client/apply.ts
+index 560c8f23818373cdd8052aec66202a5520d2ea98..d8bea36a66bbd7930da910e426f7442d806458ce 100644
+--- a/packages/client/ui-chat/src/client/apply.ts
++++ b/packages/client/ui-chat/src/client/apply.ts
+@@ -42,6 +42,7 @@ import { registerConversationNodes } from './conversation-nodes/register.ts'
+ import { registerFenceLayers } from './fence/register.ts'
+ import { QuotaNoticeHost } from './chat/QuotaNoticeHost.tsx'
+ import { en, ja, es, fr, de, ru, pt, NS, zh } from './locale.ts'
++import { osoChatDictionaries } from './oso-copy.ts'
+ import { TranscriptViewRow, type TranscriptViewRowInjected } from './settings/TranscriptViewRow.tsx'
+ import { createChatStore } from './stores.ts'
+ import { TranscriptViewPolicy } from './transcript-view.ts'
+@@ -156,7 +157,9 @@ export function apply(ctx: Context): void {
+     resolve: binding => ({ hooks: { chat: chatSource(binding) } }),
+   })
+ 
+-  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-chat: dictionaries')
++  // OS Optics: the note under an interrupted turn names OS Optics, not the runtime (oso-copy.ts).
++  const dictionaries = osoChatDictionaries({ zh, en, ja, es, fr, de, ru, pt })
++  ctx.effect(() => ctx.locale.register(NS, dictionaries), 'ui-chat: dictionaries')
+   const t = ctx.locale.bind(NS)
+   const chatStore = createChatStore()
+   const chatScrollPositions = new Map<SessionId, ChatScrollPosition>()
+diff --git a/packages/client/ui-chat/src/client/oso-copy.ts b/packages/client/ui-chat/src/client/oso-copy.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..05c05bd4dc54ed5d928276bfe0f29be1d1725380
+--- /dev/null
++++ b/packages/client/ui-chat/src/client/oso-copy.ts
+@@ -0,0 +1,23 @@
++/**
++ * OS Optics copy over the conversation dictionaries (OS Optics patch series, see os-optics-harness desktop/README.md).
++ *
++ * The note under a turn that the app's end cut off ("The DSH process exited before this turn finished ...") names the
++ * runtime. In the OS Optics app that is OS Optics: the product name comes from the generated `oso-product.ts`. Every
++ * language keeps its own copy; other strings stay exactly the upstream ones.
++ */
++import { OSO_PRODUCT_NAME } from './oso-product.ts'
++
++/** The upstream product as these dictionaries name it. */
++const UPSTREAM_PRODUCT = /\bDSH\b/gu
++
++/**
++ * Every language's dictionary naming OS Optics. The input is not modified.
++ * @param dictionaries - upstream dictionaries by language.
++ * @returns the same languages and keys.
++ */
++export function osoChatDictionaries<T extends Readonly<Record<string, Readonly<Record<string, string>>>>>(dictionaries: T): T {
++  return Object.fromEntries(Object.entries(dictionaries).map(([language, dictionary]) => [
++    language,
++    Object.fromEntries(Object.entries(dictionary).map(([key, text]) => [key, text.replace(UPSTREAM_PRODUCT, OSO_PRODUCT_NAME)])),
++  ])) as T
++}

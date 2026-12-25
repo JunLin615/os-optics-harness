@@ -10,7 +10,7 @@
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { insideFolder, realExisting } from './design-binding.ts'
-import { DESIGN_TOOL, REQUIREMENT_TOOL } from './design-binding-contract.ts'
+import { REQUIREMENT_TOOL } from './design-binding-contract.ts'
 import { changedDirectory, commandText } from './command-line.ts'
 import { UNKNOWN } from './powershell-line.ts'
 import { cmdletOf, readPowerShell } from './team-control/powershell-rules.ts'
@@ -105,7 +105,7 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
     return !allowed.some(folder => insideFolder(folder, target)) && (insideFolder(workspace, target) || insideFolder(target, workspace))
   }
   const record = (args ?? {}) as Record<string, unknown>
-  if (tool === REQUIREMENT_TOOL || tool === DESIGN_TOOL || tool.startsWith('team_task_')) return refuse(`${tool} shows the team's records`)
+  if (tool === REQUIREMENT_TOOL || tool.startsWith('team_task_')) return refuse(`${tool} shows the team's records`)
   for (const key of tool === 'glob' ? [...PATH_KEYS, 'pattern'] : PATH_KEYS) {
     const value = record[key]
     // The fixed part of a glob pattern says where it searches.

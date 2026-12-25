@@ -278,8 +278,8 @@ function ModelPicker({ controls, route }: { controls: OnboardingControls; route:
 }
 
 /** Compact model status; the setup unfolds on demand. */
-function ModelCard({ controls, route, defaultChosen, panel, renderFactorySlot }: {
-  controls: OnboardingControls; route: RouteView; defaultChosen: boolean | undefined; panel: StartPanel; renderFactorySlot: RenderFactorySlot
+function ModelCard({ controls, route, defaultChosen, panel, exampleCapable, renderFactorySlot }: {
+  controls: OnboardingControls; route: RouteView; defaultChosen: boolean | undefined; panel: StartPanel; exampleCapable: boolean; renderFactorySlot: RenderFactorySlot
 }): ReactNode {
   const { t } = controls
   const names = useObservable(controls.routeNames)
@@ -293,7 +293,7 @@ function ModelCard({ controls, route, defaultChosen, panel, renderFactorySlot }:
       : state === 'ready' ? fill(t('mdl.ready'), { label })
         : state === 'choose' ? t('mdl.choose')
           : state === 'unusable' ? fill(t('mdl.unusable'), { label: label === '' ? '—' : label })
-            : t('mdl.none')
+            : t(exampleCapable ? 'mdl.none' : 'mdl.noneViewer')
   return (
     <section className="oss-card oss-model" data-os-optics-model-card="" data-open={open ? 'true' : 'false'}>
       <h2 className="oss-h2">{t('mdl.heading')}</h2>
@@ -518,7 +518,7 @@ export function StartView({ controls, renderFactorySlot, Mark, exampleCapable, e
             </details>
           </div>
           <aside className="oss-side">
-            <ModelCard controls={controls} route={route} defaultChosen={start.defaultChosen} panel={panel} renderFactorySlot={renderFactorySlot} />
+            <ModelCard controls={controls} route={route} defaultChosen={start.defaultChosen} panel={panel} exampleCapable={exampleCapable} renderFactorySlot={renderFactorySlot} />
             <section className="oss-card oss-where" data-os-optics-where="">
               {current !== undefined
                 ? (

@@ -57,7 +57,7 @@
  *   whose solution another conversation took over later by an explicit `continue`/`solution` may read but not write
  *   (`DESIGN_TAKEN_OVER`, derived from the bindings file) until its own explicit `continue`/`solution` takes it back.
  *   One solution has one writer at a time.
- * - **The model tool `requirement`** (alias `design`): current, list, new, continue, solution (alias variant), derive,
+ * - **The model tool `requirement`**: current, list, new, continue, solution (alias variant), derive,
  *   show, rename (`runAction`). `solution` starts a solution through the Kit (`os-optics-kit node solution start`, a
  *   host call) and binds to the name the Kit returned; a Kit without that command gets the Host's own fallback.
  *   `continue` without a solution lands on the solution the conversation last worked on in that requirement, else the
@@ -78,7 +78,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
-  statSync, symlinkSync, unlinkSync,
+  statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
@@ -91,7 +91,7 @@ import { boundedProcess, kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunn
 import {
   CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED,
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
-  DESIGN_STORE_DIR, DESIGN_TOOL, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
+  DESIGN_STORE_DIR, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
   REQUIREMENT_TOOL, RESERVED_SOLUTIONS, REVISIONS_MAX, SPEC_MAX, STATEMENT_MAX, VARIANTS_DIR, WORK_ROOT, bindingEnv,
   designFolderName, parseDesignBindingRequest, solutionOf, solutionRel, workingCopyRel,
   type BindingEnvKey, type BindingOrigin, type DesignBinding, type DesignBindingAnswer, type DesignBindingError,
@@ -913,7 +913,7 @@ export function scopeMessage(binding: DesignBinding, title: string | undefined, 
 /** The denial text of a conversation whose solution another conversation took over. */
 export function takenOverMessage(binding: DesignBinding, by: TakeOver): string {
   const solution = solutionOf(binding)
-  return `Another conversation (${by.root}) took over solution ${solution} of requirement ${binding.design} `
+  return `Another conversation (${by.root}${by.elsewhere === true ? ', in another OS Optics with a data folder of its own' : ''}) took over solution ${solution} of requirement ${binding.design} `
     + `(${binding.dir ?? 'its working folder'}) at ${by.bound_at}, after this conversation bound it. One solution has one `
     + 'writer at a time: this conversation may still read it, but runs no command and writes no file there. To go on, '
     + `start a solution of this conversation's own from the same node: \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} `
@@ -937,7 +937,9 @@ export function unusableSolutionMessage(binding: DesignBinding): string | undefi
 }
 
 /** The conversation that took a solution over, and when. */
-export interface TakeOver { readonly root: string; readonly session: string; readonly bound_at: string }
+export interface TakeOver { readonly root: string; readonly session: string; readonly bound_at: string
+  /** It belongs to another OS Optics (another data folder) that works in the same project folder. */
+  readonly elsewhere?: true }
 
 /** The same solution of the same requirement (a binding without a solution is the baseline `main`). */
 const sameCopy = (a: DesignBinding, b: DesignBinding): boolean =>
@@ -1075,6 +1077,44 @@ export function lostMessage(binding: DesignBinding): string {
 export interface RequirementFields { readonly name: string; readonly statement: string }
 type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<DesignBinding | undefined>
 
+/**
+ * `<workspace>/.os-optics/run/writers/<design>/<solution>.json`: the Session that bound a solution last. A second OS
+ * Optics (another data folder) in one project folder knows the other's conversations only by it. The `run` folder holds
+ * this machine's state: no import, copy or commit takes it along.
+ */
+const writerFile = (binding: DesignBinding): string =>
+  join(binding.workspace, DESIGN_STORE_DIR, 'run', 'writers', binding.design, `${solutionOf(binding)}.json`)
+
+/** Record a Session that was bound just now as the writer of its solution, and no longer of the one it left
+ *  (`before`). Best effort: a folder that cannot be written has no record. */
+function recordWriter(session: string, binding: DesignBinding, before: DesignBinding | undefined): void {
+  if (before !== undefined && !sameCopy(before, binding) && readWriter(before)?.session === session) {
+    try { unlinkSync(writerFile(before)) } catch { /* it stays */ }
+  }
+  if (!isDir(designDir(binding.workspace, binding.design))) return
+  try {
+    const run = join(binding.workspace, DESIGN_STORE_DIR, 'run')
+    mkdirSync(run, { recursive: true, mode: 0o700 }) // as the Kit makes it for its Viewer
+    try { writeFileSync(join(run, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 }) } catch { /* it has one */ }
+    writeJsonAtomic(writerFile(binding), { session, bound_at: binding.bound_at }, { sync: false })
+  } catch { /* no record */ }
+}
+
+function readWriter(binding: DesignBinding): { session: string; bound_at: string } | undefined {
+  try {
+    const doc = JSON.parse(readFileSync(writerFile(binding), 'utf8')) as { session?: unknown; bound_at?: unknown } | null
+    return typeof doc?.session === 'string' && typeof doc.bound_at === 'string' ? { session: doc.session, bound_at: doc.bound_at } : undefined
+  } catch { return undefined }
+}
+
+/** What tells one version of a file from the next (each write replaces the file), or undefined without one. */
+function fileStamp(file: string): string | undefined {
+  try {
+    const { ino, mtimeMs, size } = statSync(file)
+    return `${ino} ${mtimeMs} ${size}`
+  } catch { return undefined }
+}
+
 /** The Host's design bindings, by Session id. */
 export class DesignBindings {
   private readonly own = new Map<string, DesignBinding>()
@@ -1095,6 +1135,11 @@ export class DesignBindings {
   private readonly ownMode = new Set<string>()
   /** The conversations that must choose a requirement (`PendingChoice`, by their lead's Session id). */
   private readonly choices = new Map<string, PendingChoice>()
+  /** What this process recorded, by Session id. The rest is the file's: another Host on the same data folder (a
+   *  headless run beside the workbench) writes it too. */
+  private readonly mine = { own: new Set<string>(), holds: new Set<string>(), choices: new Set<string>() }
+  /** The file as it was last read (`fileStamp`). */
+  private stamp: string | undefined
 
   /** How working folders are seeded and linked. */
   useWorkingCopies(options: WorkingCopyOptions): this { this.copies = options; return this }
@@ -1114,25 +1159,44 @@ export class DesignBindings {
     this.holds.clear()
     this.ownMode.clear()
     this.choices.clear()
+    for (const ids of Object.values(this.mine)) ids.clear()
+    this.stamp = undefined
     this.file = options.dataDir === undefined ? undefined : join(options.dataDir, ...BINDINGS_FILE)
-    if (this.file !== undefined) this.load(this.file)
+    this.refresh()
     return this
+  }
+
+  /** Take over what another Host wrote to the file since it was last read; what this process recorded stands. */
+  private refresh(): void {
+    if (this.file === undefined) return
+    const stamp = fileStamp(this.file)
+    if (stamp === undefined || stamp === this.stamp) return
+    this.stamp = stamp
+    this.load(this.file)
   }
 
   private load(file: string): void {
     let text: string
-    try { text = readFileSync(file, 'utf8') } catch { return }
+    try { text = readFileSync(file, 'utf8') } catch { this.stamp = undefined; return }
     let doc: unknown
     try { doc = JSON.parse(text) } catch { doc = undefined }
     const sessions = (doc as { schema?: unknown; sessions?: unknown } | undefined)
     if (sessions?.schema !== BINDINGS_SCHEMA || sessions.sessions === null || typeof sessions.sessions !== 'object') {
       // Keep what cannot be read beside the file before the next write replaces it.
       try { copyFileSync(file, `${file}.unreadable`) } catch { /* best effort */ }
-      this.options.warn?.(`os-optics design binding: ${file} is not a bindings file; starting empty`)
+      this.options.warn?.(`os-optics design binding: ${file} is not a bindings file; ${this.own.size === 0 ? 'starting empty' : 'keeping what is known'}`)
       return
     }
+    for (const id of this.own.keys()) if (!this.mine.own.has(id)) { this.own.delete(id); this.last.delete(id) }
+    for (const id of this.holds.keys()) if (!this.mine.holds.has(id)) this.holds.delete(id)
+    for (const id of this.choices.keys()) if (!this.mine.choices.has(id)) this.choices.delete(id)
     for (const [id, binding] of Object.entries(sessions.sessions as Record<string, unknown>)) {
       if (!isBinding(binding)) continue
+      if (this.mine.own.has(id)) {
+        // The conversation was bound again in the other Host after this one bound it: the later binding counts.
+        if (!(binding.bound_at > (this.own.get(id)?.bound_at ?? binding.bound_at))) continue
+        this.mine.own.delete(id)
+      }
       // A folder outside its workspace is never used: it is computed again from the registration.
       const { dir, ...rest } = binding
       this.own.set(id, dir === undefined || inside(binding.workspace, dir) ? binding : rest)
@@ -1141,17 +1205,19 @@ export class DesignBindings {
     // to now is the only one known).
     const last = (doc as { last?: unknown }).last
     for (const [id, rows] of Object.entries(last !== null && typeof last === 'object' && !Array.isArray(last) ? last as Record<string, unknown> : {})) {
+      if (this.mine.own.has(id)) continue
       for (const row of Array.isArray(rows) ? rows as { workspace?: unknown; design?: unknown; solution?: unknown }[] : []) {
         if (row !== null && typeof row === 'object' && typeof row.workspace === 'string' && typeof row.design === 'string' && typeof row.solution === 'string') {
           this.remember(id, { workspace: row.workspace, design: row.design, variant: row.solution })
         }
       }
     }
-    for (const [id, binding] of this.own) if (binding.origin !== 'inherited') this.remember(id, binding)
+    for (const [id, binding] of this.own) if (!this.mine.own.has(id) && binding.origin !== 'inherited') this.remember(id, binding)
     // The Sessions held read-only and the conversations whose person chose their own mode (absent in earlier files).
     const sandbox = (doc as { sandbox?: { holds?: unknown; own_mode?: unknown } }).sandbox
     const holds = sandbox?.holds
     for (const [id, hold] of Object.entries(holds !== null && typeof holds === 'object' && !Array.isArray(holds) ? holds as Record<string, unknown> : {})) {
+      if (this.mine.holds.has(id)) continue
       const row = hold as { root?: unknown; before?: unknown } | null
       if (row !== null && typeof row === 'object' && typeof row.root === 'string' && (row.before === null || isSandboxMode(row.before))) {
         this.holds.set(id, { root: row.root, before: row.before })
@@ -1161,6 +1227,7 @@ export class DesignBindings {
     // The choices still pending (absent in earlier files).
     const choices = (doc as { choices?: unknown }).choices
     for (const [root, value] of Object.entries(choices !== null && typeof choices === 'object' && !Array.isArray(choices) ? choices as Record<string, unknown> : {})) {
+      if (this.mine.choices.has(root)) continue
       const row = value as { refusals?: unknown; mode?: unknown } | null
       if (row === null || typeof row !== 'object' || !Number.isSafeInteger(row.refusals) || (row.refusals as number) < 0 || this.own.has(root)) continue
       const mode = row.mode === 'autonomous' || row.mode === 'user-directed' ? row.mode : undefined
@@ -1175,12 +1242,15 @@ export class DesignBindings {
   noteChoice(root: string, choice: PendingChoice): void {
     const before = this.choices.get(root)
     this.choices.set(root, choice)
+    this.mine.choices.add(root)
     if (before?.refusals !== choice.refusals || before.mode !== choice.mode) this.save()
   }
 
   /** Forget a conversation's pending choice (it is made); persisted. */
   settleChoice(root: string): void {
-    if (this.choices.delete(root)) this.save()
+    if (!this.choices.delete(root)) return
+    this.mine.choices.add(root)
+    this.save()
   }
 
   /** The plugin's read-only hold of a Session, if it has one. */
@@ -1192,12 +1262,15 @@ export class DesignBindings {
   /** Record that the plugin switched a Session to read-only (persisted). */
   hold(sessionId: string, hold: SandboxHold): void {
     this.holds.set(sessionId, hold)
+    this.mine.holds.add(sessionId)
     this.save()
   }
 
   /** Forget a Session's hold (restored, or its mode changed by the person); persisted. */
   release(sessionId: string): void {
-    if (this.holds.delete(sessionId)) this.save()
+    if (!this.holds.delete(sessionId)) return
+    this.mine.holds.add(sessionId)
+    this.save()
   }
 
   /** Whether the person chose this conversation's mode over the plugin's read-only (it is not switched again). */
@@ -1230,6 +1303,7 @@ export class DesignBindings {
 
   private save(): void {
     if (this.file === undefined) return
+    this.refresh()
     try {
       const last = Object.fromEntries([...this.last].map(([id, rows]) => [id, [...rows].map(([slot, solution]) => {
         const [workspace = '', design = ''] = slot.split('\n')
@@ -1294,6 +1368,7 @@ export class DesignBindings {
     const filled: DesignBinding = binding.dir === dir ? binding : { ...binding, dir }
     if (filled !== binding && this.own.get(id) === binding) {
       this.own.set(id, filled)
+      this.mine.own.add(id)
       this.save()
     }
     this.checked.set(id, filled)
@@ -1326,16 +1401,19 @@ export class DesignBindings {
   /**
    * Whether another conversation took the Session's working copy over: it bound the same working copy (design and
    * variant) later, explicitly (`continue`/`variant` of the user or an agent; never an inherited copy), and still holds
-   * it. Same-conversation helpers never take over their lead. Derived from the stored bindings only.
+   * it. Same-conversation helpers never take over their lead. Derived from the stored bindings, and for a conversation
+   * of another OS Optics (another data folder) in this project from the solution's `writerFile`.
    */
   async takenOver(sessionId: string): Promise<TakeOver | undefined> {
+    this.refresh()
     const mine = this.bindingFor(sessionId)
     if (mine === undefined) return undefined
     const candidates = [...this.own].filter(([id, other]) => id !== sessionId && (other.origin === 'user' || other.origin === 'agent')
       && sameCopy(other, mine) && other.bound_at > mine.bound_at)
-    if (candidates.length === 0) return undefined
+    const writer = readWriter(mine)
+    let latest: TakeOver | undefined = writer === undefined || this.own.has(writer.session) || this.last.has(writer.session) || writer.bound_at <= mine.bound_at
+      ? undefined : { root: writer.session, session: writer.session, bound_at: writer.bound_at, elsewhere: true }
     const root = this.rootOf(sessionId)
-    let latest: TakeOver | undefined
     for (const [id, other] of candidates) {
       await this.resolve(id, undefined, 0)
       const effective = this.bindingFor(id)
@@ -1455,18 +1533,27 @@ export class DesignBindings {
 
   /** Record a Session's own binding (persisted). */
   bind(sessionId: string, binding: DesignBinding): void {
+    this.refresh()
     this.own.set(sessionId, binding)
+    this.mine.own.add(sessionId)
+    this.mine.choices.add(sessionId) // settled by the caller, which still asks what was pending
     if (binding.origin !== 'inherited') this.remember(sessionId, binding)
     // Helpers below it that hold a variant of another design are stale now: they follow this binding again.
     for (const [id, own] of [...this.own]) {
-      if (id !== sessionId && !sameDesign(own, binding) && this.descendsFrom(id, sessionId)) this.own.delete(id)
+      if (id !== sessionId && !sameDesign(own, binding) && this.descendsFrom(id, sessionId)) {
+        this.own.delete(id)
+        this.mine.own.add(id)
+      }
     }
     this.resolved.add(sessionId)
     this.save()
   }
 
   /** Every Session with a binding of its own. */
-  entries(): IterableIterator<[string, DesignBinding]> { return this.own.entries() }
+  entries(): IterableIterator<[string, DesignBinding]> {
+    this.refresh()
+    return this.own.entries()
+  }
 
   /** `<workspace>/.os-optics/designs/<id>`. */
   designDirOf(binding: DesignBinding): string { return designDir(binding.workspace, binding.design) }
@@ -2786,6 +2873,7 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
     }
   }
   deps.store.bind(sessionId, binding)
+  recordWriter(sessionId, binding, before) // not in `bind`: an import binds, too, as long ago as the older folder did
   try {
     deps.switched?.({ sessionId, before, after: binding, origin, unanswered: options.unanswered === true,
                       ...(options.placeholder === true ? { placeholder: true } : {}) })
@@ -3686,48 +3774,27 @@ export const TOOL_PARAMETERS = {
 export const TOOL_DESCRIPTION = 'The requirement this conversation works on, and its solution. A requirement is what is to be '
   + 'designed (a short name and the full statement); it owns one design tree. A solution is a named line of development '
   + 'answering it, with its own working folder; a node is one recorded state of a solution. Every Kit, Engine and '
-  + 'workspace-script command you run already works in the bound requirement and writes the bound solution (the runtime '
-  + 'sets DSH_OSO_DESIGN_*; never set them yourself) and runs in the solution\'s working folder (binding.working_folder, '
-  + 'also DSH_OSO_DESIGN_DIR; scripts/ is linked there): leave the shell workdir out and write files only inside that '
-  + 'folder. Reading the tree: a bare `os-optics-kit node log`, `HEAD` and `HEAD~n` mean your bound solution\'s own '
-  + 'line (before its first node: the node it starts from and that node\'s ancestors, which belong to the solution it was '
-  + 'started from; nothing when it starts from the requirement); name another solution to read it (`node log <solution>`). '
-  + 'Bind before the first write: in a workspace that already has requirements the writes of an unbound '
-  + 'conversation are refused with the list until its lead has chosen (file reads and the lookups the refusal names are '
-  + 'not; any other shell command counts as a write); in an empty workspace the first '
-  + 'write registers a requirement named from the user\'s first message. Answering a question needs no requirement. '
-  + 'Actions: current; list (the workspace\'s '
-  + 'requirements: name, statement, status); new {name, statement, solution?} (always a new requirement, even for a '
-  + 'familiar statement; you name it and record the statement in full); continue {requirement | query, solution?} (an '
-  + 'existing requirement the user means; without "solution" you get the solution you last worked on there, else the '
-  + 'chosen or most recently changed one, and when another conversation is working on that solution right now you get a '
-  + 'new solution of your own started from its newest node, as the answer says; when several requirements match nothing '
-  + 'is bound and you get the candidates: in User-Directed mode ask the user one short question, in Autonomous mode '
-  + 'continue the one the user means by its id, or start a new one when the user means none of them); solution '
-  + '{solution?, from?} (start a new solution of the bound requirement from "requirement", from "current" or from a node '
-  + 'id, or return to an existing one by its name; a taken name comes back with a suffix; one solution has one writer at a '
-  + 'time); derive {source, name, statement?} (a new requirement built on another one or on "legacy", the workspace\'s '
-  + 'History, keeping provenance); rename {name?, statement?, requirement?} (correct the name or the statement; an '
-  + 'earlier statement is kept as a dated revision); show {requirement?} (read-only summary, solutions and newest node; '
-  + 'never changes the binding).'
+  + 'workspace-script command you run already works in the bound requirement, writes the bound solution and runs in its '
+  + 'working folder (binding.working_folder, also DSH_OSO_DESIGN_DIR; never set DSH_OSO_DESIGN_* yourself): leave the '
+  + 'shell workdir out and write files only inside that folder. Reading the tree: a bare `os-optics-kit node log`, `HEAD` '
+  + 'and `HEAD~n` mean your bound solution\'s own line (before its first node: the line it was started from, nothing when '
+  + 'it starts from the requirement); name another solution to read it (`node log <solution>`). '
+  + 'Bind before the first write: in a workspace that already has requirements an unbound conversation can read but not '
+  + 'write until its lead has chosen; in an empty one the first write registers a requirement named from the user\'s first '
+  + 'message. Answering a question needs no requirement. '
+  + 'Actions: current; list (the workspace\'s requirements); show {requirement?} (statement, solutions and newest node; '
+  + 'never changes the binding); new {name, statement, solution?} (always a new requirement, even for a familiar '
+  + 'statement); continue {requirement | query, solution?} (an existing requirement the user means; without "solution" you '
+  + 'get the solution you last worked on there, else the chosen or most recently changed one, or a new one of your own from '
+  + 'its newest node while another conversation works on it; when several requirements match nothing is bound and you get '
+  + 'the candidates: in User-Directed mode ask the user one short question, in Autonomous mode continue the one the user '
+  + 'means by its id, or start a new one when the user means none of them); solution {solution?, from?} (start a new '
+  + 'solution of the bound requirement, or without "from" return to an existing one by its name; with "from" a taken name '
+  + 'gets a suffix; one solution has one writer at a time); derive {source, name, statement?} (a new requirement built on another one or '
+  + 'on the History, keeping provenance); rename {name?, statement?, requirement?} (an earlier statement is kept as a '
+  + 'dated revision).'
 
-/** The alias tool's parameters: the same, plus the earlier action and parameter names. */
-export const ALIAS_PARAMETERS = {
-  type: 'object',
-  properties: {
-    ...TOOL_PARAMETERS.properties,
-    action: { type: 'string', enum: [...ACCEPTED_ACTIONS], description: 'What to do (variant: the earlier name of solution with from "current").' },
-    design: { type: 'string', description: 'Earlier name of requirement.' },
-    title: { type: 'string', description: 'Earlier name of name (new/derive).' },
-    spec: { type: 'string', description: 'Earlier name of statement.' },
-    base: { type: 'string', description: 'Earlier name of from (a node id).' },
-  },
-  required: ['action'],
-} as const
-
-export const ALIAS_DESCRIPTION = `Earlier name of the \`${REQUIREMENT_TOOL}\` tool, kept for one release: the same actions and `
-  + `answers. Use \`${REQUIREMENT_TOOL}\`.`
-
+/** The earlier names of a parameter are still read: an older conversation may repeat its own calls. */
 const ARGUMENT_NAMES = ['requirement', 'design', 'query', 'name', 'title', 'statement', 'spec', 'solution', 'from', 'base', 'source'] as const
 
 function argsOf(args: unknown): ActionRequest | string {
@@ -3919,7 +3986,7 @@ export function kitLogHead(stdout: string): HeadNode | undefined {
 }
 
 /**
- * Register the store, the gate, the `requirement` tool (and its alias `design`), the session context and the route.
+ * Register the store, the gate, the `requirement` tool, the session context and the route.
  * @param ctx - the plugin's Host context.
  * @param env - the Host environment (`OS_OPTICS_DATA_DIR`).
  */
@@ -4537,8 +4604,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     prompt.context({ name: FOLDER_CONTEXT, order, interpolate: false, text: context => contextText(context.agent) })
   })
 
-  // The model tool, under its name `requirement` and its earlier name `design` (the same actions; what the model reads
-  // of an answer is `toolDocument`, in the words Requirement, Solution and Node).
+  // The model tool. What the model reads of an answer is `toolDocument`, in the words Requirement, Solution and Node.
   ctx.inject(['tools'], (child) => {
     const execute = async (args: unknown, exec: ExecutionLike): Promise<unknown> => {
       const agent = exec.agent
@@ -4550,8 +4616,6 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       return runAction(deps, callerOf(agent), parsed, 'agent')
     }
     const render = (_args: unknown, value: unknown): { type: 'text'; text: string }[] => [{ type: 'text', text: JSON.stringify(toolDocument(value)) }]
-    child.tools.register({ name: DESIGN_TOOL, description: ALIAS_DESCRIPTION, parameters: ALIAS_PARAMETERS as unknown as Record<string, unknown>,
-                           output: { schema: {}, render }, execute })
     child.tools.register({ name: REQUIREMENT_TOOL, description: TOOL_DESCRIPTION, parameters: TOOL_PARAMETERS as unknown as Record<string, unknown>,
                            output: { schema: {}, render }, execute })
   })
