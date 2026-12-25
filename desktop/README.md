@@ -162,9 +162,9 @@ names and emoji arrive exactly. Other output and unknown kinds are ignored.
 9. When the launcher ends while the app runs, main starts it again with the same command (patch 30). It stops a Viewer
    the ended one left behind and starts a new one, which the workbench finds as it finds any restarted Viewer; the Host
    keeps running with the environment of the first start. A launcher that ends again within a minute of its start is
-   retried up to five times in a row, over about a minute and a half. With an in-app import or its undo pending the
-   launcher stays off, because it would carry the import out under the running Host; both wait for the app's next
-   start.
+   retried up to five times in a row, over about a minute and a half, and a quit waits at most 10 s for one that is
+   starting. With an in-app import or its undo pending the launcher stays off, because it would carry the import out
+   under the running Host; both wait for the app's next start.
 
 Supervisor output is logged to `<userData>/logs/supervisor.log`, and plugin installation to
 `<userData>/logs/plugin-install.log`. The renderer origin stays `dsh-app://app` (standard, secure), and the launcher

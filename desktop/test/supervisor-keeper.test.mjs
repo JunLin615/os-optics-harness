@@ -97,6 +97,32 @@ test('a quit during the pause starts nothing; one during a start waits and stops
   assert.equal(starting.started[0].stops, 1)
 })
 
+test('a quit waits for the launcher that starts now, also when the one before ended at once', { skip }, async (t) => {
+  let ready
+  const { keeper, first, started } = await keeperOf(t, (next) => {
+    if (started.length === 1) { next.end(); return Promise.resolve(next) }
+    return new Promise((resolve) => { ready = () => { resolve(next) } })
+  })
+  first.end()
+  await settle()
+  assert.equal(started.length, 2)
+  const stopped = keeper.stop()
+  ready()
+  await stopped
+  assert.equal(started[1].stops, 1)
+})
+
+test('a launcher that hangs while starting does not hold the quit', { skip }, async (t) => {
+  const { keeper, first, started } = await keeperOf(t, () => new Promise(() => {}), { startWaitMs: 1 })
+  first.end()
+  await settle()
+  assert.equal(started.length, 1)
+  let stopped = false
+  void keeper.stop().then(() => { stopped = true })
+  await settle()
+  assert.equal(stopped, true)
+})
+
 test('with an import pending the launcher stays off: it would import under the running Host', { skip }, async (t) => {
   const { first, started, data, log } = await keeperOf(t)
   mkdirSync(join(data, 'oso', 'run'), { recursive: true })
