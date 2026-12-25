@@ -31,6 +31,8 @@ export type DesignBindingView =
     readonly binding?: DesignBinding | undefined
     /** The bound requirement's summary. */
     readonly design?: DesignSummary | undefined
+    /** The bound requirement is not in its workspace (the project folder is gone, or another one is in its place). */
+    readonly lost?: true | undefined
     /** The workspace's requirements from the last `list` (absent until asked). */
     readonly designs?: readonly DesignSummary[] | undefined
     /** An action is in flight. */
@@ -131,6 +133,7 @@ export type BindingReply =
     readonly design: DesignSummary | undefined
     readonly designs: readonly DesignSummary[] | undefined
     readonly choice: RequirementChoice | undefined
+    readonly lost?: true
   }
   | {
     readonly kind: 'error'
@@ -168,7 +171,8 @@ export function parseBindingReply(body: unknown): Extract<BindingReply, { kind: 
   const asked = isObject(body.choice) ? { refusals: count(body.choice.refusals), limit: count(body.choice.limit) } : undefined
   // A pending choice belongs to a conversation without a requirement only.
   const choice = binding === undefined && asked?.refusals !== undefined && asked.limit !== undefined ? { refusals: asked.refusals, limit: asked.limit } : undefined
-  return { kind: 'answer', action: body.kind as DesignBindingAction, rootSessionId: body.rootSessionId, binding, design, designs, choice }
+  return { kind: 'answer', action: body.kind as DesignBindingAction, rootSessionId: body.rootSessionId, binding, design, designs, choice,
+           ...(binding !== undefined && body.lost === true ? { lost: true as const } : {}) }
 }
 
 async function call(fetcher: typeof fetch, request: Record<string, unknown>): Promise<BindingReply> {
@@ -276,6 +280,7 @@ export function bindDesignBinding(deps: DesignBindingDeps, target: Cell<DesignBi
       browsing: sameDesign ? current?.browsing ?? false : false,
       ...(switched === undefined ? {} : { switched }),
       ...(reply.choice === undefined ? {} : { choice: reply.choice }),
+      ...(reply.lost === undefined ? {} : { lost: reply.lost }),
     }
   }
   const refresh = async (): Promise<void> => {

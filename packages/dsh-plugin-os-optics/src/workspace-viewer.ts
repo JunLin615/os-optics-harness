@@ -254,7 +254,9 @@ interface FetchRoute {
 interface WorkspaceFace { readonly id: string; readonly path: string }
 interface RegistryFace {
   get(id: string): WorkspaceFace | undefined
+  /** Rejects when the folder is not there. */
   resolveByPath(path: string): Promise<WorkspaceFace | undefined>
+  list?(): readonly WorkspaceFace[]
 }
 interface Child {
   connection: { fetch: { register(route: FetchRoute): () => Promise<void> } }
@@ -275,9 +277,11 @@ const json = (status: number, body: unknown): Response => Response.json(body, { 
  * @param leases - the list keeper.
  * @param registry - the runtime's workspace list, when available.
  * @param request - the request.
+ * @param lost - whether a workspace folder no longer holds the work of its conversations.
  * @returns the response.
  */
-export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace | undefined, request: Request): Promise<Response> {
+export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace | undefined, request: Request,
+  lost: (workspace: string) => boolean = () => false): Promise<Response> {
   let b: unknown
   try { b = await request.json() } catch { return json(400, { error: 'bad-request' }) }
   const body = b as { workspace_path?: unknown; holder?: unknown; want?: unknown; retry?: unknown } | null
@@ -287,14 +291,26 @@ export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace
     return json(400, { error: 'bad-request' })
   }
   if (registry === undefined) return json(409, { error: 'unavailable' })
+  const asked = body.workspace_path
   let workspace: WorkspaceFace | undefined
-  try { workspace = await registry.resolveByPath(body.workspace_path) } catch { workspace = undefined }
+  let missing = false
+  try { workspace = await registry.resolveByPath(asked) } catch {
+    workspace = registry.list?.().find(w => typeof w?.path === 'string' && samePlace(w.path, asked, process.platform === 'win32'))
+    missing = true
+  }
   if (workspace === undefined || typeof workspace.path !== 'string' || !isAbsolute(workspace.path) || typeof workspace.id !== 'string') {
     return json(404, { error: 'unknown-workspace' })
   }
   const path = resolve(workspace.path)
   // The OS Optics workspace has the launcher's own Viewer: it never takes one of the project slots.
   if (body.want && leases.answer(path).state === 'startup') return json(200, leases.answer(path))
+  // A project folder that is gone, or that is there without its designs (made again empty, another one in its place), is
+  // not listed: its Viewer would fill it with an empty store and say nothing about where the designs are.
+  if (body.want && (missing || lost(path))) {
+    leases.release(path, body.holder)
+    const answer = leases.answer(path)
+    return json(200, answer.service === 'none' ? answer : { service: 'running', state: 'refused', code: 'PROJECT_MISSING' } satisfies ProjectViewerAnswer)
+  }
   if (body.want && body.retry === true) leases.retry(workspace.id, path, body.holder)
   else if (body.want) leases.want(workspace.id, path, body.holder)
   else leases.release(path, body.holder)
@@ -305,9 +321,11 @@ export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace
  * Install the route and the list keeper.
  * @param ctx - the plugin's Host context.
  * @param env - the Host environment (`OS_OPTICS_DATA_DIR`).
+ * @param lost - whether a workspace folder no longer holds the work of its conversations.
  * @returns the list keeper.
  */
-export function installWorkspaceViewer(ctx: WorkspaceViewerHostContext, env: Readonly<Record<string, string | undefined>>): ProjectLeases {
+export function installWorkspaceViewer(ctx: WorkspaceViewerHostContext, env: Readonly<Record<string, string | undefined>>,
+  lost?: (workspace: string) => boolean): ProjectLeases {
   let registry: RegistryFace | undefined
   const leases = new ProjectLeases({
     dataDir: importEnv(env).dataDir,
@@ -336,7 +354,7 @@ export function installWorkspaceViewer(ctx: WorkspaceViewerHostContext, env: Rea
         path: WORKSPACE_VIEWER_PATH,
         methods: ['POST'],
         requestBody: 'buffered',
-        fetch: request => leaseRequest(leases, registry, request),
+        fetch: request => leaseRequest(leases, registry, request, lost),
       })
       return () => { void dispose() }
     })

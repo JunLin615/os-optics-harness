@@ -13,13 +13,13 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   BINDINGS_FILE, DENIAL_INFO_NAME, DesignBindings, copyWorkingFiles, designDir, ensureLinks, freeWorkdir, insideFolder,
-  installDesignBinding, kitSeeder, linkType, listDesigns, patchPaths, readDesign, readOnlyCommand, realExisting, runAction,
+  installDesignBinding, kitSeeder, linkType, listDesigns, patchPaths, readDesign, readOnlyCommand, realExisting, runAction, workspaceLost,
   scopeViolation, writtenPaths, FOLDER_CONTEXT, type ActionDeps, type ActionResult, type Caller, type DesignSeeder, type LinkMaker,
 } from '../../src/design-binding.ts'
 import { scriptRunner } from '../support/script-runner.ts'
@@ -594,6 +594,39 @@ test('DESIGN_UNAVAILABLE: a regular file named designs refuses the first write; 
   assert.ok(reason.includes(join(ws2, 'designs')), reason)
   assert.equal(existsSync(dir), false)
   assert.equal(readFileSync(join(ws2, 'designs'), 'utf8'), 'x')
+})
+
+test('a project folder that is gone: the next write says so, makes nothing in its place, and goes on once it is back', async () => {
+  const root = tmp()
+  const ws = join(root, 'My 项目')
+  mkdirSync(ws)
+  const h = host()
+  const lead = h.addAgent('S-lead', ws)
+  const { binding } = await h.design(lead, { action: 'new', title: 'Expander', spec: '' })
+  const status = async (): Promise<Record<string, any>> => (await h.post({ action: 'status', rootSessionId: 'S-lead' })).body
+  assert.deepEqual([(await status()).lost, workspaceLost(h.store, ws)], [undefined, false])
+  renameSync(ws, join(root, 'moved'))
+  for (const inPlace of ['nothing', 'the empty folder a new conversation makes']) {
+    if (inPlace !== 'nothing') mkdirSync(ws)
+    for (const [name, args] of [['write', { file_path: 'project.json', content: '{}' }], ['bash', { command: 'touch x' }]] as const) {
+      const reason = denied(await h.call(lead, name, args), 'DESIGN_UNAVAILABLE')
+      assert.ok(reason.includes(`is not at ${ws}:`) && reason.includes('moved, renamed, deleted or replaced') && reason.includes('Nothing ran'), reason)
+    }
+    const said = await status()
+    assert.deepEqual([said.lost, said.binding.design, said.design], [true, binding.design, undefined], inPlace)
+    assert.equal(workspaceLost(h.store, ws), true)
+    assert.deepEqual(existsSync(ws) ? readdirSync(ws) : [], [], inPlace)
+  }
+  // At its new place, a new conversation continues the requirement.
+  const there = h.addAgent('S-there', join(root, 'moved'))
+  const moved = await h.design(there, { action: 'continue', design: binding.design })
+  assert.ok(moved.binding.dir.startsWith(join(root, 'moved', 'designs')), moved.binding.dir)
+  allowed(await h.call(there, 'write', { file_path: 'project.json', content: '{}' }))
+  rmSync(ws, { recursive: true })
+  renameSync(join(root, 'moved'), ws)
+  allowed(await h.call(lead, 'write', { file_path: 'project.json', content: '{}' }))
+  const back = await status()
+  assert.deepEqual([back.lost, back.design.title, workspaceLost(h.store, ws)], [undefined, 'Expander', false])
 })
 
 test('two conversations at once: separate folders; each is kept out of the other\'s', async () => {
