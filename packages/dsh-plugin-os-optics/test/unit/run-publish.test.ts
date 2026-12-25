@@ -163,8 +163,6 @@ test('bash: runs behind other words, continued lines, here-documents, comments, 
     "# don't overwrite the earlier run; os-optics project run x.json --out-dir y\nos-optics project run p.json --out-dir r # it's done",
     '# as before \\\nos-optics project run p.json --out-dir r',
     'OUT=r; os-optics project run p.json --out-dir "$OUT"',
-    'OUT=a; [ -d x ] && OUT=r; os-optics project run p.json --out-dir "$OUT"',
-    'if [ -d x ]; then OUT=a; else OUT=r; fi; os-optics project run p.json --out-dir "$OUT"',
     'export BASE=/w OUT=r && os-optics project run ${BASE}/p.json --out-dir "$BASE/$OUT"',
     'PY=/v/bin/python; $PY -m os_optics project run p.json --out-dir "$PWD/r"',
     '"$HOME/v/bin/os-optics" project run p.json --out-dir r',
@@ -188,6 +186,21 @@ test('bash: runs behind other words, continued lines, here-documents, comments, 
   }
   assert.deepEqual(sh('for a in x y; do for b in 1 2; do os-optics project run p.json --out-dir $a$b; done; done; os-optics project run p.json --out-dir z')
     .map(r => r.runDir), ['/w/x1', '/w/x2', '/w/y1', '/w/y2', '/w/z'])
+  // A branch may not be taken: the last value first, then each earlier one as a guess, unless the line names that folder itself.
+  const engine = 'os-optics project run "$P.json" --out-dir "$OUT"'
+  for (const [command, named, guesses] of [
+    [`P=p OUT=a; [ -d x ] && OUT=r; ${engine}`, ['r p'], ['a p']],
+    [`P=p; if [ -d x ]; then OUT=a; else OUT=r; fi; ${engine}`, ['r p'], ['a p']],
+    [`P=p; B=a; [ -d x ] && B=b; OUT=$B/r; ${engine}`, ['b/r p'], ['a/r p']],
+    [`P=p OUT=a; [ -d x ] && { P=q; OUT=b; }; ${engine}`, ['b q'], ['a p']],
+    [`P=p OUT=a; ${engine}; P=q OUT=b; ${engine}`, ['a p', 'b q'], []],
+    [`P=p OUT=a; P=q OUT=b; ${engine}; P=s OUT=a; ${engine}`, ['b q', 'a s'], []],
+    [`P=p; for n in 1 2; do OUT=r$n; ${engine}; done`, ['r1 p', 'r2 p'], []],
+    [`P=p; ${Array.from({ length: 40 }, (_, i) => `OUT=a${i}`).join('; ')}; ${engine}`, ['a39 p'], [38, 37, 36, 35, 34, 33, 32].map(i => `a${i} p`)],
+  ] as const) {
+    const told = sh(command).map(r => ({ text: `${r.runDir.slice(3)} ${r.project!.slice(3, -5)}`, guess: r.guess === true }))
+    assert.deepEqual([told.filter(r => !r.guess), told.filter(r => r.guess)].map(rs => rs.map(r => r.text)), [named, guesses], command.slice(0, 200))
+  }
   // Many runs on one line.
   assert.equal(sh(Array.from({ length: 20 }, (_, i) => `os-optics project run p${i}.json --progress none --out-dir r${i} > r${i}.log 2>&1`).join('\n')).length, 20)
   // A folder the line does not show names no run, nor does text that is no command.
@@ -468,6 +481,23 @@ test('one failed run of a line does not hide the others', async () => {
 })
 
 // ---- which calls are handed over: fresh manifests, exit codes, contracts, cancellation, working folders, bindings
+
+test('a branch that was not taken: the folder the call wrote is published, never an old run of the other one', async () => {
+  const p = publisherIn()
+  const [a, b] = [join(p.ws, 'a'), join(p.ws, 'b')]
+  const command = 'OUT=a; [ -d x ] && OUT=b; os-optics project run p.json --out-dir $OUT'
+  writeRun(b)
+  await p.run(command, { during: () => writeRun(a) })
+  await p.run(command, { exit: 1, during: () => writeRun(a) })
+  writeRun(a)
+  await p.run(command, { during: () => writeRun(b) })
+  assert.deepEqual(handed(p.dir), [a, a, b])
+  // It is still a line with one run: a real error publishes nothing, nor does a call whose folders were not seen before it.
+  await p.run(command, { exit: 3, during: () => writeRun(a) })
+  await p.call(command)
+  await p.publisher.idle()
+  assert.deepEqual(handed(p.dir), [a, a, b, b])
+})
 
 test('a target missed (exit 1) or undetermined (exit 2) by a completed calculation is published; the run is fresh', async () => {
   const p = publisherIn()

@@ -6,15 +6,17 @@
  * substitutions, and `for X in a b c; do ...; done` (also `{1..5}` and `$(seq 1 5)`), once per value. A word whose value
  * the line does not show holds {@link UNKNOWN}.
  *
- * A variable that only one branch sets (`[ -d x ] && OUT=b`) keeps the last value written, unlike in
- * `team-control/shell-rules.ts`, which must not allow a command on a guess. Here a wrong guess shows nothing (the folder
- * must hold a run that this very call wrote), while an unknown value would hide the run whenever the guess is right.
+ * Which branch runs cannot be told (`OUT=a; [ -d x ] && OUT=b`). A command is visited with the last values written, then
+ * with each earlier one as a guess. (`team-control/shell-rules.ts` must not allow a command on a guess, and does not.)
+ * Here a wrong guess shows nothing: the folder must hold a run that this very call wrote.
  */
 import { ASSIGNMENT, MAX_TOKENS, VARIABLE_MARK, tokenize } from './command-line.ts'
 import { MAX_VALUE_CHARS, UNKNOWN } from './powershell-line.ts'
 
 /** Values of one `for` that are followed. */
 const MAX_VALUES = 64
+/** Values of one variable that are kept, the last one included. */
+const MAX_HELD = 8
 /** Commands visited per line, loops included. */
 const MAX_VISITS = 4096
 const MAX_DEPTH = 4
@@ -27,8 +29,8 @@ const MARKED = new RegExp(`${VARIABLE_MARK}(\\w+)${VARIABLE_MARK}`, 'g')
 interface Command { readonly words: string[]; readonly starts: number[]; readonly ends: number[]; readonly inner: string[] }
 type Item = Command | '(' | ')'
 
-/** What the line has set so far. `folder`: where it stands (`$PWD`; {@link UNKNOWN} once it cannot be told). */
-export interface BashState { folder: string; readonly variables: Map<string, string> }
+/** `folder`: where the line stands (`$PWD`; {@link UNKNOWN} once it cannot be told). */
+export interface BashState { folder: string }
 
 function commandsOf(line: string): Item[] {
   const { tokens, truncated } = tokenize(line, MAX_TOKENS, true)
@@ -87,13 +89,23 @@ export function listValues(known: string): string[] {
 
 /**
  * Visit each command of `line` in the order it is written.
- * @param visit - gets the command's words and where they stand in the line; it may move `state.folder`.
+ * @param visit - gets the command's words and where they stand in the line; it may move `state.folder`. `guess`: the same
+ * command again, with earlier values of its variables.
  */
 export function bashCommands(line: string, state: BashState,
-                             visit: (command: { words: string[]; starts: number[]; ends: number[] }) => void): void {
+                             visit: (command: { words: string[]; starts: number[]; ends: number[] }, guess: boolean) => void): void {
   let left = MAX_VISITS
-  const value = (word: string): string =>
-    word.replace(MARKED, (_, name: string) => (name === 'PWD' ? state.folder : state.variables.get(name) ?? UNKNOWN))
+  /** What the line has set so far: the values of each variable, the last one first. */
+  const variables = new Map<string, readonly string[]>()
+  /** @param back - 0 for the last value of each variable, n for the nth before it (its last one, when it has no such). */
+  const value = (word: string, back = 0): string => word.replace(MARKED, (_, name: string) => {
+    if (name === 'PWD') return state.folder
+    const held = variables.get(name)
+    return held?.[back] ?? held?.[0] ?? UNKNOWN
+  })
+  /** How many values the variables in `words` have at most. */
+  const choices = (words: readonly string[]): number =>
+    Math.max(1, ...words.flatMap(word => [...word.matchAll(MARKED)].map(([, name]) => variables.get(name!)?.length ?? 1)))
   /** The values of one word of a `for` list. */
   const values = (word: string, inner: readonly string[]): string[] => {
     const known = value(word)
@@ -121,7 +133,7 @@ export function bashCommands(line: string, state: BashState,
         if (words[0] === 'for' && words[2] === 'in') {
           const end = Math.min(to, loopEnd(items, i))
           for (const each of words.slice(3).flatMap(word => values(word, item.inner)).slice(0, MAX_VALUES)) {
-            state.variables.set(words[1]!, each)
+            variables.set(words[1]!, [each])
             walk(i + 1, end)
           }
           i = end
@@ -130,12 +142,14 @@ export function bashCommands(line: string, state: BashState,
         const set = DECLARES.has(words[0]!) ? words.slice(1).filter(word => !word.startsWith('-')) : words
         if (set.every(word => ASSIGNMENT.test(word))) {
           for (const word of set) {
-            const held = value(word.slice(word.indexOf('=') + 1))
-            state.variables.set(word.slice(0, word.indexOf('=')), held.length > MAX_VALUE_CHARS ? UNKNOWN : held)
+            const [name, text] = [word.slice(0, word.indexOf('=')), word.slice(word.indexOf('=') + 1)]
+            const now = Array.from({ length: choices([text]) }, (_, back) => value(text, back)).map(held => (held.length > MAX_VALUE_CHARS ? UNKNOWN : held))
+            variables.set(name, [...new Set([...now, ...variables.get(name) ?? []])].slice(0, MAX_HELD))
           }
           continue
         }
-        visit({ words: words.map(value), starts: item.starts.slice(skip), ends: item.ends.slice(skip) })
+        const [starts, ends] = [item.starts.slice(skip), item.ends.slice(skip)]
+        for (let back = 0, n = choices(words); back < n; back++) visit({ words: words.map(word => value(word, back)), starts, ends }, back > 0)
       }
     }
     walk(0, items.length)
@@ -143,11 +157,11 @@ export function bashCommands(line: string, state: BashState,
   /** `$(...)` runs before its command, in a shell of its own. */
   const substitution = (text: string, depth: number): void => {
     const folder = state.folder
-    const variables = [...state.variables]
+    const before = [...variables]
     read(text, depth)
     state.folder = folder
-    state.variables.clear()
-    for (const [name, held] of variables) state.variables.set(name, held)
+    variables.clear()
+    for (const [name, held] of before) variables.set(name, held)
   }
   read(line, 0)
 }
