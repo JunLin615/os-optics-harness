@@ -1182,11 +1182,11 @@ export async function findOnPath(command: string, path: string | undefined, plat
 export const PACKAGED_ROOT_ENV = 'OS_OPTICS_ROOT'
 /**
  * The packaged Kit on Windows: the bundle's Python and these arguments, exactly as the bundle's own
- * `bin\os-optics-kit.cmd` runs it (os-optics-agent `tools/oso_bundle.py` WINDOWS_WRAPPER). The `.cmd` itself cannot be
- * started without cmd.exe, and the bundle ships no `.exe` launcher (pip's are removed: they embed absolute paths).
+ * `bin\os-optics-kit.cmd` and `.exe` run it (os-optics-agent `tools/oso_bundle.py` WINDOWS_WRAPPER). `-X utf8`: output
+ * read here is UTF-8, not the system's ANSI code page.
  */
 export const PACKAGED_WINDOWS_PYTHON = ['runtime', 'python', 'python.exe'] as const
-export const PACKAGED_KIT_PREFIX: readonly string[] = Object.freeze(['-s', '-P', '-m', 'os_optics_kit'])
+export const PACKAGED_KIT_PREFIX: readonly string[] = Object.freeze(['-X', 'utf8', '-s', '-P', '-m', 'os_optics_kit'])
 /** The packaged Kit on POSIX: the bundle's own wrapper script (it sets up its Python environment itself). */
 export const PACKAGED_POSIX_WRAPPER = ['bin', 'os-optics-kit'] as const
 
@@ -1228,7 +1228,7 @@ function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platfor
  *
  * - In the packaged app (`OS_OPTICS_ROOT` set by the OS Optics launcher) only the app's own Kit is used; PATH is never
  *   searched, so another Kit installed on the machine cannot answer instead of it. On Windows that is the bundle's
- *   Python with `-s -P -m os_optics_kit` and the environment the bundle's `.cmd` wrapper gives it (no PYTHONHOME or
+ *   Python with `-X utf8 -s -P -m os_optics_kit` and the environment the bundle's `.cmd` wrapper gives it (no PYTHONHOME or
  *   PYTHONPATH; the data-folder defaults it sets when missing), started directly so the arguments never pass through
  *   cmd.exe. On POSIX it is the bundle's `bin/os-optics-kit` wrapper, which does the same itself. When that file is
  *   missing, the answer names it.

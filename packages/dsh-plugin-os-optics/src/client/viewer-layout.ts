@@ -156,6 +156,8 @@ export interface ViewerDocumentRef {
 /** What the workbench last posted, and to which document. */
 export interface PostedLayout extends ViewerDocumentRef {
   readonly layout: ViewerLayout
+  /** A `ready` already named another layout after an earlier post of this one (see {@link nextPost}). */
+  readonly doubted?: boolean
 }
 
 /**
@@ -175,4 +177,29 @@ export function declinedLayout(
   if (posted.url !== visible.url || posted.frameKey !== visible.frameKey || posted.loadSeq !== visible.loadSeq) return undefined
   if (visible.announceSeq <= posted.announceSeq) return undefined
   return visible.layout === posted.layout ? undefined : visible.layout
+}
+
+/**
+ * What to remember of the next post, and the Viewer's own layout once it is certain. One differing `ready` proves
+ * nothing: a Viewer that is being challenged again ignores the layout sent meanwhile, and a `ready` can cross it. The
+ * workbench posts again after each `ready`, so a Viewer that names another layout after that too keeps its own.
+ * @param posted - the last post, if any.
+ * @param doc - the visible Viewer's document and its last echoed layout.
+ * @param layout - the layout about to be posted.
+ * @returns the post to remember, and the layout the Viewer kept, if it did.
+ */
+export function nextPost(
+  posted: PostedLayout | undefined,
+  doc: ViewerDocumentRef & { readonly layout: ViewerLayout | undefined },
+  layout: ViewerLayout,
+): { readonly post: PostedLayout; readonly kept: ViewerLayout | undefined } {
+  const other = declinedLayout(posted, doc)
+  const same = posted !== undefined && posted.layout === layout && posted.url === doc.url
+    && posted.frameKey === doc.frameKey && posted.loadSeq === doc.loadSeq
+  const waiting = same && posted.doubted === true && posted.announceSeq === doc.announceSeq
+  const { url, frameKey, loadSeq, announceSeq } = doc
+  return {
+    post: { url, frameKey, loadSeq, announceSeq, layout, doubted: waiting || (same && other !== undefined) },
+    kept: same && posted.doubted === true ? other : undefined,
+  }
 }

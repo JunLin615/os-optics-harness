@@ -254,7 +254,7 @@ test('the Kit\'s Python on Windows: the environment beside the Kit, the packaged
   }
   const win = await resolveKitPython({ env: { OS_OPTICS_ROOT: 'C:\\OS Optics', PATH: '' }, platform: 'win32', exists: async () => true })
   assert.match(win!.file, /python\.exe$/)
-  assert.deepEqual(win?.args, ['-s', '-P'])
+  assert.deepEqual(win?.args, ['-X', 'utf8', '-s', '-P'])
 })
 
 // ---- the publisher, with a stand-in Kit Python that records what it was given

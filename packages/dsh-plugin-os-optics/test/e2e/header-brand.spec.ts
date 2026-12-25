@@ -548,7 +548,11 @@ test.describe('header and Viewer layout', () => {
     await engineering.click()
     await expect.poll(() => layoutsSent().at(-1)).toBe('workspace')
     expect(await shown()).toBe(DEFAULT_VIEWER_LAYOUT)
-    // Until the Viewer says otherwise the switch shows the choice; its next ready names its own layout.
+    // Until the Viewer says otherwise the switch shows the choice. One ready that names another layout may be outdated,
+    // so the choice is sent again; the ready after that settles it.
+    const sent = layoutsSent().length
+    expect(await stub('announce')).toBe(true)
+    await expect.poll(() => layoutsSent().length).toBeGreaterThan(sent)
     expect(await stub('announce')).toBe(true)
     await expect(views).toHaveAttribute('data-os-optics-viewer-layout', DEFAULT_VIEWER_LAYOUT)
     await expect(commandCenter).toHaveAttribute('aria-pressed', 'true')
