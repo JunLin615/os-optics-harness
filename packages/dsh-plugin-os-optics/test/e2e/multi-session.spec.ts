@@ -1,8 +1,10 @@
 /**
  * Multi-session focus. Covers:
- * - overlapping tasks in different workspaces, and on two branches of one
- *   workspace, created with the host's New session and forge New worktree
- *   controls and switched through the host's session rows;
+ * - overlapping tasks in different workspaces, on the main checkout and a
+ *   branch of one workspace, and on two worktree branches of one workspace at
+ *   the same time, created with the host's New session and forge New worktree
+ *   controls (and its branch naming dialog) and switched through the host's
+ *   session rows;
  * - the workbench and its Viewer pool following the focused Session;
  * - drafts surviving focus and layout changes, and cached Viewers returning
  *   as the same iframe;
@@ -330,6 +332,148 @@ test('two branch Sessions of one workspace, made with the host New session and N
   expect(gitOut('status', '--porcelain')).toBe('')
   sessions.main = main
   sessions.feature = feature
+})
+
+test('two worktree branch Sessions, each made with the host New worktree control, run at the same time on one Viewer', async ({ page }) => {
+  const gitOut = (...args: string[]): string => execFileSync('git', args, { cwd: repo.path, encoding: 'utf8' }).trim()
+  const headBefore = `${gitOut('symbolic-ref', 'HEAD')} ${gitOut('rev-parse', 'HEAD')}`
+  const refsBefore = gitOut('for-each-ref', '--format=%(refname) %(objectname)').split('\n')
+  await openWorkbench(page, rt)
+  const workbench = page.locator('[data-os-optics-workbench]')
+  const worktreeToggle = workbench.getByRole('checkbox', { name: 'New worktree' })
+  const baseMenu = workbench.locator('[data-forge-worktree] button[aria-haspopup="menu"]')
+  const running = (id: string): boolean => !rt.sessionTrace(id).some(r => r.type === 'turn/end')
+  /** The branch a Session's first prompt created, from the forge worktree service's own record. */
+  const createdBranch = async (id: string): Promise<{ branch: string; path: string }> => {
+    const trace = await rt.waitForTrace(id, r => r.some(x => x.type === 'turn/start') && r.some(x => x.type === 'plugin:worktree/created'), { timeoutMs: 30_000 })
+    const created = trace.find(r => r.type === 'plugin:worktree/created')
+    return { branch: String(created?.data?.branch ?? ''), path: String(created?.data?.path ?? '') }
+  }
+
+  // Branch one: New session in optics-repo, then the hero's New worktree checkbox with a generated branch name.
+  const one = await newSessionIn(page, repo)
+  await expect(worktreeToggle).toBeVisible()
+  await expect(worktreeToggle).not.toBeChecked()
+  await worktreeToggle.check()
+  await expect(worktreeToggle).toBeChecked()
+  await expect(baseMenu).toContainText('main')
+  await expectVisibleViewer(page, repo)
+  await markFrame(page, repo, 'repo-branches')
+  const repoLoads = loads(repo)
+  await submitBrief(page, 'Tolerance the triplet on branch one. [os-optics-mock-delay:60000] [os-optics-mock-tag:branch-one]')
+  const first = await createdBranch(one)
+  expect(first.branch).toMatch(/^dsh-/)
+  expect(first.path).toContain(`.agents/worktrees/${first.branch}`)
+  await expect(page.locator('[data-os-optics-context]')).toContainText(first.branch)
+  await page.locator('[data-os-optics-chat] [data-composer-input]').click()
+  await page.keyboard.type('Branch one draft: loosen the L3 wedge')
+
+  // Branch two while branch one runs: the same controls, and the base menu's naming dialog names the branch.
+  const two = await newSessionIn(page, repo)
+  expect(two).not.toBe(one)
+  expect(running(one), 'branch one keeps running after it lost focus').toBe(true)
+  expect(await composerText(page)).not.toContain('Branch one draft')
+  await expect(worktreeToggle).toBeVisible()
+  await expect(worktreeToggle).not.toBeChecked()
+  await worktreeToggle.check()
+  await expect(baseMenu).toContainText('main')
+  await baseMenu.click()
+  await page.locator('button[role="menuitem"]:has([data-forge-worktree-name-entry])').click()
+  const naming = page.getByRole('dialog', { name: 'Name the new branch' })
+  await expect(naming).toBeVisible()
+  await naming.getByRole('textbox', { name: 'Branch name' }).fill('optics-doublet-trial')
+  await naming.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(naming).toHaveCount(0)
+  await expect(baseMenu).toContainText('optics-doublet-trial')
+  await submitBrief(page, 'Try a cemented doublet on branch two. [os-optics-mock-delay:60000] [os-optics-mock-tag:branch-two]')
+  const second = await createdBranch(two)
+  expect(second.branch).toBe('optics-doublet-trial')
+  expect(second.path).toContain('.agents/worktrees/optics-doublet-trial')
+  expect(running(one), 'branch one keeps running while branch two starts').toBe(true)
+
+  // The one Viewer, the same iframe with no reload, now in branch two's context.
+  await expectVisibleViewer(page, repo)
+  await expect(page.locator('[data-os-optics-context]')).toContainText(second.branch)
+  expect(await frameMark(page, repo)).toBe('repo-branches')
+  await expect.poll(() => contexts(repo).some(c => c.session_id === two && c.branch === second.branch)).toBe(true)
+  const twoContext = contexts(repo).findLast(c => c.session_id === two)!
+  expect(twoContext.workspace_name).toBe('optics-repo')
+  expect(twoContext.working_directory).toContain(`.agents/worktrees/${second.branch}`)
+  const viewerFrame = await stubFrame(page, repo)
+  await expect.poll(() => viewerFrame.evaluate(() => (window as any).__osViewerStub.context()?.session_id)).toBe(two)
+  // A reply built for branch two's context, delivered only after focus moved to branch one.
+  const lateTwo = await viewerFrame.evaluate(() => (window as any).__osViewerStub.hold('late/branch-two'))
+  await page.locator('[data-os-optics-chat] [data-composer-input]').click()
+  await page.keyboard.type('Branch two draft: check the cement bond')
+  await page.locator('[data-os-optics-mode-button="floating"]').click()
+
+  // Focus branch one through its row while both run: its conversation, its draft, its branch context on the same iframe.
+  expect(running(two), 'branch two is still running when it loses focus').toBe(true)
+  await focusSession(page, repo, one)
+  expect(running(two), 'branch two keeps running after it lost focus').toBe(true)
+  expect(running(one), 'branch one is still running after the focus change').toBe(true)
+  await expectVisibleViewer(page, repo)
+  expect(await frameMark(page, repo)).toBe('repo-branches')
+  await expect(page.locator('[data-os-optics-context]')).toContainText(first.branch)
+  await expect.poll(() => contexts(repo).at(-1)?.session_id).toBe(one)
+  await expect.poll(() => viewerFrame.evaluate(() => (window as any).__osViewerStub.context()?.session_id)).toBe(one)
+  const oneContext = contexts(repo).at(-1)!
+  expect(oneContext.branch).toBe(first.branch)
+  expect(oneContext.working_directory).toContain(`.agents/worktrees/${first.branch}`)
+  expect(oneContext.context_id).not.toBe(twoContext.context_id)
+  await expect.poll(() => composerText(page)).toContain('Branch one draft: loosen the L3 wedge')
+  expect(await composerText(page)).not.toContain('Branch two draft')
+  await expect(workbench).toHaveAttribute('data-presentation', 'floating')
+  const before = (await workbenchProbe(page)).viewer!
+  expect(await viewerFrame.evaluate(t => (window as any).__osViewerStub.release(t), lateTwo)).toBe(true)
+  await expect.poll(async () => (await workbenchProbe(page)).viewer?.rejected['stale-context'] ?? 0).toBe((before.rejected['stale-context'] ?? 0) + 1)
+  expect((await workbenchProbe(page)).viewer?.selection ?? null).toBeNull()
+
+  // Back to branch two while both still run: its draft survived, and the Viewer follows to its branch.
+  await focusSession(page, repo, two)
+  expect(running(one), 'branch one keeps running after it lost focus again').toBe(true)
+  expect(running(two), 'branch two is still running when it is focused again').toBe(true)
+  await expectVisibleViewer(page, repo)
+  expect(await frameMark(page, repo)).toBe('repo-branches')
+  await expect(page.locator('[data-os-optics-context]')).toContainText(second.branch)
+  await expect.poll(() => contexts(repo).at(-1)?.session_id).toBe(two)
+  expect(contexts(repo).at(-1)?.branch).toBe(second.branch)
+  await expect.poll(() => composerText(page)).toContain('Branch two draft: check the cement bond')
+  expect(await composerText(page)).not.toContain('Branch one draft')
+  await page.locator('[data-os-optics-mode-button="docked"]').click()
+  await expect.poll(() => composerText(page)).toContain('Branch two draft: check the cement bond')
+
+  // Both finish, neither interrupted by the focus changes, and they overlapped.
+  rt.mock.release('branch-one')
+  const oneTrace = await rt.waitForTrace(one, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  expect(await workbench.getAttribute('data-session-id')).toBe(two)
+  rt.mock.release('branch-two')
+  const twoTrace = await rt.waitForTrace(two, r => r.some(x => x.type === 'turn/end'), { timeoutMs: 60_000 })
+  for (const t of [oneTrace, twoTrace]) {
+    expect(t.filter(r => r.type === 'turn/end').map(r => r.data?.reason?.kind)).toEqual(['completed'])
+  }
+  expect(turnTime(oneTrace, 'turn/start')).toBeLessThan(turnTime(twoTrace, 'turn/start'))
+  expect(turnTime(twoTrace, 'turn/start')).toBeLessThan(turnTime(oneTrace, 'turn/end'))
+  await expect(page.locator('[data-os-optics-chat]')).toContainText('[task branch-two]')
+  await expect(page.locator('[data-os-optics-chat]')).not.toContainText('[task branch-one]')
+  await focusSession(page, repo, one)
+  await expect(page.locator('[data-os-optics-chat]')).toContainText('[task branch-one]')
+  await expect(page.locator('[data-os-optics-chat]')).not.toContainText('[task branch-two]')
+  await expect(page.locator('[data-composer-input]')).toHaveCount(1)
+  expect(await frameMark(page, repo)).toBe('repo-branches')
+  expect(loads(repo)).toBe(repoLoads)
+  expect((await workbenchProbe(page)).viewer?.pool?.filter(e => e.url === repo.viewer.url)).toHaveLength(1)
+  expect(page.context().pages()).toHaveLength(1)
+
+  // Two worktrees, one per branch; the main checkout and every existing ref stay where they were.
+  const worktrees = gitOut('worktree', 'list', '--porcelain')
+  for (const { branch } of [first, second]) expect(worktrees).toContain(`branch refs/heads/${branch}`)
+  expect(`${gitOut('symbolic-ref', 'HEAD')} ${gitOut('rev-parse', 'HEAD')}`).toBe(headBefore)
+  const refsAfter = gitOut('for-each-ref', '--format=%(refname) %(objectname)').split('\n')
+  const head = headBefore.split(' ')[1]
+  expect(refsAfter.filter(r => !refsBefore.includes(r)).sort()).toEqual([`refs/heads/${first.branch} ${head}`, `refs/heads/${second.branch} ${head}`].sort())
+  expect(refsBefore.filter(r => !refsAfter.includes(r))).toEqual([])
+  expect(gitOut('status', '--porcelain')).toBe('')
 })
 
 test('the pool keeps four Viewers and evicts the least recently used hidden one', async ({ page }) => {
