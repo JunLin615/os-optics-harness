@@ -339,6 +339,9 @@ test('two worktree branch Sessions, each made with the host New worktree control
   const headBefore = `${gitOut('symbolic-ref', 'HEAD')} ${gitOut('rev-parse', 'HEAD')}`
   const refsBefore = gitOut('for-each-ref', '--format=%(refname) %(objectname)').split('\n')
   await openWorkbench(page, rt)
+  // A fresh page may open on a blank Session of optics-repo, the most recent workspace, which the host's New session
+  // in optics-repo would reuse in place; start from the main-checkout Session so branch one's Session is a change of focus.
+  await focusSession(page, repo, sessions.main!)
   const workbench = page.locator('[data-os-optics-workbench]')
   const worktreeToggle = workbench.getByRole('checkbox', { name: 'New worktree' })
   const baseMenu = workbench.locator('[data-forge-worktree] button[aria-haspopup="menu"]')
@@ -369,22 +372,10 @@ test('two worktree branch Sessions, each made with the host New worktree control
   await page.keyboard.type('Branch one draft: loosen the L3 wedge')
 
   // Branch two while branch one runs: the same controls, and the base menu's naming dialog names the branch.
-  // DIAGNOSTIC (CI round 2): how long branch one takes to be listed, and what the page says if New session stays put.
-  const consoleLines: string[] = []
-  page.on('console', m => { if (m.type() === 'warning' || m.type() === 'error') consoleLines.push(`${m.type()}: ${m.text()}`.slice(0, 400)) })
+  // Branch one is listed in its workspace while it runs; the next New session cannot reuse it.
   await expandWorkspace(page, repo)
-  const listedFrom = Date.now()
-  await expect(page.locator(`[data-row-key="session:${one}"]`)).toBeVisible({ timeout: 30_000 })
-  console.log(`[diag] branch one row listed after ${Date.now() - listedFrom} ms`)
-  let two = ''
-  try {
-    two = await newSessionIn(page, repo)
-  } catch (error) {
-    const rows = await page.locator('[data-row-key^="session:"]').evaluateAll(els => els.map(e => `${e.getAttribute('data-row-key')} ${(e.textContent ?? '').slice(0, 60)}`))
-    const notices = await page.locator('[role="alert"], [role="status"]').allTextContents()
-    console.log(`[diag] one=${one}\n[diag] rows=${JSON.stringify(rows)}\n[diag] notices=${JSON.stringify(notices)}\n[diag] console=${JSON.stringify(consoleLines.slice(-20))}\n[diag] dsh log tail:\n${rt.dshLog().split('\n').slice(-60).join('\n')}`)
-    throw error
-  }
+  await expect(page.locator(`[data-row-key="session:${one}"]`)).toBeVisible()
+  const two = await newSessionIn(page, repo)
   expect(two).not.toBe(one)
   expect(running(one), 'branch one keeps running after it lost focus').toBe(true)
   expect(await composerText(page)).not.toContain('Branch one draft')
