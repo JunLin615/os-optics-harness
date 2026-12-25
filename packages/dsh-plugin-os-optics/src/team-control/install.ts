@@ -25,6 +25,7 @@ import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-shell-env'
 import { designBindings, realExisting, writtenPaths } from '../design-binding.ts'
+import { REQUIREMENT_TOOL } from '../design-binding-contract.ts'
 import type { Trial } from '../farema.ts'
 import { canonicalDigest } from './canonical.ts'
 import { capabilitiesOf, trialFor, type Capabilities } from './capabilities.ts'
@@ -78,9 +79,8 @@ const EXTERNAL_TOOLS = /^(?:web_.*|mcp__.*|(?:list|read)_mcp_.*|cua(?:_.*)?)$/
 const MESSAGE_TOOLS: ReadonlySet<string> = new Set(['send_message', 'wait_agent', 'list_agents'])
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'pwsh'])
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch'])
-const REQUIREMENT_TOOLS: ReadonlySet<string> = new Set(['requirement', 'design'])
 /** All that a member without execution has beside the team tools. A tool that is not known here could do somebody else's work. */
-const INSPECTION_TOOLS: ReadonlySet<string> = new Set([...SHELL_TOOLS, ...WRITE_TOOLS, ...REQUIREMENT_TOOLS, ...MESSAGE_TOOLS, 'read', 'read_image', 'glob', 'grep', 'skill',
+const INSPECTION_TOOLS: ReadonlySet<string> = new Set([...SHELL_TOOLS, ...WRITE_TOOLS, REQUIREMENT_TOOL, ...MESSAGE_TOOLS, 'read', 'read_image', 'glob', 'grep', 'skill',
   'todo_write', 'ask_user_question'])
 /** Texts the runtime adds on its own to push a model on. */
 const NUDGES: ReadonlySet<string> = new Set(['repeat-tool-reminder', 'todo-reminder', 'goal', 'tool-goal', 'session-auto-resume'])
@@ -391,7 +391,7 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     if (!INSPECTION_TOOLS.has(name)) return reserved(`${name} is not part of your work in this run.`)
     const { command, action } = (args ?? {}) as { command?: unknown; action?: unknown }
     if (SHELL_TOOLS.has(name)) return inspectionRefusal(typeof command === 'string' ? command : '', { owner, pwsh: name === 'pwsh' })
-    if (REQUIREMENT_TOOLS.has(name) && !['current', 'list', 'show'].includes(String(action))) return reserved('You may only look up requirements in this run.')
+    if (name === REQUIREMENT_TOOL && !['current', 'list', 'show'].includes(String(action))) return reserved('You may only look up requirements in this run.')
     if (!WRITE_TOOLS.has(name)) return undefined
     const paths = writtenPaths(name, args)
     const folder = folders.get(agent.session) ?? '.'

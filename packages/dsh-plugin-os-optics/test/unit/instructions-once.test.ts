@@ -34,10 +34,12 @@ describe('instructionsOnce', () => {
       const messages = [next]
       assert.deepEqual(texts(instructionsOnce(session([...log]), messages)), texts(messages))
     }
-    // The file changed and changed back while the conversation shows the change.
+    // After an update of single files the next baseline is sent in full: the line would stand for more than one message.
     const changed = message('CHANGED', [{ action: 'replace', scope: 'AGENTS.md', digest: 'b' }])
     assert.deepEqual(texts(instructionsOnce(session([first, changed]), [again])), ['RULES'])
-    assert.deepEqual(texts(instructionsOnce(session([first, changed]), [baseline('CHANGED', 'b', 'folder')])), [NOTE])
+    assert.deepEqual(texts(instructionsOnce(session([first, changed]), [baseline('CHANGED', 'b', 'folder')])), ['CHANGED'])
+    const nested = message('NESTED', [{ action: 'set', scope: 'x/AGENTS.md', digest: 'b' }])
+    assert.deepEqual(texts(instructionsOnce(session([first, nested]), [two])), ['TWO'])
   })
 
   test('a compaction that keeps only the line brings the first baseline back, once', () => {
@@ -46,7 +48,7 @@ describe('instructionsOnce', () => {
     assert.deepEqual(texts(instructionsOnce(session(log), [prompt])), ['Go on.'])
     const out = instructionsOnce(session(log, 1), [prompt]) as any[]
     assert.deepEqual(texts(out), ['Go on.', 'RULES'])
-    assert.deepEqual([out[1].source.baselineIdentity, out[1].source.changes], ['folder', first.source.changes])
+    assert.deepEqual(out[1].source, again.source)
     assert.notEqual(out[1].id, first.id)
     const after = session([...log, out[1]], 1)
     assert.deepEqual(texts(instructionsOnce(after, [prompt])), ['Go on.'])

@@ -5,7 +5,7 @@
  * that binds a requirement goes on in its solution's folder (design-binding.ts), so its next step sends every
  * instruction file a second time, with the same content. Here that repeated baseline becomes one line (`NOTE`), with
  * the runtime's record of it as it was, so the runtime goes on comparing the files with what the conversation holds.
- * A baseline that differs in any file goes through unchanged.
+ * A baseline that differs in any file from the last instructions the conversation got goes through unchanged.
  *
  * A compaction may fold the first baseline into its summary and keep the line. The conversation then gets the first
  * baseline again.
@@ -40,15 +40,12 @@ function instructionsAt(session: SessionLike, seq: number): MessageLike | undefi
   return message?.source?.kind === 'agent-instructions' ? message : undefined
 }
 
-/** Whether `baseline` holds the files, with their content, that the conversation holds after the messages `shown`. */
+/** Whether `baseline` holds the files, with their content, of the last instructions in `shown`, themselves a baseline. After
+ *  an update of single files it does not: a later compaction could not bring back all that the line stands for. */
 function repeats(baseline: MessageLike, shown: readonly MessageLike[]): boolean {
-  const files = new Map<string, string | undefined>()
-  for (const { source } of shown) {
-    for (const change of source!.changes ?? []) {
-      if (change.action === 'remove') files.delete(change.scope)
-      else files.set(change.scope, change.digest)
-    }
-  }
+  const last = shown.findLast(message => !isNote(message))
+  if (last === undefined || !isBaseline(last)) return false
+  const files = new Map((last.source!.changes ?? []).map(change => [change.scope, change.digest]))
   const changes = baseline.source!.changes ?? []
   return changes.length === files.size && changes.every(change => change.digest !== undefined && files.get(change.scope) === change.digest)
 }
@@ -56,18 +53,16 @@ function repeats(baseline: MessageLike, shown: readonly MessageLike[]): boolean 
 /** The messages of a step as the conversation gets them. */
 export function instructionsOnce<M extends MessageLike>(session: SessionLike, messages: readonly M[]): readonly M[] {
   const shown = session.surface.nodes.flatMap(seq => instructionsAt(session, seq) ?? [])
-  const full = shown.some(message => isBaseline(message) && !isNote(message))
   if (messages.some(isBaseline)) {
-    return full ? messages.map(message => (isBaseline(message) && repeats(message, shown) ? { ...message, content: [{ type: 'text', text: NOTE }] } : message))
-      : messages
+    return messages.map(message => (isBaseline(message) && repeats(message, shown) ? { ...message, content: [{ type: 'text', text: NOTE }] } : message))
   }
-  const note = full ? undefined : shown.findLast(isBaseline)
+  const note = shown.some(message => isBaseline(message) && !isNote(message)) ? undefined : shown.findLast(isBaseline)
   if (note === undefined) return messages
-  // The first baseline as the runtime recorded it: a file that changed since gets the runtime's own update next.
+  // The text the line stands for, with the line's record: a file that changed since gets the runtime's own update next.
   for (let seq = Math.max(...session.surface.nodes); seq >= 0; seq--) {
     const first = instructionsAt(session, seq)
     if (first === undefined || !isBaseline(first) || isNote(first)) continue
-    return [...messages, { ...first, id: randomUUID(), source: { ...note.source, changes: first.source!.changes } } as unknown as M]
+    return [...messages, { ...first, id: randomUUID(), source: note.source } as unknown as M]
   }
   return messages
 }
