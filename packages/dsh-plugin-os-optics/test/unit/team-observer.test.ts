@@ -304,6 +304,49 @@ test('dispatch guard: a review goes to a fresh staff helper, never through a for
   assert.deepEqual(guard({ binding: review, agentPreset: undefined, staffOffered: false }), { kind: 'allow' })
 })
 
+test('dispatch guard: a review is replaced only while it has no judgement, and is never done twice', () => {
+  const on = (stages: string[], bound: BoundHelper[], over = {}) => guard({ binding: review, agentPreset: STAFF_PRESET, bound,
+    record: { kind: 'mission', stages: new Set(stages), writers: new Set(stages.length ? ['S-c'] : []) }, ...over })
+  // Not judged yet: refused once, and the way on is one that works (the lead can record no judgement for its reviewer).
+  const idle = on([], [helper()])
+  assert.ok(idle.kind === 'deny' && idle.once === 'S-c' && /To replace it instead, call again/.test(idle.reason))
+  assert.deepEqual(on([], [helper()], { deniedOnce: new Set(['S-c']) }), { kind: 'allow' })
+  // Judged by one helper: only that helper can finish it.
+  const judged = on(['initial'], [helper()], { deniedOnce: new Set(['S-c']) })
+  assert.ok(judged.kind === 'deny' && judged.info.code === 'REVIEW_HAS_ITS_REVIEWER' && judged.once === undefined)
+  assert.match(judged.reason, /`send_message` to cmd, who wrote it.*`os-optics-kit team review start mission`/)
+  const gone = on(['initial'], [])
+  assert.ok(gone.kind === 'deny' && !gone.reason.includes('send_message') && gone.reason.includes('Open a new review'))
+  // Finished: the old brief names the old design.
+  const done = on(['initial', 'final'], [helper({ ended: true })])
+  assert.ok(done.kind === 'deny' && done.info.code === 'REVIEW_FINISHED' && done.reason.includes('`os-optics-kit team review start mission`'))
+  assert.deepEqual(on(['initial', 'final'], [], { hostGuard: false }), { kind: 'allow' })
+})
+
+test('runtime: each requirement numbers its own reviews: R1 of the second is not held by the reviewer of the first', async () => {
+  const events = [{ type: 'user/message', data: { source: { kind: 'subagent' }, content: [{ type: 'text', text: 'Read .os-optics/designs/d-one/team/reviews/R1/brief-initial.md and follow it.' }] } }]
+  let design = 'd-one'
+  const bindings = { bindingFor: () => ({ design, workspace, variant: 's1' }) as unknown as DesignBinding }
+  const workspace = mkdtempSync(join(tmpdir(), 'oso-team-'))
+  const f = fakeRuntime('autonomous', [], { workspace, options: { bindings }, services: {
+    subagents: { listDescendants: async () => [{ kind: 'child', id: 'S-r', path: 'optical-a' }], resolveName: async () => 'S-x', namesOf: () => ({ self: 'x' }) },
+    sessionQuery: { observeSession: async (id: string) => ({ events: id === 'S-r' ? events : [], inheritedEventCount: 0, [Symbol.dispose]() {} }) },
+  } })
+  for (const id of ['d-one', 'd-two']) {
+    mkdirSync(join(workspace, `.os-optics/designs/${id}/team`), { recursive: true })
+    writeFileSync(join(workspace, `.os-optics/designs/${id}/team/journal.jsonl`), `${event({ type: 'review', action: 'start', id: 'R1', kind: 'optical', actor: { session: 'S-lead', root: 'S-lead' } })}\n`)
+  }
+  const dispatch = async (id: string) => {
+    const args = { name: 'n', agent_preset: STAFF_PRESET, prompt: `Read .os-optics/designs/${id}/team/reviews/R1/brief-initial.md and follow it.` }
+    const decision = await f.listeners.get('tools/pre-execute')!({ name: 'subagent', agent: f.agents.get('S-lead'), arguments: args }, async () => ({ kind: 'allow' }))
+    return decision.info?.code ?? decision.kind
+  }
+  assert.equal(await dispatch('d-one'), 'HELPER_KEEPS_CONTEXT')
+  design = 'd-two'
+  assert.equal(await dispatch('d-two'), 'allow')
+  assert.equal(await dispatch('d-one'), 'REVIEW_OF_ANOTHER_DESIGN', 'its judgement would go to R1 of d-two')
+})
+
 test('the staff preset is read from either parameter shape', () => {
   assert.deepEqual(presetChoices({ agent_preset: { type: 'string', enum: [STAFF_PRESET] } }), [STAFF_PRESET])
   assert.deepEqual(presetChoices({ type: 'object', properties: { agent_preset: { enum: [STAFF_PRESET, 'x'] } } }), [STAFF_PRESET, 'x'])
@@ -556,6 +599,9 @@ test('a failed helper notice keeps the mandate open and names both ways on', () 
   for (const words of ['cmd', 'task relay', 'error', 'mandate stays open', 'send_message', 'task instance relay cmd --end']) {
     assert.ok(text.includes(words), words)
   }
+  const reviewer = childFailedText('staff', review, 'error')
+  assert.match(reviewer, /review R1.*mandate stays open.*send_message.*fresh helper.*first judgement.*open a new review/)
+  assert.doesNotMatch(reviewer, /record/)
 })
 
 test('the new notice kinds are not human input for the unattended audit', () => {

@@ -416,12 +416,13 @@ export function reviewCheckText(outcome: unknown, digest: string, kinds: readonl
 export function childFailedText(name: string, binding: Binding, stopReason: string): string {
   const what = binding.review !== undefined ? `review ${binding.review}` : binding.task !== undefined
     ? `task ${binding.task}` : `brief ${binding.path}`
-  const end = binding.task !== undefined
-    ? `\`os-optics-kit team task instance ${binding.task} ${name} --end --reason "..."\``
-    : 'its end in the team record'
+  const other = binding.review !== undefined
+    // Another writer of one review makes it no independent review (the Kit's `reviewer-changed`).
+    ? 'hand its prompt to a fresh helper. Once it has submitted its first judgement only it can finish this review: then resume it, or open a new review.'
+    : `record ${binding.task !== undefined ? `\`os-optics-kit team task instance ${binding.task} ${name} --end --reason "..."\`` : 'its end in the team record'} `
+      + 'and start a replacement with a fresh brief.'
   return `OS Optics team: helper ${name} (${what}) stopped (${stopReason}) before finishing. Its mandate stays open. `
-    + `Resume it with \`send_message\` to ${name} (it keeps its context), or record ${end} and start a replacement `
-    + 'with a fresh brief.'
+    + `Resume it with \`send_message\` to ${name} (it keeps its context), or ${other}`
 }
 
 /**
@@ -802,6 +803,11 @@ export function bindingOf(prompt: string): Binding | undefined {
   return { key: `brief:${m[1]!}`, path, role: m[2]! }
 }
 
+/** The team store a brief is in. Every design numbers its reviews and names its tasks for itself. */
+const storeOf = (binding: Binding): string => binding.path.slice(0, binding.path.indexOf('/team/'))
+/** What makes two briefs one mandate. */
+const mandateOf = (binding: Binding): string => `${storeOf(binding)}\n${binding.key}`
+
 /** One helper already bound to the same mandate. */
 export interface BoundHelper {
   readonly id: string
@@ -828,6 +834,8 @@ export function dispatchDecision(input: {
   tool: string; binding: Binding; agentPreset: string | undefined; staffOffered: boolean; inFlight: boolean
   roleIsolation?: boolean; taskPersistence?: boolean; hostGuard?: boolean
   bound: readonly BoundHelper[]; deniedOnce: ReadonlySet<string>
+  /** What the team record holds of the review the brief belongs to. */
+  record?: { readonly kind: string; readonly stages: ReadonlySet<string>; readonly writers?: ReadonlySet<string> } | undefined
 }): GuardDecision {
   const { binding } = input
   if (binding.review !== undefined && input.roleIsolation !== false) {
@@ -847,6 +855,11 @@ export function dispatchDecision(input: {
   if (input.hostGuard === false) return { kind: 'allow' }
   const what = binding.review !== undefined ? `review ${binding.review}` : binding.task !== undefined
     ? `task ${binding.task}` : `brief ${binding.path}`
+  const again = `open a new review of the design as it is now: \`os-optics-kit team review start ${input.record?.kind ?? 'optical|mission'}\`, then pass the prompt it returns to a fresh helper`
+  if (binding.review !== undefined && input.record?.stages.has('final')) {
+    return deny('REVIEW_FINISHED', `Review ${binding.review} is finished. Its brief names the design as it was when the review began, and the Kit takes no `
+      + `second judgement for it. If the design changed since, ${again}.`)
+  }
   if (input.inFlight) {
     return deny('ALREADY_DISPATCHED', `A helper for ${what} is being started by another call right now. Wait for its `
       + 'name, then use `send_message` to reach it.')
@@ -857,14 +870,17 @@ export function dispatchDecision(input: {
         + `it: use \`send_message\` to ${helper.name} to add or change instructions.`)
     }
   }
+  if (binding.review !== undefined && input.record?.stages.has('initial')) {
+    const writer = input.bound.find(helper => input.record!.writers?.has(helper.id))
+    return deny('REVIEW_HAS_ITS_REVIEWER', `Review ${binding.review} already holds a first judgement, and a review with two writers does not count as independent. `
+      + (writer === undefined ? `${again[0]!.toUpperCase()}${again.slice(1)}.` : `\`send_message\` to ${writer.name}, who wrote it, to finish the review; or ${again}.`))
+  }
   for (const helper of input.bound) {
     if (!helper.ended && !input.deniedOnce.has(helper.id)) {
-      const end = binding.task !== undefined
-        ? `\`os-optics-kit team task instance ${binding.task} ${helper.name} --end --reason "..."\``
-        : binding.review !== undefined ? 'its final judgement' : 'its end'
+      const replace = binding.review !== undefined ? 'call again' : `record ${binding.task !== undefined
+        ? `\`os-optics-kit team task instance ${binding.task} ${helper.name} --end --reason "..."\`` : 'its end'}, then call again`
       return deny('HELPER_KEEPS_CONTEXT', `${helper.name} already holds ${what} and keeps its context; \`send_message\` `
-        + `to ${helper.name} resumes it. To replace it instead, record ${end}, then call again (a repeated call is `
-        + 'allowed).', helper.id)
+        + `to ${helper.name} resumes it. To replace it instead, ${replace} (a repeated call is allowed).`, helper.id)
     }
   }
   return { kind: 'allow' }
@@ -901,6 +917,8 @@ export interface JournalFacts {
    */
   readonly reviewRoots: ReadonlyMap<string, string | undefined>
   readonly taskRoots: ReadonlyMap<string, ReadonlySet<string | undefined>>
+  /** The Sessions that submitted a judgement of each review (attested only). */
+  readonly reviewWriters: ReadonlyMap<string, ReadonlySet<string>>
   /** Whether the original requirement is recorded, and by which conversation (undefined: unattested). */
   readonly requirement: { readonly root: string | undefined } | undefined
 }
@@ -936,6 +954,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
   const tasks = new Set<string>()
   const reviews = new Map<string, { kind: string; stages: Set<string>; views: string[] }>()
   const reviewRoots = new Map<string, string | undefined>()
+  const reviewWriters = new Map<string, Set<string>>()
   const taskRoots = new Map<string, Set<string | undefined>>()
   let requirement: { root: string | undefined } | undefined
   for (const line of (text ?? '').split('\n')) {
@@ -959,7 +978,11 @@ export function journalFacts(text: string | undefined): JournalFacts {
         reviews.set(event.id, { kind: event.kind, stages: new Set(), views: [] })
         reviewRoots.set(event.id, actorRoot(event))
       }
-      if (event.action === 'submit' && typeof event.stage === 'string') reviews.get(event.id)?.stages.add(event.stage)
+      if (event.action === 'submit' && typeof event.stage === 'string') {
+        reviews.get(event.id)?.stages.add(event.stage)
+        const writer = (event.actor as { session?: unknown } | undefined)?.session
+        if (typeof writer === 'string') reviewWriters.set(event.id, (reviewWriters.get(event.id) ?? new Set()).add(writer))
+      }
     }
     // The frozen views of a review opened with `--inputs`: the first with its start, the history with its release.
     if ((event.type === 'review' || event.type === 'review-history') && typeof event.id === 'string') {
@@ -967,7 +990,7 @@ export function journalFacts(text: string | undefined): JournalFacts {
       if (typeof view === 'string') reviews.get(event.id)?.views.push(view)
     }
   }
-  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews, reviewRoots, taskRoots, requirement }
+  return { exists: text !== undefined, instanceEnds, closedTasks, tasks, reviews, reviewRoots, reviewWriters, taskRoots, requirement }
 }
 
 /** Whether the team record shows the end of `helper`'s work on `binding`. */
@@ -1729,8 +1752,16 @@ export class TeamObserver {
     if (view !== undefined && 'code' in view) return deny(view.code, view.reason)
     const binding = view === undefined ? bindingOf(prompt) : { key: `review:${view.id}`, path: view.brief, review: view.id }
     if (binding === undefined) return { kind: 'allow' }
-    const slot = `${root}\n${binding.key}`
-    const kind = binding.review === undefined ? undefined : facts.reviews.get(binding.review)?.kind
+    // A helper works in the design its conversation works on: there the judgement would go to another review of that number.
+    const design = (await this.designOf(agent))?.design
+    const store = storeOf(binding)
+    if (binding.review !== undefined && design !== undefined && store.includes('/designs/') && !store.endsWith(`/${design}`)) {
+      return deny('REVIEW_OF_ANOTHER_DESIGN', `This brief belongs to review ${binding.review} of requirement ${store.split('/').at(-1)}, and this conversation works on ${design}. `
+        + 'Change to that requirement first with the `requirement` tool.')
+    }
+    const slot = `${root}\n${mandateOf(binding)}`
+    const record = binding.review === undefined ? undefined : facts.reviews.get(binding.review)
+    const kind = record?.kind
     if (this.policy.team_arch !== 'farema' || (binding.role === 'secretary' && !this.policy.secretary_handoff)
       || (binding.role === 'optical-staff' && !this.policy.optical_review)
       || (binding.role === 'mission-staff' && this.policy.mission_review === 'off')
@@ -1742,7 +1773,8 @@ export class TeamObserver {
     const bound: BoundHelper[] = []
     for (const entry of await this.descendants(root)) {
       const id = entry.id as string
-      if ((await this.binding(id))?.key !== binding.key) continue
+      const other = await this.binding(id)
+      if (other === null || mandateOf(other) !== mandateOf(binding)) continue
       const live = agents?.get(id)
       const busy = entry.activity === 'running' || live?.status === 'running'
         || (live?.inbox?.nextTurn?.length ?? 0) > 0 || (live?.inbox?.nextStep?.length ?? 0) > 0
@@ -1754,6 +1786,7 @@ export class TeamObserver {
       tool: exec.name, binding, staffOffered: offered,
       roleIsolation: this.policy.role_isolation, taskPersistence: this.policy.task_persistence,
       hostGuard: this.policy.host_guard,
+      ...(record === undefined ? {} : { record: { kind: record.kind, stages: record.stages, writers: facts.reviewWriters.get(binding.review!) ?? new Set() } }),
       agentPreset: (exec.arguments as { agent_preset?: unknown }).agent_preset as string | undefined,
       inFlight: (this.inFlight.get(slot) ?? 0) > 0, bound,
       deniedOnce: new Set([...this.deniedOnce].filter(k => k.startsWith(`${slot}\n`)).map(k => k.slice(slot.length + 1))),
@@ -2128,7 +2161,7 @@ export class TeamObserver {
   private async afterDispatch(exec: ExecutionLike, agent: LiveAgent, prompt: string, result: ResultLike): Promise<void> {
     const binding = this.viewDispatches.get(exec) ?? bindingOf(prompt)
     if (binding === undefined) return
-    const slot = `${this.rootOf(agent)}\n${binding.key}`
+    const slot = `${this.rootOf(agent)}\n${mandateOf(binding)}`
     const count = (this.inFlight.get(slot) ?? 0) - 1
     if (count > 0) this.inFlight.set(slot, count)
     else this.inFlight.delete(slot)
