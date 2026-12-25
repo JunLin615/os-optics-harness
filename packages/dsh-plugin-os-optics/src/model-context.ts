@@ -14,6 +14,8 @@ import { MIN_CONTEXT_TOKENS } from './connection-check.ts'
 
 /** Kept free besides the answer in a short context: the estimate of the length is not exact. */
 export const SHORT_HEADROOM_TOKENS = 2048
+/** Kept free for the answer when the provider card names no `maxTokens`: each request then gets the room that is left. */
+export const UNSTATED_ANSWER_TOKENS = 8192
 
 interface Route { readonly provider: string; readonly model: string }
 interface Policy extends Route { readonly headroomTokens?: number }
@@ -26,7 +28,7 @@ interface Rule {
 /**
  * The room to keep free besides the answer.
  * @param window - the model's context length.
- * @param answer - tokens reserved for the answer.
+ * @param answer - tokens reserved for the answer, 0 when the card names none.
  * @param rule - the runtime's rule.
  * @returns tokens, or undefined when the runtime's own rule stands.
  */
@@ -34,7 +36,9 @@ export function shortHeadroom(window: number, answer: number, rule: Pick<Rule, '
   const start = (headroom: number): number => Math.min(window * rule.thresholdRatio, window - answer - headroom)
   if (start(rule.headroomTokens) >= window / 2 || rule.headroomTokens <= SHORT_HEADROOM_TOKENS) return undefined
   // Below the length of a conversation's first request it would shorten the conversation at every step.
-  return start(SHORT_HEADROOM_TOKENS) >= MIN_CONTEXT_TOKENS ? SHORT_HEADROOM_TOKENS : undefined
+  const unstated = answer > 0 ? 0 : Math.max(0, Math.min(UNSTATED_ANSWER_TOKENS, window - SHORT_HEADROOM_TOKENS - MIN_CONTEXT_TOKENS))
+  const headroom = SHORT_HEADROOM_TOKENS + unstated
+  return start(headroom) >= MIN_CONTEXT_TOKENS ? headroom : undefined
 }
 
 // vLLM: "The decoder prompt (length 35000) is longer than the maximum model length of 32768." or "... (length 32768) plus
@@ -90,10 +94,11 @@ export function installModelContext(ctx: ModelContextHost): void {
       try {
         // The preset's own, or on the command line the one of the host.
         const engine = itself(scope.agentPresets.serviceFor(agent, 'compaction') ?? agent.ctx.get('compaction'))
+        const info = await scope.llm.resolveModelInfo(provider, model, signal)
+        // Read after the wait: another agent on the same engine may have changed it meanwhile.
         const rule = ruleOf(engine)
         const current = rule?.modelPolicies.find(policy => policy.provider === provider && policy.model === model)
         if (rule !== undefined && (current === undefined || ours.has(current))) {
-          const info = await scope.llm.resolveModelInfo(provider, model, signal)
           const answer = info.defaultMaxTokens ?? agent.session.requestHeader()?.config.maxTokens ?? 0
           const headroomTokens = info.context === undefined ? undefined : shortHeadroom(info.context.contextWindow, answer, rule)
           if (headroomTokens !== current?.headroomTokens) {
