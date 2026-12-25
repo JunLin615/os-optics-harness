@@ -78,7 +78,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
-  statSync, symlinkSync, unlinkSync,
+  statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
@@ -913,7 +913,7 @@ export function scopeMessage(binding: DesignBinding, title: string | undefined, 
 /** The denial text of a conversation whose solution another conversation took over. */
 export function takenOverMessage(binding: DesignBinding, by: TakeOver): string {
   const solution = solutionOf(binding)
-  return `Another conversation (${by.root}) took over solution ${solution} of requirement ${binding.design} `
+  return `Another conversation (${by.root}${by.elsewhere === true ? ', in another OS Optics with a data folder of its own' : ''}) took over solution ${solution} of requirement ${binding.design} `
     + `(${binding.dir ?? 'its working folder'}) at ${by.bound_at}, after this conversation bound it. One solution has one `
     + 'writer at a time: this conversation may still read it, but runs no command and writes no file there. To go on, '
     + `start a solution of this conversation's own from the same node: \`${REQUIREMENT_TOOL}\` {"action":"solution","from":"current"} `
@@ -937,7 +937,9 @@ export function unusableSolutionMessage(binding: DesignBinding): string | undefi
 }
 
 /** The conversation that took a solution over, and when. */
-export interface TakeOver { readonly root: string; readonly session: string; readonly bound_at: string }
+export interface TakeOver { readonly root: string; readonly session: string; readonly bound_at: string
+  /** It belongs to another OS Optics (another data folder) that works in the same project folder. */
+  readonly elsewhere?: true }
 
 /** The same solution of the same requirement (a binding without a solution is the baseline `main`). */
 const sameCopy = (a: DesignBinding, b: DesignBinding): boolean =>
@@ -1074,6 +1076,32 @@ export function lostMessage(binding: DesignBinding): string {
 /** What a requirement that the Host registers is called and says. */
 export interface RequirementFields { readonly name: string; readonly statement: string }
 type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<DesignBinding | undefined>
+
+/**
+ * `<workspace>/.os-optics/run/writers/<design>/<solution>.json`: the Session that bound a solution last. A second OS
+ * Optics (another data folder) in one project folder knows the other's conversations only by it. The `run` folder holds
+ * this machine's state: no import, copy or commit takes it along.
+ */
+const writerFile = (binding: DesignBinding): string =>
+  join(binding.workspace, DESIGN_STORE_DIR, 'run', 'writers', binding.design, `${solutionOf(binding)}.json`)
+
+/** Record a Session as the writer of its solution (best effort: a folder that cannot be written has no record). */
+function recordWriter(session: string, binding: DesignBinding): void {
+  if (!isDir(designDir(binding.workspace, binding.design))) return
+  try {
+    const run = join(binding.workspace, DESIGN_STORE_DIR, 'run')
+    mkdirSync(run, { recursive: true, mode: 0o700 }) // as the Kit makes it for its Viewer
+    try { writeFileSync(join(run, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 }) } catch { /* it has one */ }
+    writeJsonAtomic(writerFile(binding), { session, bound_at: binding.bound_at }, { sync: false })
+  } catch { /* no record */ }
+}
+
+function readWriter(binding: DesignBinding): { session: string; bound_at: string } | undefined {
+  try {
+    const doc = JSON.parse(readFileSync(writerFile(binding), 'utf8')) as { session?: unknown; bound_at?: unknown } | null
+    return typeof doc?.session === 'string' && typeof doc.bound_at === 'string' ? { session: doc.session, bound_at: doc.bound_at } : undefined
+  } catch { return undefined }
+}
 
 /** What tells one version of a file from the next (each write replaces the file), or undefined without one. */
 function fileStamp(file: string): string | undefined {
@@ -1369,7 +1397,8 @@ export class DesignBindings {
   /**
    * Whether another conversation took the Session's working copy over: it bound the same working copy (design and
    * variant) later, explicitly (`continue`/`variant` of the user or an agent; never an inherited copy), and still holds
-   * it. Same-conversation helpers never take over their lead. Derived from the stored bindings only.
+   * it. Same-conversation helpers never take over their lead. Derived from the stored bindings, and for a conversation
+   * of another OS Optics (another data folder) in this project from the solution's `writerFile`.
    */
   async takenOver(sessionId: string): Promise<TakeOver | undefined> {
     this.refresh()
@@ -1377,9 +1406,10 @@ export class DesignBindings {
     if (mine === undefined) return undefined
     const candidates = [...this.own].filter(([id, other]) => id !== sessionId && (other.origin === 'user' || other.origin === 'agent')
       && sameCopy(other, mine) && other.bound_at > mine.bound_at)
-    if (candidates.length === 0) return undefined
+    const writer = readWriter(mine)
+    let latest: TakeOver | undefined = writer === undefined || this.own.has(writer.session) || writer.bound_at <= mine.bound_at
+      ? undefined : { root: writer.session, session: writer.session, bound_at: writer.bound_at, elsewhere: true }
     const root = this.rootOf(sessionId)
-    let latest: TakeOver | undefined
     for (const [id, other] of candidates) {
       await this.resolve(id, undefined, 0)
       const effective = this.bindingFor(id)
@@ -1513,6 +1543,7 @@ export class DesignBindings {
     }
     this.resolved.add(sessionId)
     this.save()
+    if (binding.origin !== 'inherited') recordWriter(sessionId, binding)
   }
 
   /** Every Session with a binding of its own. */

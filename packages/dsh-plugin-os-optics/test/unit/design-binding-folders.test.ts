@@ -776,6 +776,32 @@ test('take over: a later explicit continue of the same solution by another conve
   denied(await h.call(a, 'bash', { command: 'true', workdir: dir }), 'DESIGN_TAKEN_OVER')
 })
 
+test('two OS Optics (two data folders) in one project: the later one\'s continue stops the first one\'s writes, with a word, until it continues back', async () => {
+  const ws = tmp()
+  const one = host({ data: tmp() })
+  const two = host({ data: tmp() })
+  const a = one.addAgent('S-a', ws)
+  const helper = one.addAgent('S-a-helper', ws, 'S-a')
+  const b = two.addAgent('S-b', ws)
+  const { design, dir } = (await one.design(a, { action: 'new', title: 'Shared', spec: '' })).binding
+  const write = { file_path: join(dir, 'project.json'), content: '{}' }
+  allowed(await one.call(a, 'write', write))
+  assert.equal((await two.design(b, { action: 'continue', design })).binding.dir, dir)
+  allowed(await two.call(b, 'write', write))
+  for (const agent of [a, helper]) {
+    assert.match(denied(await one.call(agent, 'write', write), 'DESIGN_TAKEN_OVER'), /Another conversation \(S-b, in another OS Optics with a data folder of its own\) took over/)
+  }
+  assert.equal(readFileSync(join(ws, '.os-optics', 'run', '.gitignore'), 'utf8'), '*\n') // never committed
+  // A solution of its own is written freely, and leaves the other one's alone.
+  const own = await one.design(a, { action: 'variant', name: 'mine' })
+  allowed(await one.call(a, 'write', { file_path: join(own.binding.dir, 'project.json'), content: '{}' }))
+  allowed(await two.call(b, 'write', write))
+  // Taken back explicitly: the second one is told now.
+  assert.equal((await one.design(a, { action: 'solution', solution: 's1' })).binding.dir, dir)
+  allowed(await one.call(a, 'write', write))
+  denied(await two.call(b, 'write', write), 'DESIGN_TAKEN_OVER')
+})
+
 test('a numerical job is bound like a write: registered first, in the solution folder, and refused after a takeover', async () => {
   const ws = tmp()
   const h = host({ data: tmp() })
