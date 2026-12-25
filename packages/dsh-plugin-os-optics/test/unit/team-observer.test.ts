@@ -1601,6 +1601,25 @@ test('runtime: the corrective review waits for the lead\'s grace steps after its
   const late = correctiveRuntime({ prior: stored(4) })
   await call(late, 'S-lead', 'os-optics-kit tolerance r')
   assert.deepEqual((await step(late, 'S-lead')).map(m => m.source.kind), [CORRECTIVE_KIND])
+  // The first step after a restart reads the logs while the model thinks. A step that starts meanwhile counts, and the
+  // first shell call waits for the rest.
+  const early = correctiveRuntime({ prior: stored(3) })
+  const query = early.ctx.get('sessionQuery') as { observeSession(id: string): Promise<unknown> }
+  const observe = query.observeSession
+  const read: string[] = []
+  let release = (): void => undefined
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  query.observeSession = async (id) => { read.push(id); if (read.length > 1) await gate; return observe(id) }
+  const starts = () => { early.listeners.get('session/event')!(early.agents.get('S-lead').session, { type: 'step/start', data: {} }) }
+  starts()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(read, ['S-lead', 'S-lead'], 'without a shell call')
+  starts()
+  const waits = call(early, 'S-lead', 'os-optics-kit tolerance r')
+  assert.equal(await Promise.race([waits, new Promise(resolve => setTimeout(resolve, 20, 'waits'))]), 'waits')
+  release()
+  await waits
+  assert.equal(read.length >= 2 && early.starts.length, 1)
   // The outcome about to be written never waits.
   const terminal = correctiveRuntime({ prior: stored(0) })
   await terminal.listeners.get('tools/pre-execute')!({ name: 'bash', arguments: { command: 'python scripts/outcome.py write' }, agent: terminal.agents.get('S-lead') }, async () => ({ kind: 'allow' }))
