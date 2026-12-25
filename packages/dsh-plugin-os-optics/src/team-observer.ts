@@ -1035,6 +1035,7 @@ export interface ObserverContext {
      options?: { prepend?: boolean }): unknown
   on(event: 'working-directory/access', listener: (request: { agent: LiveAgent; path: string | null }, next: () => Promise<string>) => Promise<string>,
      options?: { prepend?: boolean }): unknown
+  on(event: 'subagent/start', listener: (info: { id: string }) => void): unknown
   on(event: 'subagent/end', listener: (info: { id: string; parentSessionId: string; stopReason?: string }) => void): unknown
   on(event: 'agent/turn-stopping', listener: (payload: { agent: LiveAgent; turn?: number; signal?: AbortSignal }) => Promise<void>): unknown
   readonly logger?: { warn(message: string, ...args: unknown[]): void; info?(message: string, ...args: unknown[]): void }
@@ -1341,6 +1342,7 @@ export class TeamObserver {
   private readonly viewDispatches = new WeakMap<object, Binding>()
   private readonly viewPrompts = new Map<string, Binding>()
   private readonly pending = new Map<string, unknown[]>()
+  private readonly names = new Map<string, string>()
   private readonly inFlight = new Map<string, number>()
   private readonly deniedOnce = new Set<string>()
   private readonly failed = new Set<string>()
@@ -2228,7 +2230,17 @@ export class TeamObserver {
     this.queue(agent.id, noticeMessage(REVIEW_CHECK_KIND, `Review check: outcome ${status}`, text))
   }
 
-  // ---- subagent/end
+  // ---- subagent/start and subagent/end
+
+  /**
+   * Remember the name the team uses for a helper while it is live: at its end the runtime has let go of it. Asking the catalog then
+   * would be too late, because the starter is already being woken and its step would pass without the notice.
+   */
+  helperStarted(info: { id: string }): void {
+    const helper = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(info.id)
+    const name = helper && this.service<{ namesOf(agent: unknown): { self: string } }>('subagents')?.namesOf(helper).self
+    if (name !== undefined) this.names.set(info.id, name)
+  }
 
   async afterHelper(info: { id: string; parentSessionId: string; stopReason?: string }): Promise<void> {
     if (!this.policy.host_guard) return
@@ -2238,10 +2250,8 @@ export class TeamObserver {
     if (binding === null) return
     // A helper that stopped because the user stopped its design tree leaves no mandate to resume.
     const parent = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(info.parentSessionId)
-    const root = parent === undefined ? info.parentSessionId : this.rootOf(parent)
-    if (this.stopped(root)) return
-    // The runtime has let go of the helper by now, so only the catalog still knows the name the team uses for it.
-    const name = (await this.descendants(root)).find(entry => entry.id === info.id)?.path ?? info.id
+    if (this.stopped(parent === undefined ? info.parentSessionId : this.rootOf(parent))) return
+    const name = this.names.get(info.id) ?? info.id
     const message = noticeMessage(CHILD_FAILED_KIND, `Helper ${name} stopped (${info.stopReason})`,
       binding.task !== undefined && !this.policy.task_persistence
         ? `Helper ${name} stopped. Keep its evidence and close task ${binding.task} without a successor.`
@@ -2404,6 +2414,9 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     const decision = await next()
     try { await observer.afterCall(exec, result) } catch (error) { warn('signal', error) }
     return decision
+  })
+  ctx.on('subagent/start', (info) => {
+    try { observer.helperStarted(info) } catch (error) { warn('helper start', error) }
   })
   ctx.on('subagent/end', (info) => {
     void observer.afterHelper(info).catch((error: unknown) => { warn('helper end', error) })

@@ -666,8 +666,11 @@ test('runtime: a binding written before working folders (no dir) keeps its desig
 })
 
 test('runtime: a failed bound helper gets its starter one notice; an unbound or finished one none', async () => {
-  // At its end a helper is no longer a live agent. Its name is in the catalog.
-  const f = fakeRuntime('autonomous', [], { services: { subagents: { listDescendants: async () => [{ kind: 'child', id: 'S-c', path: 'commander' }] } } })
+  const f = fakeRuntime('autonomous', [], { services: { subagents: { namesOf: () => ({ self: 'commander' }) } } })
+  // A helper is a live agent at its start and no longer at its end.
+  f.agents.set('S-c', { id: 'S-c' })
+  f.listeners.get('subagent/start')!({ id: 'S-c' })
+  f.agents.delete('S-c')
   const end = f.listeners.get('subagent/end')!
   const bindings = (f.observer as unknown as { bindings: Map<string, Promise<unknown>> }).bindings
   bindings.set('S-c', Promise.resolve(task))
