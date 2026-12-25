@@ -14,6 +14,8 @@
  * A wait is recorded as a retry of the runtime (`llm/retry`, `llm/retry-started`), continuing its count, so the chat shows
  * one row for the whole outage and drops a broken partial answer. Stop, archive and closing the app end the wait at once
  * through the turn's own signal. A message from the person ends it early, and is read at the next step or turn as usual.
+ * A context compaction that finds the model away does not end the work either. Between two steps the runtime goes on without it, and
+ * the step's own request waits. After a request that was too long, the request waits here for the compaction's cause (`compactionFailure`).
  * A managed run has its own rules and time limit (`team-control/`) and does not use this.
  */
 import { randomUUID } from 'node:crypto'
@@ -76,6 +78,12 @@ export function canPass(failure: Failure): boolean {
   return PASSING.has(failure.code) && !LASTING.has(classifyFailure(failure)) && !USED_UP.test(failure.message)
 }
 
+/** The code of a cause that can pass, by what the words of a failed compaction say (the runtime records no code). */
+const PASSING_CLASS: Partial<Record<FailureClass, string>> = { 'rate-limit': 'RATE_LIMIT', 'server': 'SERVER', 'timeout': 'TIMEOUT', 'unreachable': 'TRANSPORT', 'cut-off': 'TRANSPORT' }
+function compactionFailure(message: string): Failure {
+  return { code: PASSING_CLASS[classifyFailure({ message })] ?? 'COMPACTION_FAILED', message }
+}
+
 interface Session {
   readonly header: { readonly agentPreset?: string }
   append(type: string, data: unknown): unknown
@@ -121,8 +129,8 @@ export function installModelPatience(ctx: PatienceContext, waits: Waits = readWa
   const answered = new Set<unknown>()
   /** When each message of a person came that no turn has read yet, by its id. */
   const written = new Map<unknown, number>()
-  /** The open turn of a Session: whether it read what a person has just written, and the retries of its current request. */
-  const turns = new WeakMap<Session, { person: boolean; chain?: Chain | undefined }>()
+  /** The open turn of a Session: whether it read what a person has just written, the retries of its current request, and why its last compaction failed. */
+  const turns = new WeakMap<Session, { person: boolean; chain?: Chain | undefined; compaction?: Failure | undefined }>()
   const requests = new WeakMap<Agent, { at: string; tries: number; waited: number; asked: number }>()
   const waiting = new Map<Agent, () => void>()
   const lifetime = new AbortController()
@@ -160,7 +168,10 @@ export function installModelPatience(ctx: PatienceContext, waits: Waits = readWa
         written.delete(id)
       } else if (type === 'step/start') turn.chain = undefined
       else if (type === 'llm/retry') turn.chain = data as Chain
-      else if (type === 'assistant/message') answered.add((data as { message: Sourced }).message.source?.provider)
+      else if (type === 'compaction/end') {
+        const { error } = data as { error?: unknown }
+        turn.compaction = typeof error === 'string' ? compactionFailure(error) : undefined
+      } else if (type === 'assistant/message') answered.add((data as { message: Sourced }).message.source?.provider)
     })
     scope.on('agent/inbox/inserted', ({ agent, message }) => {
       if (!PERSON.has(message.source?.kind)) return
@@ -172,8 +183,10 @@ export function installModelPatience(ctx: PatienceContext, waits: Waits = readWa
     // First in the chain, to act only when the provider's policy and every other recovery have given up.
     scope.on('agent/request-error', async (error, next) => {
       const action = await next()
-      const { agent, turn, step, provider, failure, retryPolicy: policy, signal } = error
+      const { agent, turn, step, provider, retryPolicy: policy, signal } = error
       const open = turns.get(agent.session)
+      // Asked again, the request is too long again, and the runtime compacts again.
+      const failure = error.failure.code === 'CONTEXT_WINDOW_EXCEEDED' ? open?.compaction ?? error.failure : error.failure
       if (action?.kind === 'retry' || signal.aborted || open === undefined || !canPass(failure) || !answered.has(provider)
         || (step === 1 && open.person) || policy === undefined || policyKey(policy) !== policyKey(RUNTIME_POLICY) || !ours(agent)) return action
 
