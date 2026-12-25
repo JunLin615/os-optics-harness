@@ -135,8 +135,12 @@ export type DesignSource =
   | { readonly design: string; readonly node?: string }
   | { readonly legacy: true; readonly node?: string }
 
-/** One earlier statement of a requirement, replaced at `at`. */
-export interface RequirementRevision { readonly at: string; readonly requirement: string }
+/** Who wrote a statement: the person (their message, or their entry in the workbench) or the assistant. Absent: unknown. */
+export type StatementAuthor = 'user' | 'assistant'
+/** One earlier statement of a requirement, replaced at `at`. `by`: who replaced it, so the author of the next statement. */
+export interface RequirementRevision { readonly at: string; readonly requirement: string; readonly by?: StatementAuthor }
+/** The first statement of a requirement and who wrote it. It is never changed or dropped. */
+export interface RequirementOriginal { readonly requirement: string; readonly by?: StatementAuthor }
 
 /**
  * `design.json`: the registration of a requirement. The Host writes it for a bound conversation (atomically); the Kit
@@ -158,6 +162,8 @@ export interface DesignRecord {
   readonly requirement?: string
   /** Earlier statements, oldest first, at most `REVISIONS_MAX`. */
   readonly revisions?: readonly RequirementRevision[]
+  /** The first statement; absent when an earlier record no longer shows it. */
+  readonly original?: RequirementOriginal
   readonly created_at: string
   readonly updated_at: string
   /** The conversation (root Session) that registered it (`"kit"`: the Kit, outside a host). */

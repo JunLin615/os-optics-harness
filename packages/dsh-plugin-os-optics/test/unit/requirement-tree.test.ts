@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import { KIT_COMMANDS, type CommandTable } from '../../src/command-tables.ts'
 import {
   ALIAS_PARAMETERS, BINDINGS_FILE, CHOICE_ROWS, DENIAL_INFO_NAME, DesignBindings, SWITCH_KIND, TOOL_ACTIONS,
-  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, defaultSolution, deniedPaths, denials, designDir, folderContextText,
+  TOOL_DESCRIPTION, TOOL_PARAMETERS, blockedWrite, blockedWriteText, choiceLimit, choiceMessage, createDesign, defaultSolution, deniedPaths, denials, designDir, folderContextText,
   gbkReadAsUtf8, helperChoiceMessage, installDesignBinding, kitSolutionAnswer, listDesigns, listSolutions, nameOf, namesDenial, readDesign, readOnlyCommand, renameDesign,
   shellDenial, solutionNameProblem, solutionStart, solutionStatuses, statementOf, statementText, suggestSolutionName, switchKind, toolDocument,
   withoutEscalationHint, withoutPreambleErrors, withoutPreambleText, type DesignSeeder, type KitHostRunner,
@@ -269,6 +269,49 @@ test('P1.3: new writes name and requirement, with title and spec in step; rename
   assert.match(empty.error.message, /\{"action":"rename","name":"<short name>","statement":"<what is to be designed>"\}/)
   assert.equal((await h.tool(lead, { action: 'rename', requirement: 'legacy', name: 'x' })).value.error.code, 'DESIGN_INVALID')
   assert.equal((await h.tool(lead, { action: 'rename', requirement: 'd-ffffffffffff', name: 'x' })).value.error.code, 'DESIGN_NOT_FOUND')
+})
+
+test('a registration records who wrote each statement and keeps the first one, as the Kit describes it for a host', async () => {
+  const ws = tmp()
+  const h = host({ firstMessage: 'A 2x expander, please' })
+  const now = (n: number) => ({ now: () => new Date(Date.UTC(2027, 0, 1, 0, 0, n)) })
+  const lead = h.addAgent('S-lead', ws)
+  const made = await h.tool(lead, { action: 'new', name: 'Expander', statement: 'A 2x expander for 780 nm.' })
+  const id: string = made.value.binding.design
+  assert.deepEqual(raw(ws, id).original, { requirement: 'A 2x expander for 780 nm.', by: 'assistant' })
+  await h.tool(lead, { action: 'rename', statement: 'A 3x expander for 780 nm.' })
+  renameDesign(now(1), ws, id, { statement: '', by: 'user' })
+  renameDesign(now(2), ws, id, { statement: 'A 4x expander.', by: 'user' })
+  const entries = raw(ws, id).revisions
+  assert.deepEqual(entries.map((r: any) => [r.requirement, r.by]), [['A 2x expander for 780 nm.', 'assistant'], ['A 3x expander for 780 nm.', 'user'], ['', 'user']])
+  assert.equal(raw(ws, id).original.requirement, 'A 2x expander for 780 nm.')
+  // A derived requirement that keeps the statement keeps its author.
+  const derived = createDesign({ ...now(3), newId: () => 'd-0000000000aa' }, ws, { name: 'x', root: 'S-lead', source: null })
+  assert.equal(raw(ws, derived.id).original, undefined, 'no statement yet')
+  renameDesign(now(4), ws, derived.id, { statement: 'First.', by: 'user' })
+  assert.deepEqual([raw(ws, derived.id).original, raw(ws, derived.id).revisions], [{ requirement: 'First.', by: 'user' }, undefined])
+
+  // The person's own first message is the person's.
+  const other = tmp()
+  const auto = h.addAgent('S-auto', other)
+  allowed(await h.call(auto, 'bash', WRITE))
+  assert.deepEqual(raw(other, listDesigns(other)[0]!.id).original, { requirement: 'A 2x expander, please', by: 'user' })
+
+  // An earlier record: entries stay as they are, unknown members and unreadable entries too, and no author is guessed.
+  const file = join(designDir(ws, id), 'design.json')
+  const { original: _, ...earlier } = raw(ws, id)
+  const old = [{ at: '2026-12-01T00:00:00Z', requirement: 'one', note: 'kept' }]
+  writeFileSync(file, JSON.stringify({ ...earlier, requirement: 'two', revisions: old }))
+  assert.deepEqual(readDesign(ws, id)!.original, { requirement: 'one' })
+  renameDesign(now(5), ws, id, { statement: 'three', by: 'assistant' })
+  assert.deepEqual([raw(ws, id).revisions[0], raw(ws, id).revisions[1].by, raw(ws, id).original], [old[0], 'assistant', { requirement: 'one' }])
+  for (const revisions of [[...old, 'damaged'], Array.from({ length: 20 }, (_, n) => ({ at: '2026-12-01T00:00:00Z', requirement: `r${n}` }))]) {
+    writeFileSync(file, JSON.stringify({ ...earlier, requirement: 'two', revisions }))
+    renameDesign(now(6), ws, id, { statement: 'three' })
+    assert.equal(raw(ws, id).original, undefined, 'the first statement may be gone')
+    assert.deepEqual(raw(ws, id).revisions.slice(0, -1), revisions.slice(-19))
+    assert.equal(raw(ws, id).revisions.at(-1).by, undefined)
+  }
 })
 
 test('P2.3: new needs a name; the statement falls back to the first user message only for the assistant; long texts are cut', async () => {
