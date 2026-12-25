@@ -1568,6 +1568,24 @@ test('runtime: a lead that delegated a design branch and answers after more work
   assert.equal(f.starts.length, 2)
 })
 
+test('runtime: a reviewer name the lead already used is no reason to leave the design unreviewed', async () => {
+  const taken = new Set(['optical-reviewer', 'optical-reviewer-2'])
+  const f = deliveryRuntime({ start: async (spec: any) => {
+    if (taken.has(spec.name)) throw Object.assign(new Error(`Agent name "${spec.name}" is already in use`), { code: 'DUPLICATE_AGENT_NAME' })
+    return { name: spec.name, childId: `S-${spec.name}` }
+  } })
+  await delegateThenWork(f)
+  const [notice] = await stopTurn(f)
+  assert.equal(notice!.source.summary, 'Delivery check: reviews started (2)')
+  assert.match(notice!.content[0]!.text, /optical review R1 by `optical-reviewer-3`, mission review R2 by `mission-reviewer`/)
+  assert.deepEqual(f.kitCalls.filter(c => c.args[1] === 'review').map(c => c.args[3]), ['optical', 'mission'], 'one review of each kind')
+  // Any other refusal is reported at once.
+  const g = deliveryRuntime({ start: async () => { throw Object.assign(new Error('no'), { code: 'OTHER' }) } })
+  await delegateThenWork(g)
+  await stopTurn(g)
+  assert.equal(g.starts.length, 2)
+})
+
 /** The lead's answer of turn 1, as the runtime records it before the turn stops. */
 function answered(f: Fake, text: string): void {
   f.events.push({ type: 'assistant/message', data: { turn: 1, step: 9, message: { role: 'assistant', content: [{ type: 'text', text }] } } })

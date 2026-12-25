@@ -445,6 +445,8 @@ export const KIT_COMMAND = 'os-optics-kit'
 export const FRESH_PROVIDER = 'spawn'
 export const CORRECTIVE_NAME = REVIEWER_NAME.optical
 export const CORRECTIVE_LABEL = REVIEWER_LABEL.optical
+/** How many names the host tries for one reviewer. */
+const NAME_TRIES = 20
 /** The `--source` of a requirement the host records for the user. */
 export const FIRST_MESSAGE_SOURCE = "the user's first message (recorded by the OS Optics host)"
 
@@ -2022,10 +2024,10 @@ export class TeamObserver {
         ? this.service<{ defaultRoute?(): { provider?: string; model?: string } | undefined }>('subagentModelSelection')?.defaultRoute?.()
         : undefined
       try {
-        const child = await subagents.startActivation({
+        const start = (name: string) => subagents.startActivation!({
           provider: FRESH_PROVIDER,
           label: REVIEWER_LABEL[kind],
-          name: REVIEWER_NAME[kind],
+          name,
           prompt: [{ type: 'text', text: prompt }],
           parent: agent,
           agentPreset: STAFF_PRESET,
@@ -2034,6 +2036,14 @@ export class TeamObserver {
           ...(maxDepth === undefined ? {} : { maxDepth }),
           signal: abort ?? new AbortController().signal,
           delivery: 'parent',
+        })
+        // A name stays taken for the whole conversation, also by a finished helper, and a lead may have used this one.
+        const child = await start(REVIEWER_NAME[kind]).catch(async (error: unknown) => {
+          let taken = error
+          for (let n = 2; n <= NAME_TRIES && (taken as { code?: unknown } | null)?.code === 'DUPLICATE_AGENT_NAME'; n++) {
+            try { return await start(`${REVIEWER_NAME[kind]}-${n}`) } catch (next) { taken = next }
+          }
+          throw taken
         })
         const binding = bindingOf(prompt) ?? { key: `review:${id}`, path: `.os-optics/team/reviews/${id}/brief-initial.md`, review: id }
         if (typeof child.childId === 'string') this.bindings.set(child.childId, Promise.resolve(binding))
