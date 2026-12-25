@@ -65,6 +65,9 @@ interface Runtime {
   stop(): Promise<void>
 }
 
+/** The prompt the Kit writes for a reviewer: the brief's full path, or in earlier versions its path from the project folder. */
+const KIT_BRIEF_PROMPT = /^Read (?:.*\/)?(\.os-optics\/\S*\/reviews\/R\d+)\/brief-initial\.md and follow it\. Work in /
+
 const TIMEOUT = 600_000
 const SHIM_DIR = join(PKG_DIR, 'test/fixtures/kit-shim')
 /**
@@ -707,7 +710,7 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     // A bound lead's helper starts in the design's working folder: the runtime's directory notice comes before its task.
     const task = child.trace.find(r => r.type === 'user/message' && r.data?.source?.kind !== 'working-directory')
     const prompt = (task?.data?.content ?? []).map((part: any) => part?.text).find((text: unknown) =>
-      typeof text === 'string' && text.startsWith(`Read ${teamRel(ws.path)}/reviews/R1/brief-initial.md and follow it. Work in `))
+      typeof text === 'string' && KIT_BRIEF_PROMPT.exec(text)?.[1] === `${teamRel(ws.path)}/reviews/R1`)
     assert.ok(prompt !== undefined, JSON.stringify(task?.data?.content))
     assert.ok(existsSync(join(ws.path, teamRel(ws.path), 'reviews/R1/brief-initial.md')))
     assert.equal(trace.filter(r => r.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
@@ -747,8 +750,8 @@ describe('team observer, corrective review with the real Kit', { timeout: TIMEOU
     // design's working folder).
     const prompts = children.filter(c => c.trace[0]?.agentPreset === 'os-optics-staff').map(c => (c.trace.find(r => r.type === 'user/message'
       && r.data?.source?.kind !== 'working-directory')?.data?.content ?? [])
-      .map((part: any) => part?.text).find((text: unknown) => typeof text === 'string' && text.startsWith(`Read ${teamRel(ws.path)}/reviews/`)))
-    assert.deepEqual(prompts.map(p => /reviews\/(R\d)\//.exec(String(p))?.[1]).sort(), ['R1', 'R2'])
+      .map((part: any) => part?.text).find((text: unknown) => typeof text === 'string' && KIT_BRIEF_PROMPT.test(text)))
+    assert.deepEqual(prompts.map(p => KIT_BRIEF_PROMPT.exec(String(p))?.[1]).sort(), ['R1', 'R2'].map(review => `${teamRel(ws.path)}/reviews/${review}`))
     for (const review of ['R1', 'R2']) assert.ok(existsSync(join(ws.path, teamRel(ws.path), `reviews/${review}/brief-initial.md`)))
     assert.deepEqual(await audit(rt, id), [])
   })
