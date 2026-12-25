@@ -78,10 +78,10 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
   copyFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync,
-  statSync, symlinkSync,
+  statSync, symlinkSync, unlinkSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
 import { asksForHelp, engineWrites, kitWrites } from './command-tables.ts'
 import { writeJsonAtomic } from './import-files.ts'
 import { SESSION_KEY, hostCallEnv, isSubagent, useBindingSource, type HeaderLike } from './identity-env.ts'
@@ -535,9 +535,21 @@ export function linkType(platform: NodeJS.Platform): 'dir' | 'junction' {
 export type LinkMaker = (target: string, path: string, type: 'dir' | 'junction') => void
 
 /**
+ * Whether `path` is a managed link that another place of the workspace left behind (the workspace was moved, or copied
+ * with its links): it leads nowhere, or to the managed folder of that place, whose scripts refuse to work here.
+ */
+function staleLink(path: string, target: string): boolean {
+  try { if (!lstatSync(path).isSymbolicLink()) return false } catch { return false }
+  let real: string
+  try { real = realpathSync.native(path) } catch { return true }
+  return basename(real) === basename(target) && real !== realpathSync.native(target)
+    && isFile(join(dirname(real), 'scripts', '_common.py'))
+}
+
+/**
  * Link the workspace's managed `scripts/` (when `scripts/_common.py` exists) and `schemas/` (a folder) into a working
- * folder, where nothing has that name yet. Never copied, never replaced. A link that cannot be made is reported to
- * `warn` and skipped (the folder works without it).
+ * folder, where nothing has that name yet. Never copied; only a stale managed link is replaced. A link that cannot be
+ * made is reported to `warn` and skipped (the folder works without it).
  * @returns the links made.
  */
 export function ensureLinks(workspace: string, dir: string, platform: NodeJS.Platform = process.platform,
@@ -550,8 +562,10 @@ export function ensureLinks(workspace: string, dir: string, platform: NodeJS.Pla
   ]
   for (const [name, present] of wanted) {
     const path = join(dir, name)
-    if (!present || occupied(path)) continue
+    if (!present) continue
     try {
+      if (staleLink(path, join(workspace, name))) unlinkSync(path)
+      if (occupied(path)) continue
       link(join(workspace, name), path, linkType(platform))
       made.push(path)
     } catch (error) {
@@ -979,7 +993,7 @@ function sameDesign(a: DesignBinding, b: DesignBinding): boolean {
   return a.workspace === b.workspace && a.design === b.design
 }
 
-function isBinding(value: unknown): value is DesignBinding {
+export function isBinding(value: unknown): value is DesignBinding {
   if (value === null || typeof value !== 'object') return false
   const b = value as Record<string, unknown>
   return typeof b.workspace === 'string' && isAbsolute(b.workspace) && typeof b.design === 'string'

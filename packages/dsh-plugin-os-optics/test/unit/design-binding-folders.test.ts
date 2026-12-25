@@ -214,6 +214,19 @@ test('links: a directory symlink on POSIX, a junction on win32 (injected platfor
   assert.ok(lstatSync(join(dir, 'scripts')).isSymbolicLink())
   assert.equal(readlinkSync(join(dir, 'scripts')), join(ws, 'scripts'))
   assert.deepEqual(ensureLinks(ws, dir), [], 'never replaced')
+  // The workspace was moved, or copied with its links (an upgrade by hand): they lead nowhere, or to the older copy.
+  const before = tmp()
+  workspaceScripts(before)
+  for (const target of [join(before, 'gone', 'scripts'), join(before, 'scripts')]) {
+    rmSync(join(dir, 'scripts'))
+    symlinkSync(target, join(dir, 'scripts'), 'dir')
+    assert.deepEqual(ensureLinks(ws, dir), [join(dir, 'scripts')])
+    assert.equal(readlinkSync(join(dir, 'scripts')), join(ws, 'scripts'))
+  }
+  assert.ok(existsSync(join(before, 'scripts', '_common.py')), 'only the link was taken away')
+  rmSync(join(dir, 'scripts'))
+  symlinkSync(join(ws, 'schemas'), join(dir, 'scripts'), 'dir')
+  assert.deepEqual(ensureLinks(ws, dir), [], 'a link of the user\'s own stays')
   // A link that cannot be made is reported and skipped.
   const other = join(ws, 'designs', 'y', 'main')
   mkdirSync(other, { recursive: true })
