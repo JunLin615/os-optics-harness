@@ -10,6 +10,9 @@ import type { WorkbenchDict } from './locales.ts'
 import { fill } from './start-locales.ts'
 import { failureText, turnFailure } from './turn-error.ts'
 
+/** Longer than any wait of the runtime's own policy. The step keeps its model, so a new choice needs a new turn. */
+const LONG_WAIT_MS = 10_000
+
 export interface ModelRetryInjected { readonly tos: (key: keyof WorkbenchDict) => string }
 
 /** `75000` as `1:15`. */
@@ -45,6 +48,7 @@ export function ModelRetryRow({ node, tos }: ChatNodeViewProps<'model-retry'> & 
           : <p>{retryState === 'cancelled' ? tos('modelRetry.stopped') : retry === 1 ? tos('modelRetry.sentOnce') : fill(tos('modelRetry.sent'), { n: retry })}</p>}
       </div>
       {waiting ? <p className="osw-turn-error-hint" data-os-optics-model-retry-next="">{left < 1000 ? tos('modelRetry.now') : fill(tos('modelRetry.next'), { time: clock(left) })}</p> : null}
+      {waiting && delayMs > LONG_WAIT_MS ? <p className="osw-turn-error-hint">{tos('modelRetry.other')}</p> : null}
       <details className="osw-test-details">
         <summary>{tos('test.details')}</summary>
         {waiting && words !== undefined ? <p className="osw-turn-error-hint">{words.hint}</p> : null}

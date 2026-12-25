@@ -38,6 +38,7 @@ for (const [locale, t] of [['en-US', en], ['zh-CN', zh]] as const) {
     await expect(row).toBeVisible()
     await expect(row).toContainText(t['test.fail.server'])
     await expect(row).toContainText(t['modelRetry.waiting'])
+    await expect(row).toContainText(t['modelRetry.other'])
     await expect(status).toHaveAttribute('data-os-optics-run-status', 'waiting')
     await expect(status).toHaveText(t['status.waiting'])
     await expect(page.locator('[data-os-optics-activity]')).toContainText(t['status.waiting'])
