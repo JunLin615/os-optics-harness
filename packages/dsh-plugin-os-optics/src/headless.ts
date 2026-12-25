@@ -109,11 +109,13 @@ async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promis
   return agent
 }
 
-/** Finish only after the answer survives the delivery check and every helper wake. */
+/** Finish only after the delivery check and every helper wake. */
 async function drive(ctx: Context, agent: Agent, cwd: string, task: string, control?: RunControl): Promise<number> {
   const json = ctx.headlessStartup.json
   const projection = json ? projectJsonRun(ctx, agent, process.stdout, { cwd }) : undefined
   let answer = ''
+  /** The answer of the last turn that ended as it should. */
+  let complete = ''
   let reason: SessionEvent<'turn/end'>['data']['reason'] | undefined
   let failure: { error: unknown; seq: number } | undefined
   let streaming = false
@@ -144,6 +146,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
     if (event.type === 'turn/end') {
       reason = event.data.reason
       if (failure && event.seq >= failure.seq) failure = undefined
+      if (reason.kind === 'completed' && answer) complete = answer
     }
   })
   let ended = false
@@ -156,13 +159,19 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
       if (!await ctx.subagents.waitForTreeWork(agent) && agent.status === 'idle' && seq === agent.session.seq) break
     }
     ended = true
-    if (control) await reportRun(control, failure !== undefined || reason?.kind !== 'completed', answer)
+    const failed = failure !== undefined || reason?.kind !== 'completed'
+    if (control) await reportRun(control, failed, answer)
     await ctx.sessions.flush(agent.session)
-    if (failure) throw failure.error
-    if (projection) projection.finish(answer, reason)
+    if (failed && complete) {
+      // A helper's report woke the lead after its answer, and that turn did not complete: the run failed, the answer stands.
+      answer = complete
+      process.stderr.write('OS Optics: a later turn did not complete. The answer is the last complete one.\n')
+    } else if (failure) throw failure.error
+    if (projection) projection.finish(answer, failure ? undefined : reason)
     else process.stdout.write(answer + '\n')
-    if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
-    return reason?.kind === 'completed' ? 0 : 1
+    if (failure) process.stderr.write('OS Optics: ' + (failure.error instanceof Error ? failure.error.message : String(failure.error)) + '\n')
+    else if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
+    return failed ? 1 : 0
   } finally {
     if (control && !ended) await reportRun(control, true)
     stop()

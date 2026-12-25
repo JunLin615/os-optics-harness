@@ -220,10 +220,10 @@ export const WORKBENCH_CSS = `
 
 .osw-viewer { position: relative; grid-row: 1; grid-column: 3; min-width: 0; min-height: 0; background: var(--osw-base); }
 [data-presentation="floating"] .osw-viewer, [data-presentation="minimized"] .osw-viewer { grid-column: 1 / -1; }
-.osw-pool-slot { position: absolute; inset: 0; }
+.osw-pool, .osw-pool-slot { position: absolute; inset: 0; }
 /* Cached Viewers stay laid out at full size (no resize, no unload) but are invisible and inert. */
 .osw-pool-slot[data-visible="false"] { visibility: hidden; pointer-events: none; }
-.osw-viewer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--osw-base); }
+.osw-pool iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--osw-base); }
 .osw-viewer-overlay {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
   text-align: center; font-size: 13px; color: var(--osw-label-2); background: var(--osw-base); z-index: 1;

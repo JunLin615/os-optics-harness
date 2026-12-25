@@ -49,9 +49,10 @@ const REVIEW_PROMPT = /^(?:Agent \S+ sent a message: )?Independent review\. Judg
 
 /**
  * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
- * With `overflow`, the server's first request for the final answer fails because the context is full.
+ * With `overflow`, the server's first request for the final answer fails because the context is full. With `thenHttp`,
+ * every request after the final answer gets that HTTP status.
  * `reviewer` is the script of the independent reviewers of a managed run.
- * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, overflow?: boolean, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
+ * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, overflow?: boolean, thenHttp?: number, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
  * @returns {string}
  */
 export function scriptMarker(script) {
@@ -480,6 +481,9 @@ export function classify(body, held) {
       const delayMs = Math.min(MAX_DELAY_MS, Number(calls[0].delayMs) > 0 ? Number(calls[0].delayMs) : 0)
       return { classification: 'tool-call', scenario: 'script', toolName: calls[0].tool, toolArgs: calls[0].args,
                calls: calls.map(c => ({ name: c.tool, args: c.args ?? {} })), lastRole, toolResult, delayMs }
+    }
+    if (script.thenHttp !== undefined && messages.slice(script.at + 1).some(m => m?.role === 'assistant' && contentText(m.content) === script.final)) {
+      return { classification: 'http-error', scenario: 'script', status: script.thenHttp, lastRole, toolResult }
     }
     return { classification: 'final', scenario: 'script', text: script.final ?? 'MOCK-FINAL: script done.', lastRole, toolResult, delayMs: 0, finish: 'stop',
              ...(script.overflow === true ? { overflow: true } : {}) }

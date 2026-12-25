@@ -34,6 +34,8 @@ import { ViewerPool, type EndpointRead, type FocusTarget, type PoolSnapshot } fr
 import { publicEndpoint, viewerEndpointPath, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
+import { ViewerFrames } from './viewer-frames.ts'
+import { ViewerKeep } from './viewer-keep.ts'
 import { selectMessage, viewerLocale, type ViewerLocale } from './viewer-protocol.ts'
 import { NS, en, zh, type WorkbenchDict } from './locales.ts'
 import { WORKBENCH_CSS } from './styles.ts'
@@ -326,8 +328,15 @@ export function apply(ctx: Context): void {
     if (startAfterNewSession(now) !== now) onboarding.setOpen(false)
   }
 
+  // ---- The window's Viewer, kept while a global page covers the workbench; these are what the panel shows now ----
   let pool: ViewerPool | undefined
   let viewerLease: WorkspaceViewerLease | undefined
+  const viewer = new ViewerKeep(() => {
+    // A file the Viewer hands over (C8) is saved from this page: the Viewer frames may not download themselves.
+    const made = new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) } })
+    return { pool: made, frames: new ViewerFrames(made), lease: new WorkspaceViewerLease({ fetcher: (input, init) => globalThis.fetch(input, init) }) }
+  }, (shown) => { pool = shown?.pool; viewerLease = shown?.lease })
+  ctx.effect(() => () => { viewer.close() }, 'os-optics: Viewer')
   const focus = cell<FocusReport>({ target: undefined, status: 'no-session' })
 
   // ---- Start view: model route readiness, Test connection, drafts, example ----
@@ -479,11 +488,7 @@ export function apply(ctx: Context): void {
       : workspaceNavigation.openWorkspace(workspaceId, adopt)),
     version,
     diagnostics: () => diagnostics(),
-    // A file the Viewer hands over (C8) is saved from this page: the Viewer frames may not download themselves.
-    createPool: () => new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) } }),
-    publishPool: (next) => { pool = next },
-    createViewerLease: () => new WorkspaceViewerLease({ fetcher: (input, init) => globalThis.fetch(input, init) }),
-    publishViewerLease: (next) => { viewerLease = next },
+    viewer,
     onboarding,
     workspaceTitles: brand.workspaceTitles,
     product: brand.product,
