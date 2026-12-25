@@ -114,7 +114,8 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
   if (typeof record.command !== 'string') return undefined
   if (typeof record.workdir === 'string' && !['', '.'].includes(record.workdir.trim())) return refuse('leave the workdir out')
   const pwsh = tool === 'pwsh'
-  const command = pwsh || process.platform === 'win32' ? record.command.replace(/\\/g, '/').replace(/\$(?:env:(?:HOME|USERPROFILE)\b|\{env:(?:HOME|USERPROFILE)\})/gi, () => '$HOME') : record.command
+  // In bash a backslash before a blank or a parenthesis is no folder but part of the name.
+  const command = pwsh || process.platform === 'win32' ? record.command.replace(pwsh ? /\\/g : /\\(?![\s()])/g, '/').replace(/\$(?:env:(?:HOME|USERPROFILE)\b|\{env:(?:HOME|USERPROFILE)\})/gi, () => '$HOME') : record.command
   if (/\bDSH_OSO_DESIGN_|\bOLDPWD\b/.test(command)) return refuse('the command asks for the project\'s own folder')
 
   // PowerShell's paths also stand in values (`'../a' | Get-Content`) and redirections.

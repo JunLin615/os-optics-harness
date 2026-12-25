@@ -527,7 +527,7 @@ test('a workspace whose path holds blanks: the frozen view is open, the live pro
     ['bash', `python3 -c "a = 1 / 2; print(a)"; awk '/a (b)/ {print}' notes.txt; mkdir -p "my notes" && cd "my notes"`], ['pwsh', `Get-Content '${view}/inputs/p.json'`], ['pwsh', `cd "${view}/inputs"; ls ..`]]) {
     assert.equal(await code(name!, command!), 'allow', command)
   }
-  for (const [name, command] of [['bash', `cat "${live}/p.json"`], ['bash', `cat '${live}/p.json'`], ...process.platform === 'win32' ? [] : [['bash', `cat ${escaped(live)}/p.json`]],
+  for (const [name, command] of [['bash', `cat "${live}/p.json"`], ['bash', `cat '${live}/p.json'`], ['bash', `cat ${escaped(live)}/p.json`],
     ['bash', `cd "${slash(f.workspace)}" && ls`], ['bash', python(live)], ['bash', `python3 -c "print(open('${live}/p.json').read())"`], ['pwsh', `Get-Content '${live}/p.json'`],
     ['pwsh', `Set-Location "${slash(f.workspace)}"; ls`]]) {
     assert.equal(await code(name!, command!), 'REVIEW_VIEW_ONLY', command)
