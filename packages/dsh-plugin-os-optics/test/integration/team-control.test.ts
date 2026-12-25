@@ -334,6 +334,7 @@ test('a reviewer whose model keeps failing leaves an incomplete review, and the 
   consistent(run.log)
   const [review] = toolResults(run.trace).filter(text => text.includes('"review-1"')).map(text => JSON.parse(text))
   assert.deepEqual([review.complete, review.judgments], [false, []])
+  assert.match(review.note, /model request failed \(\w+\).*Do not report this review as done/)
   assert.deepEqual(run.of('review-material').map(event => event.args.delivered), [false])
   assert.deepEqual([run.of('packet').length, run.report?.stop], [0, null])
   assert.ok(run.report?.missing.includes('initial view of review-1'))

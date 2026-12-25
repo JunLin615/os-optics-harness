@@ -256,8 +256,9 @@ A plugin row of the same profile connects through the `osOpticsRunControl` servi
 `provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. A plugin that cannot do
 what the host set it up for calls `refuse(error)`, and the run does not start. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
 The runner ends with one line on standard error, `OS Optics managed run: {...}`, that says whether every required control
-was present (`qualified`), what was missing, which limit stopped the run (`stop`) and whether it ended without a completed
-answer (`failed`).
+was present (`qualified`), what was missing, which limit stopped the run (`stop`), whether it ended without a completed
+answer (`failed`) and why the lead's last model call failed, if it did (`model_failure`, such as `SERVER`). A run that the model
+ended has the first stop `fatal_fault`, so its delivery ledger settles and its finished designs are exported.
 
 The run stops before any model call when the manifest is invalid, the FAREMA settings conflict, the session is resumed or a
 required numerical provider is missing or a provider cannot get ready. The workbench refuses to start with a manifest.

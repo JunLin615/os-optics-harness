@@ -591,7 +591,7 @@ async function* gated(controller: RunController, options: GenerateOptions, next:
       if (step.done === true) { done = true; return }
       if (step.value.type === 'finish') {
         const { reason } = step.value
-        call.end('failure' in reason ? reason.failure.code : 'completed')
+        call.end('failure' in reason ? reason.failure.code : 'completed', reason.kind === 'error')
       }
       yield step.value
     }

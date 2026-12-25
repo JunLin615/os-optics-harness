@@ -48,7 +48,8 @@ const SCRIPT_MARKER = /\[os-optics-mock-script:([A-Za-z0-9_-]+)\]/g
 const REVIEW_PROMPT = /^(?:Agent \S+ sent a message: )?Independent review\. Judge only the material in this message\./
 
 /**
- * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later.
+ * The marker for a scripted agent. A step whose first call carries `delayMs` is answered that much later. In the place of a
+ * step, `[{ http: 503 }]` gives every request from there on that HTTP status.
  * With `overflow`, the server's first request for the final answer fails because the context is full. With `thenHttp`,
  * every request after the final answer gets that HTTP status.
  * `reviewer` is the script of the independent reviewers of a managed run.
@@ -476,6 +477,7 @@ export function classify(body, held) {
   if (script !== undefined) {
     const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
     const calls = script.steps[step]
+    if (calls?.[0]?.http !== undefined) return { classification: 'http-error', scenario: 'script', status: calls[0].http, lastRole, toolResult }
     if (Array.isArray(calls) && calls.length > 0) {
       // A step whose first call carries `delayMs` is answered that much later (the model "thinks" meanwhile).
       const delayMs = Math.min(MAX_DELAY_MS, Number(calls[0].delayMs) > 0 ? Number(calls[0].delayMs) : 0)
