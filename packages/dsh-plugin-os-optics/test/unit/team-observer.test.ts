@@ -2375,6 +2375,49 @@ function boundDelivery(opts: { solution?: string; head?: string; legacy?: boolea
 const DELIVERED = { status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } }
 const COMMIT = ['node', 'commit', 'deliverable/project.json', '--mark', 'delivery', '-m', 'Delivered']
 
+test('runtime: an answer after a fix that no review saw names the finished reviews that judged the version before it, once', async () => {
+  let changes = 0
+  const row = (id: string, kind: string) => designReview(id, kind, { branch: 'b2', node: hex('a'), project_hash: 'osc1:a' }, 'S-lead', { commits_since_start: changes, project_changes_since_start: changes })
+  const kit = (args: readonly string[]): KitRun => (args[1] === 'status' ? statusOf([row('R1', 'optical'), row('R2', 'mission')]) : { exit: 0, stdout: '{"status":"COMPLETED"}\n', stderr: '' })
+  const { f, ref, tree, write } = boundDelivery({ head: hex('a'), kit })
+  const reviews = (...stages: string[]) => {
+    mkdirSync(join(tree, 'team'), { recursive: true })
+    const actor = { session: 'S-lead', root: 'S-lead' }
+    writeFileSync(join(tree, 'team/journal.jsonl'), [['R1', 'optical'], ['R2', 'mission']].flatMap(([id, kind]) => [
+      event({ type: 'review', action: 'start', id, kind, actor }), ...stages.map(stage => event({ type: 'review', action: 'submit', id, stage }))]).join('\n'))
+  }
+  const asked = () => f.kitCalls.filter(c => c.args[1] === 'status').length
+  const answers = async () => (await stopTurn(f)).map(m => m.content[0]!.text)
+  // No finished review: nothing to compare, and nothing is asked.
+  assert.deepEqual(await answers(), [])
+  reviews('initial')
+  assert.deepEqual(await answers(), [])
+  assert.equal(asked(), 0)
+  // Finished, and the design is the reviewed one: the Kit is asked once.
+  reviews('initial', 'final')
+  assert.deepEqual([await answers(), await answers()], [[], []])
+  assert.equal(asked(), 1)
+  // The lead corrects the design with a script that is no signal, and answers.
+  changes = 1
+  ref('b2', hex('b'))
+  await call(f, 'S-lead', 'python3 scripts/evaluate.py project.json')
+  const [notice, ...more] = await answers()
+  assert.equal(more.length, 0)
+  assert.match(notice!, /last: a new version of the design.*\nUnreviewed: 1 design commit\(s\) after optical review R1; 1 design commit\(s\) after mission review R2\./)
+  assert.match(notice!, /`os-optics-kit team review start optical` and `os-optics-kit team review start mission`/)
+  assert.equal(f.starts.length, 0)
+  assert.deepEqual(await answers(), [], 'once per version')
+  // The next version, and an answer that says so itself; an outcome of the newest version is the review check's.
+  ref('b2', hex('c'))
+  answered(f, 'The corrected version has not been independently reviewed.')
+  assert.deepEqual(await answers(), [])
+  answered(f, 'Done.')
+  assert.deepEqual(await answers(), [])
+  ref('b2', hex('d'))
+  await write({ status: 'DELIVERED', review: { status: 'NOT_REQUIRED' } })
+  assert.deepEqual(await answers(), [])
+})
+
 test('windows-and-kit-3: the delivery mark goes to the node that holds the delivered Project, not to whatever node is newest', async () => {
   const b = boundDelivery()
   // The delivered state, then one more change the lead tried and rejected: the newest node is not what was delivered.

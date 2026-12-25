@@ -63,6 +63,9 @@
  *    after a restart (the stored answer of the last finished turn is read); the host's start of reviews still happens.
  *    The notice names the last design step neutrally (`Signal.step`), never the outcome of an earlier run. At most once
  *    per scope and `MAX_DELIVERY_CHECKS` per conversation; a design helper's work never counts as review.
+ *    A lead whose reviews are finished and that then answers with a newer version of the design (its solution's newest node
+ *    moved, also through a script that is no signal) gets the same notice for those reviews, when the Kit says that they no
+ *    longer cover the design. The host starts nothing then.
  *
  * Every intervention respects `ObserverOptions.isStopped`: a design tree the user stopped gets no checkpoint, review
  * check, failed-helper notice, host-started review or delivery check, and notices queued for it are dropped.
@@ -83,7 +86,7 @@ import { kitArguments, programOf, textLines } from './team-control/shell-rules.t
 import { UNKNOWN } from './powershell-line.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
-  DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, reviewCoverage, startedText,
+  DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, MAX_DELIVERY_CHECKS, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
 import { REVIEW_VIEW_KIND, mountOf, viewDenial, viewOf, viewText, type RecordedReview, type ReviewMount } from './review-view.ts'
@@ -114,6 +117,8 @@ const FAILED_STOPS: ReadonlySet<string> = new Set(['error', 'aborted', 'max-toke
 const JOURNAL = '.os-optics/team/journal.jsonl'
 const OUTCOME = 'deliverable/outcome.json'
 const JOURNAL_SCHEMA = 'os-optics-kit.team.event'
+/** The delivery decisions that say only that there was no consequential work to check. */
+const NO_WORK: ReadonlySet<string> = new Set(['no-checkpoint', 'no-work', 'outcome', 'before-checkpoint'])
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -1358,6 +1363,9 @@ interface RootState {
   deliveryChecks: number
   /** The reviews this conversation had opened at its last design work: they do not cover that work. */
   reviewsAtWork: ReadonlySet<string>
+  /** The bound solution's newest node when its reviews were last compared with it, and when the root last wrote an outcome. */
+  checkedHead?: string | undefined
+  headAtOutcome?: string | undefined
   /** A delivery check is being made now. */
   delivering: boolean
   /** What the delivery step already handled in this conversation (`node:<id>`, `project:<hash>`, `commit:<path>`). */
@@ -1551,6 +1559,10 @@ export class TeamObserver {
     if (checkpointAt !== undefined && statesUnreviewed(turnFinalAnswer(own.slice(checkpointAt + 1)))) {
       state.checkedWork = state.work
     }
+    const lead = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(root)
+    const head = lead === undefined ? undefined : await this.headOf(lead)
+    if (state.deliveryChecks > 0 || statesUnreviewed(turnFinalAnswer(own))) state.checkedHead = head
+    if (state.workAtOutcome >= 0) state.headAtOutcome = head
     this.workCount.set(root, state.work)
     if (this.delivered.has(root) && !this.checkpointWork.has(root)) this.checkpointWork.set(root, 0)
     if (stepsAfterCheckpoint !== undefined && !this.leadSteps.has(root)) this.leadSteps.set(root, stepsAfterCheckpoint)
@@ -1861,6 +1873,8 @@ export class TeamObserver {
     if (isSubagent(agent.session.header)) return
     if (signal.kind === 'terminal') {
       try { await this.markDelivered(agent, state) } catch (error) { this.ctx.logger?.warn(`os-optics team observer: delivery mark: ${errorText(error)}`) }
+      // (the mark may have committed the delivered Project)
+      state.headAtOutcome = await this.headOf(agent)
       if (this.policy.host_guard && this.required.length) await this.checkDelivery(agent, state, (result.value as { cwd?: unknown } | undefined)?.cwd)
       return
     }
@@ -2175,18 +2189,19 @@ export class TeamObserver {
     } catch { /* the binding is read from the helper's own first message instead */ }
   }
 
+  /** The newest node of the solution `agent` is bound to, or undefined: unbound, or none yet. */
+  private async headOf(agent: LiveAgent): Promise<string | undefined> {
+    const binding = await this.designOf(agent)
+    return binding === undefined ? undefined : nodeOfSolution(designDir(binding), solutionOf(binding))
+  }
+
   /**
    * What the delivery step needs of the bound requirement's tree and of the delivered file (`DeliveryTree`): read from
    * the tree's own files, bounded, never throwing (what cannot be read is left out).
    */
   private async deliveryTree(binding: DesignBinding, solution: string, dir: string, outcome: unknown): Promise<DeliveryTree> {
     const root = designDir(binding)
-    const refOf = async (name: string): Promise<string | undefined> => {
-      try {
-        const node = (await readFile(join(root, 'refs', 'heads', name), 'utf8')).trim()
-        return NODE_ID_PATTERN.test(node) ? node : undefined
-      } catch { return undefined }
-    }
+    const refOf = (name: string): Promise<string | undefined> => nodeOfSolution(root, name)
     const nodeOf = async (id: string): Promise<(DeliveryNode & { parent?: string }) | undefined> => {
       try {
         const identity = (JSON.parse(await readFile(join(root, 'nodes', `${id}.json`), 'utf8')) as { identity?: { project?: { hash?: unknown; sha256?: unknown }; parents?: unknown } }).identity
@@ -2380,11 +2395,13 @@ export class TeamObserver {
     if (isSubagent(agent.session.header) || cancelled()) return undefined
     const root = agent.id
     const state = await this.state(root)
-    if (state.work === 0 || state.delivering) return undefined
+    if (state.delivering) return undefined
     state.delivering = true
     try {
       const journal = await this.journal(agent)
       const own = ownReviewKinds(journal, root)
+      if (state.work === 0 && own.size === 0) return undefined
+      const head = own.size === 0 ? undefined : await this.headOf(agent)
       const events = await this.ownEvents(root)
       const facts: DeliveryFacts = {
         required: this.required,
@@ -2402,13 +2419,30 @@ export class TeamObserver {
       let records: string[] = []
       let covered: ReadonlySet<ReviewKind> = new Set()
       if (own.size > 0) {
-        const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
-        if (pre.act === 'none' && pre.why !== 'covered') return undefined
         // Bound: the design's reviews of this working copy's branch (`reviewCoverage` scope).
         const bound = await this.designOf(agent)
-        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork,
-          bound === undefined ? undefined : { design: bound.design, variant: bound.variant }, this.required)
+        const scope = bound === undefined ? undefined : { design: bound.design, variant: bound.variant }
+        const pre = deliveryDecision({ ...facts, covered: new Set(REVIEW_KINDS) })
+        if (pre.act === 'none' && pre.why !== 'covered') {
+          // Only the reviews are asked about here: a new version (a script's evaluation of a corrected design) is no signal of
+          // consequential work, but the finished reviews judged the version before it.
+          const finished = this.required.filter(kind => [...own].some(([id, of]) => of === kind && journal.reviews.get(id)?.stages.has('final')))
+          if (!NO_WORK.has(pre.why) || facts.waiting || facts.checks >= MAX_DELIVERY_CHECKS || finished.length === 0
+            || head === undefined || head === state.checkedHead || head === state.headAtOutcome) return undefined
+          const rows = await this.reviewRows(agent)
+          if (rows === null || cancelled()) return undefined
+          const later = reviewCoverage(rows, root, new Set(), scope, finished)
+          const missing = finished.filter(kind => !later.covered.has(kind))
+          state.checkedHead = head
+          if (missing.length === 0 || facts.stated) return undefined
+          state.deliveryChecks++
+          this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: ${missing.join(', ')} review before the newest version`)
+          return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, missing), surfaceText('a new version of the design', missing,
+            facts.teamsOff ? 'teams-off' : facts.decided ? 'decided' : 'own-reviews', true, later.gaps, later.records))
+        }
+        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork, scope, this.required)
         if (cancelled()) return undefined
+        state.checkedHead = head
         covered = coverage.covered
         gaps = coverage.gaps
         records = coverage.records
@@ -2459,6 +2493,14 @@ export class TeamObserver {
     }
     return false
   }
+}
+
+/** The newest node of solution `name` in the design folder `root`, or undefined. */
+async function nodeOfSolution(root: string, name: string): Promise<string | undefined> {
+  try {
+    const node = (await readFile(join(root, 'refs', 'heads', name), 'utf8')).trim()
+    return NODE_ID_PATTERN.test(node) ? node : undefined
+  } catch { return undefined }
 }
 
 function errorText(error: unknown): string {
