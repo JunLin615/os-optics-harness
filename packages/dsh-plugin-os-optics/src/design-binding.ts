@@ -32,9 +32,10 @@
  *     user's words in Autonomous mode); a helper the instruction to tell its lead and stop writing, while the lead is
  *     sent the choice as a notice (once). The route tells the workbench that a choice is pending
  *     (`DesignBindingAnswer.choice`), so the person can settle it there. The last resort: a lead whose writes were
- *     refused or blocked in `CHOICE_REFUSALS_AUTONOMOUS` (3) or `CHOICE_REFUSALS_USER_DIRECTED` (6) separate model
- *     steps and writes again gets a new requirement started by the runtime (fallback fields), which never changes an
- *     existing one, and the lead and the person are told. The pending choice and its count are kept with the
+ *     refused or blocked in `CHOICE_REFUSALS_AUTONOMOUS` (3) separate model steps in Autonomous mode, or
+ *     `CHOICE_REFUSALS_UNKNOWN_MODE` (6) when the mode cannot be read, and writes again gets a new requirement started
+ *     by the runtime (fallback fields), which never changes an existing one, and the lead and the person are told. In
+ *     User-Directed mode there is no last resort: the lead is refused until it or the person chooses. The pending choice and its count are kept with the
  *     bindings (`PendingChoice`), so both are still there after a restart.
  *   A question that is only answered, or only looked up (the Kit's read-only tree commands included,
  *   `KIT_COMMANDS`), never creates a requirement. A registration or working folder
@@ -89,7 +90,7 @@ import { currentMode, type DesignMode } from './policy.ts'
 import { resolveKitPython } from './run-publish.ts'
 import { boundedProcess, kitAnswer, kitLacksCommand, kitProcessEnv, type KitRunner } from './team-observer.ts'
 import {
-  CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED,
+  CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_NEVER, CHOICE_REFUSALS_UNKNOWN_MODE,
   BASELINE_DIR, DESIGN_BINDING_PATH, DESIGN_BINDING_SCHEMA, DESIGN_FILE, DESIGN_ID_PATTERN, DESIGN_SCHEMA,
   DESIGN_STORE_DIR, DESIGNS_DIR, FIRST_SOLUTION, LEGACY_DESIGN, NAME_MAX, NODE_ID_PATTERN,
   REQUIREMENT_TOOL, RESERVED_SOLUTIONS, REVISIONS_MAX, SPEC_MAX, STATEMENT_MAX, VARIANTS_DIR, WORK_ROOT, bindingEnv,
@@ -3501,9 +3502,10 @@ function choiceRow(row: DesignSummary, index: number, detail: boolean): string {
   return `${index + 1}. ${row.id} ${JSON.stringify(row.title)}${statement === '' ? '' : `: ${statement}`}${tail}`
 }
 
-/** The refused steps of a lead after which the runtime starts a new requirement itself (`CHOICE_REFUSALS_*`). */
+/** The refused steps of a lead after which the runtime starts a new requirement itself (`CHOICE_REFUSALS_*`);
+ *  `CHOICE_REFUSALS_NEVER` (0) in User-Directed mode, where a person is present and the runtime never starts one. */
 export function choiceLimit(mode: DesignMode | undefined): number {
-  return mode === 'autonomous' ? CHOICE_REFUSALS_AUTONOMOUS : CHOICE_REFUSALS_USER_DIRECTED
+  return mode === 'autonomous' ? CHOICE_REFUSALS_AUTONOMOUS : mode === 'user-directed' ? CHOICE_REFUSALS_NEVER : CHOICE_REFUSALS_UNKNOWN_MODE
 }
 
 const requirementCount = (rows: readonly DesignSummary[]): string => {
@@ -4344,11 +4346,12 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
     }
     const step = steps.get(agent.id)
     const sameStep = asked.refusals > 0 && step !== undefined && asked.step === step
-    if (sameStep || asked.refusals < choiceLimit(mode)) {
+    const limit = choiceLimit(mode)
+    if (sameStep || limit === CHOICE_REFUSALS_NEVER || asked.refusals < limit) {
       if (!sameStep) {
         asked = { ...asked, refusals: asked.refusals + 1, step, mode }
         store.noteChoice(caller.root, asked)
-        ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals} of ${choiceLimit(mode)})`)
+        ctx.logger?.info?.(`os-optics design binding: the lead of conversation ${caller.root} is refused a write until it chooses a requirement (${asked.refusals}${limit === CHOICE_REFUSALS_NEVER ? ', no last resort in this mode' : ` of ${limit}`})`)
       }
       return 'lead'
     }
