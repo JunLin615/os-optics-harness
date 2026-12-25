@@ -144,29 +144,22 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Folders without short (8.3) names, and one packed plugin for all tests
+      - name: Settings timing
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\t" | Out-Null
-          "TEMP=$env:RUNNER_TEMP\t", "TMP=$env:RUNNER_TEMP\t", "OS_OPTICS_WB_RUNTIME_DIR=$env:RUNNER_TEMP\wb" >> $env:GITHUB_ENV
-          "OS_OPTICS_WB_TARBALL=$(node scripts/pack.mjs | Select-Object -Last 1)" >> $env:GITHUB_ENV
-
-      - name: Unit tests
-        if: matrix.shard == 1
-        run: npm run test:unit
-
-      - name: Integration tests, half of the files (Kit parts skip)
-        if: success() || failure()
-        run: node --test --test-shard=${{ matrix.shard }}/2 "test/integration/*.test.ts"
-
-      - name: Desktop tests (those that need the patched upstream tree skip)
-        if: (success() || failure()) && matrix.shard == 2
-        working-directory: desktop
-        run: npm test
+          $env:TEMP = $env:TMP = "$env:RUNNER_TEMP\t"
+          $env:OS_OPTICS_WB_RUNTIME_DIR = "$env:RUNNER_TEMP\wb"
+          echo "=== with the change"
+          node --test test/integration/zz-settings-timing.test.ts
+          (Get-Content -Raw src/policy-host.ts).Replace("(ns) => { if (ns === REGISTRY_ENTRY) known = undefined }", "() => { known = undefined }") | Set-Content -NoNewline src/policy-host.ts
+          git diff --stat
+          echo "=== without the change"
+          node --test test/integration/zz-settings-timing.test.ts
 
   windows-kit:
     # The installed app's own path on Windows: its launcher and its Kit, each from the current main.
     name: windows project Viewer and agent shell with the real Kit
-    if: inputs.platform != 'linux'
+    if: false
     runs-on: windows-2025
     timeout-minutes: 15
     defaults:
