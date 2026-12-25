@@ -429,7 +429,7 @@ test('the app shows the startup window right after the lock and before the slow 
   const claim = main.indexOf('const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })')
   assert.notEqual(claim, -1, 'the single-instance lock routes a second launch to focusPrimaryWindow')
   assert.ok(main.indexOf('if (ownsDesktopInstance) void app.whenReady().then(main)', claim) > claim)
-  const start = between(main, 'async function main(): Promise<void> {', 'const oso = await supervisorStart')
+  const start = between(main, 'async function main(): Promise<void> {', 'const firstSupervisor = await supervisorStart')
   const shown = start.indexOf('startupFeedback.show()')
   assert.notEqual(shown, -1)
   for (const slow of ['await readDesktopSettings(', 'await loginShell', 'OsoSupervisor.start(']) {

@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 25 Dec 2026 13:20:55 +0300
+Subject: [PATCH 30/30] The launcher starts again when it ends while the app
+ runs
+
+---
+ apps/desktop/src/main.ts                  |  21 +++--
+ apps/desktop/src/oso-supervisor-keeper.ts | 108 ++++++++++++++++++++++
+ 2 files changed, 121 insertions(+), 8 deletions(-)
+ create mode 100644 apps/desktop/src/oso-supervisor-keeper.ts
+
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 278f61be363006f101a94362828bb08f8121c392..2705d28e47bd72c9df57de90a06fa5a70ebf0f6e 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -68,6 +68,7 @@ import {
+   createOsoRelaunchHandler, createOsoWillQuitHandler, installOsoPlugin, osoHostEnvironment, osoImportNotice,
+   osoImportNoticeUrl, osoPayloadDirectory, osoRelaunchOptions, OsoSupervisor, registerOsoWorkspace, type OsoImportProgress,
+ } from './oso-supervisor.ts'
++import { OsoSupervisorKeeper } from './oso-supervisor-keeper.ts'
+ import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
+ import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
+ import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
+@@ -542,13 +543,15 @@ async function main(): Promise<void> {
+   const loginEnvironment = await loginShell
+   startupTiming.mark('login-shell-read')
+   if (startupQuitRequested) return
+-  const supervisorStart = OsoSupervisor.start(osoPayloadDirectory(app.isPackaged, process.resourcesPath, process.env), loginEnvironment, {
+-    parentOrigin: OSO_PRODUCT.rendererOrigin, logDirectory: app.getPath('logs'), language: osoLanguage,
+-    onImporting: (progress) => {
+-      console.info(`OS Optics desktop: launcher progress: ${progress.action}, ${String(progress.elapsedSeconds ?? 0)} s`)
+-      showImportNotice(progress)
+-    },
+-  }).finally(() => { if (importNotice !== undefined && !importNotice.isDestroyed()) importNotice.destroy() })
++  const startSupervisor = (): Promise<OsoSupervisor> => OsoSupervisor.start(
++    osoPayloadDirectory(app.isPackaged, process.resourcesPath, process.env), loginEnvironment, {
++      parentOrigin: OSO_PRODUCT.rendererOrigin, logDirectory: app.getPath('logs'), language: osoLanguage,
++      onImporting: (progress) => {
++        console.info(`OS Optics desktop: launcher progress: ${progress.action}, ${String(progress.elapsedSeconds ?? 0)} s`)
++        showImportNotice(progress)
++      },
++    })
++  const supervisorStart = startSupervisor().finally(() => { if (importNotice !== undefined && !importNotice.isDestroyed()) importNotice.destroy() })
+   // OS Optics: a quit while the launcher prepares ends the start: the exit waits (bounded) for the launcher to be
+   // ready and stops it the documented way, so no Viewer is left behind. An import is never interrupted: the startup
+   // window only hides while one runs.
+@@ -558,10 +561,12 @@ async function main(): Promise<void> {
+     log: (message) => { console.warn(message) },
+   })
+   app.on('will-quit', quitWhileStarting)
+-  const oso = await supervisorStart.finally(() => { app.off('will-quit', quitWhileStarting) })
++  const firstSupervisor = await supervisorStart.finally(() => { app.off('will-quit', quitWhileStarting) })
+   startupFeedback?.ready()
+   startupTiming.mark('supervisor-ready')
+   if (startupQuitRequested) return
++  // A launcher that ends while the app runs is started again: without it no Viewer comes back.
++  const oso = new OsoSupervisorKeeper(firstSupervisor, { start: startSupervisor, log: (message) => { console.warn(message) } })
+   // The app exits only once the supervisor has stopped (bounded), so a restarted app (an in-app import's relaunch)
+   // normally finds the earlier supervisor gone.
+   app.on('will-quit', createOsoWillQuitHandler({
+diff --git a/apps/desktop/src/oso-supervisor-keeper.ts b/apps/desktop/src/oso-supervisor-keeper.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6168a3045ced619aeb9f417ec41288b538e7e7b
+--- /dev/null
++++ b/apps/desktop/src/oso-supervisor-keeper.ts
+@@ -0,0 +1,108 @@
++/**
++ * The launcher starts again when it ends while the app runs (OS Optics patch series, see os-optics-harness
++ * desktop/README.md). Erasable TypeScript only, like oso-supervisor.ts.
++ */
++import { existsSync } from 'node:fs'
++import { join } from 'node:path'
++import type { OsoDesktopReady, OsoRelaunchRequest, OsoSupervisor } from './oso-supervisor.ts'
++
++/** Pauses before each new start of a launcher that ended while the app runs; after the last one the app stops trying. */
++export const OSO_SUPERVISOR_RETRY_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 60_000]
++/** A launcher that ran this long counts as healthy: the pauses start over when it ends. */
++export const OSO_SUPERVISOR_HEALTHY_MS = 60_000
++
++/** What {@link OsoSupervisorKeeper} needs besides the first supervisor. */
++export interface OsoSupervisorKeeperOptions {
++  /** Start the launcher again, the way the first one was started. */
++  readonly start: () => Promise<OsoSupervisor>
++  readonly retryMs?: readonly number[]
++  readonly healthyMs?: number
++  readonly log?: (message: string) => void
++}
++
++/**
++ * The app's one supervisor for its whole run. Only the launcher starts the Viewers and restarts one that stops, so when
++ * the launcher itself ends while the app runs (killed, crashed), the 3D view would stay disconnected until the user
++ * restarts the app. The keeper starts it again; the running Host keeps the environment of the first start (`ready`),
++ * which is the same data folder, and finds the new Viewer the way it finds a restarted one.
++ *
++ * A pending in-app import (or undo) stops this: a launcher that starts with one carries it out at once, which is only
++ * right before the Host runs. The next start of the app does both.
++ */
++export class OsoSupervisorKeeper {
++  readonly ready: OsoDesktopReady
++  private readonly options: OsoSupervisorKeeperOptions
++  private current: OsoSupervisor
++  private relaunchListener: ((request: OsoRelaunchRequest) => void) | undefined
++  private restarting: Promise<void> | undefined
++  private stopped: Promise<void> | undefined
++  private wake = (): void => {}
++  private failures = 0
++
++  constructor(first: OsoSupervisor, options: OsoSupervisorKeeperOptions) {
++    this.ready = first.ready
++    this.options = options
++    this.current = first
++    this.watch(first)
++  }
++
++  /** @param listener - Receives the relaunch requests of every launcher this keeper runs (OsoSupervisor.onRelaunch). */
++  onRelaunch(listener: (request: OsoRelaunchRequest) => void): void {
++    this.relaunchListener = listener
++    this.current.onRelaunch(listener)
++  }
++
++  /** @returns Resolves once no launcher runs and none will be started. */
++  stop(): Promise<void> {
++    this.stopped ??= (async () => {
++      // A launcher that is starting is not cut off: it becomes ready within seconds and then stops the documented way.
++      await this.restarting
++      await this.current.stop()
++    })()
++    this.wake()
++    return this.stopped
++  }
++
++  private watch(supervisor: OsoSupervisor): void {
++    const began = performance.now()
++    void supervisor.exited.then(() => {
++      if (this.stopped !== undefined) return
++      if (performance.now() - began >= (this.options.healthyMs ?? OSO_SUPERVISOR_HEALTHY_MS)) this.failures = 0
++      this.restarting = this.restart().finally(() => { this.restarting = undefined })
++    })
++  }
++
++  private async restart(): Promise<void> {
++    const pauses = this.options.retryMs ?? OSO_SUPERVISOR_RETRY_MS
++    while (this.stopped === undefined) {
++      const pause = pauses[this.failures++]
++      if (pause === undefined) {
++        this.options.log?.('OS Optics desktop: the launcher keeps ending; the 3D Viewer stays off until the app restarts')
++        return
++      }
++      await new Promise<void>((resolve) => {
++        const timer = setTimeout(resolve, pause)
++        this.wake = () => { clearTimeout(timer); resolve() }
++      })
++      if (this.isStopped()) return
++      if (existsSync(join(this.ready.data_dir, 'oso', 'run', 'import-request.json'))) {
++        this.options.log?.('OS Optics desktop: the launcher ended with an import pending; both wait for the next start of the app')
++        return
++      }
++      this.options.log?.('OS Optics desktop: the launcher ended while the app runs; starting it again')
++      try {
++        this.current = await this.options.start()
++      } catch (error) {
++        this.options.log?.(`OS Optics desktop: the launcher did not start again: ${String(error)}`)
++        continue
++      }
++      if (this.relaunchListener !== undefined) this.current.onRelaunch(this.relaunchListener)
++      this.watch(this.current)
++      return
++    }
++  }
++
++  private isStopped(): boolean {
++    return this.stopped !== undefined
++  }
++}
