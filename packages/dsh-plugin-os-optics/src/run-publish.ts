@@ -240,7 +240,7 @@ export async function resolveKitPython(input: {
   const command = await resolveKitCommand({ env: input.env, platform, ...(input.exists === undefined ? {} : { exists: input.exists }) })
   if ('missing' in command) return undefined
   if (command.via === 'packaged') {
-    // The bundle's Python, with the flags its Kit wrapper uses (`-s -P -m os_optics_kit`), minus the module.
+    // The bundle's Python, with the flags its Kit wrapper uses (Windows: `-X utf8 -s -P -m os_optics_kit`), minus the module.
     const flags = command.args.slice(0, Math.max(0, command.args.indexOf('-m')))
     if (platform === 'win32') return { ...command, args: flags }
     const root = command.root ?? input.env[PACKAGED_ROOT_ENV] ?? ''

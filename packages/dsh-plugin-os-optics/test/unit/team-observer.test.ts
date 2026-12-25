@@ -1063,7 +1063,7 @@ test('packaged Windows app: the bundle Python with the .cmd wrapper\'s flags, ne
   const resolved = await resolveKitCommand({ env, platform: 'win32' })
   assert.ok(!('missing' in resolved), JSON.stringify(resolved))
   assert.equal(resolved.file, python)
-  assert.deepEqual(resolved.args, ['-s', '-P', '-m', 'os_optics_kit'])
+  assert.deepEqual(resolved.args, ['-X', 'utf8', '-s', '-P', '-m', 'os_optics_kit'])
   assert.deepEqual(resolved.args, PACKAGED_KIT_PREFIX)
   assert.equal(resolved.via, 'packaged')
   assert.equal(resolved.root, root)
