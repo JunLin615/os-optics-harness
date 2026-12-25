@@ -8,7 +8,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync,
+  closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync,
   statSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
@@ -60,6 +60,8 @@ export interface AtomicWriteOptions {
   readonly rename?: (from: string, to: string) => void
   /** Blocks for `ms` milliseconds. */
   readonly wait?: (ms: number) => void
+  /** Flushes the new file to the disk; `false`: do not wait for the disk (a file a restart makes anew). */
+  readonly sync?: ((fd: number) => void) | false
 }
 
 function sleepSync(ms: number): void {
@@ -68,7 +70,8 @@ function sleepSync(ms: number): void {
 
 /**
  * Write JSON atomically: a temporary file in the same folder, then a rename over the target, so a reader (the
- * launcher's 1 s loop, or a start) sees either the old file or the complete new one.
+ * launcher's 1 s loop, or a start) sees either the old file or the complete new one. The new file is on the disk before
+ * it takes the name: otherwise a power loss soon after can leave an empty file, or one of NUL bytes, and the old is gone.
  *
  * On Windows the rename fails while another process has the target open for reading (a Kit command or the Viewer
  * reading `design.json`; the Kit retries its own replaces for the same reason): it is tried again a few times,
@@ -82,7 +85,14 @@ export function writeJsonAtomic(file: string, value: unknown, options: AtomicWri
   const rename = options.rename ?? renameSync
   const tries = (options.platform ?? process.platform) === 'win32' ? RENAME_RETRIES : 1
   try {
-    writeFileSync(tmp, `${JSON.stringify(value, null, 1)}\n`, { encoding: 'utf8', flag: 'wx' })
+    const text = `${JSON.stringify(value, null, 1)}\n`
+    const fd = openSync(tmp, 'wx')
+    try {
+      writeFileSync(fd, text, 'utf8')
+      if (options.sync !== false) (options.sync ?? fsyncSync)(fd)
+    } finally {
+      closeSync(fd)
+    }
     for (let attempt = 1; ; attempt++) {
       try {
         rename(tmp, file)

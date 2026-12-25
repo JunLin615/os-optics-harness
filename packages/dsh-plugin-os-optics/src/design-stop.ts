@@ -111,7 +111,7 @@ export class DesignStops {
       stops[root] = { at: rec.at, members: [...rec.members], known: [...rec.known].slice(-KNOWN_MAX), allowed: [...rec.allowed] }
     }
     try {
-      writeJsonAtomic(this.file, { schema: DESIGN_STOPS_SCHEMA, v: 1, stops })
+      writeJsonAtomic(this.file, { schema: DESIGN_STOPS_SCHEMA, v: 1, stops }, { sync: false })
     } catch (error) {
       this.warn?.(`os-optics design stop: the record could not be written to ${this.file}: ${errorText(error)}`)
     }

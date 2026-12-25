@@ -198,7 +198,7 @@ export class ProjectLeases {
     if (empty) {
       try { unlinkSync(file) } catch { /* nothing listed */ }
     } else {
-      writeJsonAtomic(file, { schema: VIEWER_REQUESTS_SCHEMA, v: 1, workspaces: JSON.parse(text) as unknown })
+      writeJsonAtomic(file, { schema: VIEWER_REQUESTS_SCHEMA, v: 1, workspaces: JSON.parse(text) as unknown }, { sync: false })
     }
     this.written = text
   }

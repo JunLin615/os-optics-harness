@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  fstatSync, fsyncSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -144,6 +146,17 @@ test('an atomic write that fails leaves the earlier file whole and no temporary 
   assert.throws(() => writeJsonAtomic(target, cyclic))
   assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { a: 1 })
   assert.deepEqual(readdirSync(root), ['x.json'])
+})
+
+test('an atomic write is on the disk before it replaces the earlier file; a file a restart makes anew does not wait', (t) => {
+  const target = join(scratch(t), 'x.json')
+  const calls: string[] = []
+  const rename = (from: string, to: string): void => { calls.push('rename'); renameSync(from, to) }
+  const sync = (fd: number): void => { calls.push(`sync ${fstatSync(fd).size}`); fsyncSync(fd) }
+  writeJsonAtomic(target, { a: 1 }, { rename, sync })
+  assert.deepEqual(calls, [`sync ${readFileSync(target).length}`, 'rename'])
+  writeJsonAtomic(target, { a: 2 }, { rename, sync: false })
+  assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { a: 2 })
 })
 
 test('windows-and-kit-5: on Windows the atomic rename is tried again while another process has the target open', (t) => {
