@@ -6,9 +6,9 @@
  * still until somebody writes. Here the same request waits on, up to half an hour in growing steps, when all of this holds:
  *
  * - the cause can pass by itself: a rate limit, a server error, a timeout or a lost connection;
- * - this model service has answered since the app started, and the request is not the first one after a person's message.
- *   Somebody who has just written learns the cause at once. The first request of a helper, or of a lead that a helper's
- *   report woke, belongs to work that was going on;
+ * - this model service has answered since the app started, and the request is not the first one after a message that a
+ *   person has just written: they learn the cause at once. A message that stood in the queue for a minute or more, and
+ *   the first request of a helper or of a lead that a helper's report woke, belong to work that was going on;
  * - the conversation is one of OS Optics, and the provider has the runtime's own retry policy. A policy the user wrote decides.
  *
  * A wait is recorded as a retry of the runtime (`llm/retry`, `llm/retry-started`), continuing its count, so the chat shows
@@ -92,7 +92,7 @@ interface RequestError {
   readonly signal: AbortSignal
 }
 interface SessionEvent { readonly type: string; readonly data?: unknown }
-interface Sourced { readonly source?: { readonly kind?: unknown; readonly provider?: unknown } }
+interface Sourced { readonly id?: unknown; readonly source?: { readonly kind?: unknown; readonly provider?: unknown } }
 interface Chain { readonly retryId: string; readonly retry: number; readonly policyKey: string }
 
 export interface PatienceContext {
@@ -104,19 +104,24 @@ interface PatienceScope {
   readonly subagents: { rootOf(agent: Agent): Agent }
   on(event: 'agent/request-error', listener: (error: RequestError, next: () => Promise<Action>) => Promise<Action>, options: { prepend: true }): unknown
   on(event: 'agent/inbox/inserted', listener: (inserted: { agent: Agent; message: Sourced }) => void): unknown
+  on(event: 'agent/inbox/discarded', listener: (discarded: { message: Sourced }) => void): unknown
   on(event: 'session/event', listener: (session: Session, event: SessionEvent) => void): unknown
   effect(execute: () => () => void): unknown
 }
 
 /** Sources of a message behind which a person waits for an answer. */
 const PERSON: ReadonlySet<unknown> = new Set(['user', 'retry', 'user-question-reply'])
+/** Whoever wrote this long before the message is read does not sit and wait for the cause. */
+const JUST_WRITTEN_MS = 60_000
 
 /** @param random - in 0..1, for the jitter. */
 export function installModelPatience(ctx: PatienceContext, waits: Waits = readWaits(process.env), random: () => number = Math.random): void {
   if (waits.totalMs === 0) return
   /** The model services that have answered since the app started. */
   const answered = new Set<unknown>()
-  /** The open turn of a Session: whether a person's message is in it, and the retries of its current request. */
+  /** When each message of a person came that no turn has read yet, by its id. */
+  const written = new Map<unknown, number>()
+  /** The open turn of a Session: whether it read what a person has just written, and the retries of its current request. */
   const turns = new WeakMap<Session, { person: boolean; chain?: Chain | undefined }>()
   const requests = new WeakMap<Agent, { at: string; tries: number; waited: number; asked: number }>()
   const waiting = new Map<Agent, () => void>()
@@ -149,12 +154,21 @@ export function installModelPatience(ctx: PatienceContext, waits: Waits = readWa
       if (type === 'turn/start') turns.set(session, { person: false })
       const turn = turns.get(session)
       if (turn === undefined) return
-      if (type === 'user/message' && PERSON.has((data as Sourced).source?.kind)) turn.person = true
-      else if (type === 'step/start') turn.chain = undefined
+      if (type === 'user/message' && PERSON.has((data as Sourced).source?.kind)) {
+        const { id } = data as Sourced
+        if (Date.now() - (written.get(id) ?? Date.now()) < JUST_WRITTEN_MS) turn.person = true
+        written.delete(id)
+      } else if (type === 'step/start') turn.chain = undefined
       else if (type === 'llm/retry') turn.chain = data as Chain
       else if (type === 'assistant/message') answered.add((data as { message: Sourced }).message.source?.provider)
     })
-    scope.on('agent/inbox/inserted', ({ agent, message }) => { if (PERSON.has(message.source?.kind)) waiting.get(agent)?.() })
+    scope.on('agent/inbox/inserted', ({ agent, message }) => {
+      if (!PERSON.has(message.source?.kind)) return
+      // A turn that could not read it puts it back: it is no newer then.
+      if (!written.has(message.id)) written.set(message.id, Date.now())
+      waiting.get(agent)?.()
+    })
+    scope.on('agent/inbox/discarded', ({ message }) => { written.delete(message.id) })
     // First in the chain, to act only when the provider's policy and every other recovery have given up.
     scope.on('agent/request-error', async (error, next) => {
       const action = await next()
