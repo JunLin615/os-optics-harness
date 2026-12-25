@@ -217,6 +217,9 @@ export function parse(source: string, depth = 0): Parsed {
   let test = false
   /** Where a pattern of a `case` stands, up to its `)`. */
   let pattern = false
+  /** The `&&` or `||` before the command at hand, and before each command that has one. */
+  let joint = ''
+  const joints = new Map<readonly string[], string>()
   const endWord = (): void => {
     const plain = !quoted
     // Unquoted, a variable may stand for several words.
@@ -240,6 +243,8 @@ export function parse(source: string, depth = 0): Parsed {
       // What follows `}`, `fi` or `done` is about the whole group.
       else if (CLOSES.has(words[0]!)) statements[statements.length - 1] = groups.pop() ?? out.commands.length
       out.commands.push(words)
+      if (joint !== '') joints.set(words, joint)
+      joint = ''
     }
     words = []
   }
@@ -319,6 +324,7 @@ export function parse(source: string, depth = 0): Parsed {
     if (/[;\n()]/.test(c) || (c === '|' && source[i - 1] !== '>') || (c === '&' && !/[<>]/.test(source[i - 1] ?? '') && source[i + 1] !== '>')) {
       endCommand()
       if (c === '(' || c === ')') out.commands.push([c === '(' ? MARKS.open : MARKS.close])
+      if ((c === '&' || c === '|') && source[i - 1] === c) joint = c + c
       const count = out.commands.length
       // `|&` pipes the error output as well.
       if (c === '|' && source[i + 1] === '&') i++
@@ -353,7 +359,7 @@ export function parse(source: string, depth = 0): Parsed {
   endCommand()
   const waits = out.commands.findLastIndex(words => stripPrefix(words)[0] === 'wait')
   const background = new Set([...out.background, ...sent.filter(({ before }) => waits < before).map(({ words }) => words)])
-  const followed = follow(out.commands)
+  const followed = follow(out.commands, joints)
   return { commands: followed.map(({ words }) => words), bodies: out.bodies,
            background: followed.filter(({ from }) => background.has(from)).map(({ words }) => words) }
 }
@@ -368,9 +374,10 @@ const MAX_REPEATED = 4096
 
 /**
  * The commands of {@link parse} with the variables that the text itself sets, and those of a `for` loop once for each
- * value the text shows. A variable set only in a branch or a loop is unknown after it. `from`: the command as it was read.
+ * value the text shows. A variable set only in a branch, a loop or a group is unknown after it, and so is one that a command
+ * after `&&` or `||` (`joints`) may have given another value. `from`: the command as it was read.
  */
-function follow(read: readonly string[][]): { from: string[]; words: string[] }[] {
+function follow(read: readonly string[][], joints: ReadonlyMap<readonly string[], string>): { from: string[]; words: string[] }[] {
   const out: { from: string[]; words: string[] }[] = []
   let variables = new Map<string, string>()
   /** The open subshells, branches and loops: what was set before each, and the names set in it. */
@@ -379,9 +386,15 @@ function follow(read: readonly string[][]): { from: string[]; words: string[] }[
   const leave = (): void => {
     if (open.at(-1)?.shell === false) for (const name of open.pop()!.names) variables.delete(name)
   }
-  const set = (name: string, held: string): void => {
+  /** Every name set so far, and those that hold their value only as long as `&&` goes on. */
+  const named = new Set<string>()
+  const doubtful = new Set<string>()
+  const set = (name: string, held: string, joint?: string): void => {
     for (const block of open) block.names.add(name)
-    if (held.includes(UNKNOWN) || held.length > MAX_VALUE_CHARS) variables.delete(name)
+    const changes = joint !== undefined && named.has(name) && variables.get(name) !== held
+    named.add(name)
+    if (changes && joint === '&&') doubtful.add(name)
+    if ((changes && joint === '||') || held.includes(UNKNOWN) || held.length > MAX_VALUE_CHARS) variables.delete(name)
     else variables.set(name, held)
   }
   const value = (word: string): string => word.replace(VARIABLE, (text, name: string | undefined, braced: string | undefined) =>
@@ -406,6 +419,11 @@ function follow(read: readonly string[][]): { from: string[]; words: string[] }[
     for (let i = start; i < end; i++) {
       const from = read[i]!
       const first = from[0]
+      const joint = joints.get(from)
+      if (joint !== '&&') {
+        for (const name of doubtful) variables.delete(name)
+        doubtful.clear()
+      }
       if (first === MARKS.open) { enter(true); continue }
       if (first === MARKS.close) {
         while (open.at(-1)?.shell === false) leave()
@@ -416,9 +434,9 @@ function follow(read: readonly string[][]): { from: string[]; words: string[] }[
       let at = 0
       for (; at < from.length && (KEYWORDS.has(from[at]!) || from[at] === MARKS.branch); at++) {
         const word = from[at]!
-        if (word === 'if') enter()
+        if (word === 'if' || word === '{') enter()
         else if (word === 'while' || word === 'until') { enter(); forget(i, endOf(i, end)) }
-        else if (word === 'fi' || word === 'done' || word === 'esac') leave()
+        else if (word === 'fi' || word === '}' || word === 'done' || word === 'esac') leave()
         else if (word === 'else' || word === 'elif' || word === MARKS.branch) {
           const block = open.at(-1)
           for (const name of block?.names ?? []) {
@@ -449,7 +467,7 @@ function follow(read: readonly string[][]): { from: string[]; words: string[] }[
       if (words.length === 0 || DECLARES.has(words[0]!)) {
         for (const word of from.slice(at)) {
           const given = /^([A-Za-z_]\w*)=([^]*)$/.exec(word)
-          if (given !== null) set(given[1]!, value(given[2]!))
+          if (given !== null) set(given[1]!, value(given[2]!), joint)
         }
       } else if (SETS_UNSEEN.has(words[0]!)) for (const word of words.slice(1)) set(word, UNKNOWN)
       else if (/^[A-Za-z_]\w*\+=/.test(words[0]!)) set(words[0]!.slice(0, words[0]!.indexOf('+')), UNKNOWN)

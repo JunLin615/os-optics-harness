@@ -276,7 +276,8 @@ describe('shell rules', () => {
     }
     // Any other could be the lead's or the host's.
     for (const command of ['os-optics-kit node portfolio $v', 'os-optics-kit node portfolio "${1:-list}"', 'os-optics-kit node portfolio $(cat verb)', "bash -c 'os-optics-kit node portfolio $V'",
-      'if [ -f x ]; then v=close; else v=list; fi; os-optics-kit node portfolio $v', 'v=list; (v=close); read v < verb; os-optics-kit node portfolio $v', 'case $x in a) v=close;; *) v=list;; esac; os-optics-kit node portfolio $v']) {
+      'if [ -f x ]; then v=close; else v=list; fi; os-optics-kit node portfolio $v', 'v=list; (v=close); read v < verb; os-optics-kit node portfolio $v', 'case $x in a) v=close;; *) v=list;; esac; os-optics-kit node portfolio $v',
+      'v=close; [ -f x ] && v=list; os-optics-kit node portfolio $v', 'v=close; [ -f x ] || v=list; os-optics-kit node portfolio $v', 'v=close; [ -f x ] && { v=list; }; os-optics-kit node portfolio $v']) {
       assert.deepEqual([rule(command, false), rule(command, true)], ['COMMAND_UNCLEAR', 'COMMAND_UNCLEAR'], command)
     }
     for (const command of ['os-optics-kit node --requirement "$r" portfolio list', 'os-optics-kit node portfolio snapshot $n', "echo 'os-optics-kit node portfolio $v'", 'v=list; (v=close); os-optics-kit node portfolio $v']) assert.equal(rule(command, false), undefined, command)

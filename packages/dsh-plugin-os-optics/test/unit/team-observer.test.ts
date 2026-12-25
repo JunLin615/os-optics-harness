@@ -132,7 +132,10 @@ test('bash: a solution in a variable counts by the name the line gives it, and o
     ["os-optics-kit node commit p.json --branch 'b$2'", ['b$2']],
     ['os-optics-kit node commit p.json --branch "$B"', []], ['for f in *.json; do os-optics-kit node commit $f --branch "$(basename $f .json)"; done', []],
     ['if [ -f wide ]; then b=b2; else b=b3; fi; os-optics-kit node commit p.json --branch $b', []], ['b=b2; b=$(cat name); os-optics-kit node commit p.json --branch $b', []],
-    ['for b in b2 b3; do ls; done; os-optics-kit node commit p.json --branch $b', []]] as const) {
+    ['for b in b2 b3; do ls; done; os-optics-kit node commit p.json --branch $b', []],
+    ['b=b2; [ -f wide ] ||\n b=b3; os-optics-kit node commit p.json --branch $b', []], ['b=b2; [ -f wide ] && b=b3 || ls; os-optics-kit node commit p.json --branch $b', []],
+    ['cd w && b=b2; os-optics-kit node commit p.json --branch $b', ['b2']], ['b=b2; os-optics-kit node commit p.json --branch $b && b=b3 && os-optics-kit node commit p.json --branch $b', ['b2', 'b3']],
+    ['{ b=b2; os-optics-kit node commit p.json --branch $b; } > log', ['b2']]] as const) {
     assert.deepEqual(branchesOf(command, 'bash'), branches, command)
     assert.equal(commitsBoundSolution(command, 'bash'), false, command)
   }
