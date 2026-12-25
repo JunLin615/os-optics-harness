@@ -1393,8 +1393,6 @@ export class TeamObserver {
   /** Reviews with a frozen view being handed over: by the dispatch, and by its caller and prompt for the child's first step. */
   private readonly viewDispatches = new WeakMap<object, Binding>()
   private readonly viewPrompts = new Map<string, Binding>()
-  /** Reviewers that were told how to name their files. */
-  private readonly toldFiles = new Set<string>()
   private readonly pending = new Map<string, unknown[]>()
   private readonly names = new Map<string, string>()
   private readonly inFlight = new Map<string, number>()
@@ -1595,8 +1593,7 @@ export class TeamObserver {
     let found = this.bindings.get(childId)
     if (found === undefined) {
       found = this.ownEvents(childId).then((events) => {
-        const first = events.find(event => event.type === 'user/message'
-          && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
+        const first = firstMessage(events)
         // Nothing said yet: the helper is just starting, so its mandate is not known to be missing.
         if (first === undefined && this.bindings.get(childId) === found) this.bindings.delete(childId)
         const textOf = (event: SessionEventLike | undefined): string => contentText((event?.data as { content?: unknown } | undefined)?.content)
@@ -1649,8 +1646,8 @@ export class TeamObserver {
       return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_VIEW_KIND, `Frozen view of review ${binding.review}`, viewText(mount))] }
     }
     const ordinary = parts.map(({ text }) => bindingOf(String(text))).find(binding => binding?.review !== undefined)
-    if (ordinary?.review !== undefined && this.policy.host_guard && !this.toldFiles.has(agent.id)) {
-      this.toldFiles.add(agent.id)
+    // Only its first message makes a helper the reviewer: a later one may quote a brief, such as a reviewer's result to its commander.
+    if (ordinary?.review !== undefined && this.policy.host_guard && firstMessage(await this.ownEvents(agent.id)) === undefined) {
       const workspace = (await this.designOf(agent))?.workspace ?? this.workspace(agent)
       if (workspace === undefined) return decision
       return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_FILES_KIND, `Files of review ${ordinary.review}`,
@@ -2437,7 +2434,7 @@ export class TeamObserver {
           if (missing.length === 0 || facts.stated) return undefined
           state.deliveryChecks++
           this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: ${missing.join(', ')} review before the newest version`)
-          return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, missing), surfaceText('a new version of the design', missing,
+          return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, missing), surfaceText('the newest version of the design', missing,
             facts.teamsOff ? 'teams-off' : facts.decided ? 'decided' : 'own-reviews', true, later.gaps, later.records))
         }
         const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork, scope, this.required)
@@ -2494,6 +2491,10 @@ export class TeamObserver {
     return false
   }
 }
+
+/** A Session's first message, the runtime's notice of its working folder aside. */
+const firstMessage = (events: readonly SessionEventLike[]): SessionEventLike | undefined => events.find(event => event.type === 'user/message'
+  && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind !== 'working-directory')
 
 /** The newest node of solution `name` in the design folder `root`, or undefined. */
 async function nodeOfSolution(root: string, name: string): Promise<string | undefined> {

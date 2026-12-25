@@ -558,12 +558,17 @@ test('two reviewers in one folder are told where their brief is and to name thei
     told.push(messages[1].content[0].text)
     const brief = join(f.workspace, `.os-optics/team/reviews/${id}/brief-initial.md`).replace(/\\/g, '/')
     assert.ok(told.at(-1)!.includes(brief))
+    f.agents.get(agent).log = messages.map((data: unknown) => ({ type: 'user/message', data }))
+    assert.equal((await f.pre(agent, 'read', { file_path: join(f.workspace, '.os-optics/team/journal.jsonl') })).info?.code, 'REVIEW_STAGE_ONE')
     assert.equal((await f.pre(agent, 'read', { file_path: brief })).kind, 'allow', 'the path it is given is open to it')
     assert.equal((await f.first(agent, prompt(id))).length, 1, 'told once')
   }
   assert.ok(told[0]!.includes('R1-initial.md') && told[0]!.includes('R1-final.md') && told[1]!.includes('R2-initial.md'))
   f.helper('S-t')
   assert.equal((await f.first('S-t', 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it.')).length, 1, 'no reviewer')
+  // A later message that names a brief, such as a reviewer's result to the commander that started it, makes nobody its reviewer.
+  f.agents.get('S-t').log = [{ type: 'user/message', data: { source: { kind: 'subagent' }, content: [{ type: 'text', text: 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it.' }] } }]
+  assert.equal((await f.first('S-t', `optical-a finished: ${prompt('R1')} done.`)).length, 1, 'the commander reviews nothing')
 })
 
 test('before its first judgement a review helper cannot open the team record, but may read its own brief', () => {
@@ -648,7 +653,7 @@ Fake & { observer: ReturnType<typeof installTeamObserver> } {
     subagents: { listDescendants: async () => [], resolveName: async () => 'S-x', namesOf: () => ({ self: 'x' }) },
     sessionQuery: {
       observeSession: async (id: string) => ({
-        events: id === 'S-lead' ? priorEvents : [], inheritedEventCount: 0, [Symbol.dispose]() {},
+        events: id === 'S-lead' ? priorEvents : agents.get(id)?.log ?? [], inheritedEventCount: 0, [Symbol.dispose]() {},
       }),
     },
     ...extra.services,
@@ -2403,7 +2408,7 @@ test('runtime: an answer after a fix that no review saw names the finished revie
   await call(f, 'S-lead', 'python3 scripts/evaluate.py project.json')
   const [notice, ...more] = await answers()
   assert.equal(more.length, 0)
-  assert.match(notice!, /last: a new version of the design.*\nUnreviewed: 1 design commit\(s\) after optical review R1; 1 design commit\(s\) after mission review R2\./)
+  assert.match(notice!, /last: the newest version of the design.*\nUnreviewed: 1 design commit\(s\) after optical review R1; 1 design commit\(s\) after mission review R2\./)
   assert.match(notice!, /`os-optics-kit team review start optical` and `os-optics-kit team review start mission`/)
   assert.equal(f.starts.length, 0)
   assert.deepEqual(await answers(), [], 'once per version')
