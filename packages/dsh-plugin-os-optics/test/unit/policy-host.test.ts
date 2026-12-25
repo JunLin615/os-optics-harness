@@ -161,20 +161,22 @@ test('a preset the user picked survives every switch of the mode', async () => {
   } finally { rt.close() }
 })
 
-test('a check with nothing new does not read every settings form again; a reported change is seen', async () => {
+test('a check with nothing new does not read every settings form again; a reported change of the default is seen', async () => {
   const rt = runtime()
   try {
     await rt.host.checkPreset() // the check at start, which makes the lead the default
     await rt.host.checkPreset()
     const before = rt.described()
     for (let i = 0; i < 20; i++) await rt.host.checkPreset()
-    assert.equal(rt.described(), before)
+    await rt.emit('settings/document-updated', 'locale')
+    await rt.host.checkPreset()
+    assert.equal(rt.described(), before, 'nor does a change of another setting')
     // The person makes the deployment's own default their pick, then withdraws it: the default stays the same preset.
     rt.registry.selectedDefault = 'standard'
     await rt.host.checkPreset()
     assert.equal(rt.registry.selectedDefault, 'standard')
     rt.registry.selectedDefault = undefined
-    await rt.emit('settings/document-updated')
+    await rt.emit('settings/document-updated', 'agent-preset-registry')
     await rt.host.checkPreset()
     assert.equal(rt.registry.selectedDefault, LEAD_PRESET)
   } finally { rt.close() }

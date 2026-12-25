@@ -52,6 +52,8 @@ export interface PublishRequest {
   readonly project?: string
   /** The `--status-contract` the command line named (absent: the Engine's default, `requirements`). */
   readonly statusContract?: string
+  /** The line runs there only if a branch was not taken (`bash-line.ts`). */
+  readonly guess?: true
 }
 
 // ---- the command line
@@ -141,8 +143,9 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, shel
   }
   /** The folders that `pushd` left. */
   const left: string[] = []
-  const visit = ({ words, starts, ends }: Pick<Segment, 'words' | 'starts' | 'ends'>): void => {
+  const visit = ({ words, starts, ends }: Pick<Segment, 'words' | 'starts' | 'ends'>, guess = false): void => {
     if (words.length === 0) return
+    if (guess) { engineRun(words, true); return }
     if (/^(?:popd|pop-location)$/i.test(words[0]!)) { state.folder = left.pop() ?? state.folder; return }
     if (/^(?:pushd|push-location)$/i.test(words[0]!)) left.push(state.folder)
     const moved = changedDirectory(words)
@@ -160,6 +163,9 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, shel
       }
       return
     }
+    engineRun(words)
+  }
+  const engineRun = (words: readonly string[], guess = false): void => {
     const args = engineRunArgs(words)
     if (args === undefined) return
     let runDir: string | undefined
@@ -176,15 +182,20 @@ function parseLine(command: string, cwd: string, platform: NodeJS.Platform, shel
       project ??= arg
     }
     const folder = runDir === undefined || runDir === '' ? undefined : at(runDir)
-    if (folder === undefined || out.length >= MAX_REQUESTS) return
+    if (folder === undefined) return
+    const same = out.findIndex(request => request.runDir === folder && (guess || request.guess === true))
+    if (same >= 0 && guess) return
+    if (same >= 0) out.splice(same, 1)
+    if (out.length >= MAX_REQUESTS) return
     const file = project === undefined || project === '-' ? undefined : at(project)
     out.push({
       runDir: folder,
       ...(file === undefined ? {} : { project: file }),
       ...(contract === undefined ? {} : { statusContract: contract }),
+      ...(guess ? { guess } : {}),
     })
   }
-  if (shell === 'pwsh') { powershellCommands(command, state, visit); return }
+  if (shell === 'pwsh') { powershellCommands(command, state, found => { visit(found) }); return }
   if (shell === 'bash') { bashCommands(command, state, visit); return }
   const { tokens, truncated } = tokenize(command, MAX_TOKENS)
   for (const segment of segments(tokens, truncated)) visit(segment)
@@ -541,13 +552,13 @@ export class RunPublisher {
     if (typeof workdir !== 'string' || workdir === '' || !(this.platform === 'win32' ? win32 : posix).isAbsolute(workdir)) return
     const binding = await bindingOfAgent(this.options.bindings, agent, this.root(agent))
     for (const request of publishRequests(command, workdir, this.platform, pwsh)) {
-      if (await this.foreign(request, binding)) continue
+      if (request.guess === true || await this.foreign(request, binding)) continue
       this.start(agent, request, workdir, binding)
     }
   }
 
   private async settle(agent: AgentLike, exit: unknown, capture: Capture): Promise<void> {
-    if (exit !== 0 && exit !== 1 && exit !== 2 && exit !== KILLED && (typeof exit !== 'number' || capture.requests.length < 2)) return
+    if (exit !== 0 && exit !== 1 && exit !== 2 && exit !== KILLED && (typeof exit !== 'number' || capture.requests.filter(request => request.guess !== true).length < 2)) return
     const hostContract = (this.options.env ?? process.env)[STATUS_CONTRACT_ENV]?.trim().toLowerCase() ?? ''
     for (const request of capture.requests) {
       const after = await manifestSnapshot(request.runDir)

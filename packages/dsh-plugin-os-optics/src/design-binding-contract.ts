@@ -252,6 +252,8 @@ export interface DesignBindingAnswer {
   readonly binding?: DesignBinding
   /** The bound requirement's summary. */
   readonly design?: DesignSummary
+  /** The bound requirement is not in its workspace: the project folder is gone, or another one is in its place. */
+  readonly lost?: true
   /** `list`: every requirement of the conversation's workspace, most recently changed first (plus one `historical`
    *  row when the workspace has unscoped records). */
   readonly designs?: readonly DesignSummary[]
@@ -284,6 +286,7 @@ export interface DesignBindingError {
   /** `CHOICE_SETTLED` and `DESIGN_BUSY`: what the conversation is bound to now, for a page that has not seen it yet. */
   readonly binding?: DesignBinding
   readonly design?: DesignSummary
+  readonly lost?: true
 }
 
 export type DesignBindingErrorCode = 'DESIGN_BUSY' | 'CHOICE_SETTLED' | 'DESIGN_NOT_FOUND' | 'DESIGN_AMBIGUOUS' | 'DESIGN_INVALID'

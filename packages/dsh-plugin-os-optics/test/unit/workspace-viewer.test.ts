@@ -211,6 +211,45 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
   } finally { f.done() }
 })
 
+test('a project folder that is gone, or that lost its designs, is said and not listed; it is listed again once it is back', async () => {
+  const f = fixture()
+  try {
+    const one = { id: 'w1', path: resolve('/p/one') }
+    let there = true
+    let holds = true
+    const registry = {
+      get: () => one,
+      resolveByPath: async (path: string) => {
+        if (!there) throw new Error('ENOENT')
+        return resolve(path) === one.path ? one : undefined
+      },
+      list: () => [one],
+    }
+    const ask = async (path = one.path, want = true): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const response = await leaseRequest(f.leases, registry, new Request('http://h/api/os-optics.workspace-viewer',
+        { method: 'POST', body: JSON.stringify({ workspace_path: path, holder: 'holderAAAA', want }) }), () => !holds)
+      return { status: response.status, body: await response.json() as Record<string, unknown> }
+    }
+    f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: resolve('/data/workspace'), workspaces: [] })
+    const missing = { status: 200, body: { service: 'running', state: 'refused', code: 'PROJECT_MISSING' } }
+    assert.equal((await ask()).body.state, 'requested')
+    there = false // the drive is away: its running Viewer ends too
+    assert.deepEqual(await ask(), missing)
+    assert.equal(f.requests(), undefined)
+    assert.equal((await ask(resolve('/p/other'))).status, 404) // never a workspace here
+    there = true
+    holds = false // the runtime made the folder again, empty
+    assert.deepEqual(await ask(), missing)
+    assert.equal(f.requests(), undefined)
+    holds = true
+    assert.equal((await ask()).body.state, 'requested')
+    assert.deepEqual(f.requests()!.workspaces, [{ path: one.path, workspace_id: 'w1' }])
+    there = false
+    assert.equal((await ask(one.path, false)).status, 200) // a window that closes gives its lease back all the same
+    assert.equal(f.requests(), undefined)
+  } finally { f.done() }
+})
+
 test('a sweep that cannot write the list is reported and ends neither the Host nor the sweeps', (t) => {
   const f = fixture()
   t.mock.timers.enable({ apis: ['setInterval', 'Date'] })

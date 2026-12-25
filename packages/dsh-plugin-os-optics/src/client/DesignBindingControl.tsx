@@ -5,7 +5,8 @@
  * browse every requirement in the Viewer (read-only).
  *
  * Unbound conversations show a quiet "Choose requirement" button and nothing else (no setup per turn); a runtime
- * without the binding route shows nothing. Names only: requirement ids and paths are never shown. (The `data-*` hooks
+ * without the binding route shows nothing. Names only: requirement ids and paths are never shown, except the project
+ * folder that is not where it was. (The `data-*` hooks
  * keep the earlier word "design": they are identifiers, not text.)
  */
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
@@ -27,6 +28,7 @@ function useView(controls: DesignBindingControls): DesignBindingView {
  * - **the choice**: the conversation has no requirement and the assistant is refused every write until one is chosen.
  *   The person can settle it here: the most recently changed requirements by name (one click continues that one),
  *   "More" (the header menu's list) and "Start a new requirement" (one click). Shown while the choice is pending.
+ * - **lost**: the project folder is not where it was (or another one is in its place). Shown until it is back.
  * - **a switch**: the conversation moved to another requirement or solution (the assistant's own switch, or the
  *   user's), shown until the user closes it or opens another conversation. When the runtime started the requirement
  *   itself because nobody chose (`unanswered`), the existing requirements are offered: "This belongs to ... instead".
@@ -79,6 +81,13 @@ export function RequirementSwitchLine({ controls, t, onMore }: {
           </button>
         </span>
         {refusal}
+      </div>
+    )
+  }
+  if (view.lost === true) {
+    return (
+      <div className="osw-switch" role="status" aria-live="polite" data-os-optics-requirement-lost="">
+        <span className="osw-switch-text">{t('binding.lost').replace('{folder}', () => view.binding!.workspace)}</span>
       </div>
     )
   }
