@@ -596,7 +596,8 @@ describe('team observer, Autonomous mode', { timeout: TIMEOUT }, () => {
     const failed = notices(trace, CHILD_FAILED_KIND)
     assert.equal(failed.length, 1)
     assert.match(JSON.stringify(failed[0]!.data.content), /mandate stays open/)
-    assert.match(JSON.stringify(failed[0]!.data.content), /send_message/)
+    assert.match(JSON.stringify(failed[0]!.data.content), /`send_message` to commander /)
+    assert.doesNotMatch(JSON.stringify(failed[0]!.data.content), new RegExp(rt.childTraces(id)[0]!.sessionId))
   })
 
   test('after an app restart the checkpoint is not repeated, a re-dispatch is refused once, and send_message resumes the same helper', async () => {

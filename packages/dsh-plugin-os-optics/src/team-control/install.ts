@@ -84,7 +84,10 @@ const INSPECTION_TOOLS: ReadonlySet<string> = new Set([...SHELL_TOOLS, ...WRITE_
   'todo_write', 'ask_user_question'])
 /** Texts the runtime adds on its own to push a model on. */
 const NUDGES: ReadonlySet<string> = new Set(['repeat-tool-reminder', 'todo-reminder', 'goal', 'tool-goal', 'session-auto-resume'])
-const TRANSIENT: ReadonlySet<string> = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+/** The model could not be reached or did not answer. */
+const OUTAGE: ReadonlySet<string> = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+/** The model answered with something unusable. */
+const UNUSABLE: ReadonlySet<string> = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS'])
 const FAILURE = 'RUN_CONTROL_'
 const REVIEWER_PRESET = 'os-optics-run-reviewer'
 const MAX_TIMER_MS = 2 ** 31 - 1
@@ -350,11 +353,12 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
     if (event.type === 'step/end') controller.settleCall(session.id)
     if (event.type === 'turn/end') reviewed.get(session.id)?.()
   })
-  // A transient failure may be repeated once, if the provider's retry policy repeats it at all. A full context may be
-  // compacted once. Nothing else is repeated, whatever that policy says.
+  // The provider's retry policy decides how long to wait for a model that is away. An unusable answer may be repeated once, if
+  // that policy repeats it at all, and a full context compacted once. Nothing else is repeated, whatever the policy says.
   const repeated = new Map<string, Set<string>>()
   ctx.on('agent/request-error', async ({ agent, turn, step, failure }, next) => {
-    const reason = failure.code === CONTEXT_WINDOW_EXCEEDED_CODE ? 'context' : TRANSIENT.has(failure.code) ? 'transient' : undefined
+    if (OUTAGE.has(failure.code)) return next()
+    const reason = failure.code === CONTEXT_WINDOW_EXCEEDED_CODE ? 'context' : UNUSABLE.has(failure.code) ? 'unusable' : undefined
     if (reason === undefined) return undefined
     const at = `${turn}:${step}:${reason}`
     const past = repeated.get(agent.id) ?? new Set()
@@ -587,7 +591,7 @@ async function* gated(controller: RunController, options: GenerateOptions, next:
       if (step.done === true) { done = true; return }
       if (step.value.type === 'finish') {
         const { reason } = step.value
-        call.end('failure' in reason ? reason.failure.code : 'completed')
+        call.end('failure' in reason ? reason.failure.code : 'completed', reason.kind === 'error')
       }
       yield step.value
     }

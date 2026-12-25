@@ -193,7 +193,9 @@ ledger would allow the lead more, such as a job of its own. This runtime refuses
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
   A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
   calls included.
-  A transient failure is repeated once if the provider's retry policy repeats it, and a full context is compacted once. No other
+  When the model cannot be reached, fails, times out or limits the rate, the provider's own `retryPolicy` decides how often and how
+  long to try again. With `mode: always` the run waits for the model until its time limit. By default it gives up after about 15
+  seconds. An empty or unreadable answer is repeated once if that policy repeats it, and a full context is compacted once. No other
   failure is repeated.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
   post when a fresh instance takes over. The replaced instance can no longer call a model or a tool. A post other than the lead
@@ -255,8 +257,9 @@ A plugin row of the same profile connects through the `osOpticsRunControl` servi
 `provideNumerical(provider)`, `provideReviewPackets(provider)` and, in a metered run, `provideDelivery(provider)`. A plugin that cannot do
 what the host set it up for calls `refuse(error)`, and the run does not start. The [test plugin](test/fixtures/run-probe/index.mjs) is a complete example.
 The runner ends with one line on standard error, `OS Optics managed run: {...}`, that says whether every required control
-was present (`qualified`), what was missing, which limit stopped the run (`stop`) and whether it ended without a completed
-answer (`failed`).
+was present (`qualified`), what was missing, which limit stopped the run (`stop`), whether it ended without a completed
+answer (`failed`) and why the lead's last model call failed, if it did (`model_failure`, such as `SERVER`). A run that the model
+ended has the first stop `fatal_fault`, so its delivery ledger settles and its finished designs are exported.
 
 The run stops before any model call when the manifest is invalid, the FAREMA settings conflict, the session is resumed or a
 required numerical provider is missing or a provider cannot get ready. The workbench refuses to start with a manifest.

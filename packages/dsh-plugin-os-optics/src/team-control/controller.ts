@@ -51,7 +51,8 @@ export interface Call {
   readonly instance: string
   /** The request about to go out. For a reviewer it throws when the request is not exactly what that stage may show. */
   sends(request: Outbound): void
-  end(outcome: string): void
+  /** @param failed - the model or the way to it failed, and `outcome` is the code of that. A call that was stopped did not fail. */
+  end(outcome: string, failed?: boolean): void
 }
 
 export interface HistoryEntry { readonly seq: number; readonly from: string; readonly kind: string; readonly text: string }
@@ -73,6 +74,8 @@ interface Instance {
   /** Receipts whose results it has read, and those of them that no `observe` names yet. */
   readonly read: Set<string>
   readonly unreported: Set<string>
+  /** Why its last model call failed. Absent once the model has answered it again. */
+  modelFailure?: string
   /** `observe` events since the last step in which it started a job. */
   observed: string[]
   /** That step, and what it had observed before. */
@@ -372,12 +375,20 @@ export class RunController {
     if (!this.failed && answer.trim() !== '') {
       this.emit('signal', { kind: 'final', logical_id: this.next('answer'), transmission: this.next('tx'), recipient: 'user', text: fit(answer) })
     }
+    // A model that is gone is the fault that ended the run. What any other failure means is for the reader of the run to say.
+    const gone = this.modelFailure !== null && this.closed === undefined
+    const unknown = failed && this.closed === undefined && !gone
     this.emit('run-state', {
-      fatal: failed && this.closed === undefined ? null : false, hard: this.closed !== undefined, pending: this.jobs.size > 0,
-      authority_ended: failed && this.closed === undefined ? null : false, waiting: false, returned: true, reason: this.closed?.code ?? (failed ? 'ended-with-error' : 'returned'),
+      fatal: unknown ? null : gone, hard: this.closed !== undefined, pending: this.jobs.size > 0, authority_ended: unknown ? null : false, waiting: false, returned: true,
+      reason: this.closed?.code ?? (gone ? 'model-failed' : failed ? 'ended-with-error' : 'returned'),
     })
     this.finished = true
     return this.report()
+  }
+
+  /** Why the owner's last model call failed, in a run that ended without a completed answer. */
+  private get modelFailure(): string | null {
+    return this.failed ? this.instances.get(this.posts.get(this.rights.owner)?.instance ?? '')?.modelFailure ?? null : null
   }
 
   /** Let the provider settle its ledger after the last event. */
@@ -475,7 +486,7 @@ export class RunController {
     return {
       run_id: this.manifest.run_id, arm: this.manifest.arm, ...(this.manifest.assignment === undefined ? {} : { assignment: this.manifest.assignment }), qualified: missing.length === 0, missing, coverage: this.coverage(),
       events: this.events.length, calls: this.counters.get('call-') ?? 0, spent_us: this.metered ? this.spent : null,
-      stop: this.closed?.code ?? null, failed: this.failed,
+      stop: this.closed?.code ?? null, failed: this.failed, model_failure: this.modelFailure,
     }
   }
 
@@ -578,9 +589,11 @@ export class RunController {
       id, instance: actor,
       sends: (request) => { if (review !== undefined && route.purpose === 'conversation') this.checkMaterial(instance, review, call, request) },
       // A reviewer seals its judgment in the tool call that follows its answer, so its call stays open until the step ends.
-      end: (outcome) => {
-        if (review === undefined) return this.endCall(call, outcome)
+      end: (outcome, failed) => {
         if (call.streamed !== undefined || !this.calls.has(id)) return
+        if (failed === true) instance.modelFailure = outcome
+        else if (outcome === 'completed') delete instance.modelFailure
+        if (review === undefined || outcome !== 'completed') return this.endCall(call, outcome)
         call.streamed = outcome
         this.settleMaterial(call, outcome)
       },
@@ -1207,11 +1220,13 @@ export class RunController {
       this.record(input.kind, `review ${id}${complete() ? '' : ' (incomplete)'}`, review.judgments.map(j => `${j.stage}: ${j.verdict}. ${j.finding}`).join('\n'))
       await this.retire(reviewer)
     }
+    const why = instance.modelFailure === undefined ? 'The reviewer ended without sealing every stage.'
+      : `The reviewer's model request failed (${instance.modelFailure}), so it could not seal every stage.`
     return {
       review: id, kind: input.kind, complete: complete(), judgments: review.judgments,
       ...(review.late.length === 0 ? {} : { results_after_the_cut: [...new Set(review.late)] }),
       ...(review.omits.length === 0 ? {} : { evidence_the_reviewer_did_not_have: review.omits }),
-      ...(complete() ? {} : { note: 'The reviewer ended without sealing every stage. Do not report this review as done.' }),
+      ...(complete() ? {} : { note: `${why} Do not report this review as done.` }),
     }
   }
 

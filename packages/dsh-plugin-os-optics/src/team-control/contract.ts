@@ -304,6 +304,8 @@ export interface RunReport {
   readonly stop: string | null
   /** Whether the conversation ended without a completed answer: by a limit, an error or an interruption. */
   readonly failed: boolean
+  /** Why the lead's last model call failed, such as `SERVER`, if the run ended without a completed answer while its model was away. */
+  readonly model_failure: string | null
 }
 
 // ---- the numerical provider

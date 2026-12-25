@@ -1421,6 +1421,30 @@ describe('the end of a run', () => {
     assert.deepEqual(budget.of('run-state'), [])
   })
 
+  test('a run that its model ended says so, and one that its model came back to does not', async () => {
+    const lost = setup()
+    const call = async (outcome: string, failed: boolean) => { (await lost.controller.startCall('root', ROUTE)).end(outcome, failed) }
+    await call('SERVER', true)
+    assert.equal(lost.controller.report().model_failure, null, 'it may still come back')
+    await call('completed', false)
+    await call('RATE_LIMIT', true)
+    // A call that is stopped says nothing about the model.
+    await call('ABORTED', false)
+    assert.deepEqual([lost.controller.finish(true).model_failure, lost.of('run-state')[0]],
+      ['RATE_LIMIT', { fatal: true, hard: false, pending: false, authority_ended: false, waiting: false, returned: true, reason: 'model-failed' }])
+
+    const back = setup()
+    for (const [outcome, failed] of [['SERVER', true], ['completed', false]] as const) (await back.controller.startCall('root', ROUTE)).end(outcome, failed)
+    assert.deepEqual([back.controller.finish(true).model_failure, back.of('run-state')[0].fatal], [null, null])
+
+    const limit = setup()
+    const waiting = await limit.controller.startCall('root', ROUTE)
+    waiting.end('TRANSPORT', true)
+    limit.controller.close('WALL_LIMIT_REACHED', 'over')
+    const report = limit.controller.finish(true)
+    assert.deepEqual([report.stop, report.model_failure, limit.of('run-state')[1].fatal], ['WALL_LIMIT_REACHED', 'TRANSPORT', false])
+  })
+
   test('the closing answer is a signal to the user', () => {
     const { controller, events, of } = setup()
     controller.finish(false, 'The design is ready.')

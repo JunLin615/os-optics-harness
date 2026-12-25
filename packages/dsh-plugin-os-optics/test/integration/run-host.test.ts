@@ -128,6 +128,25 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
   assert.deepEqual(JSON.parse(again.stdout), observed)
 })
 
+test('a model that fails for good ends the run as a fault: the ledger settles and the finished designs are exported', { skip }, async (t) => {
+  const { start, at, design } = await managed(t)
+  const second = structuredClone(design)
+  second.components[0].source_model.waist_radius_mm = 0.5
+  const run = await start({ lead: { steps: [
+    [PREPARE],
+    [job(0.2)],
+    [sh(`cat > project.json <<'EOF'\n${JSON.stringify(second)}\nEOF\nos-optics-kit node commit project.json`)],
+    [sh(`${KIT} add s1 --expect 0`)],
+    [{ http: 503 }],
+  ] } })
+  assert.equal(run.code, 1)
+  assert.deepEqual([run.control?.failed, run.control?.stop, run.control?.model_failure], [true, null, 'SERVER'], run.why)
+  assert.deepEqual([run.report?.status, run.report?.first_stop, run.delivery?.stop, run.delivery?.state], ['settled', 'fatal_fault', 'fatal_fault', 'settled'], run.why)
+  assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
+  assert.deepEqual([run.delivery?.export?.projects, existsSync(join(at('export'), 'ledger.json'))], [2, true])
+  assert.ok(run.report!.spent_us! >= 200_000)
+})
+
 test('a Kit command that outlasts the time limit of the shell, or is sent to the background, still ends before its call', { skip }, async (t) => {
   const { start } = await managed(t)
   const slow = (command: string, more: object) => ({ tool: 'bash', args: { command: `sleep 2; ${command}`, description: 'Use the Kit', ...more } })

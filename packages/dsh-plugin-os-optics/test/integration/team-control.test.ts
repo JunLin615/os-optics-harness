@@ -334,6 +334,7 @@ test('a reviewer whose model keeps failing leaves an incomplete review, and the 
   consistent(run.log)
   const [review] = toolResults(run.trace).filter(text => text.includes('"review-1"')).map(text => JSON.parse(text))
   assert.deepEqual([review.complete, review.judgments], [false, []])
+  assert.match(review.note, /model request failed \(\w+\).*Do not report this review as done/)
   assert.deepEqual(run.of('review-material').map(event => event.args.delivered), [false])
   assert.deepEqual([run.of('packet').length, run.report?.stop], [0, null])
   assert.ok(run.report?.missing.includes('initial view of review-1'))
@@ -451,12 +452,28 @@ test('the time limit cuts a model call in flight and starts nothing more', async
   assert.ok(run.log.at(-1)!.at_us < 10_000_000)
 })
 
-test('a failing model gets one automatic repeat, though the provider allows three', async t => {
-  const { start } = await managed(t, { arm: 'B0' }, { patch: text => text.replace('maxRetries: 0', 'maxRetries: 3') })
-  const run = await start('[os-optics-mock:server-error]')
-  assert.equal(run.code, 1)
-  assert.equal(run.requests.length, 2)
-  assert.deepEqual(run.of('call-outcome').map(event => event.args.outcome), ['SERVER', 'SERVER'])
+/** A provider policy that waits only a moment between attempts. */
+const retry = (policy: string) => (text: string): string => text.replace(/mode: normal\n\s+maxRetries: 0/, `${policy}\n          backoff: { initialDelayMs: 100, maxDelayMs: 200 }`)
+
+test('a model that is away for a while is asked again as often as the provider\'s policy allows', async t => {
+  const { start, mock } = await managed(t, { arm: 'Full' }, { patch: retry('mode: normal\n          maxRetries: 4') })
+  mock.script({ reviewerFailures: 4, lead: { steps: [[job('ok')], [{ tool: 'team_review', args: { kind: 'optical' } }]], final: 'Delivered.' },
+    reviewer: { steps: [[{ tool: 'review_submit', args: { stage: 'initial', verdict: 'unknown', finding: 'One result.' } }]], final: 'Over.' } })
+  const run = await start('Improve the lens.')
+  run.ok()
+  assert.equal(run.of('call-outcome').filter(event => event.args.outcome === 'SERVER').length, 4)
+  assert.ok(toolResults(run.trace).some(text => text.includes('"review-1"') && text.includes('"complete":true')))
+})
+
+test('a model that stays away ends the run after the attempts of that policy, and an empty answer is repeated once', async t => {
+  const { start } = await managed(t, { arm: 'B0' }, { patch: retry('mode: normal\n          maxRetries: 3') })
+  const away = await start('[os-optics-mock:server-error]')
+  assert.equal(away.code, 1)
+  assert.equal(away.requests.length, 4)
+  const empty = await start(scriptMarker({ steps: [], final: '' }))
+  assert.equal(empty.code, 1)
+  assert.deepEqual(empty.of('call-outcome').slice(-2).map(event => event.args.outcome), ['EMPTY_RESPONSE', 'EMPTY_RESPONSE'])
+  assert.equal(empty.requests.length, 2)
 })
 
 test('compaction keeps the reasoning effort of the run', async t => {
