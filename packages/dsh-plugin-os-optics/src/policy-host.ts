@@ -72,6 +72,8 @@ interface Session {
 export interface Agent { readonly id: string; readonly session: Session; readonly ctx: unknown }
 
 interface AgentPresets {
+  /** The preset new sessions get now: the selected default, else the deployment's. */
+  readonly defaultId?: string | undefined
   list(): Promise<{ id: string; broken?: unknown }[]>
   composedPreset(ctx: unknown): string | undefined
   presetForSession(session: Session): string | null
@@ -88,6 +90,7 @@ type HostOn = {
   (event: 'agent/status', listener: (payload: { agent: Agent; status: string }) => void): unknown
   (event: 'agent/disposed', listener: (payload: { agent: Agent }) => void): unknown
   (event: 'agent-preset/selected', listener: (sessionId: string, preset: string) => void): unknown
+  (event: 'settings/document-updated', listener: () => void): unknown
 }
 
 export interface PolicyHostContext {
@@ -210,6 +213,19 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
       const value = (row.value as { selectedDefault?: unknown } | undefined)?.selectedDefault
       return typeof value === 'string' ? value : undefined
     }
+    // `describe()` reads every settings form and the profile's YAML again (about 50 ms), too much for each check: what
+    // it said holds until the settings service reports a change or the default itself is another one.
+    let known: { readonly selected: string | undefined; readonly defaultId: string | undefined } | undefined
+    child.on('settings/document-updated', () => { known = undefined })
+    const selectedNow = (): string | undefined | null => {
+      const { defaultId } = child.agentPresets
+      if (known === undefined || known.defaultId !== defaultId) {
+        const value = selected()
+        if (value === null) return null
+        known = { selected: value, defaultId }
+      }
+      return known.selected
+    }
     let leadCheckedAt = 0
     let leadAvailable = false
     const lead = async (): Promise<boolean> => {
@@ -241,13 +257,14 @@ export function installPolicy(ctx: PolicyHostContext, config: PolicyConfig,
     let disposed = false
     const step = async (): Promise<void> => {
       if (!migrated) await migrate()
-      const current = selected()
+      const current = selectedNow()
       if (current === null || disposed) return
       const mode = teamMode()
       const plan = defaultPresetPlan({ mode, selected: current, marker: marker(),
                                        leadAvailable: mode === 'autonomous' && current === undefined ? await lead() : true })
       if (plan === undefined || disposed) return
       // The user may have picked a preset meanwhile: decide on what is there now.
+      known = undefined
       if (selected() !== current) return
       if ('set' in plan) {
         await writeOwn([{ op: 'set', path: [MARKER_FIELD], value: plan.marker }])
