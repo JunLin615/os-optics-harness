@@ -9,8 +9,8 @@
  *   synchronously (the shell environment needs that); `ensureBinding` first walks a cold lineage through the stored
  *   Session headers (`sessionPersistence.stat`): a subagent follows its parent, a rewind child takes a copy of its
  *   source's binding, a side child the same requirement and solution (a new entry point).
- * - **Registrations**: `<workspace>/.os-optics/designs/<id>/design.json` (`name`, `requirement`, `revisions`, with
- *   `title` and `spec` kept in step for earlier readers), written here (atomically) for a bound conversation; the Kit
+ * - **Registrations**: `<workspace>/.os-optics/designs/<id>/design.json` (`name`, `requirement`, `revisions`, `original`,
+ *   with `title` and `spec` kept in step for earlier readers), written here (atomically) for a bound conversation; the Kit
  *   writes one only outside a host, and such a record lists and binds like any other (it gets its working folder on its
  *   first binding). The Kit keeps the requirement's tree, solutions, marks and team store in the same folder.
  * - **The gate** (`tools/pre-execute`, `tools/post-execute`): a shell command may not set or clear a `DSH_OSO_DESIGN_*`
@@ -96,7 +96,7 @@ import {
   designFolderName, parseDesignBindingRequest, solutionOf, solutionRel, workingCopyRel,
   type BindingEnvKey, type BindingOrigin, type DesignBinding, type DesignBindingAnswer, type DesignBindingError,
   type DesignBindingErrorCode, type DesignBindingRequest, type DesignGateCode, type DesignRecord, type DesignSource,
-  type DesignSummary, type RequirementChoice, type RequirementRevision,
+  type DesignSummary, type RequirementChoice, type RequirementOriginal, type RequirementRevision, type StatementAuthor,
 } from './design-binding-contract.ts'
 
 export const BINDINGS_SCHEMA = 'os-optics.design-bindings'
@@ -174,12 +174,33 @@ function isSource(value: unknown): value is DesignSource {
   return record.legacy === true || (typeof record.design === 'string' && DESIGN_ID_PATTERN.test(record.design))
 }
 
+/** `by` of an entry that records it. A missing author is never guessed. */
+const authorIn = (entry: { readonly by?: unknown }): { readonly by?: StatementAuthor } => entry.by === 'user' || entry.by === 'assistant' ? { by: entry.by } : {}
+
 function revisionsOf(value: unknown): RequirementRevision[] {
   if (!Array.isArray(value)) return []
   return value.filter((r): r is RequirementRevision => r !== null && typeof r === 'object'
     && typeof (r as RequirementRevision).at === 'string' && typeof (r as RequirementRevision).requirement === 'string')
-    .map(r => ({ at: r.at, requirement: r.requirement })).slice(-REVISIONS_MAX)
+    .map(r => ({ at: r.at, requirement: r.requirement, ...authorIn(r) })).slice(-REVISIONS_MAX)
 }
+
+/**
+ * The first statement of a registration, by the Kit's rule (`design_scope.requirement_original`): `original`, else, in a
+ * record written before that field, the oldest of its `revisions` or the statement itself. Undefined once entries may have
+ * been dropped, and without a statement.
+ */
+function originalOf(doc: Partial<Record<keyof DesignRecord, unknown>>): RequirementOriginal | undefined {
+  const kept = doc.original as Partial<RequirementOriginal> | null | undefined
+  if (typeof kept?.requirement === 'string' && kept.requirement.trim() !== '') return { requirement: kept.requirement, ...authorIn(kept) }
+  const revisions = revisionsOf(doc.revisions)
+  const listed = doc.revisions ?? []
+  if (!Array.isArray(listed) || listed.length !== revisions.length || listed.length >= REVISIONS_MAX) return undefined
+  const first = revisions[0]?.requirement ?? [doc.requirement, doc.spec].find(text => typeof text === 'string' && text !== '') as string | undefined
+  return first === undefined || first === '' ? undefined : { requirement: first }
+}
+
+/** Who wrote the statement a requirement has now, where its record tells. */
+const statementAuthor = (record: DesignRecord): StatementAuthor | undefined => (record.revisions?.at(-1) ?? record.original)?.by
 
 /**
  * A requirement's registration, or undefined when absent, unreadable or not a registration of that id. A record the Kit
@@ -195,11 +216,12 @@ export function readDesign(workspace: string, id: string): DesignRecord | undefi
   if (title === undefined || typeof doc.created_at !== 'string') return undefined
   const statement = typeof doc.requirement === 'string' ? doc.requirement : undefined
   const revisions = revisionsOf(doc.revisions)
+  const original = originalOf(doc)
   return {
     schema: DESIGN_SCHEMA, v: 1, id, title,
     spec: typeof doc.spec === 'string' ? doc.spec : statement === undefined ? '' : clip(statement, SPEC_MAX),
     ...(name === undefined ? {} : { name }), ...(statement === undefined ? {} : { requirement: statement }),
-    ...(revisions.length === 0 ? {} : { revisions }),
+    ...(revisions.length === 0 ? {} : { revisions }), ...(original === undefined ? {} : { original }),
     created_at: doc.created_at, updated_at: typeof doc.updated_at === 'string' ? doc.updated_at : doc.created_at,
     created_by: { root: typeof doc.created_by?.root === 'string' ? doc.created_by.root : '' },
     source: isSource(doc.source) ? doc.source : null,
@@ -2580,6 +2602,8 @@ export interface NewRequirement {
   readonly statement?: string
   readonly title?: string
   readonly spec?: string
+  /** Who wrote the statement, when that is known. */
+  readonly by?: StatementAuthor | undefined
   readonly root: string
   readonly source: DesignSource | null
 }
@@ -2596,6 +2620,7 @@ export function createDesign(deps: Pick<ActionDeps, 'now' | 'newId'>, workspace:
   const statement = statementText(fields.statement ?? fields.spec)
   const record: DesignRecord = {
     schema: DESIGN_SCHEMA, v: 1, id, title: name, spec: clip(statement, SPEC_MAX), name, requirement: statement,
+    ...(statement === '' ? {} : { original: { requirement: statement, ...authorIn(fields) } }),
     created_at: at, updated_at: at, created_by: { root: fields.root }, source: fields.source,
     workdir: freeWorkdir(workspace, name, id),
   }
@@ -2621,12 +2646,13 @@ function discardRecord(deps: ActionDeps, workspace: string, id: string): void {
 
 /**
  * Change a requirement's name and/or statement (its `design.json`, atomically; every other field kept, unknown ones
- * included). A changed statement moves the earlier one to `revisions` (dated now, oldest first, at most
- * `REVISIONS_MAX`); `title` and `spec` follow. Its id and working folder never change.
+ * included). A changed statement moves the earlier one to `revisions` (dated now, with who made the change, oldest first,
+ * at most `REVISIONS_MAX`; the entries there stay as they are) and leaves the first one in `original`, as the Kit does
+ * (its `docs/design-tree/README.md`). `title` and `spec` follow. Its id and working folder never change.
  * @returns the new record, or undefined when the requirement is not registered.
  */
 export function renameDesign(deps: Pick<ActionDeps, 'now'>, workspace: string, id: string,
-                             fields: { name?: string | undefined; statement?: string | undefined }): DesignRecord | undefined {
+                             fields: { name?: string | undefined; statement?: string | undefined; by?: StatementAuthor }): DesignRecord | undefined {
   const record = readDesign(workspace, id)
   if (record === undefined) return undefined
   const file = join(designDir(workspace, id), DESIGN_FILE)
@@ -2635,13 +2661,19 @@ export function renameDesign(deps: Pick<ActionDeps, 'now'>, workspace: string, i
   const before = statementOf(record)
   const statement = fields.statement === undefined ? before : statementText(fields.statement)
   const at = deps.now().toISOString()
-  const revisions = [...(record.revisions ?? [])]
-  if (statement !== before && before !== '') revisions.push({ at, requirement: before })
+  const revisions: unknown[] = Array.isArray(raw.revisions) ? [...raw.revisions as unknown[]] : []
+  let original = record.original
+  if (statement !== before) {
+    // A cleared statement is a revision too: the next one can have another author.
+    if (before !== '' || revisions.length > 0) revisions.push({ at, requirement: before, ...authorIn(fields) })
+    else original = { requirement: statement, ...authorIn(fields) }
+  }
   const changed = name !== nameOf(record) || statement !== before || record.name === undefined || record.requirement === undefined
   if (!changed) return record
   writeJsonAtomic(file, {
     ...raw, title: name, spec: clip(statement, SPEC_MAX), name, requirement: statement,
-    ...(revisions.length === 0 ? {} : { revisions: revisions.slice(-REVISIONS_MAX) }), updated_at: at,
+    ...(revisions.length === 0 ? {} : { revisions: revisions.slice(-REVISIONS_MAX) }),
+    ...(raw.original != null || original === undefined || statement === before ? {} : { original }), updated_at: at,
   })
   registrations++
   return readDesign(workspace, id)
@@ -2933,6 +2965,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   const wantedId = (request.requirement ?? request.design)?.trim()
   const givenName = request.name ?? request.title
   const givenStatement = request.statement ?? request.spec
+  const author: StatementAuthor = origin === 'user' ? 'user' : 'assistant'
   const summary = (b: DesignBinding | undefined): DesignSummary | undefined => {
     if (b === undefined) return undefined
     const record = readDesign(b.workspace, b.design)
@@ -2987,7 +3020,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     }
     let renamed: DesignRecord | undefined
     try {
-      renamed = renameDesign(deps, workspace, id, { ...(name === undefined || name === '' ? {} : { name }), ...(statement === undefined ? {} : { statement }) })
+      renamed = renameDesign(deps, workspace, id, { ...(name === undefined || name === '' ? {} : { name }), ...(statement === undefined ? {} : { statement }), by: author })
     } catch (error) {
       return unavailable(action, error)
     }
@@ -3092,6 +3125,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
   if (action === 'new') {
     let name = clip(givenName, NAME_MAX)
     let statement = statementText(givenStatement)
+    let by = author
     // The person's "Start a new requirement" in the line: named from the first message, a placeholder for the lead.
     const placeholder = name === '' && request.fallbackName === true
     if (placeholder) {
@@ -3099,12 +3133,12 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
       try { first = await deps.firstMessage?.(caller.root) } catch { first = undefined }
       const fields = autoFields(first, deps.now())
       name = fields.name
-      if (statement === '') statement = fields.statement
+      if (statement === '') [statement, by] = [fields.statement, 'user']
     }
     if (name === '') return fail(action, 'DESIGN_INVALID', `a new requirement needs a name: ${NEW_CALL}`)
     // The statement is the assistant's to write; the conversation's first message is only the fallback.
     if (statement === '' && origin === 'agent') {
-      try { statement = statementText(await deps.firstMessage?.(caller.root)) } catch { statement = '' }
+      try { [statement, by] = [statementText(await deps.firstMessage?.(caller.root)), 'user'] } catch { statement = '' }
     }
     // The same request again before anything was written: the same requirement (a retried call, not a second one).
     const same = records.filter(r => r.created_by.root === caller.root && key(nameOf(r)) === key(name)
@@ -3118,7 +3152,7 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
         return done(binding, { reused: true })
       }
       // Registered at once, so the same call made twice in one step finds it; removed again when nothing is bound.
-      made = createDesign(deps, workspace, { name, statement, root: caller.root, source: null })
+      made = createDesign(deps, workspace, { name, statement, by, root: caller.root, source: null })
       return done(await bindTo(deps, caller.id, workspace, made, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { placeholder }))
     } catch (error) {
       if (made !== undefined) discardRecord(deps, workspace, made.id)
@@ -3146,9 +3180,11 @@ export async function runAction(deps: ActionDeps, caller: Caller, request: Actio
     }
     const name = clip(givenName, NAME_MAX)
     if (name === '') return fail(action, 'DESIGN_INVALID', `a derived requirement needs a name: \`${REQUIREMENT_TOOL}\` {"action":"derive","source":${JSON.stringify(raw)},"name":"<short name>","statement":"<what is to be designed>"}`)
-    const statement = givenStatement === undefined && sourceRecord !== undefined ? statementOf(sourceRecord) : statementText(givenStatement)
+    const inherited = givenStatement === undefined ? sourceRecord : undefined
+    const statement = inherited === undefined ? statementText(givenStatement) : statementOf(inherited)
+    const by = inherited === undefined ? author : statementAuthor(inherited)
     // Registered only once its folder holds the source version: a failed seeding leaves no half-made requirement.
-    const record = createDesign(deps, workspace, { name, statement, root: caller.root, source }, false)
+    const record = createDesign(deps, workspace, { name, statement, by, root: caller.root, source }, false)
     try {
       return done(await bindTo(deps, caller.id, workspace, record, origin, { variant: firstSolution ?? FIRST_SOLUTION }, { strict: true, write: true }))
     } catch (error) {
@@ -3276,7 +3312,8 @@ export async function autoRegister(deps: ActionDeps, caller: Caller, firstMessag
   if (chosen !== undefined) return chosen
   // Registered only once its working folder is ready: a folder that cannot be made leaves no registration behind; nor
   // does a binding that appears while it is made (then that one stands, and nothing of this one is left).
-  const record = createDesign(deps, caller.workspace, { name: fields.name, statement: fields.statement, root: caller.root, source: null }, false)
+  const record = createDesign(deps, caller.workspace, { name: fields.name, statement: fields.statement,
+    by: given === undefined ? 'user' : undefined, root: caller.root, source: null }, false)
   try {
     return await bindTo(deps, caller.root, caller.workspace, record, 'auto', { variant: FIRST_SOLUTION }, { write: true, unanswered })
   } catch (error) {

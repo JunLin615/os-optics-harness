@@ -15,6 +15,7 @@ export interface CommandTable { readonly [command: string]: CommandKind | Comman
  * subcommand, that is not here.
  *
  * - `mode`, `skills`, `contrib` and `live demo` may write files, but settings, skills, bundles and a demo of their own.
+ * - `live case style` sets how the Live page draws a design. The design stays as it is.
  * - `team review history` releases the history to the reviewer, which the team's record keeps.
  * - `jobs status` stops a meter whose limit has passed.
  * - `node checkout` writes a Project file into the working folder (and outside a host moves HEAD). `node layout` journals a hint.
@@ -24,9 +25,10 @@ export const KIT_COMMANDS = {
   edit: 'write', sweep: 'write', plot: 'write', report: 'write', sensitivity: 'write', tolerance: 'write', measurements: 'write', sfr: 'write',
   image: 'write', mtf: 'write', 'field-points': 'write', optimize: 'write', architecture: 'write', zos: 'write', zoom: 'write', render: 'write',
   'import-prescription': 'write', export: 'write', figure: 'write',
+  barrel: { check: 'read', generate: 'write', compare: 'write' },
   study: { status: 'read', budget: 'read', run: 'write', aggregate: 'write', candidates: 'write', bench: 'write', imaging: 'write' },
   present: { list: 'read', settings: 'read', init: 'write', build: 'write', gallery: 'write', bundle: 'write' },
-  live: { demo: 'read', case: { list: 'read', show: 'read', current: 'write' }, run: 'write' },
+  live: { demo: 'read', case: { list: 'read', show: 'read', style: 'read', current: 'write' }, run: 'write' },
   modulator: { profiles: 'read', profile: 'read', analyze: 'read', pattern: 'write', place: 'write', 'set-pattern': 'write' },
   cad: { inspect: 'read', import: 'write', export: 'write' },
   dfx: { pose: 'read', rules: 'read', metrics: 'read', profile: { show: 'read', validate: 'read', export: 'write', import: 'write' }, check: 'write' },
@@ -61,7 +63,7 @@ export const ENGINE_COMMANDS: CommandTable = {
   // An evaluation prints its result, but it is design work.
   project: {
     example: 'read', verify: 'read', check: 'read', get: 'read', solids: 'read', network: 'read', paraxial: 'read', pupil: 'read',
-    'sensor-imaging': 'read', cavity: 'read', 'model-from-catalog': 'read', run: 'write', evaluate: 'write',
+    'sensor-imaging': 'read', 'cold-stop': 'read', thermal: 'read', cavity: 'read', 'model-from-catalog': 'read', run: 'write', evaluate: 'write',
   },
   workspace: { select: 'read', status: 'read', history: 'read' },
   assembly: { verify: 'read', validate: 'read', 'verify-drawing': 'read', plan: { show: 'read', check: 'read', history: 'read', bom: 'read' } },
@@ -69,7 +71,7 @@ export const ENGINE_COMMANDS: CommandTable = {
 
 /** Options with which a command writes files that it would otherwise not write. */
 const KIT_OUTPUTS = ['--out', '--report', '--keep', '--commit-holdout', '--update-expected', '--write'] as const
-const ENGINE_OUTPUTS = ['-o', '--out', '--output', '--into', '--field-out', '--review-out', '--write-html', '--snapshot', '--report'] as const
+const ENGINE_OUTPUTS = ['-o', '--out', '--output', '--into', '--field-out', '--review-out', '--write-html', '--snapshot', '--report', '--projects-dir'] as const
 
 /** The arguments before `--`, after which nothing is an option. */
 const options = (args: readonly string[]): readonly string[] => args.includes('--') ? args.slice(0, args.indexOf('--')) : args
