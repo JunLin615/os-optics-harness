@@ -124,6 +124,7 @@ A local model often has a context of 32,768 or 65,536 tokens, and makes mistakes
 - **A request that is too long** all the same makes the runtime shorten the conversation and ask again. The plugin adds the words of vLLM's engine and of Ollama to those the runtime knows.
 - **A loop** (`src/weak-model.ts`). A turn whose last 12 steps repeated earlier calls with the same results ends, and says so. A call that takes 5 seconds or longer counts as waiting.
 - **An answer that does nothing**: a tool call written as text, or thoughts alone in reply to the person. It is asked again by the provider's retry policy, and then the turn ends with the cause, instead of looking finished.
+- **A tool name in another case** (`Bash`) calls the tool that is meant.
 
 Managed runs and FAREMA experiments use only the first two. Tests: `test/unit/model-context.test.ts`, `test/unit/weak-model.test.ts`, `test/integration/weak-model.test.ts`.
 

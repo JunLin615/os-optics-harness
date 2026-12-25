@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { IDLE_STEPS, LoopWatch, usableAnswer, writtenCall, type Chunk, type Request } from '../../src/weak-model.ts'
+import { IDLE_STEPS, LoopWatch, meantTool, usableAnswer, writtenCall, type Chunk, type Request } from '../../src/weak-model.ts'
 
 const tools = ['bash', 'read', 'requirement']
 
@@ -21,6 +21,11 @@ test('a tool call written as text is told from words about one', () => {
     '{"name": "bash"}', '[1, 2]', '<tool_call>{"name": "unknown", "arguments": {}}</tool_call>',
     'Qwen writes a call like this:\n```\n<tool_call>{"name": "bash", "arguments": {}}</tool_call>\n```\nThe server reads it.',
   ]) assert.equal(writtenCall(text, tools), undefined, text)
+})
+
+test('a tool name in another case means the one tool that has it', () => {
+  assert.deepEqual(['Bash', 'READ', 'bash', 'run_shell'].map(name => meantTool(name, tools)), ['bash', 'read', 'bash', 'run_shell'])
+  assert.equal(meantTool('read', ['Read', 'READ']), 'read', 'two tools could be meant')
 })
 
 test('an answer of thoughts alone is unusable only while the person waits for a word', async () => {

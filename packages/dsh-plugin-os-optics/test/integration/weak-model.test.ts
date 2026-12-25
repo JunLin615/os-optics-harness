@@ -96,3 +96,10 @@ test('an answer that does nothing ends the turn with the cause', async t => {
   assert.equal(cut.code, 1)
   assert.match(cut.stderr, /reached the output limit/)
 })
+
+test('a tool name in another case calls the tool', async t => {
+  const { run } = await fixture(t, { patch: local })
+  const result = await run(scriptMarker({ steps: [[{ raw: { calls: [{ name: 'Requirement', arguments: '{"action":"list"}' }] } }]], final: 'Done.' }))
+  result.ok()
+  assert.match(result.requests.at(-1)?.toolResult, /"ok":true/)
+})

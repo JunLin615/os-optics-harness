@@ -8,6 +8,7 @@
  *   thoughts in reply to the person. The runtime calls the turn completed, and the person sees nothing happen. Here such an
  *   answer is a failed request under the runtime's own codes for unusable answers: it is asked again by the provider's retry
  *   policy, and then the turn ends with the cause.
+ * - **A tool name in another case**, such as `Bash` for `bash`: the one tool that is meant is called.
  *
  * Both work on the model's stream (`llm/stream`), for leads and helpers alike.
  */
@@ -130,6 +131,19 @@ function personWaits(messages: readonly Message[]): boolean {
   return false
 }
 
+/** The offered tool that differs from `name` only in case, when there is exactly one, else `name`. */
+export function meantTool(name: string, tools: readonly string[]): string {
+  if (tools.includes(name)) return name
+  const [tool, ...others] = tools.filter(offered => offered.toLowerCase() === name.toLowerCase())
+  return tool === undefined || others.length > 0 ? name : tool
+}
+
+function namedAsOffered(chunk: Chunk, tools: readonly string[]): Chunk {
+  if (chunk.type === 'tool-call-delta' && chunk.name !== undefined) return { ...chunk, name: meantTool(chunk.name, tools) }
+  const { block } = chunk
+  return block?.type === 'tool-call' && block.name !== undefined ? { ...chunk, block: { ...block, name: meantTool(block.name, tools) } } : chunk
+}
+
 const failed = (code: string, message: string): Chunk => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } })
 
 /** The model's answer to a conversation, with a failure in place of an end that leaves nothing done. */
@@ -150,7 +164,7 @@ export async function* usableAnswer(request: Request, chunks: AsyncIterable<Chun
         return
       }
     }
-    yield chunk
+    yield namedAsOffered(chunk, tools)
   }
 }
 
