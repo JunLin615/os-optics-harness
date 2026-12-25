@@ -82,3 +82,17 @@ test('a turn that repeats its calls ends with the cause', async t => {
   assert.ok(loop.requests.length < 20, String(loop.requests.length))
   assert.match(loop.stderr, /repeated the same calls \(last: (?:bash|pwsh)\)/)
 })
+
+test('an answer that does nothing ends the turn with the cause', async t => {
+  const { run } = await fixture(t, { patch: local })
+  const call = '<tool_call>\n{"name": "bash", "arguments": {"command": "echo hi"}}\n</tool_call>'
+  const text = await run(scriptMarker({ steps: [[{ raw: { text: call } }]] }))
+  assert.deepEqual([text.code, ends(text.trace), text.requests.length], [1, ['INVALID_TOOL_ARGUMENTS'], 3])
+  assert.match(text.stderr, /wrote a tool call as text \(bash\), so nothing ran/)
+
+  const thought = await run(scriptMarker({ steps: [[{ raw: { reasoning: 'I should compute the lens now.' } }]] }))
+  assert.deepEqual([thought.code, ends(thought.trace)], [1, ['EMPTY_RESPONSE']])
+  const cut = await run(scriptMarker({ steps: [[{ raw: { text: 'I write the file.', calls: [{ name: 'write', arguments: '{"file_path":"a.py","content":"imp' }], finish: 'length' } }]] }))
+  assert.equal(cut.code, 1)
+  assert.match(cut.stderr, /reached the output limit/)
+})

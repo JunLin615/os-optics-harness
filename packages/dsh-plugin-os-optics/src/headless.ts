@@ -171,6 +171,7 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
     else process.stdout.write(answer + '\n')
     if (failure) process.stderr.write('OS Optics: ' + (failure.error instanceof Error ? failure.error.message : String(failure.error)) + '\n')
     else if (reason?.kind === 'error') process.stderr.write('dsh: ' + reason.error.code + ': ' + reason.error.message + '\n')
+    else if (reason?.kind === 'max-tokens') process.stderr.write('OS Optics: the answer reached the output limit of the model and was cut off there.\n')
     return failed ? 1 : 0
   } finally {
     if (control && !ended) await reportRun(control, true)

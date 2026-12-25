@@ -81,7 +81,7 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   // Work that is going on waits for a model that is away. An experiment keeps the runtime's own rule, and a managed run its own.
   if (!trial) {
     installModelPatience(ctx as unknown as PatienceContext)
-    // A model that loops ends its turn with the cause.
+    // A model that loops, or whose answer does nothing, ends its turn with the cause.
     installWeakModel(ctx as unknown as WeakModelHost)
   }
   // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,

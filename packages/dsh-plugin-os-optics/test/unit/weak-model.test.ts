@@ -1,6 +1,48 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { IDLE_STEPS, LoopWatch } from '../../src/weak-model.ts'
+import { IDLE_STEPS, LoopWatch, usableAnswer, writtenCall, type Chunk, type Request } from '../../src/weak-model.ts'
+
+const tools = ['bash', 'read', 'requirement']
+
+test('a tool call written as text is told from words about one', () => {
+  const calls: [string, string][] = [
+    ['<tool_call>\n{"name": "bash", "arguments": {"command": "ls"}}\n</tool_call>', 'bash'],
+    ['I will look first.\n<tool_call>{"name":"read","arguments":{}}', 'read'],
+    ['[TOOL_CALLS][{"name": "bash", "arguments": {"command": "ls"}}]', 'bash'],
+    ['[TOOL_CALLS]bash[ARGS]{"command": "ls"}', 'bash'],
+    ['<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>', 'bash'],
+    ['<|python_tag|>{"name": "bash", "parameters": {"command": "ls"}}', 'bash'],
+    ['{"name": "requirement", "arguments": {"action": "list"}}', 'requirement'],
+    ['```json\n{"name": "bash", "arguments": {"command": "ls"}}\n```', 'bash'],
+  ]
+  for (const [text, tool] of calls) assert.equal(writtenCall(text, tools), tool, text)
+  for (const text of [
+    '', 'Done. The lens has an f-number of 2.', 'I would call bash with {"command": "ls"}.', '{"name": "Cooke triplet", "arguments": {}}',
+    '{"name": "bash"}', '[1, 2]', '<tool_call>{"name": "unknown", "arguments": {}}</tool_call>',
+    'Qwen writes a call like this:\n```\n<tool_call>{"name": "bash", "arguments": {}}</tool_call>\n```\nThe server reads it.',
+  ]) assert.equal(writtenCall(text, tools), undefined, text)
+})
+
+test('an answer of thoughts alone is unusable only while the person waits for a word', async () => {
+  const message = (role: string, text?: string, kind?: string) => ({ role, ...(kind === undefined ? {} : { source: { kind } }), content: text === undefined ? [] : [{ type: 'text', text }] })
+  const end = async (messages: Request['messages'], ...blocks: { type: string; text?: string }[]) => {
+    const chunks = async function* (): AsyncIterable<Chunk> {
+      for (const block of blocks) yield { type: 'block-end', block }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    let last: Chunk | undefined
+    for await (const chunk of usableAnswer({ messages, tools: tools.map(name => ({ name })) }, chunks())) last = chunk
+    return last?.reason?.failure?.code
+  }
+  const asked = message('user', 'Design a lens.', 'user')
+  const thought = { type: 'reasoning', text: 'I should start.' }
+  assert.equal(await end([asked], thought), 'EMPTY_RESPONSE')
+  assert.equal(await end([asked, message('assistant'), message('tool', 'ok'), message('user', 'folder', 'runtime-context')], thought), 'EMPTY_RESPONSE')
+  assert.equal(await end([asked], thought, { type: 'text', text: 'Yes.' }), undefined)
+  // A lead that has answered may have nothing to add to a helper's late report.
+  assert.equal(await end([asked, message('assistant', 'Done.'), message('user', 'Helper ended.', 'subagent')], thought), undefined)
+  assert.equal(await end([asked], { type: 'tool-call' }), undefined)
+})
 
 test('a loop is steps that bring nothing new, not work and not waiting', () => {
   let id = 0

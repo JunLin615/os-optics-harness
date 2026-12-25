@@ -256,7 +256,7 @@ export async function runConnectionTest(deps: ConnectionTestDeps, request: Conne
       : { code: failure.code, message: failure.message, ...(failure.status === undefined ? {} : { status: failure.status }) }
     const failed = fail(raw, endpoint, kind === 'aborted' ? 'timeout' : undefined)
     // The server answered the listing, so "unreachable" is not it: a web page also ends a model stream early.
-    const vague = failed.class === 'other' || failed.class === 'cut-off' || failed.class === 'wrong-address' || failed.class === 'unreachable'
+    const vague = failed.class === 'other' || failed.class === 'cut-off' || failed.class === 'unusable' || failed.class === 'wrong-address' || failed.class === 'unreachable'
     return finish(listed !== undefined && listed.class !== 'other' && vague ? { ...failed, class: listed.class } : failed, { model, endpoint })
   }
   if (!toolCalled) {

@@ -4,11 +4,15 @@
  * - **A loop**: the same calls with the same results again and again. The runtime reminds the model after 3, 5 and 8
  *   equal calls and never ends it. After `IDLE_STEPS` steps in which no call and no result was new, the next
  *   request is not sent and the turn ends with that cause. Steps that take time are waits, not a loop.
+ * - **An answer that does nothing**: a tool call written as text (often the server has no tool-call parser), or only
+ *   thoughts in reply to the person. The runtime calls the turn completed, and the person sees nothing happen. Here such an
+ *   answer is a failed request under the runtime's own codes for unusable answers: it is asked again by the provider's retry
+ *   policy, and then the turn ends with the cause.
  *
- * It works on the model's stream (`llm/stream`), for leads and helpers alike.
+ * Both work on the model's stream (`llm/stream`), for leads and helpers alike.
  */
 import { createHash } from 'node:crypto'
-import { REPEATED_CALLS } from './connection-check.ts'
+import { CALL_AS_TEXT, REPEATED_CALLS } from './connection-check.ts'
 
 /** Steps in a row that brought nothing new, after which the turn ends. The runtime's last reminder comes after 8 equal calls. */
 export const IDLE_STEPS = 12
@@ -76,13 +80,79 @@ export class LoopWatch {
   }
 }
 
+// How models write a call when their server does not read it: Hermes and Qwen, Mistral, Llama 3, Qwen3-Coder, gpt-oss.
+const WRITTEN_CALLS = [
+  /(?:<tool_call>|<\|tool_call\|?>|\[TOOL_CALLS\]\s*\[?|<\|python_tag\|>)\s*\{\s*"name"\s*:\s*"([\w.-]+)"/i,
+  /\[TOOL_CALLS\]\s*([\w.-]+)\s*(?:\[ARGS\]\s*)?\{/,
+  /<function=([\w.-]+)>/i,
+  /<\|channel\|>commentary to=functions\.([\w-]+)/,
+]
+const FENCED = /^```(?:json|tool_call)?\s*\n([\s\S]*?)\n?```$/
+
+/** The offered tool that `text` calls in writing, if it does. An example inside an explanation is no call. */
+export function writtenCall(text: string, tools: readonly string[]): string | undefined {
+  const offered = (name: unknown): string | undefined => tools.find(tool => tool === name)
+  const whole = text.trim()
+  const bare = FENCED.exec(whole)?.[1] ?? whole
+  if (/^[[{]/.test(bare)) {
+    try {
+      const value: unknown = JSON.parse(bare)
+      const call = (Array.isArray(value) ? value[0] : value) as { name?: unknown; arguments?: unknown; parameters?: unknown } | null | undefined
+      return typeof (call?.arguments ?? call?.parameters) === 'object' ? offered(call?.name) : undefined
+    } catch { /* no JSON */ }
+  }
+  const outside = whole.replace(/```[\s\S]*?```/g, '')
+  for (const pattern of WRITTEN_CALLS) {
+    const name = offered(pattern.exec(outside)?.[1])
+    if (name !== undefined) return name
+  }
+  return undefined
+}
+
+interface Message { readonly role: string; readonly source?: { readonly kind?: unknown }; readonly content: readonly { readonly type: string; readonly text?: string }[] }
 export interface Request {
   readonly purpose?: string
   readonly sessionId?: string
+  readonly tools?: readonly { readonly name: string }[]
+  readonly messages: readonly Message[]
 }
-export type Chunk = { readonly type: string; readonly reason?: { readonly kind: string; readonly failure?: { readonly code: string; readonly message: string } } }
+type Block = { readonly type: string; readonly text?: string; readonly name?: string }
+export type Chunk = { readonly type: string; readonly name?: string; readonly block?: Block; readonly reason?: { readonly kind: string; readonly failure?: { readonly code: string; readonly message: string } } }
+
+const says = (blocks: readonly Block[]): boolean => blocks.some(block => block.type === 'text' && (block.text ?? '').trim() !== '')
+
+/** Whether the person has asked something and read no word since. */
+function personWaits(messages: readonly Message[]): boolean {
+  for (const message of [...messages].reverse()) {
+    if (message.role === 'assistant' && says(message.content)) return false
+    if (message.role === 'user' && message.source?.kind === 'user') return true
+  }
+  return false
+}
 
 const failed = (code: string, message: string): Chunk => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } })
+
+/** The model's answer to a conversation, with a failure in place of an end that leaves nothing done. */
+export async function* usableAnswer(request: Request, chunks: AsyncIterable<Chunk>): AsyncIterable<Chunk> {
+  const blocks: Block[] = []
+  const tools = (request.tools ?? []).map(offered => offered.name)
+  for await (const chunk of chunks) {
+    if (chunk.type === 'block-end' && chunk.block !== undefined) blocks.push(chunk.block)
+    if (chunk.type === 'finish' && chunk.reason?.kind === 'stop' && !blocks.some(block => block.type === 'tool-call')) {
+      const text = blocks.map(block => (block.type === 'text' ? block.text ?? '' : '')).join('\n')
+      const tool = writtenCall(text, tools)
+      if (tool !== undefined) {
+        yield failed('INVALID_TOOL_ARGUMENTS', `${CALL_AS_TEXT} (${tool}), so nothing ran: ${text.trim().slice(0, 300)}`)
+        return
+      }
+      if (blocks.length > 0 && !says(blocks) && personWaits(request.messages)) {
+        yield failed('EMPTY_RESPONSE', 'The model stopped after its thoughts, without an answer or a tool call')
+        return
+      }
+    }
+    yield chunk
+  }
+}
 
 export interface WeakModelHost {
   on(event: 'session/event', listener: (session: { readonly id: string }, event: SessionEvent) => void): unknown
@@ -99,6 +169,6 @@ export function installWeakModel(ctx: WeakModelHost): void {
       yield failed(REPEATED_CALLS, `The model repeated the same calls (last: ${tool}) for ${IDLE_STEPS} steps and got nothing new, so its turn was ended`)
       return
     }
-    yield* next()
+    yield* usableAnswer(request, next())
   })
 }
