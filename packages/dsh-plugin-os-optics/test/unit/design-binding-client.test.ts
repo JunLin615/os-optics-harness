@@ -214,6 +214,7 @@ test('words: the activity line, the stopped status and every refusal read in Eng
   assert.equal(teamActivityText({ rootRunning: true, activeCount: 0 }, t), 'The lead is working')
   assert.equal(teamActivityText({ rootRunning: true, activeCount: 2 }, t), 'The lead and 2 helpers are working')
   assert.equal(teamActivityText({ rootRunning: false, activeCount: 1 }, t), '1 helper is still working')
+  assert.equal(teamActivityText({ rootRunning: false, activeCount: 1, waitingCount: 1 }, t), '1 helper is waiting for the model')
   assert.equal(en['status.stopped'], 'Stopped')
   assert.equal(zh['status.stopped'], '已停止')
   assert.notEqual(zh['status.stopped'], zh['status.finished'])

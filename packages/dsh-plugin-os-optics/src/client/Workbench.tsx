@@ -218,7 +218,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const showStart = startVisible(start)
   const sessionId = focus.target?.sessionId
   const helpers = useObservable(controls.designStop?.view ?? NO_DESIGN_STOP)
-  const status = conversationRunStatus(focus.status, helpers.state)
+  const status = conversationRunStatus(focus.status, helpers)
   const team = useObservable(controls.designStop?.activity ?? NO_ACTIVITY)
   // ---- The conversation's design (header control) and what the Viewer is asked to show ----
   const binding = useObservable(controls.designBinding?.view ?? NO_BINDING)

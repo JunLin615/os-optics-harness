@@ -29,6 +29,8 @@ export type DesignStopView =
     readonly names: readonly string[]
     /** Commands still running that the shell tool moved to the background at their time limit (absent: none). */
     readonly commands?: number
+    /** Of the helpers, those that wait for a model that is away (absent: none). */
+    readonly waitingCount?: number
     /** The stop request is in flight. */
     readonly busy: boolean
     /** The last stop left this many helpers running (still stopping or refused). */
@@ -57,6 +59,8 @@ export interface DesignActivity {
   readonly rootRunning: boolean
   readonly activeCount: number
   readonly names: readonly string[]
+  /** Of the helpers, those that wait for a model that is away (absent: none). */
+  readonly waitingCount?: number
 }
 
 /** The status answer, with the durable stop time an answer may carry (`stoppedAt`, additive). */
@@ -68,8 +72,10 @@ export type StatusWithTime = DesignStatusAnswer & { readonly stoppedAt?: string 
  */
 export function designActivity(status: DesignStatusAnswer | undefined): DesignActivity | undefined {
   if (status === undefined || (!status.rootRunning && status.activeCount === 0)) return undefined
-  return { rootSessionId: status.rootSessionId, rootRunning: status.rootRunning, activeCount: status.activeCount, names: helperNames(status.active) }
+  return { rootSessionId: status.rootSessionId, rootRunning: status.rootRunning, activeCount: status.activeCount, names: helperNames(status.active), ...waitingOf(status) }
 }
+
+const waitingOf = ({ waitingCount }: DesignStatusAnswer): { waitingCount?: number } => (waitingCount === undefined ? {} : { waitingCount })
 
 export const HIDDEN: DesignStopView = { state: 'hidden' }
 
@@ -94,7 +100,7 @@ export function designStopView(status: StatusWithTime | undefined, stop: DesignS
     return {
       state: 'working', rootSessionId: status.rootSessionId, rootRunning: status.rootRunning,
       activeCount: status.activeCount, names: helperNames(status.active), busy, error,
-      ...(commands === 0 ? {} : { commands }),
+      ...(commands === 0 ? {} : { commands }), ...waitingOf(status),
       notStopped: lastStop === undefined ? 0 : lastStop.counts.stopping + lastStop.counts.failed,
     }
   }
@@ -334,15 +340,27 @@ export function installDesignStopClient(faces: DesignStopClientFaces): DesignSto
 
 export type DesignStopT = (key: keyof DesignStopDict) => string
 
-export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount' | 'stop.background' | 'stop.commands', n: number): string =>
+export const plural = (t: DesignStopT, base: 'stop.teamWorking' | 'stop.helpersStill' | 'stop.notStopped' | 'stop.stoppedCount' | 'stop.background' | 'stop.commands' | 'stop.waiting' | 'stop.someWait', n: number): string =>
   t(`${base}.${n === 1 ? 'one' : 'other'}` as keyof DesignStopDict).replace('{n}', String(n))
+
+type Team = Pick<DesignActivity, 'rootRunning' | 'activeCount' | 'waitingCount'>
+/** Whether helpers are all that runs, and each waits for the model. */
+export const teamWaits = ({ rootRunning, activeCount, waitingCount = 0 }: Team): boolean => !rootRunning && waitingCount > 0 && waitingCount >= activeCount
+
+/** What the lead and its helpers do, for the bar and the Command Center's activity line. */
+export function teamText(team: Team, t: DesignStopT): string {
+  const { rootRunning, activeCount, waitingCount = 0 } = team
+  if (teamWaits(team)) return plural(t, 'stop.waiting', waitingCount)
+  const text = plural(t, rootRunning ? 'stop.teamWorking' : 'stop.helpersStill', activeCount)
+  return waitingCount === 0 ? text : text + plural(t, 'stop.someWait', waitingCount)
+}
 
 /** The bar's sentence for a view (exported for tests). */
 export function designStopText(view: DesignStopView, t: DesignStopT): string {
   switch (view.state) {
     case 'hidden': return ''
     case 'working':
-      if (view.activeCount > 0) return plural(t, view.rootRunning ? 'stop.teamWorking' : 'stop.helpersStill', view.activeCount)
+      if (view.activeCount > 0) return teamText(view, t)
       // (nothing left while the stop is still answering)
       return view.commands === undefined ? t('stop.stopping') : plural(t, 'stop.commands', view.commands)
     case 'stopped': return view.stoppedHelpers === undefined || view.stoppedHelpers === 0

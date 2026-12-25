@@ -31,17 +31,18 @@ function world(waits: Waits = { firstMs: 20, longestMs: 40, totalMs: 100 }) {
   }
   installModelPatience({ logger: { warn: () => undefined }, inject: (_names, callback) => { callback(scope as never) } }, waits, () => 0.5)
   type Member = ReturnType<typeof member>
-  const open = (agent: Member, turn: number, kind: string) => {
+  const open = (agent: Member, turn: number, kind: string, id?: string) => {
     agent.session.append('turn/start', { turn })
     agent.session.append('step/start', { turn, step: 1 })
-    agent.session.append('user/message', { source: { kind } })
+    agent.session.append('user/message', { id, source: { kind } })
   }
+  const queue = (agent: Member, id: string) => { on['agent/inbox/inserted']!({ agent, message: { id, source: { kind: 'user' } } }) }
   const answer = (agent: Member, provider = 'p') => { agent.session.append('assistant/message', { message: { source: { provider } } }) }
   const fail = (agent: Member, at: [number, number], more: Record<string, unknown> = {}, next: Listener = async () => undefined) => {
     const signal = new AbortController().signal
     return on['agent/request-error']!({ agent, turn: at[0], step: at[1], provider: 'p', failure: AWAY, retryPolicy: RUNTIME_POLICY, signal, ...more }, next)
   }
-  return { on, lead, helper, other: member('other', 'minimal'), open, answer, fail, dispose: () => { dispose() } }
+  return { on, lead, helper, other: member('other', 'minimal'), open, queue, answer, fail, dispose: () => { dispose() } }
 }
 const retries = (agent: { log: { type: string; data: any }[] }) => agent.log.filter(e => e.type === 'llm/retry').map(e => e.data)
 
@@ -99,6 +100,35 @@ test('who waits: not the first request after a person\'s message, and nobody for
   assert.equal((await w.fail(w.lead, [3, 1]))?.kind, 'retry', 'a report woke the lead')
   w.open(w.other, 1, 'schedule')
   assert.equal(await w.fail(w.other, [1, 2]), undefined, 'not a conversation of OS Optics')
+})
+
+test('a message that stood in the queue for a minute belongs to the work, a newer one gets its answer at once', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const w = world()
+  w.open(w.lead, 1, 'user')
+  w.answer(w.lead)
+  w.queue(w.lead, 'old')
+  t.mock.timers.tick(30_000)
+  w.queue(w.lead, 'back')
+  t.mock.timers.tick(30_000)
+  w.open(w.lead, 2, 'user', 'old')
+  assert.equal((await w.fail(w.lead, [2, 1]))?.kind, 'retry')
+  // Its age counts when it is read, not when a slow request fails at last.
+  w.open(w.lead, 3, 'user', 'back')
+  t.mock.timers.tick(600_000)
+  assert.equal(await w.fail(w.lead, [3, 1]), undefined)
+  // One that a turn could not read comes back with its age. One of several that is new is enough for an answer.
+  w.queue(w.lead, 'returned')
+  w.queue(w.lead, 'with')
+  t.mock.timers.tick(59_000)
+  w.queue(w.lead, 'returned')
+  w.queue(w.lead, 'new')
+  t.mock.timers.tick(1_000)
+  w.open(w.lead, 4, 'user', 'returned')
+  assert.equal((await w.fail(w.lead, [4, 1]))?.kind, 'retry')
+  w.open(w.lead, 5, 'user', 'with')
+  w.lead.session.append('user/message', { id: 'new', source: { kind: 'user' } })
+  assert.equal(await w.fail(w.lead, [5, 1]), undefined)
 })
 
 test('another recovery, a policy of the user and a lasting cause decide alone', async () => {

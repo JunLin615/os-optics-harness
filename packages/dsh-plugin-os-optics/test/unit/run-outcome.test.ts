@@ -5,6 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runOutcomeProjection as projection, type RunOutcomeState } from '../../src/run-outcome.ts'
+import { HIDDEN, type DesignStopView } from '../../src/client/design-stop.ts'
 import { conversationRunStatus, sessionRunStatus, type SessionFacts } from '../../src/client/run-status.ts'
 
 /** One turn: who woke it (undefined: no message was read), and how it ended (undefined: still open). */
@@ -88,13 +89,20 @@ test('the run status: idle work reads as it ended, never finished without a comp
 })
 
 test('the conversation runs while its helpers work, and is stopped after a whole stop', () => {
+  const team = (over = {}): DesignStopView => (
+    { state: 'working', rootSessionId: 'r', rootRunning: false, activeCount: 2, names: [], busy: false, notStopped: 0, error: false, ...over })
+  const [working, stopped] = [team(), { state: 'stopped', rootSessionId: 'r', stoppedHelpers: 2 } as const]
   for (const lead of ['finished', 'stopped', 'ready'] as const) {
-    assert.equal(conversationRunStatus(lead, 'working'), 'running')
-    assert.equal(conversationRunStatus(lead, 'stopped'), 'stopped')
-    assert.equal(conversationRunStatus(lead, 'hidden'), lead)
+    assert.equal(conversationRunStatus(lead, working), 'running')
+    assert.equal(conversationRunStatus(lead, stopped), 'stopped')
+    assert.equal(conversationRunStatus(lead, HIDDEN), lead)
+    // It waits when every helper waits for the model, and nothing else runs.
+    assert.equal(conversationRunStatus(lead, team({ waitingCount: 2 })), 'waiting')
+    for (const over of [{ waitingCount: 1 }, { waitingCount: 2, commands: 1 }]) assert.equal(conversationRunStatus(lead, team(over)), 'running')
   }
   for (const lead of ['running', 'needs-input', 'failed', 'no-session'] as const) {
-    assert.equal(conversationRunStatus(lead, 'working'), lead)
-    assert.equal(conversationRunStatus(lead, 'stopped'), lead)
+    assert.equal(conversationRunStatus(lead, working), lead)
+    assert.equal(conversationRunStatus(lead, team({ waitingCount: 2 })), lead)
+    assert.equal(conversationRunStatus(lead, stopped), lead)
   }
 })

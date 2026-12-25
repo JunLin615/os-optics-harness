@@ -5,6 +5,10 @@
  * Read: variables the line sets to a value it shows, `$PWD`, subshells, the commands of `if` and `while`, command
  * substitutions, and `for X in a b c; do ...; done` (also `{1..5}` and `$(seq 1 5)`), once per value. A word whose value
  * the line does not show holds {@link UNKNOWN}.
+ *
+ * A variable that only one branch sets (`[ -d x ] && OUT=b`) keeps the last value written, unlike in
+ * `team-control/shell-rules.ts`, which must not allow a command on a guess. Here a wrong guess shows nothing (the folder
+ * must hold a run that this very call wrote), while an unknown value would hide the run whenever the guess is right.
  */
 import { ASSIGNMENT, MAX_TOKENS, VARIABLE_MARK, tokenize } from './command-line.ts'
 import { MAX_VALUE_CHARS, UNKNOWN } from './powershell-line.ts'
