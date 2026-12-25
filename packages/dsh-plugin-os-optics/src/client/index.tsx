@@ -22,6 +22,7 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { cell } from './observable.ts'
@@ -67,6 +68,7 @@ import { showWorkbench, shownPanel, workbenchMainEntry } from './workbench-seat.
 import type { RunStatus } from './run-status.ts'
 import { WorkspaceViewerLease, type ProjectViewerStatus } from './workspace-viewer-client.ts'
 import { startAfterNewSession, watchNewSession, watchPickedSession } from './new-session.ts'
+import { followNamedStart, type NamedStartFaces } from './named-start.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -319,9 +321,27 @@ export function apply(ctx: Context): void {
     // An explicit New session shows that conversation in the chosen view, also when Start covered it (new-session.ts).
     child.effect(() => watchNewSession(child.uiWorkspace, () => { newSessionRequested() }), 'os-optics: new session')
     // So does a conversation picked in the sidebar: under a covering Start view the click would change nothing in sight.
+    let naming = false
     child.effect(() => watchPickedSession(child.uiWorkspace, () => {
-      if (startVisible(onboarding.start.getSnapshot())) onboarding.setOpen(false)
+      // A start that names a folder is no pick: like the runtime's own restoration it leaves the Start view alone.
+      if (!naming && startVisible(onboarding.start.getSnapshot())) onboarding.setOpen(false)
     }), 'os-optics: picked conversation')
+    child.inject(['workspaces'], (named) => {
+      named.effect(() => followNamedStart({
+        hash: () => location.hash,
+        clearHash: () => { history.replaceState(history.state, '', `${location.pathname}${location.search}`) },
+        storage: layoutStorage(),
+        workspaces: named.workspaces.list,
+        sessions: ctx.sessions.list as unknown as NamedStartFaces['sessions'],
+        openSession: (id) => {
+          naming = true
+          try { child.uiWorkspace.openSession(id as SessionId) } finally { naming = false }
+        },
+        openWorkspace: (id) => {
+          child.uiWorkspace.openWorkspace(id as WorkspaceId).catch((error: unknown) => { console.warn('[os-optics] the named workspace did not open', error) })
+        },
+      }), 'os-optics: named start')
+    })
   })
   const newSessionRequested = (): void => {
     const now = onboarding.start.getSnapshot()
