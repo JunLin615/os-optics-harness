@@ -52,6 +52,11 @@ export const MIN_CONTEXT_TOKENS = FIRST_MESSAGE_TOKENS + 4096
 /** The context length of the documented local routes (`dsh/examples/providers`), as the hints recommend it. */
 export const RECOMMENDED_CONTEXT_TOKENS = 32_768
 
+/** The code of a turn that ended because the model repeated its calls (`weak-model.ts`). */
+export const REPEATED_CALLS = 'REPEATED_CALLS'
+/** How the failure for a tool call written as text begins (`weak-model.ts`). */
+export const CALL_AS_TEXT = 'The model wrote a tool call as text'
+
 /** What went wrong, as the workbench explains it. */
 export type FailureClass =
   | 'no-route'
@@ -67,13 +72,16 @@ export type FailureClass =
   | 'no-tool-calls'
   | 'context'
   | 'cut-off'
+  | 'unusable'
+  | 'repeats'
   | 'rate-limit'
   | 'server'
   | 'other'
 
 export const FAILURE_CLASSES: readonly FailureClass[] = [
   'no-route', 'not-configured', 'missing-key', 'auth', 'unknown-model', 'wrong-address', 'unreachable', 'timeout', 'tls',
-  'proxy', 'no-tool-calls', 'context', 'cut-off', 'rate-limit', 'server', 'other',
+  'proxy', 'no-tool-calls', 'context', 'cut-off', 'unusable', 'repeats',
+  'rate-limit', 'server', 'other',
 ]
 
 export type StepId = 'route' | 'listing' | 'completion'
@@ -290,6 +298,8 @@ export function classifyFailure(raw: RawFailure, network: NetworkContext = {}): 
   if (code === 'UNKNOWN_MODEL' || code === 'MODEL_UNSUPPORTED') return 'unknown-model'
   if (code === 'CONTEXT_WINDOW_EXCEEDED') return 'context'
   if (code === 'NO_ADAPTER') return 'not-configured'
+  if (code === REPEATED_CALLS) return 'repeats'
+  if (code === 'INVALID_TOOL_ARGUMENTS' || code === 'EMPTY_RESPONSE') return raw.message?.startsWith(CALL_AS_TEXT) === true ? 'no-tool-calls' : 'unusable'
   if (code === 'RATE_LIMIT' || code === 'QUOTA' || code === 'ACCOUNT_QUOTA') return 'rate-limit'
   if (code === 'TIMEOUT' || code === 'ABORTED') return 'timeout'
   if (status === 407) return 'proxy'

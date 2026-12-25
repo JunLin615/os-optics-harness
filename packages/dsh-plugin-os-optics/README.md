@@ -116,6 +116,18 @@ The runtime repeats a failed model request five times in about 15 seconds, and n
 
 `OS_OPTICS_MODEL_WAIT_MS=first,longest,total` in the Host environment changes the times for tests and diagnostics; a total of 0 turns the waiting off. Tests: `test/unit/model-patience.test.ts`, `test/integration/model-patience.test.ts`, `test/e2e/model-patience.spec.ts`.
 
+## Small local models
+
+A local model often has a context of 32,768 or 65,536 tokens, and makes mistakes that the runtime takes for normal work.
+
+- **A short context** (`src/model-context.ts`). The runtime shortens a long conversation in time only if 65,536 tokens stay free besides the answer, so in such a context it never did, and a conversation could not be switched to such a model. The plugin gives the runtime's own engine a rule that fits, for each model whose context it would otherwise use less than half. The configured `contextWindow` counts. Without a `maxTokens`, 8,192 tokens are kept for the answer, because each request may only use what is left. A model whose `maxTokens` leaves no room for a conversation (for example 16,384 of 32,768) is not covered: enter a smaller one. A `modelPolicies` entry of your own decides.
+- **A request that is too long** all the same makes the runtime shorten the conversation and ask again. The plugin adds the words of vLLM's engine and of Ollama to those the runtime knows.
+- **A loop** (`src/weak-model.ts`). A turn whose last 12 steps repeated earlier calls with the same results ends, and says so. A call that takes 5 seconds or longer, or that sleeps, counts as waiting.
+- **An answer that does nothing**: a tool call written as text, or thoughts alone in reply to the person. It is asked again by the provider's retry policy, and then the turn ends with the cause, instead of looking finished.
+- **A tool name in another case** (`Bash`) calls the tool that is meant.
+
+Managed runs and FAREMA experiments use none of these: they keep the runtime's own rules, so that runs stay comparable. Tests: `test/unit/model-context.test.ts`, `test/unit/weak-model.test.ts`, `test/integration/weak-model.test.ts`.
+
 ## Command-line runtime
 
 The OS Optics launcher loads `os-optics-headless.patch.yml` and the adjacent

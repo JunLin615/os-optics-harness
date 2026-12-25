@@ -53,6 +53,8 @@ const REVIEW_PROMPT = /^(?:Agent \S+ sent a message: )?Independent review\. Judg
  * With `overflow`, the server's first request for the final answer fails because the context is full. With `thenHttp`,
  * every request after the final answer gets that HTTP status.
  * `reviewer` is the script of the independent reviewers of a managed run.
+ * What small local models and their servers do: `[{ raw: {...} }]` answers with exactly these parts (`rawFrames`),
+ * `[{ http: 400, message: '...' }]` with the server's own words, and `repeat` gives the last step again without end.
  * @param {{ steps: { tool: string, args: unknown, delayMs?: number }[][], final?: string, overflow?: boolean, thenHttp?: number, reviewer?: { steps: { tool: string, args: unknown }[][], final?: string } }} script
  * @returns {string}
  */
@@ -475,9 +477,11 @@ export function classify(body, held) {
   const script = heldScript(messages, held) ?? scriptOf(messages)
   if (script === null) return { classification: 'unexpected', scenario: 'script', text: 'MOCK-UNEXPECTED: unreadable script.', lastRole, toolResult }
   if (script !== undefined) {
-    const step = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+    const done = messages.slice(script.at + 1).filter(m => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length
+    const step = script.repeat === true ? Math.min(done, script.steps.length - 1) : done
     const calls = script.steps[step]
-    if (calls?.[0]?.http !== undefined) return { classification: 'http-error', scenario: 'script', status: calls[0].http, lastRole, toolResult }
+    if (calls?.[0]?.http !== undefined) return { classification: 'http-error', scenario: 'script', status: calls[0].http, message: calls[0].message, lastRole, toolResult }
+    if (calls?.[0]?.raw !== undefined) return { classification: 'raw', scenario: 'script', raw: calls[0].raw, lastRole, toolResult }
     if (Array.isArray(calls) && calls.length > 0) {
       // A step whose first call carries `delayMs` is answered that much later (the model "thinks" meanwhile).
       const delayMs = Math.min(MAX_DELAY_MS, Number(calls[0].delayMs) > 0 ? Number(calls[0].delayMs) : 0)
@@ -644,6 +648,20 @@ function multiToolFrames(id, callIdPrefix, calls) {
   frames.push(chunk(id, {}, 'tool_calls'), usageChunk(id))
   return frames
 }
+/**
+ * An answer in the parts a script names: `reasoning`, `text`, `calls` with their `arguments` as the text the model wrote,
+ * the `finish` reason (null: none comes), `usage: false` for a server that counts nothing.
+ */
+function rawFrames(id, { reasoning, text, calls = [], finish = calls.length > 0 ? 'tool_calls' : 'stop', usage }) {
+  return [
+    chunk(id, { role: 'assistant', content: null }),
+    ...(reasoning === undefined ? [] : [chunk(id, { reasoning_content: reasoning })]),
+    ...(text === undefined ? [] : [chunk(id, { content: text })]),
+    ...calls.map((call, index) => chunk(id, { tool_calls: [{ index, id: `${id}_${index}`, type: 'function', function: { name: call.name, arguments: call.arguments } }] })),
+    ...(finish === null ? [] : [chunk(id, {}, finish)]),
+    ...(usage === false ? [] : [{ ...usageChunk(id), ...(usage === undefined ? {} : { usage }) }]),
+  ]
+}
 function writeSse(res, frames) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
   for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`)
@@ -726,6 +744,8 @@ export async function startMockModel({ logFile } = {}) {
   let overflowed = false
   let held
   let failures = 0
+  /** The context the server runs the model with (`limitContext`). */
+  let limit
   /** The outages now, by a text in the user messages of the conversations they are for ('' for all). */
   const outages = new Map()
   const bodies = []
@@ -763,7 +783,15 @@ export async function startMockModel({ logFile } = {}) {
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { body = undefined }
         const toolNames = Array.isArray(body?.tools) ? body.tools.map(t => t?.function?.name ?? t?.name).filter(x => typeof x === 'string') : []
         bodies.push(body)
-        const c = classify(body, held)
+        const tokens = Math.ceil(Buffer.concat(chunks).length / 4)
+        if (limit !== undefined && tokens > limit.tokens) {
+          record({ ...base, classification: 'overflow', scenario: null, toolNames, lastRole: null, toolResult: null, status: 400, tokens })
+          sendJson(res, 400, { error: { message: limit.message, type: 'BadRequestError', code: 400 } })
+          return
+        }
+        const summary = limit !== undefined && /CONTEXT CHECKPOINT COMPACTION/.test(contentText(body?.messages?.at(-1)?.content))
+        const c = summary ? { classification: 'raw', scenario: 'summary', raw: { text: 'MOCK-SUMMARY: the work goes on.' }, lastRole: 'user', toolResult: null }
+          : classify(body, held)
         const outage = [...outages].find(([only]) => body?.messages?.some(m => m?.role === 'user' && contentText(m.content).includes(only)))
         if (outage !== undefined) {
           const { status = 503, message = 'os-optics mock: the model is away', headers = {}, partial } = outage[1]
@@ -796,12 +824,14 @@ export async function startMockModel({ logFile } = {}) {
         if (c.classification === 'http-error') {
           record({ ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole, toolResult: c.toolResult, status: c.status })
           res.writeHead(c.status, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: { message: `os-optics mock: scripted HTTP ${c.status}`, type: 'server_error' } }))
+          res.end(JSON.stringify({ error: { message: c.message ?? `os-optics mock: scripted HTTP ${c.status}`, type: 'server_error' } }))
           return
         }
-        const frames = c.classification === 'tool-call'
+        const parts = c.classification === 'raw' ? rawFrames(id, c.raw) : c.classification === 'tool-call'
           ? (c.calls !== undefined ? multiToolFrames(id, `call_os_optics_${n}`, c.calls) : toolFrames(id, `call_os_optics_${n}`, c.toolName, c.toolArgs, c.update))
           : textFrames(id, c.text, c.finish)
+        const frames = limit === undefined ? parts
+          : parts.map(part => (part.usage === undefined ? part : { ...part, usage: { prompt_tokens: tokens, completion_tokens: 10, total_tokens: tokens + 10 } }))
         record({
           ...base, classification: c.classification, scenario: c.scenario, toolNames, lastRole: c.lastRole,
           toolResult: c.toolResult, stream: body?.stream ?? null, model: body?.model ?? null,
@@ -869,6 +899,11 @@ export async function startMockModel({ logFile } = {}) {
       else if (only === '') outages.clear()
       else outages.delete(only)
     },
+    /**
+     * Run the model with a context of `tokens` (four bytes of a request each) from now on: a longer request is refused with
+     * `message`, a shorter one is counted, and a request for a summary of the conversation gets one.
+     */
+    limitContext(tokens, message) { limit = tokens === undefined ? undefined : { tokens, message } },
     /** Scripts by conversation (`heldScript`). `reviewerFailures`: how many requests of reviewers fail first. */
     script({ reviewerFailures = 0, ...scripts }) { held = scripts; failures = reviewerFailures },
     stop() {
