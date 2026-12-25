@@ -307,7 +307,8 @@ test.describe('import from an older OS Optics folder', () => {
     await expect(olderEntry).toHaveAttribute('data-os-optics-older-records', String(readOnly.length))
     // Shown with the mark in the display language, whichever language the launcher wrote it in.
     for (const r of readOnly) await expect(olderEntry).toContainText(localizeOlderTitle(r.title, 'en'))
-    await expect(olderEntry).toContainText(startEn['res.convContinue'])
+    // Its conversations are archived now, so the entry is not offered as the place to read them.
+    await expect(olderEntry).toContainText(startEn['res.olderEntryNoConv'].split('{list}')[1]!)
     await result.scrollIntoViewIfNeeded()
     await page.screenshot({ path: shotPath('import-result-en-light', testInfo.outputDir) })
 
@@ -341,6 +342,9 @@ test.describe('import from an older OS Optics folder', () => {
     await row.locator('[data-os-optics-conversation-open]').click()
     await expect(start).toHaveCount(0)
     await expect(page.locator('[data-os-optics-workbench]')).toHaveAttribute('data-session-id', child!, { timeout: 30_000 })
+    // The Viewer is told whose earlier runs are this conversation's own: the imported one's.
+    await expect.poll(() => rt.viewer.reports().map(r => r.message as { type?: string; session?: string; lineage?: string[] } | undefined)
+      .filter(m => m?.type === 'os-optics.select' && m.session === child).at(-1)?.lineage).toEqual([original])
 
     // Undo import: confirmed (it says the continued conversation stays), then requested for the next start.
     await page.locator('[data-os-optics-start-toggle]').click()

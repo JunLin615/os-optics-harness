@@ -228,6 +228,17 @@ export interface ReportSummary {
 /** The failure code of a helper's (subagent) or side conversation: it is not continued by itself. */
 export const NOT_ORDINARY = 'NOT_ORDINARY'
 
+/**
+ * Whether the older folder's own workspace entry still lists a conversation: one is archived once it is continued
+ * here, and a helper's or side conversation has no row of its own.
+ */
+export function olderEntryListsConversations(sessions: readonly OlderSession[], continuation: Readonly<Record<string, ContinuationState>>): boolean {
+  return sessions.some(({ id }) => {
+    const c = continuation[id]
+    return !(c?.state === 'continued' && c.archived) && !(c?.state === 'failed' && c.code === NOT_ORDINARY)
+  })
+}
+
 /** Continuation of one older conversation. */
 export type ContinuationState =
   | { readonly state: 'continued'; readonly child: string; readonly archived: boolean }
