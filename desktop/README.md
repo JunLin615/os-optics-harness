@@ -64,6 +64,7 @@ hard-coded in the patches: they come from `product.json` through the generated f
 | 28 | Recommended automations name OS Optics | With no automation yet, the Schedules page recommends a "Plugin compatibility check" whose description and prefilled request watched for new versions of "DSH". They name OS Optics, in every language (`src/client/oso-copy.ts` in `ui-schedule`, with the generated product name below). The portable bundle's web profile keeps the runtime's copy. |
 | 29 | Read-only PowerShell keeps its full language | Windows PowerShell asks the script policy with two files it writes to temp at startup. A read-only command (a conversation that has not chosen a requirement, or the user's own Read Only) could not write there, so PowerShell started in ConstrainedLanguage: the runtime's UTF-8 preamble failed with two error records before every command, cmdlets printed in the console's code page, so Chinese file names came out garbled, and .NET calls were refused (Harness #51). The Windows sandbox runner (`packages/sandbox/sandbox-windows-acl`, `src/oso-probe-dir.ts`) now starts a read-only PowerShell command with its own empty folder as `TMP` and `TEMP`: files (no folders) may be created there and nowhere else, and the runner removes it afterwards. The command text then begins by setting `TMP` and `TEMP` back, so the programs it runs see the usual, refused temp: in a temp that takes files but no folders, Python's `tempfile.mkdtemp` looks for a free name without end. When the folder cannot be prepared, or PowerShell is not started with `-Command`, it runs as upstream. Other programs, workspace-write and the other platforms are unchanged. The portable bundle's web profile runs the published runtime and keeps ConstrainedLanguage there. |
 | 30 | The launcher starts again | Only the launcher starts the Viewers and restarts one that stops. When the launcher itself ended while the app ran (killed, crashed), the 3D view said it was restarting and never came back until the user restarted the app. The app now starts the launcher again (`src/oso-supervisor-keeper.ts`), after 1 s at first and up to five times in a row with growing pauses; see "Runtime", step 9. |
+| 31 | The note under an interrupted turn names OS Optics | A turn that was cut off because the app ended (a crash, a log-off, a shutdown) said that "the DSH process exited" and "DSH restarted". It names OS Optics, in every language (`src/client/oso-copy.ts` in `ui-chat`, with the generated product name below). The portable bundle's web profile keeps the runtime's copy. |
 
 Generated at apply time from `product.json`, so the patches carry no product values:
 
@@ -72,8 +73,8 @@ Generated at apply time from `product.json`, so the patches carry no product val
 - `apps/desktop/src/oso-mark.ts` (the icon's shapes, which the startup window draws);
 - `apps/desktop/installer/oso-product.h` (the name the Windows installer's native helper shows);
 - `packages/client/ui-primitives/src/client/OsoMark.tsx` (the icon as React, basic SVG shapes only);
-- `src/client/oso-product.ts` in `packages/client/ui-agent-preset` and `packages/client/ui-schedule` (the product name
-  in the agent-preset and recommended-automation copy);
+- `src/client/oso-product.ts` in `ui-agent-preset`, `ui-schedule` and `ui-chat` below `packages/client` (the product
+  name in the agent-preset, recommended-automation and interrupted-turn copy);
 - `packages/client/web/src/oso-product.ts` (the product name and the icon's shapes on the boot page);
 - the name fields of `apps/web/public/manifest.webmanifest`.
 

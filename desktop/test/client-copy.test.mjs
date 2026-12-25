@@ -1,7 +1,8 @@
 /**
- * Two small copy patches: the Models page's API key field starts with pasting a key and mentions an environment
- * variable only when one was found (patch 27, ui-settings-models `oso-copy.ts`), and the recommended automations name
- * OS Optics (patch 28, ui-schedule `oso-copy.ts`). With the applied tree (OSO_DESKTOP_TREE) the upstream dictionaries
+ * Three small copy patches: the Models page's API key field starts with pasting a key and mentions an environment
+ * variable only when one was found (patch 27, ui-settings-models `oso-copy.ts`), the recommended automations name
+ * OS Optics (patch 28, ui-schedule `oso-copy.ts`), and so does the note under an interrupted turn (patch 31, ui-chat
+ * `oso-copy.ts`). With the applied tree (OSO_DESKTOP_TREE) the upstream dictionaries
  * of every language are checked as shipped.
  */
 import assert from 'node:assert/strict'
@@ -82,4 +83,22 @@ test('the shipped recommended automations name OS Optics in every language', { s
     for (const field of ['description', 'prompt']) assert.ok(shipped[language][`recommend.pluginCompat.${field}`].includes(product.productName), `${language}: ${field}`)
   }
   assert.match(readFileSync(join(source, 'index.ts'), 'utf8'), /const managerDictionaries = osoScheduleDictionaries\(\{/u)
+})
+
+test('the note under an interrupted turn names OS Optics in every language', { skip: skip || treeSkip }, async (t) => {
+  const source = join(appliedTree, 'packages', 'client', 'ui-chat', 'src', 'client')
+  assert.equal(readFileSync(join(source, 'oso-product.ts'), 'utf8'), osoClientProductSource(product))
+  const directory = temporaryDirectory(t, 'oso-desktop-client-copy-')
+  copyFileSync(join(source, 'locale.ts'), join(directory, 'locale.ts'))
+  const locales = await import(pathToFileURL(join(directory, 'locale.ts')).href)
+  const { osoChatDictionaries } = await copyModule(t, 'ui-chat')
+  const upstream = Object.fromEntries(LANGUAGES.map(language => [language, locales[language]]))
+  const shipped = osoChatDictionaries(upstream)
+  for (const language of LANGUAGES) {
+    const changed = Object.keys(upstream[language]).filter(key => shipped[language][key] !== upstream[language][key])
+    assert.deepEqual(changed, ['message.failure.interrupted'], language)
+    assert.ok(shipped[language]['message.failure.interrupted'].includes(product.productName), language)
+    for (const [key, text] of Object.entries(shipped[language])) assert.doesNotMatch(text, /DSH/u, `${language}.${key}`)
+  }
+  assert.match(readFileSync(join(source, 'apply.ts'), 'utf8'), /const dictionaries = osoChatDictionaries\(\{ zh, en, ja, es, fr, de, ru, pt \}\)/u)
 })
