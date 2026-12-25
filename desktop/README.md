@@ -349,7 +349,12 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   with CJK, Latin-1 and non-BMP text, `OSO_DESKTOP_RELAUNCH` and its quit decision, `OSO_DESKTOP_IMPORTING` and the
   start deadline, the import notice, the bounded `will-quit` wait, real child processes) read
   `src/oso-supervisor.ts` from patch 5 and run it with Node's type stripping (Node 22.18+); with a Python 3 on `PATH`
-  the machine lines come from Python's own `json.dumps(..., ensure_ascii=True)`. The agent-preset copy test
+  the machine lines come from Python's own `json.dumps(..., ensure_ascii=True)`. The real child processes start the
+  stand-in runtime the way the app starts the bundled one (`-I -B <payload>/app/launcher/oso_launcher.py
+  --desktop-supervisor`, stdin piped) and stop it by closing that stdin: on Linux and macOS the runtime is a Node script
+  with a shebang; on Windows `runtime\python\python.exe` is the redirector of a Python virtual environment made with the
+  Python 3 on `PATH` (without one those tests skip), whose `oso_launcher.py` runs the same Node program on its own
+  stdin, stdout and stderr. The agent-preset copy test
   (`test/preset-copy.test.mjs`) runs patch 12's `oso-copy.ts` the same way, and with the applied tree checks the
   upstream dictionaries of every language as shipped. The welcome test (`test/welcome.test.mjs`) runs patch 6's
   `oso-locale.ts` and patch 19's `oso-welcome.ts` from the series (welcome copy and About strings without the runtime

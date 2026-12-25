@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -318,13 +318,62 @@ test('a mounted Linux AppImage restarts from its file; every other app restarts 
   for (const platform of ['win32', 'darwin']) assert.equal(osoRelaunchOptions(platform, mounted, argv[0], argv), undefined, platform)
 })
 
-/** A payload whose "Python" is a Node script speaking the launcher's protocol. */
+/**
+ * Real child processes: the supervisor starts the payload's runtime exactly as it starts the bundled one
+ * (osoSupervisorCommand: `<runtime> -I -B <payload>/app/launcher/oso_launcher.py --desktop-supervisor ...`, stdin, stdout
+ * and stderr piped). On Windows that runtime is `runtime\\python\\python.exe`, which must be a real program, so the stand-in
+ * there needs a Python 3 on PATH.
+ */
+const realProcess = skip || (process.platform === 'win32' && python === undefined
+  ? 'Windows runs runtime\\python\\python.exe: the stand-in runtime needs a Python 3 on PATH'
+  : false)
+
+/**
+ * Writes a stand-in runtime into `payload` whose launcher is the Node (CommonJS) program `source`.
+ *
+ * POSIX: `runtime/python/bin/python3` is `source` with a Node shebang.
+ * Windows: `runtime\\python` is a Python virtual environment (`python -m venv`) whose redirector is copied to
+ * `runtime\\python\\python.exe` beside its pyvenv.cfg, so the supervisor starts a real CPython the way it starts the
+ * bundled one, with `-I -B` and the stdin pipe; `oso_launcher.py` runs `source` on that process's own stdin, stdout and
+ * stderr and exits with its exit code. The process that reads the stdin pipe and writes the machine lines is `source`
+ * (its `process.pid`), under the supervisor process.
+ */
+function writeStandInRuntime(payload, source) {
+  const launcher = join(payload, 'app', 'launcher')
+  mkdirSync(launcher, { recursive: true })
+  if (process.platform !== 'win32') {
+    const bin = join(payload, 'runtime', 'python', 'bin')
+    mkdirSync(bin, { recursive: true })
+    const script = join(bin, 'python3')
+    writeFileSync(script, `#!${process.execPath}\n${source}`)
+    chmodSync(script, 0o755)
+    writeFileSync(join(launcher, 'oso_launcher.py'), '# the fake runtime above stands in for the launcher\n')
+    return
+  }
+  const runtime = join(payload, 'runtime', 'python')
+  const venv = spawnSync(python, ['-m', 'venv', '--without-pip', runtime], { encoding: 'utf8' })
+  assert.equal(venv.status, 0, `python -m venv: ${venv.stderr}`)
+  // The redirector finds the pyvenv.cfg in its own folder first, and runs the base interpreter named there.
+  copyFileSync(join(runtime, 'Scripts', 'python.exe'), join(runtime, 'python.exe'))
+  const script = join(launcher, 'stand-in.cjs')
+  writeFileSync(script, source)
+  // A JSON string is a valid Python string literal.
+  writeFileSync(join(launcher, 'oso_launcher.py'), [
+    '# Stand-in launcher: the Node program beside it speaks the protocol on this process\'s own stdin, stdout and stderr.',
+    'import subprocess',
+    'import sys',
+    '# As started (-I -B <this file> --desktop-supervisor ...), so the program sees the supervisor\'s command line.',
+    'arguments = getattr(sys, "orig_argv", sys.argv)[1:]',
+    `sys.exit(subprocess.call([${JSON.stringify(process.execPath)}, ${JSON.stringify(script)}, *arguments],`,
+    '                         stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))',
+    '',
+  ].join('\n'))
+}
+
+/** A payload whose launcher is a Node program speaking the launcher's protocol. */
 function fakePayload(t) {
   const payload = temporaryDirectory(t, 'oso-desktop-payload-')
-  const bin = join(payload, 'runtime', 'python', 'bin')
-  mkdirSync(bin, { recursive: true })
-  const script = join(bin, 'python3')
-  writeFileSync(script, `#!${process.execPath}
+  writeStandInRuntime(payload, `
 const ascii = value => JSON.stringify(value).replace(/[\\u007f-\\uffff]/g, unit => '\\\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0'))
 const ready = ${JSON.stringify(ready)}
 ready.env = { ...ready.env, SEEN_OSO: Object.keys(process.env).filter(name => /^oso_|^electron_run_as_node$/iu.test(name)).join(','), SEEN_ARGS: process.argv.slice(2).join(' ') }
@@ -339,14 +388,11 @@ setTimeout(() => {
 process.stdin.resume()
 process.stdin.on('end', () => process.exit(0))
 `)
-  chmodSync(script, 0o755)
-  mkdirSync(join(payload, 'app', 'launcher'), { recursive: true })
-  writeFileSync(join(payload, 'app', 'launcher', 'oso_launcher.py'), '# the fake runtime above stands in for the launcher\n')
   return payload
 }
 
 test('a real supervisor process: scrubbed environment, exact non-ASCII ready line, relaunch request, clean stop',
-  { skip: skip || (process.platform === 'win32' ? 'the fake runtime is a script; Windows runs python.exe' : false) }, async (t) => {
+  { skip: realProcess }, async (t) => {
     const { OsoSupervisor } = await supervisorModule(t)
     const payload = fakePayload(t)
     const logs = temporaryDirectory(t, 'oso-desktop-logs-')
@@ -355,7 +401,7 @@ test('a real supervisor process: scrubbed environment, exact non-ASCII ready lin
     }, { parentOrigin: 'dsh-app://app', logDirectory: logs, timeoutMs: 20_000 })
     try {
       assert.equal(supervisor.ready.env.SEEN_OSO, '', 'the supervisor saw no OSO_* variable and no ELECTRON_RUN_AS_NODE')
-      assert.match(supervisor.ready.env.SEEN_ARGS, /--desktop-supervisor --parent-origin dsh-app:\/\/app$/u)
+      assert.match(supervisor.ready.env.SEEN_ARGS, /^-I -B .*oso_launcher\.py --desktop-supervisor --parent-origin dsh-app:\/\/app$/u)
       assert.equal(supervisor.ready.workspace, ready.workspace)
       assert.equal(supervisor.ready.env.DSH_HOME, ready.env.DSH_HOME)
       const request = await new Promise((resolve) => { supervisor.onRelaunch(resolve) })
@@ -376,7 +422,7 @@ test('a real supervisor process: scrubbed environment, exact non-ASCII ready lin
   })
 
 /**
- * A payload whose "Python" is a Node script running `body` with `send(kind, value)` (an ASCII machine line, as the
+ * A payload whose launcher is a Node program running `body` with `send(kind, value)` (an ASCII machine line, as the
  * launcher writes it), `ready` (a valid ready payload carrying the script's pid) and `note(text)` (appends to the
  * returned events file); it exits when its stdin closes, after `stopDelayMs`. A failed start is reported while that
  * process is still stopping, and it may still write its notes: the test's folders are removed only once it has gone.
@@ -394,11 +440,8 @@ function scriptedPayload(t, body, { stopDelayMs = 0 } = {}) {
     }
   })
   const payload = temporaryDirectory(t, 'oso-desktop-payload-')
-  const bin = join(payload, 'runtime', 'python', 'bin')
-  mkdirSync(bin, { recursive: true })
   events = join(payload, 'events.log')
-  const script = join(bin, 'python3')
-  writeFileSync(script, `#!${process.execPath}
+  writeStandInRuntime(payload, `
 const { appendFileSync } = require('node:fs')
 const ascii = value => JSON.stringify(value).replace(/[\\u007f-\\uffff]/g, unit => '\\\\u' + unit.charCodeAt(0).toString(16).padStart(4, '0'))
 const send = (kind, value) => { process.stdout.write(kind + ' ' + ascii(value) + '\\n') }
@@ -410,14 +453,11 @@ process.stdin.resume()
 process.stdin.on('end', () => { note('stdin closed'); setTimeout(() => { note('exit'); process.exit(0) }, ${String(stopDelayMs)}) })
 ${body}
 `)
-  chmodSync(script, 0o755)
-  mkdirSync(join(payload, 'app', 'launcher'), { recursive: true })
-  writeFileSync(join(payload, 'app', 'launcher', 'oso_launcher.py'), '# the fake runtime above stands in for the launcher\n')
   return { payload, events: () => { try { return readFileSync(events, 'utf8') } catch { return '' } } }
 }
 
 test('a real supervisor process reads the app\'s language from OSO_LANG and no other inherited OSO_* value',
-  { skip: skip || (process.platform === 'win32' ? 'the fake runtime is a script; Windows runs python.exe' : false) }, async (t) => {
+  { skip: realProcess }, async (t) => {
     const { OsoSupervisor } = await supervisorModule(t)
     const { payload } = scriptedPayload(t, `
 const seen = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^oso_/iu.test(name)))
@@ -433,8 +473,6 @@ send('OSO_DESKTOP_READY', { ...ready, env: { ...ready.env, SEEN: JSON.stringify(
       }
     }
   })
-
-const realProcess = skip || (process.platform === 'win32' ? 'the fake runtime is a script; Windows runs python.exe' : false)
 
 test('a long import keeps the start alive: the deadline counts from the last progress line, never a SIGTERM',
   { skip: realProcess }, async (t) => {
