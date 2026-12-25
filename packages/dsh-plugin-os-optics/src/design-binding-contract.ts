@@ -58,12 +58,16 @@ export const FIRST_SOLUTION = 's1'
  * runs its commands read-only, and its writes are refused (a file tool's) or blocked (a command's) until its lead
  * chooses. The last resort, when the lead itself was refused in this many separate model steps and writes again without
  * choosing: the runtime starts a new requirement for the conversation
- * (never touching an existing one) and says so. Fewer steps when nobody can be asked (Autonomous mode), more while a
- * person is present to settle it (User-Directed mode, and a mode that cannot be read). Counted per conversation,
- * across app restarts.
+ * (never touching an existing one) and says so. Only where nobody can be asked: Autonomous mode, and a mode that
+ * cannot be read (after more steps). In User-Directed mode a person is present, so the runtime never starts a
+ * requirement on its own: the lead keeps being told to ask one short question and end its turn, and the person can
+ * choose in the workbench (`CHOICE_REFUSALS_NEVER`). Counted per conversation, across app restarts.
  */
 export const CHOICE_REFUSALS_AUTONOMOUS = 3
-export const CHOICE_REFUSALS_USER_DIRECTED = 6
+/** The refused steps before the last resort when the design mode cannot be read. */
+export const CHOICE_REFUSALS_UNKNOWN_MODE = 6
+/** `RequirementChoice.limit` where the runtime never starts a requirement on its own (User-Directed mode). */
+export const CHOICE_REFUSALS_NEVER = 0
 
 /**
  * Working folders. Every solution of a requirement has its own folder in the workspace, visible to the user:
@@ -264,7 +268,8 @@ export interface DesignBindingAnswer {
 export interface RequirementChoice {
   /** The separate steps of the lead that were refused so far (0: only a helper was refused). */
   readonly refusals: number
-  /** The refusals after which the runtime starts a new requirement itself (`CHOICE_REFUSALS_*`). */
+  /** The refusals after which the runtime starts a new requirement itself (`CHOICE_REFUSALS_*`); 0
+   *  (`CHOICE_REFUSALS_NEVER`): never, the person settles it (User-Directed mode). */
   readonly limit: number
 }
 

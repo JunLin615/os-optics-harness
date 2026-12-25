@@ -27,7 +27,7 @@ import {
   withoutEscalationHint, withoutPreambleErrors, withoutPreambleText, type DesignSeeder, type KitHostRunner,
 } from '../../src/design-binding.ts'
 import {
-  BINDING_ENV, CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, DESIGN_BINDING_ACTIONS, parseDesignBindingRequest, solutionOf,
+  BINDING_ENV, CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_NEVER, CHOICE_REFUSALS_UNKNOWN_MODE, DESIGN_BINDING_ACTIONS, parseDesignBindingRequest, solutionOf,
   type DesignBinding, type DesignSummary,
 } from '../../src/design-binding-contract.ts'
 import type { HeaderLike } from '../../src/identity-env.ts'
@@ -93,7 +93,7 @@ function sandboxResult(name: string, args: Record<string, unknown>, mode: string
 }
 
 let clock = 0
-function host(options: { data?: string; mode?: DesignMode; firstMessage?: string; seed?: DesignSeeder
+function host(options: { data?: string; mode?: DesignMode; unreadableMode?: boolean; firstMessage?: string; seed?: DesignSeeder
   /** Awaited before the session log is read (the first message): undefined goes on at once. */
   observe?: () => Promise<void> | undefined
   /** The sandbox policy: its default mode (default `workspace-write`, as OS Optics deploys it); false: none composed. */
@@ -148,7 +148,7 @@ function host(options: { data?: string; mode?: DesignMode; firstMessage?: string
     return options.kit!(call)
   }
   installDesignBinding(ctx as never, options.data === undefined ? {} : { OS_OPTICS_DATA_DIR: options.data }, {
-    store, mode: async () => options.mode ?? 'autonomous', seed: options.seed ?? fakeSeeder(),
+    store, mode: async () => { if (options.unreadableMode === true) throw new Error('no settings'); return options.mode ?? 'autonomous' }, seed: options.seed ?? fakeSeeder(),
     now: () => new Date(Date.UTC(2026, 11, 18, 9, 0, 0, clock++)),
     newId: () => `d-${(0xb00000 + ids++).toString(16).padStart(12, '0')}`,
     ...(kit === undefined ? {} : { kit }), ...(options.temp === undefined ? {} : { temp: options.temp }),
@@ -582,7 +582,7 @@ test('P2.1 (points 2 and 6), read-only until chosen: a lead without a requiremen
 })
 
 test('P2.1 (points 4 and 5, Autonomous): every write of one step gets the same choice; after three refused steps a further write starts a new requirement, and the lead is told how to correct it', async () => {
-  assert.deepEqual([CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_USER_DIRECTED, choiceLimit('autonomous'), choiceLimit('user-directed'), choiceLimit(undefined)], [3, 6, 3, 6, 6])
+  assert.deepEqual([CHOICE_REFUSALS_AUTONOMOUS, CHOICE_REFUSALS_UNKNOWN_MODE, CHOICE_REFUSALS_NEVER, choiceLimit('autonomous'), choiceLimit('user-directed'), choiceLimit(undefined)], [3, 6, 0, 3, 0, 6])
   const ws = tmp()
   const h = host({ firstMessage: 'Now a telescope objective, 200 mm F/8' })
   const first = h.addAgent('S-first', ws)
@@ -641,33 +641,45 @@ test('P2.1 (points 4 and 5, Autonomous): every write of one step gets the same c
   assert.equal((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.binding.origin, 'auto')
 })
 
-test('P2.1 (points 3 and 5, User-Directed): the lead is told to ask the user and end its turn; six refused steps before the last resort; without step information every refused call is a step', async () => {
+test('P2.1 (points 3 and 5, User-Directed, #54): the lead is told to ask the user and end its turn; the runtime never starts a requirement on its own, however often it is refused; the person still can', async () => {
   const ws = tmp()
   const h = host({ mode: 'user-directed' })
   const id: string = (await h.tool(h.addAgent('S-first', ws), { action: 'new', name: 'Expander', statement: '2x' })).value.binding.design
   const updated = (await h.tool(h.agents.get('S-first')!, { action: 'list' })).value.designs[0].updated_at as string
   const lead = h.addAgent('S-lead', ws)
   const expected = EXPECTED_BLOCKED([rowOf(id, 'Expander', '2x', updated)], DECIDE_USER_DIRECTED)
-  for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) {
+  // Well past the limit of the other modes: every refused step gets the same choice, and nothing is started.
+  const past = CHOICE_REFUSALS_UNKNOWN_MODE * 2
+  for (let refusal = 1; refusal <= past; refusal++) {
     await h.step(lead)
     assert.equal((await h.run(lead, 'bash', WRITE, { writes: true })).text, `${BLOCKED_OUTPUT}\n${expected}`, `refusal ${refusal}`)
-    assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: refusal, limit: 6 })
+    assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: refusal, limit: CHOICE_REFUSALS_NEVER })
   }
-  assert.equal(listDesigns(ws).length, 1, 'six refused steps start nothing')
-  // The seventh step's file write: the last resort registers before it runs, and it runs there.
+  // A file write is refused with the choice too, and still starts nothing.
   await h.step(lead)
   const written = await h.run(lead, 'write', WRITE_FILE, { writes: true })
-  allowed(written.pre)
-  assert.equal(written.text, 'ok')
-  assert.deepEqual([listDesigns(ws).length, h.store.ownBinding('S-lead')?.origin, h.modeOf(lead)], [2, 'auto', 'workspace-write'])
-  // A runtime that reports no steps: each refused call is one refusal, so the last resort still comes.
+  assert.equal(written.pre.kind, 'deny')
+  assert.deepEqual([listDesigns(ws).length, h.store.ownBinding('S-lead')], [1, undefined], 'User-Directed mode starts no requirement on its own')
+  // A runtime that reports no steps: each refused call is one refusal, and the last resort still never comes.
   const blind = h.addAgent('S-blind', ws)
-  for (let refusal = 1; refusal <= CHOICE_REFUSALS_USER_DIRECTED; refusal++) assert.match((await h.run(blind, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
-  assert.ok((await h.run(blind, 'bash', WRITE, { writes: true })).text.endsWith(LAST_RESORT_LINE))
-  assert.equal(h.store.ownBinding('S-blind')?.origin, 'auto')
-  // A mode that cannot be read: both ways are named, and the longer limit holds.
+  for (let refusal = 1; refusal <= past; refusal++) assert.match((await h.run(blind, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
+  assert.ok(!(await h.run(blind, 'bash', WRITE, { writes: true })).text.endsWith(LAST_RESORT_LINE))
+  assert.deepEqual([listDesigns(ws).length, h.store.ownBinding('S-blind')], [1, undefined])
+  // A mode that cannot be read: both ways are named, and the last resort comes after the longer limit.
   assert.match(choiceMessage([{ id, title: 'Expander', spec: '2x', status: 'idle', updated_at: updated, source: null }]),
     /If the user's message does not settle which one: in User-Directed mode ask the user one short question and end your turn with it; in Autonomous mode continue the requirement the user means, otherwise start a new one\.$/m)
+  const unknown = host({ unreadableMode: true })
+  const uws = tmp()
+  await unknown.tool(unknown.addAgent('S-first', uws), { action: 'new', name: 'Expander', statement: '2x' })
+  const guess = unknown.addAgent('S-guess', uws)
+  for (let refusal = 1; refusal <= CHOICE_REFUSALS_UNKNOWN_MODE; refusal++) {
+    await unknown.step(guess)
+    assert.match((await unknown.run(guess, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
+  }
+  assert.equal(listDesigns(uws).length, 1, 'six refused steps start nothing')
+  await unknown.step(guess)
+  allowed((await unknown.run(guess, 'write', WRITE_FILE, { writes: true })).pre)
+  assert.deepEqual([listDesigns(uws).length, unknown.store.ownBinding('S-guess')?.origin], [2, 'auto'])
 })
 
 test('P2.1 (point 1): a helper cannot choose: its blocked writes carry the helper\'s text without counting or starting anything, and the lead is sent the choice once', async () => {
@@ -749,7 +761,7 @@ test('P2.1 (point 3): the person settles a pending choice in the workbench: one 
   await h.step(lead)
   assert.match((await h.run(lead, 'bash', WRITE, { writes: true })).text, /the write above was blocked\]/)
   const status = (await h.post({ action: 'status', rootSessionId: 'S-lead', locale: 'en' })).body
-  assert.deepEqual([status.binding, status.choice], [undefined, { refusals: 1, limit: 6 }])
+  assert.deepEqual([status.binding, status.choice], [undefined, { refusals: 1, limit: CHOICE_REFUSALS_NEVER }])
   // "Continue" in the line over the chat: the existing route, although the conversation is working (it has no
   // requirement that could change under running work). The conversation is back in Workspace Write at once.
   const picked = await h.post({ action: 'continue', rootSessionId: 'S-lead', design: id, locale: 'en' })
@@ -820,7 +832,7 @@ test('gate-intent: a first binding the person makes while the lead runs, before 
   assert.doesNotMatch(told[0].content[0].text, /rename|correct them/)
 })
 
-test('gate-intent: the count of refusals is per design mode: after User-Directed refusals, Autonomous mode refuses with its own text before the last resort', async () => {
+test('gate-intent: the count of refusals is per design mode: after User-Directed refusals (which have no last resort), Autonomous mode refuses with its own text before the last resort', async () => {
   const ws = tmp()
   const options: { mode: DesignMode } = { mode: 'user-directed' }
   const h = host(options)
@@ -830,7 +842,7 @@ test('gate-intent: the count of refusals is per design mode: after User-Directed
     await h.step(lead)
     assert.ok((await h.run(lead, 'bash', WRITE, { writes: true })).text.endsWith(`${DECIDE_USER_DIRECTED}\nThen run the command again.`))
   }
-  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 4, limit: 6 })
+  assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 4, limit: CHOICE_REFUSALS_NEVER })
   // The user switches to Autonomous mode (4 refusals are more than its limit of 3): the count starts again.
   options.mode = 'autonomous'
   assert.deepEqual((await h.post({ action: 'status', rootSessionId: 'S-lead' })).body.choice, { refusals: 0, limit: 3 })
