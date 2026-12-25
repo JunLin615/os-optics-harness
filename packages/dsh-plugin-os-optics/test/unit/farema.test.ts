@@ -53,7 +53,10 @@ test('FAREMA forwards the requested snapshot to shells and effective guidance to
 function gate(params: object, preset = 'os-optics-lead') {
   const env = { [FAREMA_ENV]: JSON.stringify(params), OS_OPTICS_DESIGN_MODE: 'autonomous' }
   let run: Parameters<GuardContext['on']>[1] | undefined
-  installAutonomyGuard({ on: (_event, listener) => { run = listener } }, policySources(env, () => preset))
+  // The guard also takes `user-questions/request` (computer-use approvals); these tests read the tool gate only.
+  installAutonomyGuard({ on: (event: string, listener: unknown) => {
+    if (event === 'tools/pre-execute') run = listener as typeof run
+  } } as GuardContext, policySources(env, () => preset))
   return async (tool: string, args: object = {}) =>
     (await run!({ name: tool, arguments: args, agent: {} }, async () => ({ kind: 'allow' }))).kind
 }
