@@ -271,6 +271,11 @@ test('a prompt binds to the Kit task, review or brief it hands over', () => {
   assert.equal(bindingOf('Read .os-optics/team/briefs/secretary-records-2.md and follow it.')?.key, 'task:records')
   assert.equal(bindingOf('Read .os-optics/team/reviews/R3/brief-initial.md and follow it.')?.key, 'review:R3')
   assert.equal(bindingOf('Read .os-optics/team/briefs/optical-staff-1.md and follow it.')?.key, 'brief:briefs/optical-staff-1.md')
+  // The Kit names the brief by its full path, with forward slashes on every system.
+  for (const folder of ['/home/user/My lens', 'C:/Users/user/My lens']) {
+    assert.deepEqual(bindingOf(`Read ${folder}/.os-optics/team/reviews/R3/brief-initial.md and follow it. Work in ${folder}.`),
+      { key: 'review:R3', path: '.os-optics/team/reviews/R3/brief-initial.md', review: 'R3' })
+  }
   assert.equal(bindingOf('Check the relay lens and report.'), undefined)
 })
 
