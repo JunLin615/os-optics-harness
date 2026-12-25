@@ -8,6 +8,7 @@ import { installTeamObserver, kitProcessEnv, resolveKitCommand, runKitProcess, t
 import { designBindings, installDesignBinding, type DesignBindingHostContext, type KitHeadRunner, type KitHostRunner } from './design-binding.ts'
 import { installProgressUpdates, type ProgressHostContext } from './progress-updates.ts'
 import { installWindowsShellNote } from './windows-shell-note.ts'
+import { installModelContext, type ModelContextHost } from './model-context.ts'
 import { installModelPatience, type PatienceContext } from './model-patience.ts'
 import { installUnattendedRefusal, type RefusalContext } from './unattended-refusal.ts'
 
@@ -74,6 +75,8 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   installWindowsShellNote(ctx as unknown as ProgressHostContext)
   // What an agent reads when the sandbox blocked it and nobody can approve more.
   installUnattendedRefusal(ctx as unknown as RefusalContext)
+  // A long conversation with a model that has a short context.
+  installModelContext(ctx as unknown as ModelContextHost)
   // Work that is going on waits for a model that is away. An experiment keeps the runtime's own rule, and a managed run its own.
   if (!trial) installModelPatience(ctx as unknown as PatienceContext)
   // The requirement binding: each conversation writes one solution of one registered requirement (`requirement` tool,

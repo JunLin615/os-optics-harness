@@ -228,7 +228,7 @@ function baseEnv(root, dshHome) {
  * Start an isolated `dsh web` runtime with the mock model, the Viewer stub and the plugin tarball installed.
  * Every Viewer stub binds 127.0.0.1 on an OS-assigned port (port 0) and is advertised at that actual port.
  * @param {{ label?: string, pluginTarball: string, profileRows?: string, designMode?: string, modelRoute?: boolean | 'keyless',
- *   probes?: string[], env?: Record<string, string>, runtimeRetry?: boolean }} options -
+ *   probes?: string[], env?: Record<string, string>, runtimeRetry?: boolean, patch?: (text: string) => string }} options -
  *   `profileRows`: extra rows appended to the profile patch (YAML list items), for a spec that needs more of the
  *   runtime composed. `designMode`: the user's saved design mode (`autonomous` or `user-directed`), written to the
  *   isolated home's Kit settings file before the runtime starts; omitted, none is saved and autonomous applies.
@@ -237,11 +237,11 @@ function baseEnv(root, dshHome) {
  *   connection probe (`probe-<name>`); `env`: extra environment for `dsh web`. `composition`: start `dsh web` with
  *   the product's `--patch` overlays (`compositionOverlays`), as the launcher does: `true` for the GUI product
  *   (common + gui), or a list of overlay groups; omitted, the bare runtime plus the plugin (every earlier spec).
- *   `runtimeRetry`: the mock route has the runtime's own retry policy (`profilePatch`).
+ *   `runtimeRetry`: the mock route has the runtime's own retry policy (`profilePatch`). `patch`: changes the profile patch.
  */
 export async function startWorkbenchRuntime({
   label = 'run', pluginTarball, profileRows = '', designMode, modelRoute = true, probes = [], env: extraEnv = {},
-  composition = false, runtimeRetry = false,
+  composition = false, runtimeRetry = false, patch = text => text,
 } = {}) {
   const overlays = compositionOverlays(composition)
   if (!pluginTarball || !existsSync(pluginTarball)) throw new Error(`startWorkbenchRuntime: plugin tarball not found: ${pluginTarball}`)
@@ -286,7 +286,7 @@ export async function startWorkbenchRuntime({
 
     // (3) profile patch, written before `dsh plugin add` initializes the rest of the profile (it never overwrites).
     const refusedBaseURL = probes.includes('refused') ? `http://127.0.0.1:${await closedPort()}/v1` : undefined
-    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), profilePatch(mock.baseURL, { modelRoute, probes, refusedBaseURL, runtimeRetry }) + profileRows)
+    writeAtomic(join(dshHome, 'profiles/web/cordis.patch.yml'), patch(profilePatch(mock.baseURL, { modelRoute, probes, refusedBaseURL, runtimeRetry })) + profileRows)
 
     // (4) install the plugin tarball into the web profile with the package's own pnpm, fully inside root.
     const pnpmEnv = {
