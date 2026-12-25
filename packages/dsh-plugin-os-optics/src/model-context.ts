@@ -6,6 +6,9 @@
  * its rule never starts there, and a conversation cannot be switched to such a model at all. Its engine takes a policy
  * for one exact model, and it gets one here before each step, for the model of that step: only where the runtime's own
  * rule leaves less than half of the context, and only when the user's composition names no policy for that model.
+ *
+ * A request that is too long for the model all the same is refused by the server, and the runtime then shortens the
+ * conversation and asks again, if it knows the server's words for it. It misses those of vLLM's engine and of Ollama.
  */
 import { MIN_CONTEXT_TOKENS } from './connection-check.ts'
 
@@ -34,6 +37,24 @@ export function shortHeadroom(window: number, answer: number, rule: Pick<Rule, '
   return start(SHORT_HEADROOM_TOKENS) >= MIN_CONTEXT_TOKENS ? SHORT_HEADROOM_TOKENS : undefined
 }
 
+// vLLM: "The decoder prompt (length 35000) is longer than the maximum model length of 32768." or "... (length 32768) plus
+// the number of requested output tokens (at least 1) is longer than ...". Ollama: "the prompt is longer than the context
+// length currently available to the model".
+const TOO_LONG = /\bprompt\b.{0,90}\blonger than the (?:maximum model|context) length\b/i
+
+type Finish = { type: 'finish'; reason: { kind: string; failure?: { code: string; message: string } } }
+type Chunk = { type: string } | Finish
+
+/** A failed request whose prompt was too long, under the code the runtime acts on. */
+export function namedOverflow(chunk: Chunk): Chunk {
+  if (chunk.type !== 'finish') return chunk
+  const { reason } = chunk as Finish
+  const { failure } = reason
+  if (reason.kind !== 'error' || failure?.code !== 'INVALID_REQUEST' || !TOO_LONG.test(failure.message)) return chunk
+  const renamed: Finish = { type: 'finish', reason: { ...reason, failure: { ...failure, code: 'CONTEXT_WINDOW_EXCEEDED' } } }
+  return renamed
+}
+
 interface Agent {
   readonly ctx: { get(name: 'compaction'): unknown }
   readonly session: { requestHeader(): { readonly config: { readonly maxTokens?: number } } | undefined }
@@ -46,6 +67,7 @@ export interface ModelContextHost {
     readonly llm: { resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<ModelInfo> }
     on(event: 'agent/pre-step', listener: (step: { agent: Agent; modelSelection: Route; signal: AbortSignal }, next: () => Promise<unknown>) => Promise<unknown>,
        options: { prepend: true }): unknown
+    on(event: 'llm/stream', listener: (options: unknown, next: () => AsyncIterable<Chunk>) => AsyncIterable<Chunk>): unknown
   }) => void): unknown
 }
 
@@ -86,5 +108,8 @@ export function installModelContext(ctx: ModelContextHost): void {
       }
       return next()
     }, { prepend: true })
+    scope.on('llm/stream', async function* (_options, next) {
+      for await (const chunk of next()) yield namedOverflow(chunk)
+    })
   })
 }

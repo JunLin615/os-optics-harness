@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SHORT_HEADROOM_TOKENS, shortHeadroom } from '../../src/model-context.ts'
+import { SHORT_HEADROOM_TOKENS, namedOverflow, shortHeadroom } from '../../src/model-context.ts'
 
 test('a short context gets room of its own, a long one keeps the runtime\'s rule', () => {
   const rule = { thresholdRatio: 0.8, headroomTokens: 65_536 }
@@ -16,4 +16,16 @@ test('a short context gets room of its own, a long one keeps the runtime\'s rule
   ]
   for (const [window, answer, headroom] of cases) assert.equal(shortHeadroom(window, answer, rule), headroom, `${window} ${answer}`)
   assert.equal(shortHeadroom(32_768, 8192, { ...rule, headroomTokens: 1024 }), undefined, 'a composition that already fits')
+})
+
+test('the words of vLLM and Ollama for a request that is too long get the runtime\'s code', () => {
+  const code = (message: string, was = 'INVALID_REQUEST') =>
+    (namedOverflow({ type: 'finish', reason: { kind: 'error', failure: { code: was, message } } }) as { reason: { failure: { code: string } } }).reason.failure.code
+  for (const message of [
+    '400: {"message":"The decoder prompt (length 35000) is longer than the maximum model length of 32768. Make sure that `max_model_len` is no smaller than the number of text tokens."}',
+    '400: {"message":"The decoder prompt (length 32768) plus the number of requested output tokens (at least 1) is longer than the maximum model length of 32768."}',
+    '400: {"message":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"}',
+  ]) assert.equal(code(message), 'CONTEXT_WINDOW_EXCEEDED', message)
+  assert.equal(code('400: {"message":"the tool name is longer than 64 characters"}'), 'INVALID_REQUEST')
+  assert.equal(code('the prompt is longer than the context length', 'SERVER'), 'SERVER')
 })

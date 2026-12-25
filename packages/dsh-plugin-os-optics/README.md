@@ -121,6 +121,7 @@ The runtime repeats a failed model request five times in about 15 seconds, and n
 A local model often has a context of 32,768 or 65,536 tokens.
 
 - **A short context** (`src/model-context.ts`). The runtime shortens a long conversation in time only if 65,536 tokens stay free besides the answer, so in such a context it never did, and a conversation could not be switched to such a model. The plugin gives the runtime's own engine a rule that fits, for each model whose context it would otherwise use less than half. The configured `contextWindow` counts. A model whose `maxTokens` leaves no room for a conversation (for example 16,384 of 32,768) is not covered: enter a smaller one. A `modelPolicies` entry of your own decides.
+- **A request that is too long** all the same makes the runtime shorten the conversation and ask again. The plugin adds the words of vLLM's engine and of Ollama to those the runtime knows.
 
 Tests: `test/unit/model-context.test.ts`, `test/integration/weak-model.test.ts`.
 

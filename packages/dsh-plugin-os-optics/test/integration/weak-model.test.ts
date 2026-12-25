@@ -63,3 +63,13 @@ test('a conversation can go on with a model that has a short context', async t =
   next.ok()
   assert.equal(next.requests.at(-1)?.model, 'short-model')
 })
+
+test('a request that vLLM finds too long shortens the conversation and goes on', async t => {
+  const { run, mock } = await fixture(t)
+  // The server runs the model with less than the 128,000 tokens of the provider card.
+  mock.limitContext(32_768, 'The decoder prompt (length 32900) is longer than the maximum model length of 32768. Make sure that `max_model_len` is no smaller than the number of text tokens.')
+  const result = await run(`Design a lens. ${scriptMarker({ steps: work(40), final: 'All done.' })}`)
+  result.ok()
+  assert.equal(result.requests.filter(row => row.classification === 'overflow').length, 1)
+  assert.deepEqual(compactions(result.trace), [undefined])
+})
