@@ -1065,7 +1065,7 @@ export function workspaceLost(store: DesignBindings, workspace: string): boolean
 /** The denial text of a call whose requirement is lost ({@link requirementLost}). */
 export function lostMessage(binding: DesignBinding): string {
   return `The work of this conversation is not at ${binding.workspace}: that folder is missing, or it does not hold requirement ${binding.design}. `
-    + 'The project folder was moved, renamed or deleted, or its drive is not connected. Nothing ran and no file was changed. '
+    + 'The project folder was moved, renamed, deleted or replaced (by an older copy, for example), or its drive is not connected. Nothing ran and no file was changed. '
     + 'Do not make the folder or start the work again there: a new copy would be in the way of the real one. Tell the user: this conversation goes on '
     + 'once the folder is back in its place (an empty folder that is there now can be removed) or its drive is connected; if the folder has a new place, add it there as a '
     + 'workspace and continue the requirement in a new conversation.'

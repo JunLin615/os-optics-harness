@@ -610,7 +610,7 @@ test('a project folder that is gone: the next write says so, makes nothing in it
     if (inPlace !== 'nothing') mkdirSync(ws)
     for (const [name, args] of [['write', { file_path: 'project.json', content: '{}' }], ['bash', { command: 'touch x' }]] as const) {
       const reason = denied(await h.call(lead, name, args), 'DESIGN_UNAVAILABLE')
-      assert.ok(reason.includes(`is not at ${ws}:`) && reason.includes('moved, renamed or deleted') && reason.includes('Nothing ran'), reason)
+      assert.ok(reason.includes(`is not at ${ws}:`) && reason.includes('moved, renamed, deleted or replaced') && reason.includes('Nothing ran'), reason)
     }
     const said = await status()
     assert.deepEqual([said.lost, said.binding.design, said.design], [true, binding.design, undefined], inPlace)
