@@ -1960,6 +1960,13 @@ test('gate-and-binding-4: every top-level command of the Kit and every subcomman
   assert.deepEqual(unknown, [], 'the Kit has a command that KIT_COMMANDS (src/command-tables.ts) does not classify: decide whether it is a read or a write and add it')
 })
 
+test('commands that only measure, check or choose a drawing style need no requirement', () => {
+  for (const read of ['os-optics-kit live case style expander bench', 'os-optics-kit barrel check housed.json', 'os-optics project thermal p.json --request t.json',
+    'os-optics project cold-stop p.json --request c.json']) assert.equal(readOnlyCommand(read), true, read)
+  for (const write of ['os-optics-kit barrel generate p.json --lens L1 --out h.json', 'os-optics-kit barrel compare h.json --out c.json',
+    'os-optics-kit export compare p.json p.zmx --out check', 'os-optics project thermal p.json --request t.json --projects-dir at']) assert.equal(readOnlyCommand(write), false, write)
+})
+
 test('a requirement the Host registers has the name and statement it gives, and is otherwise an ordinary one', async () => {
   const ws = tmp()
   const h = host({ firstMessage: 'Something else' })
