@@ -800,6 +800,12 @@ test('two OS Optics (two data folders) in one project: the later one\'s continue
   assert.equal((await one.design(a, { action: 'solution', solution: 's1' })).binding.dir, dir)
   allowed(await one.call(a, 'write', write))
   denied(await two.call(b, 'write', write), 'DESIGN_TAKEN_OVER')
+  // An import that brings an older conversation's binding is no new writer: the second one is still told.
+  one.store.bind('S-imported', { workspace: ws, design, variant: 's1', origin: 'agent', bound_at: '2020-01-01T00:00:00.000Z' })
+  denied(await two.call(b, 'write', write), 'DESIGN_TAKEN_OVER')
+  // The writer goes on in a solution of its own: the one it leaves is free again.
+  assert.equal((await one.design(a, { action: 'solution', solution: 'mine' })).ok, true)
+  allowed(await two.call(b, 'write', write))
 })
 
 test('a numerical job is bound like a write: registered first, in the solution folder, and refused after a takeover', async () => {

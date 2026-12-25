@@ -1085,8 +1085,12 @@ type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<
 const writerFile = (binding: DesignBinding): string =>
   join(binding.workspace, DESIGN_STORE_DIR, 'run', 'writers', binding.design, `${solutionOf(binding)}.json`)
 
-/** Record a Session as the writer of its solution (best effort: a folder that cannot be written has no record). */
-function recordWriter(session: string, binding: DesignBinding): void {
+/** Record a Session that was bound just now as the writer of its solution, and no longer of the one it left
+ *  (`before`). Best effort: a folder that cannot be written has no record. */
+function recordWriter(session: string, binding: DesignBinding, before: DesignBinding | undefined): void {
+  if (before !== undefined && !sameCopy(before, binding) && readWriter(before)?.session === session) {
+    try { unlinkSync(writerFile(before)) } catch { /* it stays */ }
+  }
   if (!isDir(designDir(binding.workspace, binding.design))) return
   try {
     const run = join(binding.workspace, DESIGN_STORE_DIR, 'run')
@@ -1407,7 +1411,7 @@ export class DesignBindings {
     const candidates = [...this.own].filter(([id, other]) => id !== sessionId && (other.origin === 'user' || other.origin === 'agent')
       && sameCopy(other, mine) && other.bound_at > mine.bound_at)
     const writer = readWriter(mine)
-    let latest: TakeOver | undefined = writer === undefined || this.own.has(writer.session) || writer.bound_at <= mine.bound_at
+    let latest: TakeOver | undefined = writer === undefined || this.own.has(writer.session) || this.last.has(writer.session) || writer.bound_at <= mine.bound_at
       ? undefined : { root: writer.session, session: writer.session, bound_at: writer.bound_at, elsewhere: true }
     const root = this.rootOf(sessionId)
     for (const [id, other] of candidates) {
@@ -1543,7 +1547,6 @@ export class DesignBindings {
     }
     this.resolved.add(sessionId)
     this.save()
-    if (binding.origin !== 'inherited') recordWriter(sessionId, binding)
   }
 
   /** Every Session with a binding of its own. */
@@ -2870,6 +2873,7 @@ async function bindTo(deps: ActionDeps, sessionId: string, workspace: string, de
     }
   }
   deps.store.bind(sessionId, binding)
+  recordWriter(sessionId, binding, before) // not in `bind`: an import binds, too, as long ago as the older folder did
   try {
     deps.switched?.({ sessionId, before, after: binding, origin, unanswered: options.unanswered === true,
                       ...(options.placeholder === true ? { placeholder: true } : {}) })
