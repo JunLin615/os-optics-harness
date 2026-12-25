@@ -21,6 +21,8 @@ export interface BindingStore {
 
 interface Report {
   readonly source?: unknown
+  /** What became of the older workspace's design tree: `imported`, `identical`, `conflict` (kept aside), ... */
+  readonly tree?: unknown
   readonly workspace_list?: { readonly older_workspace?: unknown; readonly moves?: unknown }
   readonly sessions_elsewhere?: unknown
 }
@@ -46,15 +48,26 @@ function olderBindings(report: Report): Record<string, unknown> {
 }
 
 /** The places of the older folder's own workspace, now and before it was moved. */
-function olderWorkspaces(report: Report): Set<string> {
+function olderWorkspaces(report: Report): string[] {
   const { older_workspace: older, moves } = report.workspace_list ?? {}
-  const places = [older, ...(Array.isArray(moves) ? moves.flat() : []), text(report.source) ? join(report.source, 'workspace') : undefined]
-  return new Set(places.filter(text).map(placeKey))
+  return [text(report.source) ? join(report.source, 'workspace') : undefined, older, ...(Array.isArray(moves) ? moves.flat() : [])].filter(text)
+}
+
+/**
+ * Whether requirement `id` of the imported workspace is the older one, not another requirement with the same id: a
+ * workspace that had a design tree of its own keeps it, and the older tree is kept aside.
+ */
+function sameRequirement(report: Report, places: readonly string[], workspace: string, id: string): boolean {
+  const here = readDesign(workspace, id)
+  if (here === undefined) return false
+  const older = places.map(place => readDesign(place, id)).find(record => record !== undefined)
+  return older === undefined ? report.tree === 'imported' || report.tree === 'identical'
+    : older.created_at === here.created_at && older.created_by.root === here.created_by.root
 }
 
 /**
  * Bind conversation `as` to what the older conversation `original` worked on, when it has no binding here and the
- * requirement exists here (an older design tree kept aside by the import does not).
+ * same requirement exists here (one of an older design tree that the import kept aside does not).
  * @param workspace - the imported workspace, for a requirement of the older folder's own one. A requirement of
  *   another folder stays where it is.
  */
@@ -64,9 +77,10 @@ export function carryBinding(store: BindingStore, record: ImportRecord, original
   if (!isBinding(older) || [...store.entries()].some(([id]) => id === as)) return false
   // The working folder is found again from the requirement's own record.
   const { dir: _dir, ...rest } = older
-  const binding = olderWorkspaces(report).has(placeKey(older.workspace)) ? { ...rest, workspace } : rest
-  if (readDesign(binding.workspace, binding.design) === undefined) return false
-  store.bind(as, binding)
+  const places = olderWorkspaces(report)
+  const own = places.map(placeKey).includes(placeKey(older.workspace))
+  if (own ? !sameRequirement(report, places, workspace, older.design) : readDesign(older.workspace, older.design) === undefined) return false
+  store.bind(as, own ? { ...rest, workspace } : rest)
   return true
 }
 
