@@ -332,8 +332,8 @@ test('the team record shows an end: a task instance end or close, a final review
 })
 
 /** A workspace record of reviews opened with `--inputs`, and the runtime around the lead and a helper S-r of it. */
-function viewRuntime() {
-  const f = fakeRuntime()
+function viewRuntime(workspace?: string) {
+  const f = fakeRuntime('autonomous', [], workspace === undefined ? {} : { workspace })
   const team = '.os-optics/team'
   const events: Record<string, unknown>[] = []
   const record = (event: Record<string, unknown>) => {
@@ -470,6 +470,27 @@ test('the reviewer of a frozen view is held to it in PowerShell too, with the pa
   }
 })
 
+test('a workspace whose path holds blanks: the frozen view is open, the live project is not, in either shell', async () => {
+  const f = viewRuntime(join(mkdtempSync(join(tmpdir(), 'oso-team-')), '我的 设计 (1)'))
+  const slash = (path: string) => path.replace(/\\/g, '/')
+  const view = slash(join(f.workspace, f.open('R1')))
+  const live = slash(join(f.workspace, 'designs/lens/s1'))
+  await f.dispatch(BARE)
+  await f.first('S-r', BARE)
+  const code = async (name: string, command: string) => { const d = await f.pre('S-r', name, { command }); return d.info?.code ?? d.kind }
+  const escaped = (path: string) => path.replace(/[ ()]/g, '\\$&')
+  const python = (path: string) => `python3 - <<'EOF'\nprint(open('${path}/p.json').read())\nEOF`
+  for (const [name, command] of [['bash', `cat "${view}/inputs/p.json"`], ['bash', `cat ${escaped(view)}/inputs/p.json`], ['bash', `cd '${view}/inputs' && ls ..`], ['bash', python(`${view}/inputs`)],
+    ['bash', `python3 -c "a = 1 / 2; print(a)"; awk '/a (b)/ {print}' notes.txt; mkdir -p "my notes" && cd "my notes"`], ['pwsh', `Get-Content '${view}/inputs/p.json'`], ['pwsh', `cd "${view}/inputs"; ls ..`]]) {
+    assert.equal(await code(name!, command!), 'allow', command)
+  }
+  for (const [name, command] of [['bash', `cat "${live}/p.json"`], ['bash', `cat '${live}/p.json'`], ...process.platform === 'win32' ? [] : [['bash', `cat ${escaped(live)}/p.json`]],
+    ['bash', `cd "${slash(f.workspace)}" && ls`], ['bash', python(live)], ['bash', `python3 -c "print(open('${live}/p.json').read())"`], ['pwsh', `Get-Content '${live}/p.json'`],
+    ['pwsh', `Set-Location "${slash(f.workspace)}"; ls`]]) {
+    assert.equal(await code(name!, command!), 'REVIEW_VIEW_ONLY', command)
+  }
+})
+
 test('after a restart the reviewer of a frozen view is found again by the notice in its Session', async () => {
   const f = viewRuntime()
   const view = f.open('R1')
@@ -546,9 +567,9 @@ interface Fake {
 }
 
 function fakeRuntime(mode: 'autonomous' | 'user-directed' = 'autonomous', priorEvents: unknown[] = [],
-                     extra: { services?: Record<string, unknown>; options?: Partial<ObserverOptions> } = {}):
+                     extra: { services?: Record<string, unknown>; options?: Partial<ObserverOptions>; workspace?: string } = {}):
 Fake & { observer: ReturnType<typeof installTeamObserver> } {
-  const workspace = mkdtempSync(join(tmpdir(), 'oso-team-'))
+  const workspace = extra.workspace ?? mkdtempSync(join(tmpdir(), 'oso-team-'))
   const listeners = new Map<string, (...args: any[]) => any>()
   const agents = new Map<string, any>()
   const lead = { id: 'S-lead', status: 'running', session: { header: { id: 'S-lead', agentPreset: 'os-optics-lead' } }, ctx: {} }

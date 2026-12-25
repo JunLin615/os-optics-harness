@@ -134,7 +134,8 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
     for (const [at, word] of words.entries()) {
       const path = expand(word.replace(/^(?:--?[\w-]+=|\d*(?:>>?|<))/, ''))
       const enters = pwsh ? word === changedDirectory(words) : at === 1 && words[0] === 'cd'
-      if (/[\s'"()]/.test(path) || !(enters || /^\.\.?$|\//.test(path))) continue
+      // Quoted code holds blanks too, but it does not begin as a path does.
+      if (!(enters || /^(?:\.{0,2}|[A-Za-z]:)\/[^\n]*$/.test(path)) && (/[\s'"()]/.test(path) || !/^\.\.?$|\//.test(path))) continue
       if (!open(path)) return refuse(`${path} is outside it`)
       if (enters) bases.push(resolve(bases.at(-1)!, path))
     }
@@ -144,11 +145,9 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
   const { commands, bodies } = pwsh ? { commands: [], bodies: [] } : parse(command)
   const code = pwsh ? read.every(each => each.expression || each.keyword || DATA_CMDLETS.has(cmdletOf(each.words))) ? commandText(command, true) : command
     : commands.every(words => DATA_PROGRAMS.has(programOf(words[0]!))) ? bodies.reduce((rest, body) => rest.replace(body, () => ''), command) : command
-  const root = mount.workspace.replace(/\\/g, '/')
-  for (let at = code.indexOf(root); at >= 0; at = code.indexOf(root, at + 1)) {
-    const path = new RegExp(`^${END}`).exec(code.slice(at))![0]
-    if (live(path)) return refuse(`${path} is outside it`)
-  }
+  // The workspace's own path may hold blanks, and Windows takes it in any case.
+  const root = mount.workspace.replace(/\\/g, '/').replace(/[.*+?^${}()|[\]]/g, '\\$&')
+  for (const [path] of code.matchAll(new RegExp(root + END, process.platform === 'win32' ? 'gi' : 'g'))) if (live(path)) return refuse(`${path} is outside it`)
   for (const [, path] of code.matchAll(PARENT)) if (!open(path!)) return refuse(`${path} is outside it`)
   return undefined
 }
