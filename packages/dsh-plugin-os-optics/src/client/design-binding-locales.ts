@@ -1,7 +1,7 @@
 /**
  * Strings of the header's requirement control (`DesignBindingControl.tsx`), the Command Center's team activity line and
  * the stopped run status. Spread into the workbench dictionary (`locales.ts`), so they keep the workbench namespace.
- * Requirement ids and paths are never shown: only names, solution names and these words.
+ * Requirement ids and paths are never shown (except a project folder that is gone): only names, solution names and these words.
  *
  * Vocabulary: the container is a requirement (需求); a line of development answering it is a solution (方案). "Design"
  * (设计) is only the optical design itself, the design tree and the design team (`test/unit/vocabulary.test.ts`).
@@ -42,6 +42,7 @@ export const designBindingEn = {
   'binding.switched.unanswered': 'No requirement was chosen: started the new requirement "{name}", solution {solution}',
   'binding.switched.belongs': 'This belongs to "{name}" instead',
   'binding.switched.close': 'Close',
+  'binding.lost': 'The work of this conversation is not at {folder}. The project folder was moved, renamed or deleted, or its drive is not connected. To go on here, connect the drive or put the folder back (an empty folder that is there now can be removed). If it has a new place, add that folder as a workspace and continue the requirement in a new conversation there.',
   'binding.choice.ask': 'The assistant is waiting to know which requirement this conversation is for. Continue one, or start a new one:',
   'binding.choice.continue': 'Continue "{name}"',
   'binding.choice.more': 'More…',
@@ -89,6 +90,7 @@ export const designBindingZh: DesignBindingDict = {
   'binding.switched.unanswered': '未选择需求：已新建需求「{name}」，方案 {solution}',
   'binding.switched.belongs': '这其实属于「{name}」',
   'binding.switched.close': '关闭',
+  'binding.lost': '此对话的工作不在 {folder}。项目文件夹已被移动、重命名或删除，或者它所在的磁盘没有连接。连接磁盘或把文件夹放回原处（那里现有的空文件夹可以删除）后，即可在此继续。如果它有了新位置，请把那个文件夹添加为工作区，并在那里用新对话继续该需求。',
   'binding.choice.ask': '助手正在等待确定此对话处理哪个需求。请继续已有的一个，或开始一个新需求：',
   'binding.choice.continue': '继续「{name}」',
   'binding.choice.more': '更多…',

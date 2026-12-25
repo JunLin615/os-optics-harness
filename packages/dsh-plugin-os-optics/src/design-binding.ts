@@ -1048,6 +1048,21 @@ export function unavailableMessage(workspace: string, targets: readonly string[]
     + 'was changed.'
 }
 
+/** Whether neither a bound requirement nor its working folder is in its workspace: the project folder was moved, renamed
+ *  or deleted, its drive is away, or another folder is in its place (the runtime makes a missing one again, empty). */
+export function requirementLost(binding: DesignBinding): boolean {
+  return !(binding.dir && isDir(binding.dir)) && !isDir(designDir(binding.workspace, binding.design))
+}
+
+/** The denial text of a call whose requirement is lost ({@link requirementLost}). */
+export function lostMessage(binding: DesignBinding): string {
+  return `The work of this conversation is not at ${binding.workspace}: that folder is missing, or it does not hold requirement ${binding.design}. `
+    + 'The project folder was moved, renamed or deleted, or its drive is not connected. Nothing ran and no file was changed. '
+    + 'Do not make the folder or start the work again there: a new copy would be in the way of the real one. Tell the user: this conversation goes on '
+    + 'once the folder is back in its place (an empty folder that is there now can be removed) or its drive is connected; if the folder has a new place, add it there as a '
+    + 'workspace and continue the requirement in a new conversation.'
+}
+
 /** What a requirement that the Host registers is called and says. */
 export interface RequirementFields { readonly name: string; readonly statement: string }
 type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<DesignBinding | undefined>
@@ -4061,6 +4076,7 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
   const ready = async (binding: DesignBinding): Promise<PreDecision | undefined> => {
     const dir = binding.dir
     if (dir !== undefined && dir !== '' && isDir(dir)) return undefined
+    if (requirementLost(binding)) return deny('DESIGN_UNAVAILABLE', lostMessage(binding))
     if (dir === undefined || dir === '') {
       const file = join(designDir(binding.workspace, binding.design), DESIGN_FILE)
       return deny('DESIGN_UNAVAILABLE', unavailableMessage(binding.workspace, [file],
@@ -4586,9 +4602,10 @@ export function installDesignBinding(ctx: DesignBindingHostContext, env: NodeJS.
       const unbound = store.bindingFor(id) === undefined
       const name = request.name ?? request.title
       /** What the conversation is bound to now, as the answers and the refusals tell the page. */
-      const state = (): Pick<DesignBindingAnswer, 'binding' | 'design'> => {
+      const state = (): Pick<DesignBindingAnswer, 'binding' | 'design' | 'lost'> => {
         const binding = store.bindingFor(id)
         if (binding === undefined) return {}
+        if (requirementLost(binding)) return { binding, lost: true }
         return { binding, design: summaryOf(binding.workspace, readDesign(binding.workspace, binding.design)
           ?? { schema: DESIGN_SCHEMA, v: 1, id: binding.design, title: binding.design, spec: '', created_at: binding.bound_at,
                updated_at: binding.bound_at, created_by: { root: '' }, source: null }, deps, true) }

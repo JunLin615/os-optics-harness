@@ -13,7 +13,7 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -594,6 +594,33 @@ test('DESIGN_UNAVAILABLE: a regular file named designs refuses the first write; 
   assert.ok(reason.includes(join(ws2, 'designs')), reason)
   assert.equal(existsSync(dir), false)
   assert.equal(readFileSync(join(ws2, 'designs'), 'utf8'), 'x')
+})
+
+test('a project folder that is gone: the next write says so, makes nothing in its place, and goes on once it is back', async () => {
+  const root = tmp()
+  const ws = join(root, 'My 项目')
+  mkdirSync(ws)
+  const h = host()
+  const lead = h.addAgent('S-lead', ws)
+  const { binding } = await h.design(lead, { action: 'new', title: 'Expander', spec: '' })
+  const status = async (): Promise<Record<string, any>> => (await h.post({ action: 'status', rootSessionId: 'S-lead' })).body
+  assert.equal((await status()).lost, undefined)
+  renameSync(ws, join(root, 'moved'))
+  for (const inPlace of ['nothing', 'the empty folder a new conversation makes']) {
+    if (inPlace !== 'nothing') mkdirSync(ws)
+    for (const [name, args] of [['write', { file_path: 'project.json', content: '{}' }], ['bash', { command: 'touch x' }]] as const) {
+      const reason = denied(await h.call(lead, name, args), 'DESIGN_UNAVAILABLE')
+      assert.ok(reason.includes(`is not at ${ws}:`) && reason.includes('moved, renamed or deleted') && reason.includes('Nothing ran'), reason)
+    }
+    const said = await status()
+    assert.deepEqual([said.lost, said.binding.design, said.design], [true, binding.design, undefined], inPlace)
+    assert.deepEqual(existsSync(ws) ? readdirSync(ws) : [], [], inPlace)
+  }
+  rmSync(ws, { recursive: true })
+  renameSync(join(root, 'moved'), ws)
+  allowed(await h.call(lead, 'write', { file_path: 'project.json', content: '{}' }))
+  const back = await status()
+  assert.deepEqual([back.lost, back.design.title], [undefined, 'Expander'])
 })
 
 test('two conversations at once: separate folders; each is kept out of the other\'s', async () => {

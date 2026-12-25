@@ -310,6 +310,24 @@ test('pool: an earlier Viewer (no design-scope) gets exactly the earlier select,
   b.pool.dispose()
 })
 
+test('a conversation whose project folder is gone says so while it lasts, and shows its requirement again once it is back', async () => {
+  let lost = true
+  const host = route(request => ({ body: answer(request.action, request.rootSessionId, {
+    binding: bindingOf(D1, 's1'), ...(lost ? { lost: true } : { design: summary(D1, 'Expander') }),
+  }) }))
+  const view = cell<DesignBindingView>(HIDDEN)
+  const bound = bindDesignBinding({ fetcher: host.fetcher, root: cell<string | undefined>('S1'), activity: cell({ key: 'S1|', running: true }),
+    refreshMs: 10_000, runningRefreshMs: 15, locale: () => 'en' }, view)
+  benches.push(bound)
+  const ready = () => view.getSnapshot() as Extract<DesignBindingView, { state: 'ready' }>
+  await settle()
+  assert.deepEqual([ready().lost, ready().design, ready().switched], [true, undefined, undefined])
+  lost = false
+  await new Promise(r => { setTimeout(r, 60) })
+  assert.deepEqual([ready().lost, ready().design?.title, ready().switched], [undefined, 'Expander', undefined])
+  for (const dict of [designBindingEn, designBindingZh]) assert.ok(dict['binding.lost'].includes('{folder}'))
+})
+
 test('requirement tree: every request carries the workbench language; a working conversation is re-read sooner, so the Viewer follows a switch', async () => {
   let solution = 's1'
   let design = D1
