@@ -52,7 +52,7 @@ test('the policy compared with is the one the pinned runtime gives a provider wi
 
 test('only causes that can pass by themselves are waited for', () => {
   for (const [code, message] of [
-    ['SERVER', '502 Proxy Error'], ['SERVER', '529: overloaded'], ['RATE_LIMIT', '429: slow down'], ['TIMEOUT', 'idle timeout'],
+    ['SERVER', '502 Proxy Error'], ['SERVER', '529: overloaded'], ['RATE_LIMIT', '429: slow down'], ['RATE_LIMIT', '429: 您的账户已达到速率限制，请您控制请求频率'], ['TIMEOUT', 'idle timeout'],
     ['TRANSPORT', 'Connection error.: connect ECONNREFUSED 127.0.0.1:1'], ['STREAM_CLOSED', 'ended early'],
     ['TRANSPORT', 'Client network socket disconnected before secure TLS connection was established'],
   ] as const) assert.equal(canPass({ code, message }), true, message)
@@ -60,6 +60,7 @@ test('only causes that can pass by themselves are waited for', () => {
     ['AUTH', '401'], ['QUOTA', 'Insufficient Balance'], ['ACCOUNT_QUOTA', ''], ['CONTENT_REFUSED', ''], ['CONTEXT_WINDOW_EXCEEDED', ''],
     ['INVALID_REQUEST', '400'], ['UNKNOWN_MODEL', ''], ['HTTP_404', '404'], ['EMPTY_RESPONSE', ''], ['PI_AI_ERROR', '402: Payment Required'],
     ['SERVER', '500: model not found'], ['SERVER', '500: invalid api key'], ['RATE_LIMIT', '429: 您的账户已欠费，请充值后重试'],
+    ['RATE_LIMIT', '429: 已达到 5 小时的使用上限'], ['RATE_LIMIT', '429: Rate limit exceeded: free-models-per-day'],
   ] as const) assert.equal(canPass({ code, message }), false, message)
 })
 

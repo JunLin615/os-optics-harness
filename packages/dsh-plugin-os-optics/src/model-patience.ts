@@ -24,8 +24,8 @@ import { PRESETS } from './progress-updates.ts'
 const PASSING: ReadonlySet<string> = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED'])
 /** What the provider's words may still say under such a code: these do not pass. */
 const LASTING: ReadonlySet<FailureClass> = new Set<FailureClass>(['auth', 'missing-key', 'unknown-model', 'wrong-address', 'no-tool-calls', 'context'])
-/** An empty account that a Chinese provider reports as a rate limit. The runtime knows the English words (`QUOTA`). */
-const UNPAID = /余额不足|欠费|充值/
+/** An empty account or a used-up daily or weekly allowance under the code of a rate limit. The runtime knows other words (`QUOTA`). */
+const USED_UP = /余额不足|欠费|充值|使用上限|今日|每日|\bdaily\b|\bper[ -]day\b/i
 
 export interface RetryPolicy {
   readonly mode: string
@@ -73,7 +73,7 @@ export interface Failure {
 
 /** Whether the cause of a failed request can pass without anybody doing something. */
 export function canPass(failure: Failure): boolean {
-  return PASSING.has(failure.code) && !LASTING.has(classifyFailure(failure)) && !UNPAID.test(failure.message)
+  return PASSING.has(failure.code) && !LASTING.has(classifyFailure(failure)) && !USED_UP.test(failure.message)
 }
 
 interface Session {
