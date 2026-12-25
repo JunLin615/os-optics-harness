@@ -7,7 +7,7 @@
  * the line does not show holds {@link UNKNOWN}.
  */
 import { ASSIGNMENT, MAX_TOKENS, VARIABLE_MARK, tokenize } from './command-line.ts'
-import { UNKNOWN } from './powershell-line.ts'
+import { MAX_VALUE_CHARS, UNKNOWN } from './powershell-line.ts'
 
 /** Values of one `for` that are followed. */
 const MAX_VALUES = 64
@@ -72,6 +72,15 @@ const range = (from: string, to: string): string[] => {
   return Array.from({ length: Math.abs(b - a) + 1 }, (_, k) => String(a <= b ? a + k : a - k))
 }
 
+/** What one word of a `for` list stands for when its text is `known`: `{1..3}` and `{a,b}` are several values, a file pattern is none the line shows. */
+export function listValues(known: string): string[] {
+  const braces = /^(.*)\{(?:(-?\d{1,6})\.\.(-?\d{1,6})|([^{}]*,[^{}]*))\}(.*)$/.exec(known)
+  if (braces !== null) {
+    return (braces[4] === undefined ? range(braces[2]!, braces[3]!) : braces[4].split(',')).map(part => `${braces[1]!}${part}${braces[5]!}`)
+  }
+  return [/[*?[]/.test(known) ? UNKNOWN : known]
+}
+
 /**
  * Visit each command of `line` in the order it is written.
  * @param visit - gets the command's words and where they stand in the line; it may move `state.folder`.
@@ -89,11 +98,7 @@ export function bashCommands(line: string, state: BashState,
       return seq === null ? [UNKNOWN] : range(seq[1] ?? '1', seq[2]!)
     }
     if (word.startsWith(VARIABLE_MARK) && word.endsWith(VARIABLE_MARK)) return known.split(/\s+/).filter(part => part !== '')
-    const braces = /^(.*)\{(?:(-?\d{1,6})\.\.(-?\d{1,6})|([^{}]*,[^{}]*))\}(.*)$/.exec(known)
-    if (braces !== null) {
-      return (braces[4] === undefined ? range(braces[2]!, braces[3]!) : braces[4].split(',')).map(part => `${braces[1]!}${part}${braces[5]!}`)
-    }
-    return [/[*?[]/.test(known) ? UNKNOWN : known]
+    return listValues(known)
   }
   const read = (text: string, depth: number): void => {
     const items = commandsOf(text)
@@ -120,7 +125,10 @@ export function bashCommands(line: string, state: BashState,
         }
         const set = DECLARES.has(words[0]!) ? words.slice(1).filter(word => !word.startsWith('-')) : words
         if (set.every(word => ASSIGNMENT.test(word))) {
-          for (const word of set) state.variables.set(word.slice(0, word.indexOf('=')), value(word.slice(word.indexOf('=') + 1)))
+          for (const word of set) {
+            const held = value(word.slice(word.indexOf('=') + 1))
+            state.variables.set(word.slice(0, word.indexOf('=')), held.length > MAX_VALUE_CHARS ? UNKNOWN : held)
+          }
           continue
         }
         visit({ words: words.map(value), starts: item.starts.slice(skip), ends: item.ends.slice(skip) })

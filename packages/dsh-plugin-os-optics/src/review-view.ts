@@ -123,7 +123,7 @@ export function viewDenial(tool: string, args: unknown, mount: ReviewMount): str
   const paths = (words: readonly string[], value: boolean): string[] => words.flatMap(word => word.replaceAll(UNKNOWN, '$').split(','))
     .filter(word => !((value || /^(?:select-string|sls)$/.test(cmdletOf(words))) && /^\/[/.]*$/.test(word)))
   const lines = pwsh ? [...[...textLines(command, true)].map(words => paths(words, false)),
-    ...read.flatMap(({ words, targets, expression }) => [paths(words, expression), paths(['>', ...targets], false)])] : [...textLines(command)]
+    ...read.flatMap(({ words, targets, expression }) => [paths(words, expression), paths(['>', ...targets], false)])] : [...textLines(command)].map(words => words.map(word => word.replaceAll(UNKNOWN, '$')))
   const bases = [mount.inbox]
   const open = (path: string): boolean => bases.some(base => !live(path, base))
   const expand = (word: string): string => word.replace(/^~(?=\/|$)|\$HOME\b|\$\{HOME\}/g, () => homedir()).replace(/\$PWD\b|\$\{PWD\}/g, () => mount.inbox)

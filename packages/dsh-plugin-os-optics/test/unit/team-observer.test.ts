@@ -124,6 +124,23 @@ test('stored calls keep the name of their tool; records without one are read as 
   }
 })
 
+test('bash: a solution in a variable counts by the name the line gives it, and one that it does not show is none', () => {
+  for (const [command, branches] of [
+    ['B=b2; os-optics-kit node commit p.json --branch "$B"', ['b2']], ['export B=b2\nos-optics-kit node commit p.json --branch=v-${B}', ['v-b2']],
+    ['for b in b2 b3; do os-optics-kit node commit $b.json --branch $b; done', ['b2', 'b3']], ['for i in {1..3}; do os-optics-kit optimize s$i.json --branch r$i; done | tee log', ['r1', 'r2', 'r3']],
+    ['L="b2 b3"; for b in $L; do os-optics-kit node commit p.json --solution "$b"; done', ['b2', 'b3']], ['K="uv run os-optics-kit"; $K node commit p.json --branch b2', ['b2']],
+    ["os-optics-kit node commit p.json --branch 'b$2'", ['b$2']],
+    ['os-optics-kit node commit p.json --branch "$B"', []], ['for f in *.json; do os-optics-kit node commit $f --branch "$(basename $f .json)"; done', []],
+    ['if [ -f wide ]; then b=b2; else b=b3; fi; os-optics-kit node commit p.json --branch $b', []], ['b=b2; b=$(cat name); os-optics-kit node commit p.json --branch $b', []],
+    ['for b in b2 b3; do ls; done; os-optics-kit node commit p.json --branch $b', []],
+    ['b=b2; [ -f wide ] ||\n b=b3; os-optics-kit node commit p.json --branch $b', []], ['b=b2; [ -f wide ] && b=b3 || ls; os-optics-kit node commit p.json --branch $b', []],
+    ['cd w && b=b2; os-optics-kit node commit p.json --branch $b', ['b2']], ['b=b2; os-optics-kit node commit p.json --branch $b && b=b3 && os-optics-kit node commit p.json --branch $b', ['b2', 'b3']],
+    ['{ b=b2; os-optics-kit node commit p.json --branch $b; } > log', ['b2']]] as const) {
+    assert.deepEqual(branchesOf(command, 'bash'), branches, command)
+    assert.equal(commitsBoundSolution(command, 'bash'), false, command)
+  }
+})
+
 test('of several evaluations on a line the last one gives the verdict', () => {
   const run = (assessment: string) => `{\n  "targets": [{"assessment": "${assessment}"}]\n}\n`
   const search = '{"status":"COMPLETED","feasible_count":2}\n'
@@ -131,6 +148,13 @@ test('of several evaluations on a line the last one gives the verdict', () => {
   assert.equal(verdict('os-optics project run a.json; os-optics project run b.json', run('UNMET') + run('MET')), 'met')
   assert.equal(verdict('os-optics-kit optimize s.json; os-optics project run best.json', search + run('UNMET')), 'unmet')
   assert.equal(verdict('os-optics project run a.json; os-optics-kit optimize s.json; os-optics-kit node commit b.json', `${run('UNMET')}${search}{"status":"COMMITTED"}\n`), 'met')
+  // A loop says what the same commands say written out, whether the line shows its values or not.
+  for (const [tool, loop] of [['bash', 'for s in a b; do os-optics project run $s.json; done'], ['bash', 'for s in *.json; do os-optics project run "$s"; done'], ['bash', 'ls *.json | while read s; do os-optics project run $s; done'],
+    ['pwsh', "foreach ($s in 'a','b') { os-optics project run \"$s.json\" }"], ['pwsh', 'Get-ChildItem *.json | ForEach-Object { os-optics project run $_ }']] as const) {
+    const said = (output: string) => targetsVerdict({ command: loop, tool, ok: true, output })
+    assert.deepEqual([said(run('UNMET') + run('MET')), said(run('MET') + run('UNMET')), said('')], ['met', 'unmet', undefined], loop)
+  }
+  assert.equal(verdict('for s in *.json; do os-optics-kit optimize $s; done', '{"status":"FEASIBLE","feasible_count":2}\n{"status":"NO_FEASIBLE","feasible_count":0}\n'), 'unmet')
 })
 
 test('a failed call gives no signal; a branch seen before gives no new routes signal', () => {

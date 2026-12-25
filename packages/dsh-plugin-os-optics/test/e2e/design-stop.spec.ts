@@ -9,7 +9,9 @@
  *   and its late result starts no new step; the run status reads "Stopped" (also after a reload), never "Finished"
  *   (Harness #38); the user's next message continues and the bar goes away;
  * - Chinese, dark, a compact window and the minimized pill: the same, with Chinese words;
- * - a conversation without helpers gets no bar and its Stop stays one click without any dialog.
+ * - a lead that works alone gets no bar, also beside a job it started in the background on purpose, and its Stop stays
+ *   one click without any dialog; once the shell tool has moved a command of it to the background at the time limit, the
+ *   bar and the minimized pill offer the same stop until that command has ended.
  */
 import { test, expect, type Browser, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
@@ -25,7 +27,7 @@ import { designBindingEn, designBindingZh } from '../../src/client/design-bindin
 test.describe.configure({ mode: 'serial' })
 test.setTimeout(240_000)
 
-const sh = (command: string) => ({ tool: 'bash', args: { description: 'OS Optics design step', command } })
+const sh = (command: string, extra: Record<string, unknown> = {}) => ({ tool: 'bash', args: { description: 'OS Optics design step', command, ...extra } })
 const helperCall = (name: string, seconds: number) => ({
   tool: 'subagent',
   args: {
@@ -170,13 +172,13 @@ test('Chinese, dark, a compact window and the minimized pill', async ({ browser 
   }
 })
 
-test('a conversation without helpers: no bar, and its Stop stays one click without a dialog', async ({ browser }) => {
+test('a conversation without helpers: no bar, also beside a job started in the background on purpose, and its Stop stays one click without a dialog', async ({ browser }) => {
   const rt = await startWorkbenchRuntime({ label: 'design-stop-solo', pluginTarball: pluginTarball(), composition: true }) as Runtime
   try {
     const page = await newPage(browser, { locale: 'en-US', colorScheme: 'light', width: 1280, height: 792 })
     const lead = await openWorkbench(page, rt)
-    await submitBrief(page, `Solo work. ${scriptMarker({ steps: [[sh('sleep 300')]], final: 'SOLO DONE.' })}`)
-    await expect.poll(() => rt.sessionTrace(lead).some(r => r.type === 'tool/call'), { timeout: 60_000 }).toBe(true)
+    await submitBrief(page, `Solo work. ${scriptMarker({ steps: [[sh('sleep 300', { run_in_background: true })], [sh('sleep 300')]], final: 'SOLO DONE.' })}`)
+    await expect.poll(() => rt.sessionTrace(lead).filter(r => r.type === 'tool/call').length === 2, { timeout: 60_000 }).toBe(true)
     // Give the bar time to appear if it wrongly would.
     await page.waitForTimeout(5000)
     await expect(page.locator('[data-os-optics-design-stop]')).toHaveCount(0)
@@ -188,6 +190,42 @@ test('a conversation without helpers: no bar, and its Stop stays one click witho
     await expect(page.locator('[data-os-optics-design-stop]')).toHaveCount(0)
     const end = rt.sessionTrace(lead).filter(r => r.type === 'turn/end').at(-1) as { data?: { reason?: unknown } }
     expect(end.data?.reason).toEqual({ kind: 'aborted', reason: { kind: 'user' } })
+    await page.context().close()
+  } finally {
+    await rt.stop()
+  }
+})
+
+test('a lead that works alone: a command moved to the background at its time limit shows the bar and the pill with the stop', async ({ browser }) => {
+  const rt = await startWorkbenchRuntime({ label: 'design-stop-command', pluginTarball: pluginTarball(), composition: true }) as Runtime
+  try {
+    const page = await newPage(browser, { locale: 'en-US', colorScheme: 'light', width: 1280, height: 792 })
+    const lead = await openWorkbench(page, rt)
+    const bar = page.locator('[data-os-optics-design-stop]')
+    const runStatus = page.locator('[data-os-optics-chat-header] [data-os-optics-run-status]')
+    await submitBrief(page, `Solo work. ${scriptMarker({ steps: [[sh('sleep 300', { timeoutMs: 8000 })]], final: 'SOLO DONE.' })}`)
+    await expect.poll(() => rt.sessionTrace(lead).some(r => r.type === 'job/registered'), { timeout: 60_000 }).toBe(true)
+    // An ordinary call, longer than the page takes to ask twice.
+    await page.waitForTimeout(5000)
+    await expect(bar).toHaveCount(0)
+    await expect.poll(() => rt.sessionTrace(lead).some(r => r.type === 'turn/end'), { timeout: 30_000 }).toBe(true)
+    await expect(bar).toContainText(designStopEn['stop.commands.one'], { timeout: 15_000 })
+    await expect(bar.getByRole('button', { name: designStopEn['stop.whole'] })).toBeVisible()
+    await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'running')
+    expect(await barProblems(page)).toEqual([])
+    await shot(page, 'en-command')
+
+    await page.locator('[data-os-optics-mode-button="minimized"]').click()
+    const pill = page.locator('[data-os-optics-pill] [data-os-optics-stop-design]')
+    await expect(pill).toHaveText(designStopEn['stop.wholeShort'])
+    await shot(page, 'en-command-pill')
+    await pill.click()
+    await expect.poll(() => rt.sessionTrace(lead).some(r => r.type === 'job/settled'), { timeout: 30_000 }).toBe(true)
+    await expect(pill).toHaveCount(0, { timeout: 15_000 })
+    await page.locator('[data-os-optics-restore]').click()
+    await expect(bar).toContainText(designStopEn['stop.stopped'])
+    await expect(bar.getByRole('button')).toHaveCount(0)
+    await expect(runStatus).toHaveAttribute('data-os-optics-run-status', 'stopped')
     await page.context().close()
   } finally {
     await rt.stop()

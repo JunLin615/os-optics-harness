@@ -32,8 +32,8 @@ export function sessionRunStatus(session: SessionFacts | undefined): RunStatus {
 }
 
 /**
- * The status of the conversation: while its helpers work it runs, whatever the lead's own turn did; one the user
- * stopped as a whole is stopped.
+ * The status of the conversation: while its helpers or a command moved to the background work it runs, whatever the
+ * lead's own turn did; one the user stopped as a whole is stopped.
  */
 export function conversationRunStatus(session: RunStatus, team: DesignStopView['state']): RunStatus {
   if (session !== 'finished' && session !== 'ready' && session !== 'stopped') return session

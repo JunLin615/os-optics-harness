@@ -7,8 +7,9 @@
  *
  * - `status`: whether the conversation's lead (`rootSessionId`, a top-level Session) runs, which of its own helpers
  *   (subagent descendants) are still inside a turn, and whether the user stopped all its work (held until the user
- *   sends the conversation a new message; also by "Stop and archive"), since when (`stoppedAt`, durable), and how many
- *   background jobs of the conversation still run.
+ *   sends the conversation a new message; also by "Stop and archive"), since when (`stoppedAt`, durable), how many
+ *   background jobs of the conversation still run then, and how many commands that the shell tool moved to the
+ *   background at the time limit are still running.
  * - `stop`: stops every active helper of that conversation (deepest first) with the runtime's user interrupt, and the
  *   lead with the user's own Stop, ends their commands that the shell tool moved to the background at the time limit,
  *   and answers per helper what happened. Idempotent: a second stop answers `already-finished` for everything that no
@@ -58,6 +59,11 @@ export interface DesignStatusAnswer {
   readonly stoppedAt?: string
   /** Jobs of the lead and its helpers that have not ended, while `stopped` (additive). */
   readonly backgroundJobs?: number
+  /**
+   * Commands of the lead and its helpers that began as ordinary calls and that the shell tool moved to the background
+   * at its time limit, still running, without an open Viewer (additive; absent: none).
+   */
+  readonly movedCommands?: number
 }
 
 /**
@@ -139,6 +145,7 @@ export function parseDesignStopAnswer(body: unknown): DesignStatusAnswer | Desig
       ...(body.stopped && typeof body.stoppedAt === 'string' && !Number.isNaN(Date.parse(body.stoppedAt))
         ? { stoppedAt: body.stoppedAt } : {}),
       ...(body.stopped && Number.isSafeInteger(body.backgroundJobs) ? { backgroundJobs: body.backgroundJobs as number } : {}),
+      ...(Number.isSafeInteger(body.movedCommands) && (body.movedCommands as number) > 0 ? { movedCommands: body.movedCommands as number } : {}),
     }
   }
   if (body.kind === 'stop') {

@@ -263,10 +263,10 @@ test('honest outcomes: a refused interrupt is failed, one still running after th
 
 test('a command moved to the background at its time limit is stopped; one started there on purpose keeps running and is counted', async () => {
   const rt = runtime()
-  const log = (...calls: [callId: string, args: string, jobId?: string][]) => async () => calls.flatMap(([callId, args, jobId]) => [
+  const log = (...calls: [callId: string, args: string, jobId?: string][]) => async (from = 0) => calls.flatMap(([callId, args, jobId]) => [
     { type: 'tool/call', data: { callId, name: 'bash', arguments: args } },
     ...(jobId === undefined ? [] : [{ type: 'job/registered', data: { jobId, toolCall: { callId } } }]),
-  ])
+  ]).slice(from)
   const started = '{"command":"os-optics-kit view","run_in_background":true}'
   const ordinary = '{"command":"python optimize.py"}'
   // `c1` numbers its calls anew in every turn: the job belongs to the call just before it.
@@ -302,16 +302,20 @@ test('a Viewer that is open keeps running however it was started; a command that
     ['kit', 'bash', 'os-optics-kit view run --no-open', page, false],
     ['quiet', 'bash', 'cd lens && os-optics-kit view run > view.log 2>&1', '', false],
     ['windows', 'pwsh', '& "C:\\kit\\os-optics-kit.exe" view run', '', false],
+    ['variable', 'bash', 'K="uv run os-optics-kit"; $K view run > view.log', '', false],
+    ['windows-variable', 'pwsh', "$kit = 'C:\\kit\\os-optics-kit.exe'; & $kit view run", '', false],
+    ['demo', 'bash', 'os-optics-kit live demo --no-open', '{"status":"READY","url":"http://127.0.0.1:40125/"}', false],
+    ['live-run', 'bash', 'os-optics-kit live run p.json --out-dir r', '', true],
     ['engine', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', '{"view_kind": "optical", "url": "http://127.0.0.1:40124/x/"}', false],
     ['calculating', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', 'running', true],
     ['other-url', 'bash', 'python serve.py', page, true],
     ['named', 'bash', 'grep -r "os-optics-kit view" .', '', true],
   ]
   const rt = runtime()
-  Object.assign(rt.agent('lead').session, { readEvents: async () => rows.flatMap(([id, , command]) => [
+  Object.assign(rt.agent('lead').session, { readEvents: async (from = 0) => rows.flatMap(([id, kind, command]) => [
     { type: 'tool/call', data: { callId: id, arguments: JSON.stringify({ command }) } },
-    { type: 'job/registered', data: { jobId: id, toolCall: { callId: id } } },
-  ]) })
+    { type: 'job/registered', data: { jobId: id, kind, toolCall: { callId: id } } },
+  ]).slice(from) })
   const killed: string[] = []
   await stopDesign({ ...rt.deps, jobs: {
     list: () => rows.map(([id, kind]) => ({ id, kind, owner: 'lead', status: 'running' })),
@@ -319,6 +323,56 @@ test('a Viewer that is open keeps running however it was started; a command that
     readAt: id => ({ chunks: [{ text: rows.find(row => row[0] === id)![3] }] }),
   } }, 'lead')
   assert.deepEqual(killed, rows.filter(row => row[4]).map(row => row[0]))
+})
+
+test('a command of a lead that works alone counts once the shell tool moved it to the background, and the log is read only once', async () => {
+  const rt = runtime()
+  const events: { type: string; data: unknown; surfaceOp?: unknown }[] = []
+  const reads: number[] = []
+  const lead = rt.agent('lead')
+  Object.assign(lead.session, { readEvents: async (from = 0) => { reads.push(from); return events.slice(from) } })
+  const jobs: { id: string; kind: string; owner: string; status: string }[] = []
+  const output = new Map<string, string>()
+  const start = (callId: string, id: string, args: object) => {
+    events.push({ type: 'tool/call', data: { callId, name: 'bash', arguments: JSON.stringify(args) } }, { type: 'job/registered', data: { jobId: id, kind: 'bash', toolCall: { callId } } })
+    jobs.push({ id, kind: 'bash', owner: 'lead', status: 'running' })
+  }
+  const returns = (callId: string, surfaceOp: unknown = 'append') => { events.push({ type: 'tool/result', surfaceOp, data: { message: { toolCallId: callId } } }) }
+  const end = (id: string) => { jobs.splice(jobs.findIndex(job => job.id === id), 1); events.push({ type: 'job/settled', data: { jobId: id } }) }
+  const deps: StopDeps = { ...rt.deps, jobs: { list: () => jobs, kill: (id) => { end(id) }, readAt: id => ({ chunks: [{ text: output.get(id) ?? '' }] }) } }
+  const seen = async () => ((await designStatus(deps, 'lead')).body as DesignStatusAnswer).movedCommands
+  // Nothing runs: the log is not read at all.
+  events.push(...Array.from({ length: 50 }, () => ({ type: 'assistant/message', data: {} })))
+  assert.deepEqual([await seen(), reads], [undefined, []])
+  // An ordinary call of the turn, also while an old result with the same call id is put into another form.
+  start('call_0', 'moved', { command: 'os-optics-kit optimize s.json' })
+  returns('call_0', { op: 'replace' })
+  assert.equal(await seen(), undefined)
+  returns('call_0')
+  assert.equal(await seen(), 1)
+  lead.status = 'idle'
+  const [one, two] = await Promise.all([seen(), seen()])
+  assert.deepEqual([one, two, reads.slice(-2)], [1, 1, [events.length, events.length]])
+  assert.equal(reads.filter(from => from === 0).length, 1, 'only what was added since is read')
+  // Started in the background on purpose, and an open Viewer.
+  start('call_1', 'purpose', { command: 'python serve.py', run_in_background: true })
+  returns('call_1')
+  start('call_1', 'view', { command: 'os-optics-kit view run' })
+  returns('call_1')
+  start('call_2', 'run-and-view', { command: 'os-optics project run p.json --out-dir r && os-optics view r' })
+  returns('call_2')
+  assert.equal(await seen(), 2, 'it still calculates')
+  output.set('run-and-view', '{"url": "http://127.0.0.1:40124/x/"}')
+  assert.equal(await seen(), 1)
+  end('moved')
+  assert.equal(await seen(), undefined)
+  // The button ends it.
+  start('call_3', 'again', { command: 'python optimize.py' })
+  returns('call_3')
+  assert.equal(await seen(), 1)
+  await stopDesign(deps, 'lead')
+  const after = parseDesignStopAnswer((await designStatus(deps, 'lead')).body) as DesignStatusAnswer
+  assert.deepEqual([after.movedCommands, after.backgroundJobs, after.stopped], [undefined, 3, true])
 })
 
 test('only a conversation\'s own lead can be stopped: a helper id or an unknown id is refused and nothing stops', async () => {
@@ -447,6 +501,12 @@ test('the bar shows only while helpers work or right after a stop; a solo conver
   assert.deepEqual(designStopView(status({ rootRunning: true }), undefined, false, false), HIDDEN, 'solo: the runtime\'s Stop alone')
   const working = designStopView(status({ activeCount: 2, active: [{ id: 'c1', depth: 1, name: 'commander' }, { id: 'c2', depth: 1 }] }), undefined, false, false)
   assert.deepEqual(working, { state: 'working', rootSessionId: 'lead', rootRunning: false, activeCount: 2, names: ['commander'], busy: false, notStopped: 0, error: false })
+  // A command that went on in the background, whatever the lead does.
+  for (const rootRunning of [true, false]) {
+    const command = designStopView(status({ rootRunning, movedCommands: 1 }), undefined, false, false)
+    assert.deepEqual([command.state, designStopText(command, k => designStopEn[k]), designStopText(command, k => designStopZh[k])],
+      ['working', '1 command is still running in the background', '还有 1 个命令在后台运行'])
+  }
   const left = designStopView(status({ activeCount: 1, stopped: true }), stopAnswer({ stopped: 1, stopping: 1 }), false, false)
   assert.equal(left.state === 'working' && left.notStopped, 1)
   assert.deepEqual(designStopView(status({ stopped: true }), stopAnswer({ stopped: 2 }), false, false), { state: 'stopped', rootSessionId: 'lead', stoppedHelpers: 2 })
@@ -464,6 +524,8 @@ test('the bar\'s words in English and Chinese, singular and plural', () => {
   assert.equal(designStopText(working(3, false), tEn), '3 helpers are still working')
   assert.equal(designStopText(working(2, true), tEn), 'The lead and 2 helpers are working')
   assert.equal(designStopText(working(1, false), tZh), '还有 1 个协作助手在工作')
+  assert.equal(designStopText({ ...working(0, true), commands: 2 } as DesignStopView, tEn), '2 commands are still running in the background')
+  assert.equal(designStopText({ ...working(0, false), busy: true } as DesignStopView, tEn), 'Stopping…')
   assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: 2 }, tEn), 'All work in this conversation stopped: 2 helpers stopped. Send a message to continue.')
   assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: 1 }, tZh), '本对话的全部工作已停止：已停止 1 个协作助手。发送消息即可继续。')
   assert.equal(designStopText({ state: 'stopped', rootSessionId: 'r', stoppedHelpers: undefined }, tEn), 'All work in this conversation stopped. Send a message to continue.')
