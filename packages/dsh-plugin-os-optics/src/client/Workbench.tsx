@@ -37,7 +37,7 @@ import { EXAMPLES_CAPABILITY, startVisible } from './onboarding.ts'
 import { StartView } from './StartView.tsx'
 import { OS_OPTICS_MARK_PATHS, OS_OPTICS_MARK_VIEWBOX } from './mark.ts'
 import {
-  acceptsLayout, declinedLayout, layoutMessage, layoutStorage, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, viewShowsViewer, WORKBENCH_VIEWS,
+  acceptsLayout, layoutMessage, layoutStorage, nextPost, readViewerLayout, VIEWER_LAYOUT_STORAGE_KEY, viewShowsViewer, WORKBENCH_VIEWS,
   writeViewerLayout, type PostedLayout, type WorkbenchView,
 } from './viewer-layout.ts'
 import { samePath, workspaceTitleOf, type WorkspaceTitles } from './brand-logic.ts'
@@ -430,7 +430,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
 
   // ---- Viewer layout (C4): the view's layout goes to the visible Viewer that takes it ----
   const layoutCapable = connected && acceptsLayout(visible)
-  // What was last posted, and the layout the Viewer reported instead (a later `ready` of the same document naming
+  // What was last posted, and the layout the Viewer reported instead (two later `ready`s of the same document naming
   // another layout): the toggle then shows what the Viewer shows, and a press sends the choice again.
   const postedLayout = useRef<PostedLayout | undefined>(undefined)
   const [viewerKept, setViewerKept] = useState<PostedLayout | undefined>(undefined)
@@ -438,9 +438,9 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   useEffect(() => {
     if (!layoutCapable || visible === undefined || pool === undefined || !viewShowsViewer(activeLayout)) return
     const doc = { url: visible.url, frameKey: visible.frameKey, loadSeq: visible.loadSeq, announceSeq: visible.announceSeq }
-    const kept = declinedLayout(postedLayout.current, { ...doc, layout: visible.layout })
+    const { post, kept } = nextPost(postedLayout.current, { ...doc, layout: visible.layout }, activeLayout)
     setViewerKept(kept === undefined ? undefined : { ...doc, layout: kept })
-    if (pool.post(layoutMessage(activeLayout))) postedLayout.current = { ...doc, layout: activeLayout }
+    if (pool.post(layoutMessage(activeLayout))) postedLayout.current = post
   }, [layoutCapable, pool, activeLayout, layoutRequest, visible?.url, visible?.frameKey, visible?.loadSeq, visible?.readySeq, visible?.announced, visible?.announceSeq, visible?.layout])
   const shownLayout: WorkbenchView = !chatOnly && viewerKept !== undefined && visible !== undefined && viewerKept.url === visible.url
     && viewerKept.frameKey === visible.frameKey && viewerKept.loadSeq === visible.loadSeq

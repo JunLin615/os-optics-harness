@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  acceptsLayout, declinedLayout, DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY, layoutMessage, readViewerLayout, VIEWER_LAYOUT_MAX_ENTRIES,
+  acceptsLayout, declinedLayout, DEFAULT_VIEWER_LAYOUT, LAYOUT_CAPABILITY, layoutMessage, nextPost, readViewerLayout, VIEWER_LAYOUT_MAX_ENTRIES,
   VIEWER_LAYOUT_STORAGE_KEY, VIEWER_LAYOUTS, viewShowsViewer, WORKBENCH_VIEWS, workspaceKey, writeViewerLayout, type LayoutStorage,
 } from '../../src/client/viewer-layout.ts'
 import { acceptViewerMessage } from '../../src/client/viewer-protocol.ts'
@@ -194,4 +194,26 @@ test('the toggle shows the Viewer\'s own layout only when a later ready of the s
     assert.equal(declinedLayout(posted, { ...doc, ...changed, announceSeq: 5, layout: DEFAULT_VIEWER_LAYOUT }), undefined)
   }
   assert.equal(declinedLayout(undefined, { ...doc, layout: DEFAULT_VIEWER_LAYOUT }), undefined, 'nothing posted yet')
+})
+
+test('one outdated ready does not turn the switch; a Viewer that keeps its layout after a repeated post does', () => {
+  const doc = { url: 'http://127.0.0.1:1/live', frameKey: 2, loadSeq: 3 }
+  const own = 'workspace' as const
+  const want = 'presentation' as const
+  const first = nextPost(undefined, { ...doc, announceSeq: 1, layout: own }, want)
+  assert.equal(first.kept, undefined)
+  // Challenged again before it took the layout: its next ready still names its own
+  const second = nextPost(first.post, { ...doc, announceSeq: 2, layout: own }, want)
+  assert.equal(second.kept, undefined)
+  // A run without a new ready (the proof alone was renewed) decides nothing and forgets nothing
+  const renewed = nextPost(second.post, { ...doc, announceSeq: 2, layout: own }, want)
+  assert.equal(renewed.kept, undefined)
+  assert.equal(nextPost(renewed.post, { ...doc, announceSeq: 3, layout: own }, want).kept, own)
+  // It took the repeated post
+  const taken = nextPost(renewed.post, { ...doc, announceSeq: 3, layout: want }, want)
+  assert.equal(taken.kept, undefined)
+  assert.equal(taken.post.doubted, false)
+  // Another choice, or another document, starts again
+  assert.equal(nextPost(renewed.post, { ...doc, announceSeq: 3, layout: want }, own).kept, undefined)
+  assert.equal(nextPost(renewed.post, { ...doc, loadSeq: 4, announceSeq: 3, layout: own }, want).kept, undefined)
 })
