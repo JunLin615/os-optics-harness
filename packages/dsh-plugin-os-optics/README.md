@@ -193,7 +193,9 @@ ledger would allow the lead more, such as a job of its own. This runtime refuses
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
   A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
   calls included.
-  A transient failure is repeated once if the provider's retry policy repeats it, and a full context is compacted once. No other
+  When the model cannot be reached, fails, times out or limits the rate, the provider's own `retryPolicy` decides how often and how
+  long to try again. With `mode: always` the run waits for the model until its time limit. By default it gives up after about 15
+  seconds. An empty or unreadable answer is repeated once if that policy repeats it, and a full context is compacted once. No other
   failure is repeated.
 - **Team.** Only the lead delegates, replaces, reorganizes, asks for reviews or changes the delivery portfolio. A task stays with its
   post when a fresh instance takes over. The replaced instance can no longer call a model or a tool. A post other than the lead
