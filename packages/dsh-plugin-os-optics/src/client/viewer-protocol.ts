@@ -105,8 +105,12 @@ export const DOWNLOAD_TYPES = {
   csv: 'text/csv',
   json: 'application/json',
   txt: 'text/plain',
+  zip: 'application/zip',
 } as const
 export type DownloadMime = typeof DOWNLOAD_TYPES[keyof typeof DOWNLOAD_TYPES]
+/** The types a Viewer sends only to a workbench whose challenge names them (`downloads`): the figure studio's layers as
+ *  one ZIP. An earlier Viewer ignores the field. */
+export const DOWNLOADS_ANNOUNCED = ['zip'] as const
 /** Largest file (decoded bytes) a Viewer may hand over to be saved. */
 export const DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024
 /** A file name the workbench saves under: plain characters, no folder part, not hidden, with an allowed extension. */
@@ -143,7 +147,7 @@ export type ViewerInbound =
 
 /** Messages the workbench sends to the Viewer. */
 export type ViewerOutbound =
-  | { readonly type: 'os-optics.auth.challenge'; readonly v: 1; readonly nonce: string; readonly instance_id: string }
+  | { readonly type: 'os-optics.auth.challenge'; readonly v: 1; readonly nonce: string; readonly instance_id: string; readonly downloads?: readonly string[] }
   | ViewerSelectMessage
   | { readonly type: 'os-optics.insets'; readonly v: 1; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
   | { readonly type: 'os-optics.theme'; readonly v: 1; readonly theme: 'light' | 'dark' }
