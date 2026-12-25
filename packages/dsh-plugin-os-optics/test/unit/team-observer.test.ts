@@ -503,6 +503,26 @@ test('after a restart the reviewer of a frozen view is found again by the notice
   assert.equal((await f.observer.binding('S-r'))?.key, 'review:R1')
 })
 
+test('two reviewers in one folder are told where their brief is and to name their judgement files apart', async () => {
+  const f = viewRuntime()
+  const prompt = (id: string) => `Read .os-optics/team/reviews/${id}/brief-initial.md and follow it. Work in ${f.workspace}.`
+  f.helper('S-m')
+  const told: string[] = []
+  for (const [agent, id] of [['S-r', 'R1'], ['S-m', 'R2']] as const) {
+    f.record({ type: 'review', action: 'start', id, kind: id === 'R1' ? 'optical' : 'mission' })
+    const messages = await f.first(agent, prompt(id))
+    assert.deepEqual(messages.slice(1).map((m: any) => m.source.kind), ['os-optics-review-files'])
+    told.push(messages[1].content[0].text)
+    const brief = join(f.workspace, `.os-optics/team/reviews/${id}/brief-initial.md`).replace(/\\/g, '/')
+    assert.ok(told.at(-1)!.includes(brief))
+    assert.equal((await f.pre(agent, 'read', { file_path: brief })).kind, 'allow', 'the path it is given is open to it')
+    assert.equal((await f.first(agent, prompt(id))).length, 1, 'told once')
+  }
+  assert.ok(told[0]!.includes('R1-initial.md') && told[0]!.includes('R1-final.md') && told[1]!.includes('R2-initial.md'))
+  f.helper('S-t')
+  assert.equal((await f.first('S-t', 'Read .os-optics/team/briefs/tactical-commander-relay-1.md and follow it.')).length, 1, 'no reviewer')
+})
+
 test('before its first judgement a review helper cannot open the team record, but may read its own brief', () => {
   const r = { id: 'R1', kind: 'mission', brief: '.os-optics/team/reviews/R1/brief-initial.md' }
   assert.ok(isolationDenial('read', { file_path: '/w/.os-optics/team/journal.jsonl' }, r)?.includes('not a sandbox'))

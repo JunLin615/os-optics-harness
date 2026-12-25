@@ -95,9 +95,10 @@ export const CHECKPOINT_KIND = 'os-optics-team-checkpoint'
 export const REVIEW_CHECK_KIND = 'os-optics-review-check'
 export const CHILD_FAILED_KIND = 'os-optics-team-child-failed'
 export const CORRECTIVE_KIND = 'os-optics-team-corrective'
+export const REVIEW_FILES_KIND = 'os-optics-review-files'
 /** Every message source kind this module writes: plugin notices, never human input. */
 export const NOTICE_KINDS: readonly string[] = Object.freeze([CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND,
-  DELIVERY_KIND, REVIEW_VIEW_KIND])
+  DELIVERY_KIND, REVIEW_VIEW_KIND, REVIEW_FILES_KIND])
 export { DELIVERY_KIND } from './delivery-review.ts'
 export const STAFF_PRESET = 'os-optics-staff'
 export const COMMANDER_PRESET = 'os-optics-commander'
@@ -126,6 +127,8 @@ declare module '@deepseek-ai/dsh-llm' {
     'os-optics-team-corrective': { kind: 'os-optics-team-corrective'; form: 'notice'; summary: string }
     /** Where the reviewer of a review opened with `--inputs` finds its frozen view. */
     'os-optics-review-view': { kind: 'os-optics-review-view'; form: 'notice'; summary: string }
+    /** Where the reviewer of any other review finds its brief, and how it names its judgement files. */
+    'os-optics-review-files': { kind: 'os-optics-review-files'; form: 'notice'; summary: string }
   }
 }
 
@@ -419,6 +422,16 @@ export function childFailedText(name: string, binding: Binding, stopReason: stri
   return `OS Optics team: helper ${name} (${what}) stopped (${stopReason}) before finishing. Its mandate stays open. `
     + `Resume it with \`send_message\` to ${name} (it keeps its context), or record ${end} and start a replacement `
     + 'with a fresh brief.'
+}
+
+/**
+ * What the reviewer of an ordinary review is told beside the Kit's prompt. Reviewers of one design run in one folder, often at
+ * the same moment, and the Kit's example calls every judgement `initial.md`: each then submits what the last one wrote.
+ * The prompt names the brief from the workspace, but the reviewer works in the design's folder.
+ */
+export function reviewFilesText(id: string, brief: string): string {
+  return `OS Optics: you write review ${id}. Its brief is ${brief.replace(/\\/g, '/')}. Other agents write in your working folder at the same time: name `
+    + `your judgement files after your review, \`${id}-initial.md\` and \`${id}-final.md\`, and give your own runs names with ${id} too.`
 }
 
 // ------------------------------------------------------------------------------------------------ corrective review
@@ -1347,6 +1360,8 @@ export class TeamObserver {
   /** Reviews with a frozen view being handed over: by the dispatch, and by its caller and prompt for the child's first step. */
   private readonly viewDispatches = new WeakMap<object, Binding>()
   private readonly viewPrompts = new Map<string, Binding>()
+  /** Reviewers that were told how to name their files. */
+  private readonly toldFiles = new Set<string>()
   private readonly pending = new Map<string, unknown[]>()
   private readonly names = new Map<string, string>()
   private readonly inFlight = new Map<string, number>()
@@ -1575,8 +1590,9 @@ export class TeamObserver {
   }
 
   /**
-   * The first step of a helper started on a frozen review: bind it to the review its dispatch was checked for, and add
-   * where its view is. The notice stays in its Session, so the binding is found again after a restart.
+   * The first step of a helper started on a review. Frozen: bind it to the review its dispatch was checked for, and add
+   * where its view is; the notice stays in its Session, so the binding is found again after a restart. Any other: add where its
+   * brief is and how to name its files.
    */
   async giveView(agent: LiveAgent, decision: StepDecision): Promise<StepDecision> {
     if (decision.kind !== 'enter' || !isSubagent(agent.session.header)) return decision
@@ -1594,6 +1610,14 @@ export class TeamObserver {
       const mount = await this.mount(agent, binding.review, (await this.journal(agent)).reviews.get(binding.review))
       if (mount === undefined) return decision
       return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_VIEW_KIND, `Frozen view of review ${binding.review}`, viewText(mount))] }
+    }
+    const ordinary = parts.map(({ text }) => bindingOf(String(text))).find(binding => binding?.review !== undefined)
+    if (ordinary?.review !== undefined && this.policy.host_guard && !this.toldFiles.has(agent.id)) {
+      this.toldFiles.add(agent.id)
+      const workspace = (await this.designOf(agent))?.workspace ?? this.workspace(agent)
+      if (workspace === undefined) return decision
+      return { ...decision, messages: [...decision.messages, noticeMessage(REVIEW_FILES_KIND, `Files of review ${ordinary.review}`,
+        reviewFilesText(ordinary.review, join(workspace, ordinary.path)))] }
     }
     return decision
   }
