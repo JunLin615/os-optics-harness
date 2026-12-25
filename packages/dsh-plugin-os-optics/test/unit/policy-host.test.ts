@@ -28,8 +28,9 @@ function runtime(options: { selected?: string; designMode?: string; policyPreset
   const warnings: string[] = []
   const teamCalls: [string, boolean][] = []
   const disposers: (() => void)[] = []
+  let described = 0
   const settings = {
-    describe: () => [{ ns: 'os-optics-workbench', value: { ...own } }, { ns: 'agent-preset-registry', value: { ...registry } }],
+    describe: () => (described++, [{ ns: 'os-optics-workbench', value: { ...own } }, { ns: 'agent-preset-registry', value: { ...registry } }]),
     mutate: async (ns: string, ops: { op: string; path: string[]; value?: unknown }[]) => {
       const target = ns === 'agent-preset-registry' ? registry : own
       for (const op of ops) {
@@ -40,6 +41,7 @@ function runtime(options: { selected?: string; designMode?: string; policyPreset
   }
   const sessions = new Map<string, { events: { type: string; seq: number; data?: unknown }[]; preset?: string }>()
   const agentPresets = {
+    get defaultId() { return (registry.selectedDefault as string | undefined) ?? 'standard' },
     list: async () => options.lead === false ? [{ id: 'standard' }] : [{ id: 'standard' }, { id: LEAD_PRESET }],
     composedPreset: (ctx: { preset?: string }) => ctx.preset,
     presetForSession: () => null,
@@ -102,6 +104,7 @@ function runtime(options: { selected?: string; designMode?: string; policyPreset
     log.push({ type: 'team/mode', seq: log.length, data: { enabled } })
   }
   return {
+    described: () => described,
     env, own, registry, warnings, teamCalls, host, emit, newSession, teamMode, userToggle,
     setMode: (mode: string | undefined) => {
       writeFileSync(env.OS_OPTICS_USER_SETTINGS, JSON.stringify(mode === undefined ? {} : { schema: 'os-optics-kit.settings', schema_version: 1, design_mode: mode }))
@@ -155,6 +158,25 @@ test('a preset the user picked survives every switch of the mode', async () => {
       assert.equal(rt.registry.selectedDefault, 'standard', `after ${mode}`)
     }
     assert.deepEqual(rt.warnings, [])
+  } finally { rt.close() }
+})
+
+test('a check with nothing new does not read every settings form again; a reported change is seen', async () => {
+  const rt = runtime()
+  try {
+    await rt.host.checkPreset() // the check at start, which makes the lead the default
+    await rt.host.checkPreset()
+    const before = rt.described()
+    for (let i = 0; i < 20; i++) await rt.host.checkPreset()
+    assert.equal(rt.described(), before)
+    // The person makes the deployment's own default their pick, then withdraws it: the default stays the same preset.
+    rt.registry.selectedDefault = 'standard'
+    await rt.host.checkPreset()
+    assert.equal(rt.registry.selectedDefault, 'standard')
+    rt.registry.selectedDefault = undefined
+    await rt.emit('settings/document-updated')
+    await rt.host.checkPreset()
+    assert.equal(rt.registry.selectedDefault, LEAD_PRESET)
   } finally { rt.close() }
 })
 
