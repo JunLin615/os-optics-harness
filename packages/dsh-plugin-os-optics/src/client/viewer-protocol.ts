@@ -487,9 +487,9 @@ export function liveConversation(sessionId: string, byId: Readonly<Record<string
 /**
  * The Sessions `sessionId` took the place of, nearest first: its parent while it is a rewind child or continues an
  * imported conversation, then that one's, at most LINEAGE_MAX. The Live page counts their runs as this conversation's
- * (C2): both are the same conversation under a new id. The import's continuation is the only
- * child with a parent and no origin (import-continue.ts; the runtime's own fork names no parent). Subagent and side
- * children are conversations of their own and stop the walk.
+ * (C2): both are the same conversation under a new id. The import's continuation is the only child with a parent and
+ * no origin (import-continue.ts; the runtime's own fork names no parent). Subagent and side children are
+ * conversations of their own and stop the walk.
  * @param sessionId - the focused Session.
  * @param byId - the session store's rows.
  * @returns the ids, nearest first (a source missing from the store ends the list after its id).
