@@ -52,7 +52,7 @@ import type { MemoryNoticeControls } from './memory-notice.ts'
 import type { ProjectViewerStatus } from './workspace-viewer-client.ts'
 import { PROJECT_SLOW_MS, projectViewerPane } from './project-viewer-pane.ts'
 import { conversationRunStatus, sessionRunStatus, type RunStatus } from './run-status.ts'
-import { RUN_OUTCOME_KEY, type RunOutcome } from '../run-outcome.ts'
+import { MODEL_WAIT_KEY, RUN_OUTCOME_KEY, type RunOutcome } from '../run-outcome.ts'
 
 /** Slot key of the session-maybe child declared by the workbench `main` entry. */
 export const SESSION_SLOT = 'osOptics.workbench.session'
@@ -472,7 +472,7 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   const root = focus.target === undefined ? undefined : focus.target.conversationId ?? focus.target.sessionId
   const ownScene = viewer.selectionDetail?.scope === 'own'
   const activityText = activeLayout === 'presentation' && team !== undefined && team.rootSessionId === root && !ownScene
-    ? teamActivityText(team, t)
+    ? (status === 'waiting' && team.activeCount === 0 ? t('status.waiting') : teamActivityText(team, t))
     : undefined
   return (
     <div
@@ -838,9 +838,11 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
   // forge bundle's worktree projection (absent unless that bundle is enabled).
   const readProjection = useProjection as unknown as <S>(key: string, selector: (value: unknown) => S) => S
   const outcome = readProjection(RUN_OUTCOME_KEY, v => v as RunOutcome | null | undefined)
+  const waiting = readProjection(MODEL_WAIT_KEY, v => v === true)
   const status = sessionRunStatus(sessionId === undefined ? undefined : {
     needsInput: pending !== undefined,
     running: session?.running === true,
+    waiting,
     error: session?.lastAgentError != null,
     used: session !== undefined && !session.blank && !session.awaitingFirstTurn,
     outcome,

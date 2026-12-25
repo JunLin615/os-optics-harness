@@ -60,7 +60,7 @@ export function pluginTarball(): string {
 
 /** Start a fresh isolated runtime (fresh DSH home, dynamic fixture ports). */
 export async function startRuntime(label: string,
-  { profileRows, designMode, modelRoute, probes, env, composition }: {
+  { profileRows, designMode, modelRoute, probes, env, composition, runtimeRetry }: {
     profileRows?: string; designMode?: 'autonomous' | 'user-directed'
     /** `false`: no model route at all (a first start before model setup); `'keyless'`: the mock route without its key. */
     modelRoute?: boolean | 'keyless'
@@ -69,8 +69,10 @@ export async function startRuntime(label: string,
     env?: Record<string, string>
     /** Start with the product's composition overlays, or the named groups (see the harness). */
     composition?: boolean | string[]
+    /** The mock route keeps the runtime's own retry policy; otherwise a failed request is not repeated. */
+    runtimeRetry?: boolean
   } = {}): Promise<Runtime> {
-  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env, composition }) as Runtime
+  return await startWorkbenchRuntime({ label, pluginTarball: pluginTarball(), profileRows, designMode, modelRoute, probes, env, composition, runtimeRetry }) as Runtime
 }
 
 /** Workbench API exposed by the plugin on the page. */

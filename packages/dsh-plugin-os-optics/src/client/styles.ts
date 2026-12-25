@@ -100,7 +100,7 @@ export const WORKBENCH_CSS = `
 [data-os-optics-viewer-badge="connecting"] .osw-dot, [data-os-optics-run-status="running"] .osw-dot { background: var(--dsw-alias-state-business-primary, #4176e6); }
 [data-os-optics-viewer-badge="disconnected"] .osw-dot, [data-os-optics-viewer-badge="refused"] .osw-dot,
 [data-os-optics-run-status="failed"] .osw-dot { background: var(--dsw-alias-state-error-primary, #d64545); }
-[data-os-optics-run-status="needs-input"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #f59e0b); }
+[data-os-optics-run-status="needs-input"] .osw-dot, [data-os-optics-run-status="waiting"] .osw-dot { background: var(--dsw-alias-state-warn-primary, #f59e0b); }
 /* A connected Viewer needs no words: its state is the dot, the tooltip and the accessible name (diagnostics in About). */
 .osw-header [data-os-optics-viewer-badge="connected"] { width: 24px; padding: 0; justify-content: center; }
 .osw-header [data-os-optics-viewer-badge="connected"] .osw-badge-text { display: none; }
@@ -365,6 +365,10 @@ export const WORKBENCH_CSS = `
   margin: 2px 0; padding: 2px 0 2px 12px; border-left: 2px solid var(--dsw-alias-state-error-primary, #d64545); font-size: var(--dsh-content-font-size-secondary, 13px); line-height: 1.55; color: var(--osw-label); overflow-wrap: anywhere; }
 .osw-turn-error p { margin: 0; }
 .osw-turn-error strong { margin-right: 6px; font-weight: 600; color: var(--dsw-alias-state-error-primary, #d64545); }
+/* A repeated model request: the same row, calm. */
+.osw-turn-error[data-os-optics-model-retry] { border-left-color: var(--dsw-alias-state-warn-primary, #f59e0b); }
+.osw-turn-error[data-os-optics-model-retry] strong { color: var(--osw-label); }
+.osw-turn-error[data-os-optics-model-retry="started"], .osw-turn-error[data-os-optics-model-retry="cancelled"] { border-left-color: var(--osw-border); color: var(--osw-label-2); }
 .osw-turn-error-hint { color: var(--osw-label-2); }
 .osw-turn-error p.osw-turn-error-hint { margin-top: 4px; }
 .osw-turn-error-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }

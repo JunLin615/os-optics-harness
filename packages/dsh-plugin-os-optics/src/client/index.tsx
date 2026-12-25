@@ -51,6 +51,7 @@ import { installOnboarding, type OnboardingControls, type StartPanel, type Start
 import { PI_AI_CARD_KEY, startVisible, type StartState, type TestOutcome } from './onboarding.ts'
 import { ProviderCardTest } from './StartView.tsx'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
+import { ModelRetryRow } from './ModelRetry.tsx'
 import { TurnErrorRow } from './TurnError.tsx'
 import { ImportMenuRow, ImportSettingsSection } from './ImportView.tsx'
 import type { ConnectionTestRequest } from '../connection-check.ts'
@@ -84,7 +85,7 @@ const IMPORT_MENU_ID = 'os-optics-import'
 /** Shadowing rank of the provider-card Test connection: above the default, so an adapter's own entry wins. */
 const CARD_PRIORITY = 100
 
-/** The chat's failed-turn row: below the runtime's own row at 0 (lowest renders). */
+/** The chat's failed-turn and repeated-request rows: below the runtime's own rows at 0 (lowest renders). */
 const TURN_ERROR_PRIORITY = -1
 
 /** Package version, stamped at build time. */
@@ -650,6 +651,14 @@ export function apply(ctx: Context): void {
     locale: 'chat',
     inject: () => ({ controls: onboarding, tos: t }),
   }, TurnErrorRow))
+  // ---- A request the model did not answer is repeated: the cause, and that the work waits for it ----
+  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+    name: 'conversation.chat.node',
+    key: 'model-retry',
+    priority: TURN_ERROR_PRIORITY,
+    locale: 'chat',
+    inject: () => ({ tos: t }),
+  }, ModelRetryRow))
 
   // ---- In-app import: the Start view shows itself for a pending request or a result not seen yet ----
   ctx.effect(() => {
