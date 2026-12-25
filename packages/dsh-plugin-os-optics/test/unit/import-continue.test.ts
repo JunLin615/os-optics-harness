@@ -594,3 +594,29 @@ test('a continued conversation goes on with its requirement and solution in the 
   assert.equal(kept.bindingFor(children['session-c3']!), undefined, 'its requirement is not in this workspace')
   assert.equal(kept.bindingFor('session-e5')?.dir, join(project, 'designs', 'd-3f16d680b9c0', 'wide'), 'another folder stays where it is')
 })
+
+test('a continued conversation is not bound to another requirement that has the same id here', async (t) => {
+  const f = fakeRuntime()
+  const s = setup(t, ['session-a1', 'session-b2', 'session-c3'])
+  const old = join(s.root, 'older')
+  const ids = { 'session-a1': 'd-6b9456e624ae', 'session-b2': 'd-aaaaaaaaaaaa', 'session-c3': 'd-bbbbbbbbbbbb' }
+  let sessions = {}
+  for (const [session, design] of Object.entries(ids)) sessions = boundIn120(old, s.older, session, design, sessions)
+  writeFileSync(join(old, 'oso', 'designs', 'bindings.json'), JSON.stringify({ schema: 'os-optics.design-bindings', v: 1, sessions, last: {} }))
+  // This workspace had a design tree of its own: the older one was kept aside.
+  boundIn120(old, s.ws, 'session-local', 'd-6b9456e624ae')
+  boundIn120(old, s.ws, 'session-b2', 'd-aaaaaaaaaaaa')  // the same requirement, from an earlier import
+  boundIn120(old, s.ws, 'session-c3', 'd-bbbbbbbbbbbb')
+  rmSync(join(s.older, '.os-optics', 'designs', 'd-bbbbbbbbbbbb'), { recursive: true })  // nothing left to compare with
+  writeFileSync(join(s.dir, 'report.json'), JSON.stringify({ carry_conversations: true, source: old, tree: 'conflict',
+    workspace_list: { workspace: s.ws, older_workspace: s.older }, sessions: Object.keys(ids).map(id => ({ id })) }))
+  for (const id of Object.keys(ids)) f.addOriginal(id, s.older, turn)
+  const continuer = new Continuer({ dataDir: s.data, shell: 'portable' })
+  continuer.attach({ ...f.rt, bindings: new DesignBindings().configure({ dataDir: s.data }) })
+  await continuer.run(async () => undefined)
+  const children = JSON.parse(readFileSync(join(s.dir, 'continued.json'), 'utf8')) as Record<string, string>
+  const kept = new DesignBindings().configure({ dataDir: s.data })
+  assert.equal(kept.bindingFor(children['session-a1']!), undefined, 'another requirement')
+  assert.equal(kept.bindingFor(children['session-b2']!)?.design, 'd-aaaaaaaaaaaa', 'the same requirement')
+  assert.equal(kept.bindingFor(children['session-c3']!), undefined, 'not known to be the same')
+})
