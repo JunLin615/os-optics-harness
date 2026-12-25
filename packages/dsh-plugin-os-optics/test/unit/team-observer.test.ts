@@ -666,7 +666,8 @@ test('runtime: a binding written before working folders (no dir) keeps its desig
 })
 
 test('runtime: a failed bound helper gets its starter one notice; an unbound or finished one none', async () => {
-  const f = fakeRuntime()
+  // At its end a helper is no longer a live agent. Its name is in the catalog.
+  const f = fakeRuntime('autonomous', [], { services: { subagents: { listDescendants: async () => [{ kind: 'child', id: 'S-c', path: 'commander' }] } } })
   const end = f.listeners.get('subagent/end')!
   const bindings = (f.observer as unknown as { bindings: Map<string, Promise<unknown>> }).bindings
   bindings.set('S-c', Promise.resolve(task))
@@ -675,7 +676,10 @@ test('runtime: a failed bound helper gets its starter one notice; an unbound or 
   end({ id: 'S-c', parentSessionId: 'S-lead', stopReason: 'error' })
   end({ id: 'S-c', parentSessionId: 'S-lead', stopReason: 'aborted' })
   await new Promise(resolve => setTimeout(resolve, 20))
-  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [CHILD_FAILED_KIND])
+  const notices = await step(f, 'S-lead')
+  assert.deepEqual(notices.map(m => m.source.kind), [CHILD_FAILED_KIND])
+  assert.match(JSON.stringify(notices), /helper commander \(task/)
+  assert.doesNotMatch(JSON.stringify(notices), /S-c/)
 })
 
 test('storedShellCalls pairs stored shell calls with their appended results and reads a failed exit', () => {

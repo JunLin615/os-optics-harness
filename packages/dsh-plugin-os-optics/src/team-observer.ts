@@ -2238,14 +2238,10 @@ export class TeamObserver {
     if (binding === null) return
     // A helper that stopped because the user stopped its design tree leaves no mandate to resume.
     const parent = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(info.parentSessionId)
-    if (this.stopped(parent === undefined ? info.parentSessionId : this.rootOf(parent))) return
-    const helper = this.service<{ get(id: string): LiveAgent | undefined }>('agents')?.get(info.id)
-    let name = info.id
-    try {
-      if (helper !== undefined) {
-        name = this.service<{ namesOf(agent: unknown): { self: string } }>('subagents')?.namesOf(helper).self ?? name
-      }
-    } catch { /* keep the id */ }
+    const root = parent === undefined ? info.parentSessionId : this.rootOf(parent)
+    if (this.stopped(root)) return
+    // The runtime has let go of the helper by now, so only the catalog still knows the name the team uses for it.
+    const name = (await this.descendants(root)).find(entry => entry.id === info.id)?.path ?? info.id
     const message = noticeMessage(CHILD_FAILED_KIND, `Helper ${name} stopped (${info.stopReason})`,
       binding.task !== undefined && !this.policy.task_persistence
         ? `Helper ${name} stopped. Keep its evidence and close task ${binding.task} without a successor.`
