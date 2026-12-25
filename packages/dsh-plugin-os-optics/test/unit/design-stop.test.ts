@@ -302,15 +302,19 @@ test('a Viewer that is open keeps running however it was started; a command that
     ['kit', 'bash', 'os-optics-kit view run --no-open', page, false],
     ['quiet', 'bash', 'cd lens && os-optics-kit view run > view.log 2>&1', '', false],
     ['windows', 'pwsh', '& "C:\\kit\\os-optics-kit.exe" view run', '', false],
+    ['variable', 'bash', 'K="uv run os-optics-kit"; $K view run > view.log', '', false],
+    ['windows-variable', 'pwsh', "$kit = 'C:\\kit\\os-optics-kit.exe'; & $kit view run", '', false],
+    ['demo', 'bash', 'os-optics-kit live demo --no-open', '{"status":"READY","url":"http://127.0.0.1:40125/"}', false],
+    ['live-run', 'bash', 'os-optics-kit live run p.json --out-dir r', '', true],
     ['engine', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', '{"view_kind": "optical", "url": "http://127.0.0.1:40124/x/"}', false],
     ['calculating', 'bash', 'os-optics project run p.json --out-dir r && os-optics view r', 'running', true],
     ['other-url', 'bash', 'python serve.py', page, true],
     ['named', 'bash', 'grep -r "os-optics-kit view" .', '', true],
   ]
   const rt = runtime()
-  Object.assign(rt.agent('lead').session, { readEvents: async (from = 0) => rows.flatMap(([id, , command]) => [
+  Object.assign(rt.agent('lead').session, { readEvents: async (from = 0) => rows.flatMap(([id, kind, command]) => [
     { type: 'tool/call', data: { callId: id, arguments: JSON.stringify({ command }) } },
-    { type: 'job/registered', data: { jobId: id, toolCall: { callId: id } } },
+    { type: 'job/registered', data: { jobId: id, kind, toolCall: { callId: id } } },
   ]).slice(from) })
   const killed: string[] = []
   await stopDesign({ ...rt.deps, jobs: {

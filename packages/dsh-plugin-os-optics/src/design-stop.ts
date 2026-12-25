@@ -37,12 +37,13 @@
  */
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { MAX_TOKENS, commandText, programArgs, segments, tokenize } from './command-line.ts'
+import { programArgs } from './command-line.ts'
 import { writeJsonAtomic } from './import-files.ts'
 import {
   DESIGN_STOP_MAX_ROWS, DESIGN_STOP_PATH, DESIGN_STOP_SCHEMA, STOP_OUTCOMES, parseDesignStopRequest,
   type DesignHelper, type DesignStatusAnswer, type DesignStopAnswer, type DesignStopError, type StopOutcome, type StopRow,
 } from './design-stop-contract.ts'
+import { textLines } from './team-control/shell-rules.ts'
 
 /** How long a stop waits for the stopped agents to end before it answers (`stopping` past it). */
 export const STOP_SETTLE_MS = 5000
@@ -367,8 +368,8 @@ interface OrdinaryJob {
   readonly kind: string
   /** Its call has ended while it still runs: the shell tool moved it to the background. */
   moved: boolean
-  /** Whether it shows a Viewer now (see {@link showsViewer}); `maybe`: once its output has the page's address. */
-  viewer: 'yes' | 'maybe' | 'no'
+  /** Whether it shows a Viewer now (see {@link showsViewer}); `maybe`: once its output has the page's address. Absent: not looked at. */
+  viewer?: 'yes' | 'maybe' | 'no'
 }
 /** What was read of one Session's log so far, so that a status every two seconds reads only what was added since. */
 interface ShellLog {
@@ -396,7 +397,7 @@ function noteEvent(log: ShellLog, { type, data, surfaceOp }: LogEvent): void {
       const args = JSON.parse(text) as { command?: unknown; run_in_background?: unknown } | null
       if (args?.run_in_background === true) return
       const command = String(args?.command ?? '')
-      const ordinary: OrdinaryJob = { command, kind: String(job.kind ?? 'bash'), moved: false, viewer: viewerIn(command, job.kind === 'pwsh') }
+      const ordinary: OrdinaryJob = { command, kind: String(job.kind ?? 'bash'), moved: false }
       log.jobs.set(job.jobId, ordinary)
       log.waiting.set(job.toolCall!.callId, ordinary)
     } catch { /* not known: left alone */ }
@@ -434,13 +435,15 @@ async function ordinaryJobs(session: StopAgent['session']): Promise<ReadonlyMap<
 }
 
 /**
- * Whether a command line opens a Viewer: the Kit's or the Engine's `view` serves its page until it is stopped, and says
- * the page's address once it is up. An agent often starts it as an ordinary call.
+ * Whether a command line opens a Viewer: the Kit's or the Engine's `view`, and the Kit's `live demo`, serve their page until
+ * they are stopped, and say the page's address once it is up. An agent often starts it as an ordinary call.
  */
-function viewerIn(command: string, pwsh: boolean): OrdinaryJob['viewer'] {
-  const { tokens, truncated } = tokenize(commandText(command, pwsh), MAX_TOKENS)
-  const commands = segments(tokens, truncated).map(s => s.words)
-  const views = (words: string[]): boolean => (programArgs(words, 'os_optics_kit') ?? programArgs(words, 'os_optics'))?.[0] === 'view'
+function viewerIn(command: string, pwsh: boolean): 'yes' | 'maybe' | 'no' {
+  const commands = [...textLines(command, pwsh)]
+  const views = (words: readonly string[]): boolean => {
+    const [name, sub] = programArgs(words, 'os_optics_kit') ?? programArgs(words, 'os_optics') ?? []
+    return name === 'view' || (name === 'live' && sub === 'demo')
+  }
   if (!commands.some(views)) return 'no'
   // Nothing but the Viewer: its output may go to a file.
   return commands.every(words => views(words) || words[0] === 'cd') ? 'yes' : 'maybe'
@@ -448,6 +451,7 @@ function viewerIn(command: string, pwsh: boolean): OrdinaryJob['viewer'] {
 
 /** Whether a job shows a Viewer now. */
 function showsViewer(deps: StopDeps, id: string, owner: string, job: OrdinaryJob): boolean {
+  job.viewer ??= viewerIn(job.command, job.kind === 'pwsh')
   if (job.viewer === 'maybe') {
     try {
       if (/"url": ?"http:\/\//.test((deps.jobs?.readAt?.(id, 0, owner).chunks ?? []).map(c => c.text).join(''))) job.viewer = 'yes'
