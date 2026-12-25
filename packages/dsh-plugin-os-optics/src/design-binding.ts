@@ -1075,6 +1075,14 @@ export function lostMessage(binding: DesignBinding): string {
 export interface RequirementFields { readonly name: string; readonly statement: string }
 type DesignRegistrar = (agent: AgentRef, fields?: RequirementFields) => Promise<DesignBinding | undefined>
 
+/** What tells one version of a file from the next (each write replaces the file), or undefined without one. */
+function fileStamp(file: string): string | undefined {
+  try {
+    const { ino, mtimeMs, size } = statSync(file)
+    return `${ino} ${mtimeMs} ${size}`
+  } catch { return undefined }
+}
+
 /** The Host's design bindings, by Session id. */
 export class DesignBindings {
   private readonly own = new Map<string, DesignBinding>()
@@ -1095,6 +1103,11 @@ export class DesignBindings {
   private readonly ownMode = new Set<string>()
   /** The conversations that must choose a requirement (`PendingChoice`, by their lead's Session id). */
   private readonly choices = new Map<string, PendingChoice>()
+  /** What this process recorded, by Session id. The rest is the file's: another Host on the same data folder (a
+   *  headless run beside the workbench) writes it too. */
+  private readonly mine = { own: new Set<string>(), holds: new Set<string>(), choices: new Set<string>() }
+  /** The file as it was last read (`fileStamp`). */
+  private stamp: string | undefined
 
   /** How working folders are seeded and linked. */
   useWorkingCopies(options: WorkingCopyOptions): this { this.copies = options; return this }
@@ -1114,25 +1127,44 @@ export class DesignBindings {
     this.holds.clear()
     this.ownMode.clear()
     this.choices.clear()
+    for (const ids of Object.values(this.mine)) ids.clear()
+    this.stamp = undefined
     this.file = options.dataDir === undefined ? undefined : join(options.dataDir, ...BINDINGS_FILE)
-    if (this.file !== undefined) this.load(this.file)
+    this.refresh()
     return this
+  }
+
+  /** Take over what another Host wrote to the file since it was last read; what this process recorded stands. */
+  private refresh(): void {
+    if (this.file === undefined) return
+    const stamp = fileStamp(this.file)
+    if (stamp === undefined || stamp === this.stamp) return
+    this.stamp = stamp
+    this.load(this.file)
   }
 
   private load(file: string): void {
     let text: string
-    try { text = readFileSync(file, 'utf8') } catch { return }
+    try { text = readFileSync(file, 'utf8') } catch { this.stamp = undefined; return }
     let doc: unknown
     try { doc = JSON.parse(text) } catch { doc = undefined }
     const sessions = (doc as { schema?: unknown; sessions?: unknown } | undefined)
     if (sessions?.schema !== BINDINGS_SCHEMA || sessions.sessions === null || typeof sessions.sessions !== 'object') {
       // Keep what cannot be read beside the file before the next write replaces it.
       try { copyFileSync(file, `${file}.unreadable`) } catch { /* best effort */ }
-      this.options.warn?.(`os-optics design binding: ${file} is not a bindings file; starting empty`)
+      this.options.warn?.(`os-optics design binding: ${file} is not a bindings file; ${this.own.size === 0 ? 'starting empty' : 'keeping what is known'}`)
       return
     }
+    for (const id of this.own.keys()) if (!this.mine.own.has(id)) { this.own.delete(id); this.last.delete(id) }
+    for (const id of this.holds.keys()) if (!this.mine.holds.has(id)) this.holds.delete(id)
+    for (const id of this.choices.keys()) if (!this.mine.choices.has(id)) this.choices.delete(id)
     for (const [id, binding] of Object.entries(sessions.sessions as Record<string, unknown>)) {
       if (!isBinding(binding)) continue
+      if (this.mine.own.has(id)) {
+        // The conversation was bound again in the other Host after this one bound it: the later binding counts.
+        if (!(binding.bound_at > (this.own.get(id)?.bound_at ?? binding.bound_at))) continue
+        this.mine.own.delete(id)
+      }
       // A folder outside its workspace is never used: it is computed again from the registration.
       const { dir, ...rest } = binding
       this.own.set(id, dir === undefined || inside(binding.workspace, dir) ? binding : rest)
@@ -1141,17 +1173,19 @@ export class DesignBindings {
     // to now is the only one known).
     const last = (doc as { last?: unknown }).last
     for (const [id, rows] of Object.entries(last !== null && typeof last === 'object' && !Array.isArray(last) ? last as Record<string, unknown> : {})) {
+      if (this.mine.own.has(id)) continue
       for (const row of Array.isArray(rows) ? rows as { workspace?: unknown; design?: unknown; solution?: unknown }[] : []) {
         if (row !== null && typeof row === 'object' && typeof row.workspace === 'string' && typeof row.design === 'string' && typeof row.solution === 'string') {
           this.remember(id, { workspace: row.workspace, design: row.design, variant: row.solution })
         }
       }
     }
-    for (const [id, binding] of this.own) if (binding.origin !== 'inherited') this.remember(id, binding)
+    for (const [id, binding] of this.own) if (!this.mine.own.has(id) && binding.origin !== 'inherited') this.remember(id, binding)
     // The Sessions held read-only and the conversations whose person chose their own mode (absent in earlier files).
     const sandbox = (doc as { sandbox?: { holds?: unknown; own_mode?: unknown } }).sandbox
     const holds = sandbox?.holds
     for (const [id, hold] of Object.entries(holds !== null && typeof holds === 'object' && !Array.isArray(holds) ? holds as Record<string, unknown> : {})) {
+      if (this.mine.holds.has(id)) continue
       const row = hold as { root?: unknown; before?: unknown } | null
       if (row !== null && typeof row === 'object' && typeof row.root === 'string' && (row.before === null || isSandboxMode(row.before))) {
         this.holds.set(id, { root: row.root, before: row.before })
@@ -1161,6 +1195,7 @@ export class DesignBindings {
     // The choices still pending (absent in earlier files).
     const choices = (doc as { choices?: unknown }).choices
     for (const [root, value] of Object.entries(choices !== null && typeof choices === 'object' && !Array.isArray(choices) ? choices as Record<string, unknown> : {})) {
+      if (this.mine.choices.has(root)) continue
       const row = value as { refusals?: unknown; mode?: unknown } | null
       if (row === null || typeof row !== 'object' || !Number.isSafeInteger(row.refusals) || (row.refusals as number) < 0 || this.own.has(root)) continue
       const mode = row.mode === 'autonomous' || row.mode === 'user-directed' ? row.mode : undefined
@@ -1175,12 +1210,15 @@ export class DesignBindings {
   noteChoice(root: string, choice: PendingChoice): void {
     const before = this.choices.get(root)
     this.choices.set(root, choice)
+    this.mine.choices.add(root)
     if (before?.refusals !== choice.refusals || before.mode !== choice.mode) this.save()
   }
 
   /** Forget a conversation's pending choice (it is made); persisted. */
   settleChoice(root: string): void {
-    if (this.choices.delete(root)) this.save()
+    if (!this.choices.delete(root)) return
+    this.mine.choices.add(root)
+    this.save()
   }
 
   /** The plugin's read-only hold of a Session, if it has one. */
@@ -1192,12 +1230,15 @@ export class DesignBindings {
   /** Record that the plugin switched a Session to read-only (persisted). */
   hold(sessionId: string, hold: SandboxHold): void {
     this.holds.set(sessionId, hold)
+    this.mine.holds.add(sessionId)
     this.save()
   }
 
   /** Forget a Session's hold (restored, or its mode changed by the person); persisted. */
   release(sessionId: string): void {
-    if (this.holds.delete(sessionId)) this.save()
+    if (!this.holds.delete(sessionId)) return
+    this.mine.holds.add(sessionId)
+    this.save()
   }
 
   /** Whether the person chose this conversation's mode over the plugin's read-only (it is not switched again). */
@@ -1230,6 +1271,7 @@ export class DesignBindings {
 
   private save(): void {
     if (this.file === undefined) return
+    this.refresh()
     try {
       const last = Object.fromEntries([...this.last].map(([id, rows]) => [id, [...rows].map(([slot, solution]) => {
         const [workspace = '', design = ''] = slot.split('\n')
@@ -1294,6 +1336,7 @@ export class DesignBindings {
     const filled: DesignBinding = binding.dir === dir ? binding : { ...binding, dir }
     if (filled !== binding && this.own.get(id) === binding) {
       this.own.set(id, filled)
+      this.mine.own.add(id)
       this.save()
     }
     this.checked.set(id, filled)
@@ -1329,6 +1372,7 @@ export class DesignBindings {
    * it. Same-conversation helpers never take over their lead. Derived from the stored bindings only.
    */
   async takenOver(sessionId: string): Promise<TakeOver | undefined> {
+    this.refresh()
     const mine = this.bindingFor(sessionId)
     if (mine === undefined) return undefined
     const candidates = [...this.own].filter(([id, other]) => id !== sessionId && (other.origin === 'user' || other.origin === 'agent')
@@ -1455,18 +1499,27 @@ export class DesignBindings {
 
   /** Record a Session's own binding (persisted). */
   bind(sessionId: string, binding: DesignBinding): void {
+    this.refresh()
     this.own.set(sessionId, binding)
+    this.mine.own.add(sessionId)
+    this.mine.choices.add(sessionId) // settled by the caller, which still asks what was pending
     if (binding.origin !== 'inherited') this.remember(sessionId, binding)
     // Helpers below it that hold a variant of another design are stale now: they follow this binding again.
     for (const [id, own] of [...this.own]) {
-      if (id !== sessionId && !sameDesign(own, binding) && this.descendsFrom(id, sessionId)) this.own.delete(id)
+      if (id !== sessionId && !sameDesign(own, binding) && this.descendsFrom(id, sessionId)) {
+        this.own.delete(id)
+        this.mine.own.add(id)
+      }
     }
     this.resolved.add(sessionId)
     this.save()
   }
 
   /** Every Session with a binding of its own. */
-  entries(): IterableIterator<[string, DesignBinding]> { return this.own.entries() }
+  entries(): IterableIterator<[string, DesignBinding]> {
+    this.refresh()
+    return this.own.entries()
+  }
 
   /** `<workspace>/.os-optics/designs/<id>`. */
   designDirOf(binding: DesignBinding): string { return designDir(binding.workspace, binding.design) }

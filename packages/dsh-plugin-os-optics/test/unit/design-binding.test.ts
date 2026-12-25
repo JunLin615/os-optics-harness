@@ -165,6 +165,38 @@ test('bindings persist atomically in the data folder; without one they live in m
   assert.equal(warnings.length, 1)
 })
 
+test('two Hosts on one data folder (a headless run beside the workbench) keep each other\'s bindings', async () => {
+  const data = tmp()
+  const at = (minute: number, design = 'd-000000000001'): DesignBinding => ({ workspace: '/w/ws', design, origin: 'agent',
+    bound_at: `2026-12-17T12:0${minute}:00.000Z` })
+  const workbench = new DesignBindings().configure({ dataDir: data })
+  workbench.bind('S-web', at(0))
+  workbench.hold('S-held', { root: 'S-held', before: null })
+  const headless = new DesignBindings().configure({ dataDir: data })
+  workbench.bind('S-web-2', at(1, 'd-000000000002'))
+  headless.bind('S-task', at(2, 'd-000000000003'))
+  headless.noteChoice('S-choice', { refusals: 1, mode: 'autonomous' })
+  workbench.release('S-held')
+  workbench.bind('S-web-3', at(3, 'd-000000000004'))
+  headless.keepOwnMode('S-own')
+  const restarted = new DesignBindings().configure({ dataDir: data })
+  for (const store of [workbench, headless, restarted]) {
+    assert.deepEqual([...store.entries()].map(([id]) => id).sort(), ['S-task', 'S-web', 'S-web-2', 'S-web-3'])
+  }
+  assert.equal(restarted.lastSolution('S-task', '/w/ws', 'd-000000000003'), 'main')
+  assert.deepEqual(restarted.choiceOf('S-choice'), { refusals: 1, mode: 'autonomous' })
+  assert.deepEqual(restarted.heldSessions(), [])
+  assert.equal(restarted.ownModeOf('S-own'), true)
+  // The headless run continues the workbench's solution: the workbench knows it at its next write.
+  assert.equal(await workbench.takenOver('S-web'), undefined)
+  headless.bind('S-task', at(4))
+  assert.equal((await workbench.takenOver('S-web'))?.root, 'S-task')
+  // A conversation bound again in the other Host: the later binding counts in both.
+  headless.bind('S-web', at(5, 'd-000000000002'))
+  workbench.bind('S-web-3', at(6, 'd-000000000004'))
+  for (const store of [workbench, headless]) assert.equal(new Map(store.entries()).get('S-web')?.design, 'd-000000000002')
+})
+
 test('lineage: a helper follows its lead (and its solution); rewind copies, side keeps the requirement and solution; cold Sessions through stat', async () => {
   const headers: Record<string, HeaderLike> = {
     'S-lead': { id: 'S-lead' },
