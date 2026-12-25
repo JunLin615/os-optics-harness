@@ -73,3 +73,12 @@ test('a request that vLLM finds too long shortens the conversation and goes on',
   assert.equal(result.requests.filter(row => row.classification === 'overflow').length, 1)
   assert.deepEqual(compactions(result.trace), [undefined])
 })
+
+test('a turn that repeats its calls ends with the cause', async t => {
+  const { run } = await fixture(t, { patch: local })
+  const loop = await run(scriptMarker({ steps: [[sh('echo again')]], repeat: true }))
+  assert.equal(loop.code, 1)
+  assert.deepEqual(ends(loop.trace), ['REPEATED_CALLS'])
+  assert.ok(loop.requests.length < 20, String(loop.requests.length))
+  assert.match(loop.stderr, /repeated the same calls \(last: (?:bash|pwsh)\)/)
+})

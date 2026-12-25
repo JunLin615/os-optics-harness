@@ -47,6 +47,7 @@ const CASES: readonly [string, RawFailure, FailureClass, { host?: string; env?: 
   ['a local server that is not running, on a computer with a proxy', { causes: [{ code: 'ECONNREFUSED' }] }, 'unreachable', { host: '127.0.0.1', env: { HTTPS_PROXY: 'http://proxy:3128' } }],
   ['a prompt longer than the context', { code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: "This model's maximum context length is 4096 tokens." }, 'context'],
   ['a web page answering a model request', { code: 'TRANSPORT', message: 'Stream ended without finish_reason' }, 'cut-off'],
+  ['a model that repeats its calls', { code: 'REPEATED_CALLS', message: 'The model repeated the same calls' }, 'repeats'],
   ['a connection dropped in the middle of an answer', { code: 'TRANSPORT', message: 'terminated' }, 'cut-off'],
   ['no balance', { code: 'HTTP_402' }, 'rate-limit'],
   // A failed turn keeps its code and message, not its status.
