@@ -437,7 +437,7 @@ test('the app shows the startup window right after the lock and before the slow 
     assert.ok(at > shown, `the window is shown before ${slow}`)
   }
   assert.equal((start.slice(0, shown).match(/\bawait\b/gu) ?? []).length, 0, 'nothing is awaited before the window shows')
-  assert.match(start, /focusPrimaryWindow = \(\): void => \{ startupFeedback\?\.focus\(\) \}/u, 'a second launch during the start focuses it')
+  assert.match(start, /focusPrimaryWindow = \(\): void => \{\n[^}]*startupFeedback\?\.focus\(\)\n/u, 'a second launch during the start focuses it')
   assert.match(start, /app\.on\('before-quit', noteStartupQuit\)/u, 'a quit during the start is noted')
   assert.match(start, /if \(startupFeedback\?\.importing\(osoImportNotice\(osoLanguage, progress\.action\)\) === true\) return/u)
   assert.match(main, /startupTiming\.mark\('login-shell-read'\)\n {2}if \(startupQuitRequested\) return/u, 'a quit ends the start after the login shell')
