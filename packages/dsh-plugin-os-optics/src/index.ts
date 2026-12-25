@@ -58,7 +58,7 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   installConnectionTest(ctx as unknown as ConnectionHostContext, process.env, (result) => { passes.record(result) })
   installDefaultModel(ctx as unknown as DefaultModelHostContext, passes)
   // In-app import of an older OS Optics folder: request, status, continuation of older conversations, undo.
-  installImport(ctx as unknown as ImportHostContext, process.env)
+  installImport(ctx as unknown as ImportHostContext, process.env, designBindings)
   // Product identity (name, version, runtime, default workspace) for the client's brand surfaces.
   installProductInfo(ctx as unknown as ProductInfoHostContext, process.env)
   // The system's memory, for the workbench's low-memory notice.

@@ -29,6 +29,7 @@ import {
   carriesConversations, importIds, importedWorkspace, latestRecord, needsModelRepair, readContinued, readImport, readJournal,
   writeContinued, writeJournal, writeJsonAtomic, type ImportRecord, type Journal,
 } from './import-files.ts'
+import { carryBinding, type BindingStore } from './import-bindings.ts'
 import {
   NOT_ORDINARY, SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, summarizeReport, type UndoModelRepair,
 } from './import-contract.ts'
@@ -112,6 +113,8 @@ export interface ContinueRuntime {
   readonly agentDefaultModel?: () => AgentDefaultModelFace | undefined
   /** The model routes, resolved when they are used (after an undo: which routes are gone). */
   readonly llm?: () => LlmFace | undefined
+  /** The conversations' requirements and solutions: a continued one keeps its original's (import-bindings.ts). */
+  readonly bindings?: BindingStore
   readonly warn?: (message: string) => void
 }
 
@@ -313,6 +316,8 @@ export async function continueOne(
       save()
     }
     try {
+      // Before the child exists: the runtime asks for its binding as soon as it opens it.
+      if (rt.bindings !== undefined) carryBinding(rt.bindings, record, original, child, workspace)
       if (await exists(rt, child)) {
         await ensureDirectory(rt, child, workspace)
       } else if (await forkInto(rt, original, child, workspace) === 'empty') {

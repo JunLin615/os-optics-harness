@@ -9,6 +9,7 @@ import {
 } from '../../src/import-continue.ts'
 import { readImport } from '../../src/import-files.ts'
 import { readJournal, statusView, writeJournal } from '../../src/import-files.ts'
+import { DesignBindings } from '../../src/design-binding.ts'
 import { Continuer } from '../../src/import-routes.ts'
 
 const ev = (seq: number, type: string, surfaceOp?: string, data?: unknown): EventFace => ({ seq, type, ...(surfaceOp === undefined ? {} : { surfaceOp }), ...(data === undefined ? {} : { data }) })
@@ -548,4 +549,48 @@ test('Host wiring: the session controller that starts after the continuation is 
   assert.equal(f.log.some(l => l.startsWith('fork')), false, 'no second copy')
   assert.ok(f.log.includes('resolve session-kid1'), 'repaired through the controller that arrived later')
   assert.deepEqual(warnings, [])
+})
+
+/** The files OS Optics 1.2.0 wrote for a bound conversation (shortened; `<older>` stands for its data folder). */
+function boundIn120(older: string, workspace: string, session: string, design: string, rows: Record<string, unknown> = {}) {
+  const store = join(workspace, '.os-optics', 'designs', design)
+  mkdirSync(store, { recursive: true })
+  writeFileSync(join(store, 'design.json'), JSON.stringify({ schema: 'os-optics.design', v: 1, id: design, title: 'Beam expander 780',
+    spec: 'Beam expander for 780 nm.', name: 'Beam expander 780', requirement: 'Beam expander for 780 nm.',
+    created_at: '2026-12-24T23:15:22.647Z', updated_at: '2026-12-24T23:15:22.647Z', created_by: { root: session }, source: null,
+    workdir: `designs/${design}` }))
+  mkdirSync(join(older, 'oso', 'designs'), { recursive: true })
+  return { ...rows, [session]: { workspace, design, variant: 'wide', base: '57c0c843be6b', origin: 'agent',
+    bound_at: '2026-12-24T23:16:34.549Z', dir: join(workspace, 'designs', design, 'wide') } }
+}
+
+test('a continued conversation goes on with its requirement and solution in the imported workspace', async (t) => {
+  const f = fakeRuntime()
+  const s = setup(t, ['session-a1', 'session-b2', 'session-c3'])
+  const old = join(s.root, 'older')
+  const project = join(s.root, 'project two')
+  let sessions = boundIn120(old, s.older, 'session-a1', 'd-6b9456e624ae')
+  sessions = boundIn120(old, s.older, 'session-c3', 'd-aaaaaaaaaaaa', sessions)
+  sessions = boundIn120(old, project, 'session-e5', 'd-3f16d680b9c0', sessions)
+  writeFileSync(join(old, 'oso', 'designs', 'bindings.json'), JSON.stringify({ schema: 'os-optics.design-bindings', v: 1, sessions, last: {} }))
+  // The launcher put the older design tree in place; it kept one requirement aside.
+  boundIn120(old, s.ws, 'session-a1', 'd-6b9456e624ae')
+  writeFileSync(join(s.dir, 'report.json'), JSON.stringify({ carry_conversations: true, source: old,
+    workspace_list: { workspace: s.ws, older_workspace: s.older }, sessions: [{ id: 'session-a1' }, { id: 'session-b2' }, { id: 'session-c3' }],
+    sessions_elsewhere: [{ id: 'session-e5', cwd: project, listed: true }] }))
+  for (const id of ['session-a1', 'session-b2', 'session-c3']) f.addOriginal(id, s.older, turn)
+  const store = new DesignBindings().configure({ dataDir: s.data })
+  const continuer = new Continuer({ dataDir: s.data, shell: 'portable' })
+  continuer.attach({ ...f.rt, bindings: store })
+  await continuer.run(async () => undefined)
+  const children = JSON.parse(readFileSync(join(s.dir, 'continued.json'), 'utf8')) as Record<string, string>
+  const kept = new DesignBindings().configure({ dataDir: s.data })  // as the next start reads it
+  const bound = kept.bindingFor(children['session-a1']!)
+  assert.equal(bound?.workspace, s.ws)
+  assert.equal(bound.design, 'd-6b9456e624ae')
+  assert.equal(bound.variant, 'wide')
+  assert.equal(bound.dir, join(s.ws, 'designs', 'd-6b9456e624ae', 'wide'))
+  assert.equal(kept.bindingFor(children['session-b2']!), undefined, 'it had none')
+  assert.equal(kept.bindingFor(children['session-c3']!), undefined, 'its requirement is not in this workspace')
+  assert.equal(kept.bindingFor('session-e5')?.dir, join(project, 'designs', 'd-3f16d680b9c0', 'wide'), 'another folder stays where it is')
 })

@@ -20,13 +20,14 @@ import {
   type ImportLang, type RequestAnswer,
 } from './import-contract.ts'
 import {
-  cancelPending, importEnv, latestRecord, preflight, statusView, undoableImport, writeImportRequest, writeRollbackRequest,
-  type ImportEnv,
+  cancelPending, importEnv, importedWorkspace, latestRecord, preflight, statusView, undoableImport, writeImportRequest,
+  writeRollbackRequest, type ImportEnv,
 } from './import-files.ts'
 import {
   continueImport, needsContinuation, needsTidy, repairModelsAfterUndo, tidyAfterUndo,
   type AgentDefaultModelFace, type ContinueRuntime, type LlmFace, type SessionControllerFace,
 } from './import-continue.ts'
+import { carryBindingsElsewhere, type BindingStore } from './import-bindings.ts'
 import { needsModelRepair } from './import-files.ts'
 
 /**
@@ -144,6 +145,13 @@ export class Continuer {
     const record = latestRecord(dataDir)
     if (record === undefined) return undefined
     const key = `${record.id}:${record.status?.action ?? ''}`
+    const store = this.runtime.bindings
+    if (store !== undefined && record.status?.action === 'import' && record.status.state === 'done' && !this.attempted.has(`${key}:bindings`)) {
+      this.attempted.add(`${key}:bindings`)
+      void this.run(async () => { carryBindingsElsewhere(store, record, importedWorkspace(dataDir, record)) }).catch((error: unknown) => {
+        this.warn(`os-optics import: the requirements of the conversations of other folders were not carried: ${String(error)}`)
+      })
+    }
     if (needsContinuation(dataDir)) {
       if (this.attempted.has(key)) return undefined
       this.attempted.add(key)
@@ -176,9 +184,10 @@ export class Continuer {
  * Register the import routes, and the continuation once the session runtime is reachable.
  * @param ctx - the plugin's Host context.
  * @param env - the Host environment.
+ * @param bindings - the conversations' requirements and solutions.
  * @returns the continuation service (tests drive it).
  */
-export function installImport(ctx: ImportHostContext, env: Readonly<Record<string, string | undefined>> = process.env): Continuer {
+export function installImport(ctx: ImportHostContext, env: Readonly<Record<string, string | undefined>> = process.env, bindings?: BindingStore): Continuer {
   const ienv = importEnv(env)
   const warn = (message: string): void => { ctx.logger?.warn(message) }
   const continuer = new Continuer(ienv, warn)
@@ -208,6 +217,7 @@ export function installImport(ctx: ImportHostContext, env: Readonly<Record<strin
         sessionController: () => late.wait(CONTROLLER_WAIT_MS),
         agentDefaultModel: () => defaultModel.current,
         llm: () => llm.current,
+        ...(bindings === undefined ? {} : { bindings }),
         warn,
       })
       return () => { continuer.attach(undefined) }
