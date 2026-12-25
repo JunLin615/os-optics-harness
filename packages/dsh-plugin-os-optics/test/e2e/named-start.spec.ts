@@ -97,6 +97,7 @@ test('a named start opens that workspace once and leaves every other page where 
   const row = page.locator(`[data-row-key="workspace:${b.workspaceId}"]`)
   await row.hover()
   await page.locator(`button[aria-label="New session in ${b.name}"]`).click()
+  await expect(workbench(page)).not.toHaveAttribute('data-session-id', latest) // the page showed B before the click too
   await expect(page.locator('[data-os-optics-context]')).toHaveAttribute('title', new RegExp(`${b.name}$`))
   const blank = (await workbench(page).getAttribute('data-session-id'))!
   expect([older, latest]).not.toContain(blank)
