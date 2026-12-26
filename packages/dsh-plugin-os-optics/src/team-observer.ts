@@ -2454,7 +2454,8 @@ export class TeamObserver {
    * appeared. The lead then has the facts before it writes its final answer. Never throws.
    */
   async coverageCheck(agent: LiveAgent, abort: AbortSignal | undefined): Promise<void> {
-    if (!this.policy.host_guard || !this.required.length || abort?.aborted === true) return
+    const cancelled = (): boolean => abort?.aborted === true
+    if (!this.policy.host_guard || !this.required.length || cancelled()) return
     if (isSubagent(agent.session.header)) return
     const root = agent.id
     const state = await this.state(root)
@@ -2471,7 +2472,7 @@ export class TeamObserver {
     if (await this.waiting(root)) return
     state.coverageDirty = false
     const rows = await this.reviewRows(agent)
-    if (rows === null || abort?.aborted === true) return
+    if (rows === null || cancelled()) return
     const entries = this.coverageOf(state, rows, root, bound)
     const summary = coverageSummary(entries)
     const told = this.coverageTold.get(root)
