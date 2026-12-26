@@ -14,6 +14,7 @@ import {
 } from '../../src/team-observer.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import {
+  COVERAGE_KIND, MAX_COVERAGE_NOTICES, coverageNews, coverageReport, coverageSummary, coverageText,
   DELIVERY_KIND, MAX_DELIVERY_CHECKS, deliveryDecision, deliverySummary, reviewCoverage, startedText, statesUnreviewed, summaryAttempted, surfaceText,
   teamsSwitchedOff, type DeliveryFacts,
 } from '../../src/delivery-review.ts'
@@ -1960,6 +1961,206 @@ test('review coverage (pure): with the Kit\'s Project-change count, commits that
     assert.deepEqual(old.gaps, ['2 design commit(s) after optical review R1'], JSON.stringify(over))
     assert.deepEqual(old.records, [], JSON.stringify(over))
   }
+})
+
+// ---- review coverage before the final answer (harness#163, kit#229 item 4)
+
+const BASIS = { branch: null, node: 'n-0a1b2c', project_hash: 'osc1:reviewed' }
+
+test('coverage report (pure): later changes sorted into prescription, criterion, record-only and side-study changes', () => {
+  const rows = [
+    kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 90, project_changes_since_start: 87 }),
+    kitRow('R2', 'optical', { basis: BASIS, commits_since_start: 10, project_changes_since_start: 7 }),
+    kitRow('R3', 'mission', { basis: BASIS, commits_since_start: 2, project_changes_since_start: 0,
+                              mandate_changes_since_start: 2, mandate_changes: ['L7', 'L9'] }),
+  ]
+  const studies = new Map([['R2', 2]])
+  const entries = coverageReport(rows, 'S-lead', new Set(), undefined, ['optical', 'mission'], id => studies.get(id))
+  assert.deepEqual(entries.map(e => [e.kind, e.review, e.solution, e.node, e.covers, e.prescription, e.criteria, e.records, e.studies]), [
+    ['optical', 'R2', 'main', 'n-0a1b2c', false, 7, 0, 3, 2],
+    ['mission', 'R3', 'main', 'n-0a1b2c', false, 0, 2, 2, undefined],
+  ])
+  assert.deepEqual(entries[1]!.criteriaIds, ['L7', 'L9'])
+  // The summary names classes, never counts: one more commit of a class already named is no news.
+  const summary = coverageSummary(entries)
+  assert.equal(summary, 'Review coverage: optical R2 stale (prescription, records, side studies); mission R3 stale (criteria, records)')
+  const more = coverageReport(rows.map(r => r.id === 'R2' ? { ...r, commits_since_start: 12, project_changes_since_start: 9 } : r),
+                              'S-lead', new Set(), undefined, ['optical', 'mission'], id => studies.get(id))
+  assert.equal(coverageSummary(more), summary)
+  const text = coverageText(entries, true)
+  assert.match(text, /optical review R2 reviewed solution main at node n-0a1b2c\. After it: 7 prescription change\(s\) \(the Project changed\), so it does not cover the newest version\./)
+  assert.match(text, /mission review R3 reviewed solution main at node n-0a1b2c\. After it: 2 criterion change\(s\) \(L7, L9\)/)
+  assert.match(text, /Record-only edits after it: 3 commit\(s\) that kept the reviewed Project/)
+  assert.match(text, /Side studies after it: 2 study run\(s\)/)
+  assert.match(text, /Write one final answer with this in it/)
+  assert.match(text, /`os-optics-kit team review start optical` and `os-optics-kit team review start mission`/)
+  assert.doesNotMatch(coverageText(entries, false), /team review start/, 'a recorded decision or Agent Teams off: nothing offered')
+  assert.doesNotMatch(text, /R1/, 'the newest review of a kind is described, not the one it superseded')
+
+  // Covering reviews: record-only edits and side studies do not stale them, and are still news for the answer.
+  const kept = [kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 2, project_changes_since_start: 0 }), kitRow('R2', 'mission', { basis: BASIS })]
+  const keptEntries = coverageReport(kept, 'S-lead', new Set(), undefined, ['optical', 'mission'], id => (id === 'R2' ? 1 : 0))
+  assert.equal(coverageSummary(keptEntries), 'Review coverage: optical R1 covers (records); mission R2 covers (side studies)')
+  assert.match(coverageText(keptEntries, true), /optical review R1 reviewed solution main at node n-0a1b2c and covers the design as it stands\./)
+  assert.doesNotMatch(coverageText(keptEntries, true), /team review start/, 'nothing to review again')
+  assert.equal(coverageNews(keptEntries), true)
+  const quiet = coverageReport([kitRow('R1', 'optical', { basis: BASIS }), kitRow('R2', 'mission', { basis: BASIS })], 'S-lead', new Set(), undefined,
+                               ['optical', 'mission'], () => 0)
+  assert.equal(coverageNews(quiet), false, 'covered with nothing after it: no news')
+
+  // A change tried and undone; a review open during the last design work; no counted review of a kind.
+  const odd = coverageReport([kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 2, project_changes_since_start: 1, head_is_reviewed_project: true }),
+                              kitRow('R2', 'mission', { basis: BASIS, independent: false, problems: ['self-review'] })],
+                             'S-lead', new Set(), undefined, ['optical', 'mission'], () => undefined)
+  assert.equal(coverageSummary(odd), 'Review coverage: optical R1 covers (records); mission none counted')
+  assert.equal(odd[0]!.restored, true)
+  assert.match(coverageText(odd, true), /the reviewed Project again/)
+  assert.match(coverageText(odd, true), /mission: no finished independent review counts here \(mission review R2 not independent \(self-review\)\)/)
+  const open = coverageReport([kitRow('R1', 'optical', { basis: BASIS })], 'S-lead', new Set(['R1']), undefined, ['optical'], () => 0)
+  assert.equal(coverageSummary(open), 'Review coverage: optical R1 stale (uncommitted work)')
+  assert.match(coverageText(open, true), /After it: design work that is not committed/)
+  // Bound: a review of another solution is never described as covering this one.
+  const bound = coverageReport([kitRow('R1', 'optical', { basis: { branch: 'aspheric', node: 'n-1', project_hash: 'h' }, started_by: { design: DESIGN } })],
+                               'S-lead', new Set(), { design: DESIGN }, ['optical'], () => 0)
+  assert.equal(coverageSummary(bound), 'Review coverage: optical none counted')
+  assert.match(coverageText(bound, true), /reviewed solution aspheric, not solution main: not counted/)
+})
+
+/** The journal of a lead that opened `reviews` (id, kind) and whose fresh reviewers submitted final judgements of them. */
+function finishedReviews(f: Fake, reviews: [string, string][], root = 'S-lead'): void {
+  mkdirSync(join(f.workspace, '.os-optics/team'), { recursive: true })
+  const event = (data: Record<string, unknown>) => JSON.stringify({ schema: 'os-optics-kit.team.event', schema_version: 1, type: 'review', ...data })
+  writeFileSync(join(f.workspace, '.os-optics/team/journal.jsonl'), reviews.flatMap(([id, kind]) => [
+    event({ action: 'start', id, kind, actor: { session: root, root } }),
+    event({ action: 'submit', id, stage: 'initial', actor: { session: `S-r${id}`, root } }),
+    event({ action: 'submit', id, stage: 'final', actor: { session: `S-r${id}`, root } }),
+  ]).join('\n') + '\n')
+}
+
+/** kit#229 S4b: three finished reviews, then more design work, a side study and, later, a changed criterion. */
+async function s4b() {
+  let rows: unknown[] = [kitRow('R1', 'optical', { basis: BASIS }), kitRow('R2', 'optical', { basis: BASIS }), kitRow('R3', 'mission', { basis: BASIS })]
+  const f = deliveryRuntime({ status: () => statusOf(rows) })
+  await delegateThenWork(f)
+  finishedReviews(f, [['R1', 'optical'], ['R2', 'optical'], ['R3', 'mission']])
+  // The reviewers' results reach the lead: everything covered, nothing after: no notice.
+  await call(f, 'S-lead', 'os-optics-kit team status')
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  return { f, set: (next: unknown[]) => { rows = next } }
+}
+
+test('S4b: the lead gets the review coverage before its final answer, and the user gets one final answer', async () => {
+  const { f, set } = await s4b()
+  // The lead goes on alone: a corrected design and a tolerance study after the reviews.
+  set([kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 9, project_changes_since_start: 8 }),
+       kitRow('R2', 'optical', { basis: BASIS, commits_since_start: 8, project_changes_since_start: 7 }),
+       kitRow('R3', 'mission', { basis: BASIS, commits_since_start: 8, project_changes_since_start: 7 })])
+  await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  await call(f, 'S-lead', 'os-optics-kit tolerance tol.json')
+  const statusCalls = () => f.kitCalls.filter(c => c.args[1] === 'status').length
+  const before = statusCalls()
+  // Before the step in which it writes its answer: the coverage, as a notice of this step (not steered after it).
+  const notices = await step(f, 'S-lead') as unknown as { source: { kind: string; summary: string }; content: { text: string }[] }[]
+  assert.deepEqual(notices.map(m => m.source.kind), [COVERAGE_KIND])
+  assert.equal(notices[0]!.source.summary, 'Review coverage: optical R2 stale (prescription, records, side studies); mission R3 stale (prescription, records, side studies)')
+  const text = notices[0]!.content[0]!.text
+  assert.match(text, /optical review R2 reviewed solution main at node n-0a1b2c\. After it: 7 prescription change\(s\)/)
+  assert.match(text, /Side studies after it: 1 study run\(s\)/)
+  assert.equal(statusCalls(), before + 1, 'one Kit status per comparison')
+  // Its answer states the physical results and what the reviews cover, in its own words (no stock phrase).
+  answered(f, 'Best design: 12.1 mm focal length. R2 and R3 judged node n-0a1b2c; the later re-optimisation and its tolerance study come after them.')
+  assert.deepEqual(await stopTurn(f), [], 'no delivery notice: the lead had these facts before it answered')
+  assert.equal(f.starts.length, 0)
+  // Another step with no new change: nothing again, and no Kit call.
+  assert.deepEqual(await step(f, 'S-lead'), [])
+  assert.equal(statusCalls(), before + 2, 'only the stop compared again')
+})
+
+test('S4b: more changes of a class already named are no news; a new class is, and an untold change still gets the delivery notice', async () => {
+  const { f, set } = await s4b()
+  const stale = (extra: Record<string, unknown> = {}) => [kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 3, project_changes_since_start: 3 }),
+    kitRow('R2', 'optical', { basis: BASIS, commits_since_start: 2, project_changes_since_start: 2 }),
+    kitRow('R3', 'mission', { basis: BASIS, commits_since_start: 2, project_changes_since_start: 2, ...extra })]
+  set(stale())
+  await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [COVERAGE_KIND])
+  for (const n of [3, 4]) {
+    set(stale({ commits_since_start: n, project_changes_since_start: n }))
+    await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+    assert.deepEqual(await step(f, 'S-lead'), [], 'one more prescription change: no news')
+  }
+  set(stale({ mandate_changes_since_start: 1, mandate_changes: ['L4'] }))
+  await call(f, 'S-lead', 'os-optics-kit team ledger add criterion "RMS spot below 4 um"')
+  const changed = await step(f, 'S-lead') as unknown as { source: { summary: string }; content: { text: string }[] }[]
+  assert.deepEqual(changed.map(m => m.source.summary), ['Review coverage: optical R2 stale (prescription); mission R3 stale (prescription, criteria)'])
+  assert.match(changed[0]!.content[0]!.text, /1 criterion change\(s\) \(L4\)/)
+  // A change after the last notice that the lead never saw (a helper's commit as the lead wrote): the delivery check speaks.
+  set(stale({ mandate_changes_since_start: 1, mandate_changes: ['L4'], commits_since_start: 5, project_changes_since_start: 4 }).map(r =>
+    r.id === 'R2' ? { ...r, commits_since_start: 3 } : r))
+  await call(f, 'S-c', 'os-optics-kit node commit p.json -m notes')
+  answered(f, 'Best design: 12.1 mm focal length.')
+  const said = await stopTurn(f)
+  assert.deepEqual(said.map(m => m.source.kind), [DELIVERY_KIND])
+})
+
+test('review coverage: not while a helper still works, not in User-Directed mode, not for a stopped tree; at most a few per conversation', async () => {
+  const stale = [kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 1, project_changes_since_start: 1 }), kitRow('R2', 'mission', { basis: BASIS })]
+  const busy = deliveryRuntime({ status: () => statusOf(stale), helperStatus: 'running' })
+  await delegateThenWork(busy)
+  finishedReviews(busy, [['R1', 'optical'], ['R2', 'mission']])
+  await call(busy, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  assert.deepEqual(await step(busy, 'S-lead'), [], 'the commander is still at work')
+  busy.agents.get('S-c').status = 'idle'
+  assert.deepEqual((await step(busy, 'S-lead')).map(m => m.source.kind), [COVERAGE_KIND], 'compared once the lead goes on alone')
+  for (const opts of [{ mode: 'user-directed' as const }, { isStopped: () => true }]) {
+    const f = deliveryRuntime({ status: () => statusOf(stale), ...opts })
+    await call(f, 'S-lead', 'os-optics-kit node commit --branch a')
+    await call(f, 'S-lead', 'os-optics-kit node commit --branch b')
+    await step(f, 'S-lead')
+    finishedReviews(f, [['R1', 'optical'], ['R2', 'mission']])
+    await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+    assert.deepEqual((await step(f, 'S-lead')).filter(m => m.source.kind === COVERAGE_KIND), [], JSON.stringify(Object.keys(opts)))
+  }
+  // Another conversation's finished reviews in a shared workspace are not this lead's coverage.
+  const other = deliveryRuntime({ status: () => statusOf(stale) })
+  await delegateThenWork(other)
+  finishedReviews(other, [['R1', 'optical'], ['R2', 'mission']], 'S-other')
+  await call(other, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  assert.deepEqual(await step(other, 'S-lead'), [])
+  assert.equal(other.kitCalls.filter(c => c.args[1] === 'status').length, 0, 'not even asked')
+  // The cap: changes in kind every step still stop after MAX_COVERAGE_NOTICES notices.
+  let n = 0
+  const capped = deliveryRuntime({ status: () => statusOf([kitRow('R1', 'optical', { basis: BASIS, commits_since_start: n % 2, project_changes_since_start: n % 2 }),
+                                                           kitRow('R2', 'mission', { basis: BASIS })]) })
+  await delegateThenWork(capped)
+  finishedReviews(capped, [['R1', 'optical'], ['R2', 'mission']])
+  let given = 0
+  for (let i = 0; i < 2 * MAX_COVERAGE_NOTICES + 2; i++) {
+    n = i + 1
+    await call(capped, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+    given += (await step(capped, 'S-lead')).filter(m => m.source.kind === COVERAGE_KIND).length
+  }
+  assert.equal(given, MAX_COVERAGE_NOTICES)
+})
+
+test('review coverage: a notice given before a restart is not repeated after it', async () => {
+  const rows = [kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 1, project_changes_since_start: 1 }),
+                kitRow('R2', 'mission', { basis: BASIS, commits_since_start: 1, project_changes_since_start: 1 })]
+  const summary = 'Review coverage: optical R1 stale (prescription); mission R2 stale (prescription)'
+  const prior = [
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    { type: 'user/message', data: { source: { kind: COVERAGE_KIND, form: 'notice', summary }, content: [] } },
+  ]
+  const g = deliveryRuntime({ prior, status: () => statusOf(rows) })
+  finishedReviews(g, [['R1', 'optical'], ['R2', 'mission']])
+  await call(g, 'S-lead', 'os-optics-kit node commit p.json -m "fix"')
+  assert.deepEqual(await step(g, 'S-lead'), [], 'the stored notice is what the lead last received')
+  assert.equal(g.kitCalls.filter(c => c.args[1] === 'status').length, 1, 'compared once')
+  // Without the stored notice, the same coverage is news.
+  const h = deliveryRuntime({ prior: prior.slice(0, 1), status: () => statusOf(rows) })
+  finishedReviews(h, [['R1', 'optical'], ['R2', 'mission']])
+  await call(h, 'S-lead', 'os-optics-kit node commit p.json -m "fix"')
+  assert.deepEqual((await step(h, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary), [summary])
 })
 
 // ---- design bindings (H1's `designBindings`, injected): the observer reads and asks the bound design's own team

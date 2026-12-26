@@ -67,12 +67,24 @@
  *    moved, also through a script that is no signal) gets the same notice for those reviews, when the Kit says that they no
  *    longer cover the design. The host starts nothing then.
  *
+ * 6. **Review coverage before the answer** (`delivery-review.ts`, harness#163, kit#229 item 4). The check of promise 5 runs
+ *    after the lead wrote its answer, so whatever it says reaches the user as a second answer. So once the conversation
+ *    (bound: its design) has a finished review of a required kind, a Kit command, a workspace script or design work
+ *    marks the coverage as possibly changed, and at the root lead's next step with no helper at work the host compares
+ *    it once (`team status`) and, when it changed in kind, gives the lead one notice (`os-optics-review-coverage`): which
+ *    review covered which basis node, and after it the prescription changes, criterion changes, record-only edits and
+ *    side studies (`coverageReport`). Further changes of a class already named are no news. At most
+ *    `MAX_COVERAGE_NOTICES` per conversation. When the lead's answer then ends its turn with the coverage it last
+ *    received unchanged, promise 5 sends no notice about the reviews it named (the lead chose its answer with the
+ *    facts); a host start of reviews still happens. The stored notice is read back after a restart; the side studies
+ *    after a review that finished before it are unknown then and not counted.
+ *
  * Every intervention respects `ObserverOptions.isStopped`: a design tree the user stopped gets no checkpoint, review
  * check, failed-helper notice, host-started review or delivery check, and notices queued for it are dropped.
  *
  * The notices are plugin notices, never human input (the unattended audit does not count them). The Kit records who
  * did what (`identity-env.ts` attests it); this module only reads the Kit journal's `task` and `review*` events and,
- * for promises 4 and 5 only, runs the Kit commands above (`team review start mission` too, for promise 5).
+ * for promises 4, 5 and 6 only, runs the Kit commands above (`team review start mission` too, for promise 5; `team status` for 5 and 6).
  */
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -86,6 +98,7 @@ import { kitArguments, programOf, textLines } from './team-control/shell-rules.t
 import { UNKNOWN } from './powershell-line.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
+  COVERAGE_KIND, MAX_COVERAGE_NOTICES, coverageNews, coverageReport, coverageSummary, coverageText,
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, MAX_DELIVERY_CHECKS, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
@@ -101,8 +114,8 @@ export const CORRECTIVE_KIND = 'os-optics-team-corrective'
 export const REVIEW_FILES_KIND = 'os-optics-review-files'
 /** Every message source kind this module writes: plugin notices, never human input. */
 export const NOTICE_KINDS: readonly string[] = Object.freeze([CHECKPOINT_KIND, REVIEW_CHECK_KIND, CHILD_FAILED_KIND, CORRECTIVE_KIND,
-  DELIVERY_KIND, REVIEW_VIEW_KIND, REVIEW_FILES_KIND])
-export { DELIVERY_KIND } from './delivery-review.ts'
+  DELIVERY_KIND, COVERAGE_KIND, REVIEW_VIEW_KIND, REVIEW_FILES_KIND])
+export { COVERAGE_KIND, DELIVERY_KIND } from './delivery-review.ts'
 export const STAFF_PRESET = 'os-optics-staff'
 export const COMMANDER_PRESET = 'os-optics-commander'
 /** Review checks per conversation, whatever the outcome files say. */
@@ -344,6 +357,24 @@ function classifyCommand(call: ShellCall, branches: readonly string[], seen: Rea
              step: engine[1] === 'run' ? 'an Engine project run' : 'an Engine project evaluation' }
   }
   return undefined
+}
+
+/** A side study: work that judges the design without changing its Project by itself (promise 6). */
+export function isSideStudy(signal: Signal): boolean {
+  return signal.kind === 'manufacturing' || signal.step === 'a study run'
+}
+
+/** Whether a finished shell call may have changed the team record or the design tree: a Kit command or a workspace script. */
+export function changesRecords(call: ShellCall): boolean {
+  return /(?:^|[\s;])os-optics-kit\s|\.py\b/.test(withoutHelp(call.command, call.tool))
+}
+
+/** Remember when each finished review was first seen finished: side studies are counted from there (`finalSeen`). */
+function noteFinished(state: RootState, journal: JournalFacts): void {
+  for (const [id, review] of journal.reviews) {
+    if (review.stages.has('final') && !state.finalSeen.has(id)) state.finalSeen.set(id, state.finalsRead ? state.studies : null)
+  }
+  state.finalsRead = true
 }
 
 // ------------------------------------------------------------------------------------------------ notices
@@ -1363,6 +1394,16 @@ interface RootState {
   deliveryChecks: number
   /** The reviews this conversation had opened at its last design work: they do not cover that work. */
   reviewsAtWork: ReadonlySet<string>
+  /** Side studies so far (`isSideStudy`), and their count when each review was first seen finished (null: it finished
+   *  before this process read the record, so the studies after it are unknown). */
+  studies: number
+  readonly finalSeen: Map<string, number | null>
+  /** Something that can change what the reviews cover happened since the coverage was last compared (promise 6). */
+  coverageDirty: boolean
+  /** Coverage notices given in this conversation. */
+  coverageNotices: number
+  /** The team record was read for `finalSeen` in this process. */
+  finalsRead: boolean
   /** The bound solution's newest node when its reviews were last compared with it, and when the root last wrote an outcome. */
   checkedHead?: string | undefined
   headAtOutcome?: string | undefined
@@ -1394,6 +1435,8 @@ export class TeamObserver {
   private readonly viewDispatches = new WeakMap<object, Binding>()
   private readonly viewPrompts = new Map<string, Binding>()
   private readonly pending = new Map<string, unknown[]>()
+  /** The coverage summary the root lead last received (promise 6), per root. */
+  private readonly coverageTold = new Map<string, string>()
   private readonly names = new Map<string, string>()
   private readonly inFlight = new Map<string, number>()
   private readonly deniedOnce = new Set<string>()
@@ -1493,7 +1536,7 @@ export class TeamObserver {
     const state: RootState = {
       branches: new Set(), substantive: false, checkpoint: 'none', reviewDigests: new Set(), corrective: 'none', decided: false,
       targetsUnmet: false, work: 0, workStep: '', workAtOutcome: -1, checkedWork: 0, deliveryChecks: 0, reviewsAtWork: new Set(), delivering: false,
-      deliveryMarks: new Set(), boundSolutions: new Set(),
+      deliveryMarks: new Set(), boundSolutions: new Set(), studies: 0, finalSeen: new Map(), coverageDirty: false, coverageNotices: 0, finalsRead: false,
     }
     const own = await this.ownEvents(root)
     let stepsAfterCheckpoint: number | undefined
@@ -1519,6 +1562,11 @@ export class TeamObserver {
       if (kind === DELIVERY_KIND) {
         state.deliveryChecks++
         if (summaryAttempted((message?.source as { summary?: unknown } | undefined)?.summary)) state.corrective = 'done'
+      }
+      if (kind === COVERAGE_KIND) {
+        state.coverageNotices++
+        const summary = (message?.source as { summary?: unknown } | undefined)?.summary
+        if (typeof summary === 'string') this.coverageTold.set(root, summary)
       }
       if (kind === REVIEW_CHECK_KIND) {
         const digest = /\(outcome ([0-9a-f]{16})\)/.exec(contentText(message?.content))?.[1]
@@ -1549,6 +1597,7 @@ export class TeamObserver {
         if (!reviewer) {
           state.work++
           state.workStep = signal.step ?? signal.detail
+          if (isSideStudy(signal)) state.studies++
         }
       }
     }
@@ -1847,6 +1896,8 @@ export class TeamObserver {
         }
       } catch { bound = [] }
     }
+    // A Kit command (a commit, a ledger entry, a review's judgement) or a workspace script may change what the reviews cover.
+    if (call.ok && changesRecords(call)) state.coverageDirty = true
     const verdict = isSubagent(agent.session.header) ? undefined : targetsVerdict(call)
     if (verdict !== undefined) state.targetsUnmet = verdict === 'unmet'
     const { signal, branches } = classify(call, state.branches, bound)
@@ -1898,11 +1949,16 @@ export class TeamObserver {
    */
   private async recordWork(agent: LiveAgent, root: string, state: RootState, signal: Signal): Promise<void> {
     if (isSubagent(agent.session.header) && (await this.binding(agent.id))?.review !== undefined) return
+    const journal = await this.journal(agent)
+    // Reviews already finished are finished before this work (a side study after them is not theirs).
+    noteFinished(state, journal)
     state.work++
     state.workStep = signal.step ?? signal.detail
+    if (isSideStudy(signal)) state.studies++
+    state.coverageDirty = true
     this.workCount.set(root, state.work)
     // Every review in the record now (bound: also another conversation's of the same design) predates this work.
-    state.reviewsAtWork = new Set((await this.journal(agent)).reviews.keys())
+    state.reviewsAtWork = new Set(journal.reviews.keys())
   }
 
   private inFlightDispatches(root: string): Set<unknown> {
@@ -2360,6 +2416,10 @@ export class TeamObserver {
       this.delivered.add(agentId)
       if (!this.checkpointWork.has(agentId)) this.checkpointWork.set(agentId, this.workCount.get(agentId) ?? 0)
     }
+    for (const notice of notices) {
+      const source = (notice as { source?: { kind?: unknown; summary?: unknown } }).source
+      if (source?.kind === COVERAGE_KIND && typeof source.summary === 'string') this.coverageTold.set(agentId, source.summary)
+    }
     if (notices.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...notices] }
   }
@@ -2383,6 +2443,58 @@ export class TeamObserver {
       && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind === CHECKPOINT_KIND) {
       this.leadSteps.set(sessionId, 0)
     }
+  }
+
+  // ---- agent/pre-step: review coverage before the answer (promise 6)
+
+  /**
+   * Before a step of the root lead: when something that can change what its finished reviews cover happened since the
+   * last comparison, and no helper is still working, compare again (one `team status`) and give the lead the coverage
+   * (`coverageText`) when it changed in kind: a review stopped or started covering, or a new class of later change
+   * appeared. The lead then has the facts before it writes its final answer. Never throws.
+   */
+  async coverageCheck(agent: LiveAgent, abort: AbortSignal | undefined): Promise<void> {
+    if (!this.policy.host_guard || !this.required.length || abort?.aborted === true) return
+    if (isSubagent(agent.session.header)) return
+    const root = agent.id
+    const state = await this.state(root)
+    if (!state.coverageDirty || state.delivering || state.coverageNotices >= MAX_COVERAGE_NOTICES || this.stopped(root)) return
+    if (this.preset(agent) !== LEAD_PRESET || await this.options.modeInForce() !== 'autonomous') return
+    const journal = await this.journal(agent)
+    noteFinished(state, journal)
+    const bound = await this.designOf(agent)
+    // Unbound: this conversation's own finished reviews; bound: the design's (as `reviewCoverage` counts them).
+    const finished = [...journal.reviews].some(([id, review]) => review.stages.has('final')
+      && this.required.includes(review.kind as ReviewKind) && (bound !== undefined || journal.reviewRoots.get(id) === root))
+    if (!finished) { state.coverageDirty = false; return }
+    // A helper still at work changes it further: compare when the lead is the one to go on.
+    if (await this.waiting(root)) return
+    state.coverageDirty = false
+    const rows = await this.reviewRows(agent)
+    if (rows === null || abort?.aborted === true) return
+    const entries = this.coverageOf(state, rows, root, bound)
+    const summary = coverageSummary(entries)
+    const told = this.coverageTold.get(root)
+    if (summary === told || (told === undefined && !coverageNews(entries))) return
+    state.coverageNotices++
+    this.ctx.logger?.info?.(`os-optics team observer: review coverage for conversation ${root}: ${summary}`)
+    this.queue(root, noticeMessage(COVERAGE_KIND, summary, coverageText(entries,
+      !state.decided && !teamsSwitchedOff(await this.ownEvents(root)))))
+  }
+
+  /** The coverage report of `rows` for conversation `root` (promise 6), with the side studies the host saw. */
+  private coverageOf(state: RootState, rows: readonly unknown[], root: string, bound: DesignBinding | undefined) {
+    const scope = bound === undefined ? undefined : { design: bound.design, variant: bound.variant }
+    return coverageReport(rows, root, state.reviewsAtWork, scope, this.required, (id) => {
+      const at = state.finalSeen.get(id)
+      return at === undefined || at === null ? undefined : state.studies - at
+    })
+  }
+
+  /** Whether the lead received, before this answer, the coverage that `rows` give now (promise 6). */
+  private informed(state: RootState, rows: readonly unknown[] | null, root: string, bound: DesignBinding | undefined): boolean {
+    const told = this.coverageTold.get(root)
+    return told !== undefined && rows !== null && coverageSummary(this.coverageOf(state, rows, root, bound)) === told
   }
 
   // ---- agent/turn-stopping (promise 5)
@@ -2420,6 +2532,8 @@ export class TeamObserver {
       let gaps: string[] | undefined
       let records: string[] = []
       let covered: ReadonlySet<ReviewKind> = new Set()
+      let rows: readonly unknown[] | null = null
+      let informed = false
       if (own.size > 0) {
         // Bound: the design's reviews of this working copy's branch (`reviewCoverage` scope).
         const bound = await this.designOf(agent)
@@ -2436,13 +2550,16 @@ export class TeamObserver {
           const later = reviewCoverage(rows, root, new Set(), scope, finished)
           const missing = finished.filter(kind => !later.covered.has(kind))
           state.checkedHead = head
-          if (missing.length === 0 || facts.stated) return undefined
+          // The lead had this coverage before its answer (promise 6): the answer is the one it chose to write.
+          if (missing.length === 0 || facts.stated || this.informed(state, rows, root, bound)) return undefined
           state.deliveryChecks++
           this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: ${missing.join(', ')} review before the newest version`)
           return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, missing), surfaceText('the newest version of the design', missing,
             facts.teamsOff ? 'teams-off' : facts.decided ? 'decided' : 'own-reviews', true, later.gaps, later.records))
         }
-        const coverage = reviewCoverage(await this.reviewRows(agent), root, state.reviewsAtWork, scope, this.required)
+        rows = await this.reviewRows(agent)
+        const coverage = reviewCoverage(rows, root, state.reviewsAtWork, scope, this.required)
+        informed = this.informed(state, rows, root, bound)
         if (cancelled()) return undefined
         state.checkedHead = head
         covered = coverage.covered
@@ -2458,6 +2575,13 @@ export class TeamObserver {
         return undefined
       }
       if (verdict.act === 'none') return undefined
+      if (verdict.act === 'surface' && informed) {
+        // The lead received this very coverage before it wrote its answer (promise 6): a second message would make the
+        // user read a second answer. The scope is checked.
+        state.checkedWork = state.work
+        this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: the lead had the review coverage before its answer`)
+        return undefined
+      }
       // Once per scope: this work is checked whatever comes of it.
       state.checkedWork = state.work
       state.deliveryChecks++
@@ -2546,6 +2670,8 @@ export function installTeamObserver(ctx: ObserverContext, options: ObserverOptio
     let decision = await next()
     if (payload.signal?.aborted === true) return decision
     try { decision = await observer.giveView(payload.agent, decision) } catch (error) { warn('review view', error) }
+    // What the finished reviews cover, before the lead writes its answer (promise 6).
+    try { await observer.coverageCheck(payload.agent, payload.signal) } catch (error) { warn('review coverage', error) }
     let root = payload.agent.id
     try { root = rootSessionId(payload.agent.session.header, id => observer.header(id)) } catch { /* the agent's own id */ }
     return observer.deliver(payload.agent.id, decision, root)
