@@ -283,9 +283,40 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: The agent's shell sandbox here (bwrap first, else Landlock)
+        run: |
+          echo "bwrap: $(command -v bwrap || echo none); unprivileged user namespaces restricted: $(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo unknown)"
+          launcher=$(node --input-type=module -e "import('@deepseek-ai/node-addon-system/landlock-run').then(m => console.log(m.launcherPath()))")
+          "$launcher" --probe && echo 'Landlock: usable' || echo 'Landlock: unusable'
+          # TEMPORARY diagnostics (#41 follow-up): a multiprocessing lock and the ledger's anonymous Project under Landlock.
+          "$launcher" --ro / --rw /dev/null --rw /tmp --rw "$RUNNER_TEMP" -- "$RUNNER_TEMP/kit/bin/python" -c 'import multiprocessing; multiprocessing.Lock(); print("multiprocessing lock: ok")' || true
+          "$RUNNER_TEMP/kit/bin/os-optics-kit" cases copy achromatic-imaging --dest "$RUNNER_TEMP/diag" > /dev/null
+          "$RUNNER_TEMP/kit/bin/python" -I - "$RUNNER_TEMP/diag" <<'PY' || true
+          import json, pathlib, sys, traceback
+          from os_optics_kit.delivery import native
+          file = next(pathlib.Path(sys.argv[1]).rglob("project.json"))
+          design = json.loads(file.read_text())
+          for edited in (False, True):
+              if edited:
+                  first = design["model_materials"][0]
+                  first.update(basis="Best of three", display_name="Preferred glass",
+                               copied_from={"catalog_version": "2026-12-03.1", "material_id": "THE_BEST_GLASS", "source_edition": "datasheet"})
+                  design["observations"][0]["medium"] = "the-second-one-is-better"
+              try:
+                  native.anonymous_project(design)
+                  print("anonymous_project, edited" if edited else "anonymous_project, as copied", "ok")
+              except Exception:
+                  print("anonymous_project, edited" if edited else "anonymous_project, as copied", "raised:")
+                  traceback.print_exc(file=sys.stdout)
+          PY
+
       - name: Tests (any skip fails)
         # The variables of scripts/check-upstream-mains.mjs (kitEnvironment), with a Project the installed Kit copies out.
+        # Temporary folders outside /tmp: the Landlock sandbox lets the agent's shell write all of /tmp, so a test's "outside
+        # the sandbox" must not be there.
         run: |
+          mkdir -p "$RUNNER_TEMP/t"
+          export TMPDIR="$RUNNER_TEMP/t"
           kit="$RUNNER_TEMP/kit"
           export PATH="$kit/bin:$PATH" OS_OPTICS_KIT_VENV="$kit" OS_OPTICS_KIT_BIN_DIR="$kit/bin" OS_OPTICS_KIT_PYTHON="$kit/bin/python"
           export OSO_AGENT_REPO="$GITHUB_WORKSPACE/agent" OS_OPTICS_WB_RUNTIME_DIR="$RUNNER_TEMP/wb"
