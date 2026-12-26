@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: 'linux: everything below on Linux. windows: build, unit and integration tests on Windows. all: both.'
+        description: 'linux: everything below on Linux. linux-kit: that, and the tests with the real Engine and Kit on Linux. windows: build, unit and integration tests on Windows, and those with the real Kit there. all: everything.'
         type: choice
-        options: [linux, windows, all]
+        options: [linux, linux-kit, windows, all]
         default: linux
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, 'integration=' + integration + '\nbrowser=' + browser +
             '\nshards=' + JSON.stringify(shards) + '\n')
           appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Integration and all browser specs in ' +
-            shards.length + ' shards. Real Kit checks require a separate environment.\n')
+            shards.length + ' shards. The real-Kit tests run with platform linux-kit, windows or all.\n')
           JS
 
   checks:
@@ -116,7 +116,7 @@ jobs:
   windows:
     # What starts a process behaves differently on Windows: folder names, `.cmd` wrappers, line endings, file locks.
     name: windows build, unit, integration (${{ matrix.shard }}/2)
-    if: inputs.platform != 'linux'
+    if: inputs.platform == 'windows' || inputs.platform == 'all'
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -138,6 +138,12 @@ jobs:
           cache: npm
           cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
 
+      # The desktop tests' stand-in runtime on Windows is a Python virtual environment; without one they would skip.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: matrix.shard == 2
+        with:
+          python-version: '3.12'
+
       - name: Install dependencies
         run: npm ci
 
@@ -158,15 +164,17 @@ jobs:
         if: success() || failure()
         run: node --test --test-shard=${{ matrix.shard }}/2 "test/integration/*.test.ts"
 
-      - name: Desktop tests (those that need the patched upstream tree skip)
+      - name: Desktop tests (those that need the patched upstream tree skip; the real supervisor process tests may not)
         if: (success() || failure()) && matrix.shard == 2
         working-directory: desktop
+        env:
+          OSO_DESKTOP_REQUIRE_PYTHON: '1'
         run: npm test
 
   windows-kit:
     # The installed app's own path on Windows: its launcher and its Kit, each from the current main.
     name: windows project Viewer, Kit Viewer and agent shell with the real Kit
-    if: inputs.platform != 'linux'
+    if: inputs.platform == 'windows' || inputs.platform == 'all'
     runs-on: windows-2025
     timeout-minutes: 15
     defaults:
@@ -206,7 +214,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Tests
+      - name: Tests (any skip fails)
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\t" | Out-Null
           $env:TEMP = $env:TMP = "$env:RUNNER_TEMP\t"
@@ -221,7 +229,95 @@ jobs:
           $env:OS_OPTICS_KIT_PROJECT = @("$env:RUNNER_TEMP\cases\detector-measurements\project.json", "$env:RUNNER_TEMP\cases\project.json") |
             Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $env:OS_OPTICS_KIT_PROJECT) { throw 'the Kit copied no detector-measurements Project' }
-          node --test test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
+            test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts
+          $tests = $LASTEXITCODE
+          # Each of these tests skips by itself when its Kit or launcher is missing or too old: here that is a failure.
+          node ../../scripts/no-skips.mjs "$env:RUNNER_TEMP\kit.tap"
+          $skips = $LASTEXITCODE
+          if ($tests -ne 0) { exit $tests }
+          exit $skips
+
+  linux-kit:
+    # The tests with the real Engine and Kit, each from the current main. They skip in `checks`, which has neither.
+    name: linux run publication, run host, team observer, Kit Viewer and project Viewer with the real Engine and Kit
+    if: inputs.platform == 'linux-kit' || inputs.platform == 'all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/dsh-plugin-os-optics
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: JunLin615/os-optics-agent
+          path: agent
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+          cache: npm
+          cache-dependency-path: packages/dsh-plugin-os-optics/package-lock.json
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the Engine and the Kit into a new environment
+        # A virtual environment, as the launcher's project Viewers expect (its pyvenv.cfg), holding python3 beside the Kit.
+        run: |
+          python -m venv "$RUNNER_TEMP/kit"
+          "$RUNNER_TEMP/kit/bin/python" -m pip install --disable-pip-version-check \
+            "os-optics @ git+https://github.com/JunLin615/os-optics" \
+            "os-optics-kit @ git+https://github.com/JunLin615/os-optics-kit"
+          "$RUNNER_TEMP/kit/bin/python" -m pip list --disable-pip-version-check | grep -i '^os-optics'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Tests (any skip fails)
+        # The variables of scripts/check-upstream-mains.mjs (kitEnvironment), with a Project the installed Kit copies out.
+        run: |
+          kit="$RUNNER_TEMP/kit"
+          export PATH="$kit/bin:$PATH" OS_OPTICS_KIT_VENV="$kit" OS_OPTICS_KIT_BIN_DIR="$kit/bin" OS_OPTICS_KIT_PYTHON="$kit/bin/python"
+          export OSO_AGENT_REPO="$GITHUB_WORKSPACE/agent" OS_OPTICS_WB_RUNTIME_DIR="$RUNNER_TEMP/wb"
+          tarball=$(node scripts/pack.mjs | tail -n 1)
+          export OS_OPTICS_WB_TARBALL="$tarball"
+          os-optics-kit cases copy detector-measurements --dest "$RUNNER_TEMP/cases"
+          for project in "$RUNNER_TEMP/cases/detector-measurements/project.json" "$RUNNER_TEMP/cases/project.json"; do
+            if [ -f "$project" ]; then export OS_OPTICS_KIT_PROJECT="$project"; break; fi
+          done
+          if [ -z "${OS_OPTICS_KIT_PROJECT:-}" ]; then echo '::error::the Kit copied no detector-measurements Project'; exit 1; fi
+          tests=0
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/kit.tap" \
+            test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts \
+            test/integration/team-observer.test.ts test/integration/kit-viewer.test.ts test/integration/kit-shell.test.ts \
+            test/integration/workspace-viewer.test.ts || tests=$?
+          # Each of these tests skips by itself when its Kit, Engine or launcher is missing or too old: here that is a failure.
+          skips=0
+          node ../../scripts/no-skips.mjs "$RUNNER_TEMP/kit.tap" || skips=$?
+          exit $(( tests || skips ))
+
+      - name: Upload test evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbench-evidence-${{ github.run_id }}-linux-kit-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kit.tap
+            ${{ runner.temp }}/wb/**/*.jsonl
+            ${{ runner.temp }}/wb/**/logs/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
 
   browser:
     # Not after `checks`: the two run side by side, so a browser failure is known as early as a unit failure.
@@ -278,7 +374,7 @@ jobs:
   workbench:
     # The one result of this workflow, under the name its single job used to have. It runs whatever happened before it.
     name: workbench plugin (build, unit, smoke, e2e)
-    needs: [plan, checks, windows, windows-kit, browser]
+    needs: [plan, checks, windows, windows-kit, linux-kit, browser]
     if: always() && inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -290,4 +386,5 @@ jobs:
       - name: Every chosen job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          PLATFORM: ${{ inputs.platform }}
         run: node scripts/ci-plan.mjs --gate
