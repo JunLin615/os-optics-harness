@@ -9,7 +9,9 @@
  *
  * The runtime's supported hook for an extra writable directory is the sandbox policy's per-Session grant
  * (`ctx.sandboxPolicy.registerWritableRoot`), the same one the design binding uses for a helper's workspace. This module
- * registers `/dev/shm` once per live Session, and only when the runtime's sandbox provider runs the Landlock launcher:
+ * registers `/dev/shm` once per live Session, before its first step (so the policy the model reads in that step's runtime
+ * context already lists it, and does not change in the middle of a turn), and only when the runtime's sandbox provider
+ * runs the Landlock launcher:
  *
  * - bubblewrap is left as it was: the grant would bind the host's `/dev/shm` over the fresh one (`--bind`), so it is
  *   never made while bubblewrap confines the shell;
@@ -40,12 +42,12 @@ export interface SandboxPolicyLike {
   registerWritableRoot?(session: unknown, directory: string): () => void
 }
 
-interface ExecutionLike { readonly name: string; readonly agent?: { readonly id?: string; readonly session?: unknown } }
+interface StepPayload { readonly agent?: { readonly id?: string; readonly session?: unknown } }
 
 export interface SharedMemoryContext {
   get(name: string): unknown
   readonly logger?: { warn(message: string, ...args: unknown[]): void }
-  on(event: 'tools/pre-execute', listener: (exec: ExecutionLike, next: () => Promise<unknown>) => Promise<unknown>,
+  on(event: 'agent/pre-step', listener: (payload: StepPayload, next: () => Promise<unknown>) => Promise<unknown>,
      options?: { prepend?: boolean }): unknown
 }
 
@@ -83,7 +85,11 @@ export interface SharedMemoryOptions {
   readonly isDirectory?: (directory: string) => boolean
 }
 
-/** Register the grant on `ctx`: a `tools/pre-execute` listener that grants `/dev/shm` to each live Session once. */
+/**
+ * Register the grant on `ctx`: a prepended `agent/pre-step` listener that grants `/dev/shm` to each live Session once, before
+ * the step's runtime context is assembled. The provider's runner choice (its one-time functional probes) is then made at the
+ * first step of the process instead of at its first confined call.
+ */
 export function installSharedMemory(ctx: SharedMemoryContext, options: SharedMemoryOptions = {}): void {
   if ((options.platform ?? process.platform) !== 'linux') return
   const directory = options.directory ?? SHARED_MEMORY
@@ -91,8 +97,8 @@ export function installSharedMemory(ctx: SharedMemoryContext, options: SharedMem
   let landlock: boolean | undefined
   let warned = false
   const granted = new WeakSet<object>()
-  ctx.on('tools/pre-execute', async (exec, next) => {
-    const session = exec.agent?.session
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const session = payload.agent?.session
     if (landlock === false || typeof session !== 'object' || session === null || granted.has(session)) return next()
     try {
       landlock ??= await landlockRunner(service<SandboxProviderLike>('sandbox'))
@@ -111,7 +117,7 @@ export function installSharedMemory(ctx: SharedMemoryContext, options: SharedMem
     try {
       policy.registerWritableRoot(session, directory)
     } catch (error) {
-      ctx.logger?.warn(`os-optics: could not grant ${directory} to ${exec.agent?.id ?? 'an agent'}: ${errorText(error)}`)
+      ctx.logger?.warn(`os-optics: could not grant ${directory} to ${payload.agent?.id ?? 'an agent'}: ${errorText(error)}`)
     }
     return next()
   }, { prepend: true })

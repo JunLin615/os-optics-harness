@@ -12,7 +12,7 @@ import {
   SHARED_MEMORY, installSharedMemory, landlockRunner, physicalDirectory, type SandboxProviderLike,
 } from '../../src/shared-memory.ts'
 
-type PreExecute = (exec: { name: string; agent?: { id: string; session?: unknown } }, next: () => Promise<unknown>) => Promise<unknown>
+type PreStep = (payload: { agent?: { id: string; session?: unknown } }, next: () => Promise<unknown>) => Promise<unknown>
 
 /** A provider double shaped as dsh-sandbox-local's: `describe()` answers nothing until the chain was walked. */
 function provider(runner: string | 'unavailable' | undefined, options: { chain?: boolean } = {}) {
@@ -37,7 +37,7 @@ function host(sandbox: unknown, options: { platform?: NodeJS.Platform; isDirecto
                                            failGrant?: boolean; policy?: boolean } = {}) {
   const grants: [unknown, string][] = []
   const warnings: string[] = []
-  let listener: PreExecute | undefined
+  let listener: PreStep | undefined
   let prepended: boolean | undefined
   const services: Record<string, unknown> = { sandbox }
   if (options.policy !== false) {
@@ -52,32 +52,32 @@ function host(sandbox: unknown, options: { platform?: NodeJS.Platform; isDirecto
   const ctx = {
     get: (name: string) => services[name],
     logger: { warn: (message: string) => { warnings.push(message) } },
-    on: (event: string, callback: PreExecute, opts?: { prepend?: boolean }) => {
-      assert.equal(event, 'tools/pre-execute')
+    on: (event: string, callback: PreStep, opts?: { prepend?: boolean }) => {
+      assert.equal(event, 'agent/pre-step')
       listener = callback
       prepended = opts?.prepend
     },
   }
   installSharedMemory(ctx, { platform: options.platform ?? 'linux', isDirectory: options.isDirectory ?? (() => true) })
   let passed = 0
-  const call = async (session: unknown, name = 'bash') => {
-    assert.ok(listener, 'no tools/pre-execute listener')
-    const decision = await listener({ name, agent: { id: 'agent-1', session } }, async () => { passed++; return { kind: 'allow' } })
-    assert.deepEqual(decision, { kind: 'allow' }, 'the listener always hands the call on')
+  const call = async (session: unknown) => {
+    assert.ok(listener, 'no agent/pre-step listener')
+    const decision = await listener({ agent: { id: 'agent-1', session } }, async () => { passed++; return { kind: 'enter', messages: [] } })
+    assert.deepEqual(decision, { kind: 'enter', messages: [] }, 'the listener always hands the step on')
   }
   return { grants, warnings, call, passed: () => passed, installed: () => listener !== undefined, prepended: () => prepended }
 }
 
-test('under Landlock each live Session gets /dev/shm once, whatever its first tool', async () => {
+test('under Landlock each live Session gets /dev/shm once, before its first step', async () => {
   const sandbox = provider('landlock')
   const runtime = host(sandbox)
   assert.equal(runtime.prepended(), true)
   const lead = {}
   const helper = {}
-  await runtime.call(lead, 'read')
-  await runtime.call(lead, 'bash')
-  await runtime.call(helper, 'bash')
-  await runtime.call(helper, 'write')
+  await runtime.call(lead)
+  await runtime.call(lead)
+  await runtime.call(helper)
+  await runtime.call(helper)
   assert.deepEqual(runtime.grants, [[lead, SHARED_MEMORY], [helper, SHARED_MEMORY]])
   assert.equal(sandbox.walks(), 1, 'the provider chooses its runner once, as its first confined call would')
   assert.equal(runtime.passed(), 4)
@@ -99,7 +99,7 @@ test('nothing is installed outside Linux', () => {
   assert.equal(host(provider('landlock')).installed(), true)
 })
 
-test('no usable runner, an operator-configured runner, or no sandbox service: no grant, and the call goes on', async () => {
+test('no usable runner, an operator-configured runner, or no sandbox service: no grant, and the step goes on', async () => {
   for (const sandbox of [provider('unavailable'), provider(undefined, { chain: false }), undefined, {}]) {
     const runtime = host(sandbox)
     await runtime.call({})
@@ -117,7 +117,7 @@ test('a runner the provider already chose is read without walking the chain agai
   assert.equal(await landlockRunner({ describe: async () => undefined }), undefined, 'a provider that cannot tell yet')
 })
 
-test('a missing /dev/shm is warned about once, and a refused grant is logged; neither stops the call', async () => {
+test('a missing /dev/shm is warned about once, and a refused grant is logged; neither stops the step', async () => {
   const missing = host(provider('landlock'), { isDirectory: () => false })
   await missing.call({})
   await missing.call({})
@@ -139,7 +139,7 @@ test('a missing /dev/shm is warned about once, and a refused grant is logged; ne
   assert.equal(unpolicied.passed(), 1)
 })
 
-test('a call without an agent Session is handed on untouched', async () => {
+test('a step without an agent Session is handed on untouched', async () => {
   const runtime = host(provider('landlock'))
   await runtime.call(undefined)
   assert.deepEqual(runtime.grants, [])
