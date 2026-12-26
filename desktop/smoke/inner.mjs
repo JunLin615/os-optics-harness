@@ -1,24 +1,35 @@
 /**
- * Smoke driver that runs INSIDE the loopback-only network namespace and the virtual display (run-smoke.mjs starts
- * it). It launches the extracted app, drives it over the Chromium DevTools protocol (renderer) and the Node inspector
- * (main process), and writes `<evidence>/smoke-result.json` with every observation and check.
+ * Smoke driver of a built OS Optics desktop app (run-smoke.mjs starts it). On Linux it runs INSIDE the loopback-only
+ * network namespace and the virtual display; on Windows in the runner's own desktop session. It launches the app,
+ * drives it over the Chromium DevTools protocol (renderer) and the Node inspector (main process), and writes
+ * `<evidence>/smoke-inner.json` with every observation and check.
  *
- *   node inner.mjs --app <extracted AppDir> --home <scratch HOME> --evidence <dir> --product <product.json>
+ *   node inner.mjs --app <app folder> [--executable <app executable>] --home <HOME> --evidence <dir>
+ *     --product <product.json> [--no-sandbox]
+ *
+ * The app runs behind a recording proxy (Chromium's --proxy-server, no bypass list of the smoke's): every request it
+ * gets is logged as method and host:port and refused with 502. Chromium's implicit loopback bypass is what is under
+ * test: no request for 127.0.0.0/8, localhost or ::1 may reach it (the Viewer document, its probes and sockets), while
+ * the smoke's own request for an outside name does (so the app does use it), and a second recorder sees the Viewer URL
+ * when a session is told to proxy loopback (so an empty loopback record means the traffic went direct).
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
+import { createServer, isIP } from 'node:net'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { chromium } from 'playwright-core'
 
 const { values } = parseArgs({ options: {
-  app: { type: 'string' }, home: { type: 'string' }, evidence: { type: 'string' }, product: { type: 'string' },
-  'no-sandbox': { type: 'boolean', default: false },
+  app: { type: 'string' }, executable: { type: 'string' }, home: { type: 'string' }, evidence: { type: 'string' },
+  product: { type: 'string' }, 'no-sandbox': { type: 'boolean', default: false },
 } })
+const WINDOWS = process.platform === 'win32'
 const product = JSON.parse(readFileSync(values.product, 'utf8'))
 const home = values.home
 const evidence = values.evidence
-// Ports inside the private network namespace: nothing else listens there, so fixed numbers cannot collide.
+// Ports inside the private network namespace: nothing else listens there, so fixed numbers cannot collide. (A hosted
+// Windows runner listens on neither.)
 const CDP_PORT = 9222
 const INSPECT_PORT = 9229
 const checks = []
@@ -26,6 +37,11 @@ const observations = {}
 const check = (name, ok, detail) => {
   checks.push({ name, ok: Boolean(ok), detail })
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail === undefined ? '' : ` :: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`}`)
+}
+/** A check this platform cannot make (recorded, never counted as passed). */
+const notChecked = (name, why) => {
+  (observations.notChecked ??= []).push({ name, why })
+  console.log(`SKIP ${name} :: ${why}`)
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function until(what, probe, timeoutMs = 120_000, intervalMs = 500) {
@@ -37,6 +53,79 @@ async function until(what, probe, timeoutMs = 120_000, intervalMs = 500) {
   }
   throw new Error(`timed out waiting for ${what}: ${last instanceof Error ? last.message : JSON.stringify(last)}`)
 }
+
+// ------------------------------------------------------------------------------------------- the recording proxies
+
+/** The smoke's own outside name (the proxy control): reserved, so it can never resolve or be anyone's host. */
+const CONTROL_HOST = 'oso-proxy-control.invalid'
+
+/** 127.0.0.0/8, ::1 (also IPv4-mapped), localhost and *.localhost; 0.0.0.0 and :: (this computer) too. */
+function isLoopbackHost(value) {
+  const host = String(value ?? '').replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host)
+  const address = mapped?.[1] ?? host
+  if (isIP(address) === 4) return address.startsWith('127.') || address === '0.0.0.0'
+  if (isIP(address) === 6) return /^(0*:)*:?0*1?$/.test(address) // ::1 or ::
+  return false
+}
+
+/** The destination of one proxy request line: CONNECT host:port, or an absolute URL; origin form has none. */
+function requestDestination(line) {
+  const [method = '', target = ''] = line.split(' ')
+  if (method.toUpperCase() === 'CONNECT') {
+    const match = /^(\[[^\]]*\]|[^:]*)(?::(\d+))?$/.exec(target)
+    return { method, host: match?.[1].replace(/^\[|\]$/g, '').toLowerCase() || undefined, port: match?.[2] }
+  }
+  try {
+    const url = new URL(target)
+    return { method, host: url.hostname.replace(/^\[|\]$/g, '').toLowerCase() || undefined, port: url.port || undefined }
+  } catch {
+    return { method, host: undefined, port: undefined }
+  }
+}
+
+/**
+ * A recording proxy on 127.0.0.1: each request (its first line) is recorded as method and host:port only, never a
+ * path or query (the Viewer URL carries no secret, a sign-in link would), and refused with 502.
+ */
+async function recordingProxy() {
+  const requests = []
+  const server = createServer((socket) => {
+    let buffer = Buffer.alloc(0)
+    socket.on('error', () => undefined)
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk])
+      if (buffer.indexOf('\r\n\r\n') < 0 && buffer.length < 65_536) return
+      socket.removeAllListeners('data')
+      const end = buffer.indexOf('\r\n')
+      const destination = requestDestination(buffer.subarray(0, end < 0 ? 512 : end).toString('latin1'))
+      requests.push(destination.host === undefined ? `${destination.method} <no destination>`
+        : `${destination.method} ${destination.host.includes(':') ? `[${destination.host}]` : destination.host}${destination.port ? `:${destination.port}` : ''}`)
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    })
+  })
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, close: () => server.close() }
+}
+
+/** A proxy record by destination: loopback, the smoke's control, outside, and requests with no destination. */
+function classifyProxyRecord(requests) {
+  const out = { loopback: [], control: [], outside: [], noDestination: [] }
+  for (const entry of requests) {
+    if (entry.endsWith('<no destination>')) { out.noDestination.push(entry); continue }
+    const target = entry.slice(entry.indexOf(' ') + 1)
+    const host = target.startsWith('[') ? target.slice(1, target.indexOf(']')) : target.split(':')[0]
+    if (isLoopbackHost(host)) out.loopback.push(entry)
+    else if (host === CONTROL_HOST) out.control.push(entry)
+    else out.outside.push(entry)
+  }
+  return out
+}
+
+// The app's proxy (its --proxy-server) and the control's (a session told to proxy loopback too).
+const proxies = { app: await recordingProxy(), control: await recordingProxy() }
+observations.proxy = { controlHost: CONTROL_HOST, app: proxies.app.url, control: proxies.control.url }
 
 /** Parent environment of a user who also has DeepSeek Harness, Claude Code and Codex: the app must not use any of it. */
 const hostile = {
@@ -53,7 +142,9 @@ const hostile = {
   // A stale language from a portable run: the app sets OSO_LANG itself, from its own language (patch 5), never this.
   OSO_LANG: 'de',
 }
-const environment = {
+// Windows: the runner user's own environment (the app's folders are the user's known folders, which no variable
+// moves), plus the hostile parent variables.
+const environment = WINDOWS ? { ...process.env, ...hostile } : {
   PATH: '/usr/local/bin:/usr/bin:/bin',
   HOME: home,
   USER: process.env.USER ?? 'smoke',
@@ -67,14 +158,19 @@ const environment = {
   LANG: 'en_US.UTF-8',
   ...hostile,
 }
+/** Where the app keeps its settings (userData) and its data (DSH_HOME and the agents' folders) on this platform. */
+const configRoot = WINDOWS ? process.env.APPDATA : environment.XDG_CONFIG_HOME
+const dataRoot = WINDOWS ? process.env.LOCALAPPDATA : environment.XDG_DATA_HOME
 const appArgs = [
   `--remote-debugging-port=${CDP_PORT}`, `--inspect=${INSPECT_PORT}`,
   `--log-net-log=${join(evidence, 'netlog.json')}`, '--net-log-capture-mode=Default',
   // The virtual display has no GPU: software WebGL lets the Viewer draw its 3D view in the screenshots.
   '--enable-unsafe-swiftshader',
+  // A user's proxy setting as the browser gets it, with no bypass list (never <-loopback>, which proxies loopback too).
+  `--proxy-server=${proxies.app.url}`,
   ...(values['no-sandbox'] ? ['--no-sandbox'] : []),
 ]
-const executable = join(values.app, product.executableName)
+const executable = values.executable ?? join(values.app, product.executableName)
 const child = spawn(executable, appArgs, { env: environment, stdio: ['ignore', 'pipe', 'pipe'] })
 const appLog = []
 const redact = text => text.replace(/((?:token|secret|key)=)[^\s&"']+/gi, '$1<redacted>')
@@ -120,7 +216,73 @@ async function mainInspector() {
   }
 }
 
+/** Windows: the JSON a PowerShell command writes, as an array. */
+function powershellJson(command) {
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `[Console]::OutputEncoding = [Text.Encoding]::UTF8; ${command} | ConvertTo-Json -Depth 3 -Compress`],
+  { encoding: 'utf8', maxBuffer: 1 << 28, timeout: 120_000, windowsHide: true })
+  if (result.error !== undefined || result.status !== 0) throw new Error(`PowerShell failed: ${result.error ?? result.stderr}`)
+  const text = result.stdout.trim()
+  if (text === '') return []
+  const value = JSON.parse(text)
+  return Array.isArray(value) ? value : [value]
+}
+
+/** A Windows command line split as CommandLineToArgvW splits it (quotes, and backslashes before a quote). */
+function splitCommandLine(line) {
+  const args = []
+  let current = ''
+  let quoted = false
+  let started = false
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index]
+    if (char === '\\') {
+      let count = 0
+      while (line[index] === '\\') { count++; index++ }
+      if (line[index] === '"') {
+        current += '\\'.repeat(count >> 1)
+        if (count % 2 === 1) current += '"'
+        else quoted = !quoted
+      } else {
+        current += '\\'.repeat(count)
+        index--
+      }
+      started = true
+    } else if (char === '"') {
+      quoted = !quoted
+      started = true
+    } else if (!quoted && (char === ' ' || char === '\t')) {
+      if (started) args.push(current)
+      current = ''
+      started = false
+    } else {
+      current += char
+      started = true
+    }
+  }
+  if (started) args.push(current)
+  return args
+}
+
+/** The pids below `root` (and `root` itself), from process rows that carry their parent (`ppid`). */
+function treeOf(rows, root) {
+  const tree = new Set([root])
+  for (let grown = true; grown;) {
+    grown = false
+    for (const row of rows) if (!tree.has(row.pid) && tree.has(row.ppid)) { tree.add(row.pid); grown = true }
+  }
+  return tree
+}
+
+/**
+ * Running processes: pid, parent, argument list, executable and (Linux, /proc) initial environment. Windows gives
+ * no other process's environment: `environ` is then undefined.
+ */
 function processes() {
+  if (WINDOWS) {
+    return powershellJson('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath')
+      .map(row => ({ pid: row.ProcessId, ppid: row.ParentProcessId, cmdline: splitCommandLine(row.CommandLine ?? ''), environ: undefined, exe: row.ExecutablePath ?? '' }))
+  }
   const rows = []
   for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
     try {
@@ -130,7 +292,8 @@ function processes() {
         environ = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter(Boolean)
           .map(entry => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]))
       } catch { /* exited */ }
-      rows.push({ pid: Number(pid), cmdline, environ, exe: (() => { try { return readlinkSync(`/proc/${pid}/exe`) } catch { return '' } })() })
+      const ppid = (() => { try { return Number(readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]) } catch { return 0 } })()
+      rows.push({ pid: Number(pid), ppid, cmdline, environ, exe: (() => { try { return readlinkSync(`/proc/${pid}/exe`) } catch { return '' } })() })
     } catch { /* exited */ }
   }
   return rows
@@ -161,8 +324,17 @@ function installedWorkbenchPlugin(root) {
   return found
 }
 
-/** Every socket in this network namespace with its remote address (IPv4 and IPv6, TCP and UDP). */
-function sockets() {
+/**
+ * Linux: every socket in this network namespace with its remote address (IPv4 and IPv6, TCP and UDP), as /proc/net
+ * gives it (hex). Windows (no namespace of its own): the TCP connections and UDP endpoints the given processes own,
+ * with their addresses as text (`plain`).
+ */
+function sockets(pids) {
+  if (WINDOWS) {
+    const owned = powershellJson("$rows = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Select-Object @{n='file';e={'tcp'}},LocalAddress,LocalPort,RemoteAddress,RemotePort,@{n='state';e={[string]$_.State}},OwningProcess) + @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Select-Object @{n='file';e={'udp'}},LocalAddress,LocalPort,@{n='RemoteAddress';e={''}},@{n='RemotePort';e={0}},@{n='state';e={''}},OwningProcess); $rows")
+      .filter(row => pids.has(row.OwningProcess))
+    return owned.map(row => ({ file: row.file, local: row.LocalAddress, localPort: row.LocalPort, remote: row.RemoteAddress, remotePort: row.RemotePort, state: row.state, pid: row.OwningProcess, plain: true }))
+  }
   const rows = []
   for (const file of ['tcp', 'tcp6', 'udp', 'udp6']) {
     const lines = readFileSync(`/proc/net/${file}`, 'utf8').trim().split('\n').slice(1)
@@ -173,7 +345,8 @@ function sockets() {
   }
   return rows
 }
-function loopbackOrUnset(hexAddress) {
+function loopbackOrUnset(hexAddress, plain = false) {
+  if (plain) return hexAddress === '' || isLoopbackHost(hexAddress)
   const [address] = hexAddress.split(':')
   if (/^0+$/.test(address)) return true
   if (address.length === 8) return address.endsWith('7F') // little-endian 127.x.x.x
@@ -256,7 +429,7 @@ try {
   }
   if (!bound) {
     // What a user does next: pick the launcher workspace in the sidebar (its folder name).
-    const folder = (await inspector.evaluate('process.env.DSH_HOME')).replace(/\/dsh$/, '/workspace').split('/').at(-1)
+    const folder = (await inspector.evaluate('process.env.DSH_HOME')).replace(/[\\/]dsh$/, '/workspace').split(/[\\/]/).at(-1)
     await main.getByText(folder, { exact: true }).first().click().catch(error => { observations.clickError = String(error) })
     bound = await until('workbench bound to a Session after choosing the workspace', sessionBound, 60_000).catch(() => false)
     observations.sessionAfterChoosingWorkspace = Boolean(bound)
@@ -324,13 +497,13 @@ try {
   })()`)
   observations.main = identity
   check('main process app name is the product name', identity.name === product.productName, identity.name)
-  check('userData is the OS Optics folder', identity.userData === join(environment.XDG_CONFIG_HOME, product.userDataName), identity.userData)
+  check('userData is the OS Optics folder', identity.userData === join(configRoot, product.userDataName), identity.userData)
   // Get started marks the welcome as seen, so the next start opens the workspace directly (series patch 19).
   if (observations.welcome !== undefined) {
     check('Get started marked the welcome as seen for later starts', existsSync(join(identity.userData, 'desktop', 'oso-welcome-seen')), identity.userData)
   }
-  check('DSH_HOME is OS Optics\' own, not the parent\'s', identity.dshHome !== hostile.DSH_HOME && identity.dshHome?.startsWith(environment.XDG_DATA_HOME), identity.dshHome)
-  check('DSH_AGENTS_HOME is OS Optics\' own', identity.agentsHome !== hostile.DSH_AGENTS_HOME && identity.agentsHome?.startsWith(environment.XDG_DATA_HOME), identity.agentsHome)
+  check('DSH_HOME is OS Optics\' own, not the parent\'s', identity.dshHome !== hostile.DSH_HOME && identity.dshHome?.startsWith(dataRoot), identity.dshHome)
+  check('DSH_AGENTS_HOME is OS Optics\' own', identity.agentsHome !== hostile.DSH_AGENTS_HOME && identity.agentsHome?.startsWith(dataRoot), identity.agentsHome)
   check('dsh:// is not handled by the app', identity.dshProtocolClient === false)
   check('no dsh command item and no update check in the menu', !identity.menuLabels.some(label => /dsh command|check for updates/i.test(label)), identity.menuLabels)
   check('every window title names the product', identity.windowTitles.every(value => value === product.productName || value.endsWith(` — ${product.productName}`)), identity.windowTitles)
@@ -342,29 +515,40 @@ try {
 
   // The Host runs with the supervisor's environment, not the parent's or the login shell's.
   const all = processes()
-  const host = all.find(row => row.cmdline.some(part => part.includes('dsh-desktop-host')) && row.environ.DSH_HOME !== undefined)
+  const host = all.find(row => row.cmdline.some(part => part.includes('dsh-desktop-host')) && (WINDOWS || row.environ.DSH_HOME !== undefined))
   const supervisor = all.find(row => row.cmdline.some(part => part.endsWith('oso_launcher.py')) && row.cmdline.includes('--desktop-supervisor'))
-  observations.host = host === undefined ? undefined : { cmdline: host.cmdline.slice(0, 4), DSH_HOME: host.environ.DSH_HOME, DSH_AGENTS_HOME: host.environ.DSH_AGENTS_HOME,
-    CLAUDE_CONFIG_DIR: host.environ.CLAUDE_CONFIG_DIR, CODEX_HOME: host.environ.CODEX_HOME, PYTHONPATH: host.environ.PYTHONPATH, PYTHONHOME: host.environ.PYTHONHOME,
-    OSO_DESKTOP_PATCH_FILES: host.environ.OSO_DESKTOP_PATCH_FILES }
   observations.supervisor = supervisor?.cmdline
   check('supervisor runs the bundled launcher isolated (-I -B)', supervisor !== undefined && supervisor.cmdline.includes('-I') && supervisor.cmdline.includes('-B'), supervisor?.cmdline)
-  // After the scrub the app adds one variable of its own, OSO_LANG (desktop/README.md); every other OSO_* is the parent's.
-  const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => (/^OSO_/i.test(name) && name !== 'OSO_LANG') || name === 'ELECTRON_RUN_AS_NODE')
-  check('supervisor inherits no OSO_* variable from the parent', supervisor !== undefined && inheritedOso.length === 0, inheritedOso)
-  check('supervisor\'s OSO_LANG is the app\'s own language, not the parent\'s',
-    typeof supervisor?.environ.OSO_LANG === 'string' && supervisor.environ.OSO_LANG !== hostile.OSO_LANG, supervisor?.environ.OSO_LANG)
-  check('the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', ['OSO_ROOT', 'OSO_DATA_DIR']
-    .every(name => supervisor?.environ[name] !== hostile[name] && host?.environ[name] !== hostile[name]), { host: { OSO_ROOT: host?.environ.OSO_ROOT, OSO_DATA_DIR: host?.environ.OSO_DATA_DIR } })
-  check('Host DSH_HOME is the app\'s', host?.environ.DSH_HOME === identity.dshHome, observations.host)
-  for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
-    check(`Host ${name} is inside the OS Optics data folder`, host !== undefined && host.environ[name] !== hostile[name]
-      && host.environ[name]?.startsWith(environment.XDG_DATA_HOME), host?.environ[name])
+  if (WINDOWS) {
+    // Windows gives no other process's environment (there is no /proc): the supervisor's and the Host's are checked on
+    // Linux, and the desktop tests run the real supervisor on Windows (docs/ci.md).
+    observations.host = host === undefined ? undefined : { cmdline: host.cmdline.slice(0, 4) }
+    for (const name of ['supervisor inherits no OSO_* variable from the parent', 'supervisor\'s OSO_LANG is the app\'s own language',
+      'the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', 'Host DSH_HOME, CLAUDE_CONFIG_DIR, CODEX_HOME are the app\'s',
+      'Host has no parent PYTHONPATH or PYTHONHOME', 'Host overlays (the desktop layer, not LAN-only)']) {
+      notChecked(name, 'Windows exposes no other process\'s environment')
+    }
+  } else {
+    observations.host = host === undefined ? undefined : { cmdline: host.cmdline.slice(0, 4), DSH_HOME: host.environ.DSH_HOME, DSH_AGENTS_HOME: host.environ.DSH_AGENTS_HOME,
+      CLAUDE_CONFIG_DIR: host.environ.CLAUDE_CONFIG_DIR, CODEX_HOME: host.environ.CODEX_HOME, PYTHONPATH: host.environ.PYTHONPATH, PYTHONHOME: host.environ.PYTHONHOME,
+      OSO_DESKTOP_PATCH_FILES: host.environ.OSO_DESKTOP_PATCH_FILES }
+    // After the scrub the app adds one variable of its own, OSO_LANG (desktop/README.md); every other OSO_* is the parent's.
+    const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => (/^OSO_/i.test(name) && name !== 'OSO_LANG') || name === 'ELECTRON_RUN_AS_NODE')
+    check('supervisor inherits no OSO_* variable from the parent', supervisor !== undefined && inheritedOso.length === 0, inheritedOso)
+    check('supervisor\'s OSO_LANG is the app\'s own language, not the parent\'s',
+      typeof supervisor?.environ.OSO_LANG === 'string' && supervisor.environ.OSO_LANG !== hostile.OSO_LANG, supervisor?.environ.OSO_LANG)
+    check('the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', ['OSO_ROOT', 'OSO_DATA_DIR']
+      .every(name => supervisor?.environ[name] !== hostile[name] && host?.environ[name] !== hostile[name]), { host: { OSO_ROOT: host?.environ.OSO_ROOT, OSO_DATA_DIR: host?.environ.OSO_DATA_DIR } })
+    check('Host DSH_HOME is the app\'s', host?.environ.DSH_HOME === identity.dshHome, observations.host)
+    for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
+      check(`Host ${name} is inside the OS Optics data folder`, host !== undefined && host.environ[name] !== hostile[name]
+        && host.environ[name]?.startsWith(dataRoot), host?.environ[name])
+    }
+    for (const name of ['PYTHONPATH', 'PYTHONHOME']) check(`Host has no parent ${name}`, host !== undefined && host.environ[name] !== hostile[name], host?.environ[name])
+    const overlays = JSON.parse(host?.environ.OSO_DESKTOP_PATCH_FILES ?? '[]')
+    check('Host received the composition overlays including the desktop layer', overlays.some(path => path.endsWith('os-optics-desktop.patch.yml')), overlays)
+    check('the parent\'s OSO_LAN_ONLY does not switch the overlays', !overlays.some(path => /lan-only/u.test(path)), overlays)
   }
-  for (const name of ['PYTHONPATH', 'PYTHONHOME']) check(`Host has no parent ${name}`, host !== undefined && host.environ[name] !== hostile[name], host?.environ[name])
-  const overlays = JSON.parse(host?.environ.OSO_DESKTOP_PATCH_FILES ?? '[]')
-  check('Host received the composition overlays including the desktop layer', overlays.some(path => path.endsWith('os-optics-desktop.patch.yml')), overlays)
-  check('the parent\'s OSO_LAN_ONLY does not switch the overlays', !overlays.some(path => /lan-only/u.test(path)), overlays)
 
   // Theme follows the DSH appearance setting of OS Optics' own profile (the parent's DSH has "dark"). The app's own
   // signals are checked: the client's theme source and palette on the document (ui-layout's theme presenter) and
@@ -440,7 +624,8 @@ try {
         const lang = await main.evaluate(() => document.documentElement.lang)
         return lang === documentLang ? lang : undefined
       }, 30_000)
-      // Settings opens with the desktop's Settings command (Mod+,), else from the account menu, as a user would.
+      // Settings opens with the desktop's Settings command (Mod+,), else from the account menu, else (no account
+      // launcher in the sidebar, as in the Windows app) from the shell's own Settings button, as a user would.
       const dialogs = main.locator('[role="dialog"]')
       const baseline = await dialogs.count()
       const nav = dialogs.last().getByText(PRESETS_NAV[locale], { exact: true }).first()
@@ -449,11 +634,29 @@ try {
       seen.openedWith = 'Mod+,'
       if (!await nav.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false)) {
         await main.keyboard.press('Escape').catch(() => undefined)
-        await main.locator('button[data-signed-out]').first().click({ timeout: 10_000 })
-        await main.getByRole('menuitem').first().click({ timeout: 10_000 })
-        seen.openedWith = 'account menu'
+        // What the sidebar offers: the account launcher (data-signed-out) and the buttons that open a dialog.
+        seen.launchers = await main.locator('button[data-signed-out], button[aria-haspopup="dialog"]').evaluateAll(buttons => buttons.map((button) => {
+          const box = button.getBoundingClientRect()
+          return { account: button.hasAttribute('data-signed-out'), label: button.getAttribute('aria-label'), keys: button.getAttribute('aria-keyshortcuts'),
+            visible: box.width > 0 && box.height > 0 }
+        }))
+        seen.viewport = await main.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+        const account = seen.launchers.findIndex(entry => entry.account && entry.visible)
+        if (account >= 0) {
+          await main.locator('button[data-signed-out], button[aria-haspopup="dialog"]').nth(account).click({ timeout: 10_000 })
+          await main.getByRole('menuitem').first().click({ timeout: 10_000 })
+          seen.openedWith = 'account menu'
+        } else {
+          // The shell's Settings button: the one bound to the Settings shortcut, else the one named Settings.
+          let button = seen.launchers.findIndex(entry => !entry.account && entry.visible && /comma|,/i.test(entry.keys ?? ''))
+          if (button < 0) button = seen.launchers.findIndex(entry => !entry.account && entry.visible && /^(settings|设置)/iu.test(entry.label ?? ''))
+          if (button < 0) throw new Error('neither Mod+, nor an account launcher nor a Settings button opened Settings')
+          await main.locator('button[data-signed-out], button[aria-haspopup="dialog"]').nth(button).click({ timeout: 10_000 })
+          seen.openedWith = 'Settings button'
+        }
         await nav.waitFor({ state: 'visible', timeout: 30_000 })
       }
+      console.log(`Settings → Agent presets (${locale}) opened with ${seen.openedWith}`)
       await nav.click()
       const settings = dialogs.last()
       const section = settings.locator('section').filter({ has: main.getByRole('heading', { level: 2, name: PRESETS_NAV[locale] }) }).first()
@@ -484,18 +687,68 @@ try {
       seen.settingsClosed = await until('Settings closed', async () => (await dialogs.count()) === baseline, 10_000).then(() => true, () => false)
     } catch (error) {
       await capture(main, `settings-agent-presets-${locale}-failure.png`).catch(() => undefined)
-      check(`Settings → Agent presets (${locale}) could be opened and read`, false, error instanceof Error ? error.message : String(error))
+      check(`Settings → Agent presets (${locale}) could be opened and read`, false,
+        { error: error instanceof Error ? error.message.split('\n')[0] : String(error), openedWith: seen.openedWith, launchers: seen.launchers, viewport: seen.viewport })
       await main.keyboard.press('Escape').catch(() => undefined)
       await main.keyboard.press('Escape').catch(() => undefined)
     }
   }
   observations.localeRestore = await updateLocale('en')
 
-  // Sockets of this namespace while the app is fully up.
-  const open = sockets()
+  // The proxy controls: the window's session sends an outside name to the app's --proxy-server (so the app uses it),
+  // and a session of its own told to proxy loopback too (<-loopback>) sends the Viewer URL to the control recorder (so
+  // the recorder would see loopback traffic). The verdict over the app's record comes after quit, over the whole run.
+  const viewerUrl = `${viewer.endpoint.origin}/`
+  observations.proxy.controls = await inspector.evaluate(`(async () => {
+    const { BrowserWindow, session } = require('electron')
+    const window = BrowserWindow.getAllWindows().find(item => item.webContents.getURL().startsWith(${JSON.stringify(`${product.rendererOrigin}/`)}))
+    const attempt = async (target, url) => {
+      try { const response = await target.fetch(url, { signal: AbortSignal.timeout(20000) }); return { url, status: response.status } }
+      catch (error) { return { url, error: String(error?.message ?? error).slice(0, 300) } }
+    }
+    const appSession = window?.webContents.session ?? session.defaultSession
+    const outside = []
+    for (const url of [${JSON.stringify(`http://${CONTROL_HOST}/`)}, ${JSON.stringify(`https://${CONTROL_HOST}/`)}]) outside.push(await attempt(appSession, url))
+    const resolved = { session: window === undefined ? 'default' : 'main window', outside: await appSession.resolveProxy(${JSON.stringify(`http://${CONTROL_HOST}/`)}),
+      viewer: await appSession.resolveProxy(${JSON.stringify(viewerUrl)}) }
+    const control = session.fromPartition('oso-smoke-proxy-control')
+    await control.setProxy({ proxyRules: ${JSON.stringify(proxies.control.url)}, proxyBypassRules: '<-loopback>' })
+    await control.forceReloadProxyConfig()
+    // setProxy resolves before the network service applies the rules to every request (a first request can still
+    // go direct): wait until the session resolves the Viewer URL to the recorder, then try up to three times until the
+    // answer is the recorder's 502.
+    let controlResolved
+    for (let tries = 0; tries < 50; tries++) {
+      controlResolved = await control.resolveProxy(${JSON.stringify(viewerUrl)})
+      if (controlResolved.startsWith('PROXY')) break
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    const loopback = []
+    for (let tries = 0; tries < 3 && loopback.at(-1)?.status !== 502; tries++) {
+      await control.closeAllConnections()
+      loopback.push(await attempt(control, ${JSON.stringify(viewerUrl)}))
+    }
+    return { outside, resolved, loopback, controlResolved }
+  })()`).catch(error => ({ error: String(error) }))
+  await sleep(1000)
+  const appProxyControl = classifyProxyRecord(proxies.app.requests).control
+  const controlLoopback = classifyProxyRecord(proxies.control.requests).loopback
+  check(`proxy control: the window's session sends an outside name (${CONTROL_HOST}) to the app's --proxy-server`,
+    appProxyControl.length > 0, { recorded: [...new Set(appProxyControl)], controls: observations.proxy.controls })
+  check('proxy control: a session told to proxy loopback (<-loopback>) sends the Viewer URL to its recorder (an empty loopback record proves something)',
+    controlLoopback.length > 0, { recorded: [...new Set(controlLoopback)] })
+
+  // Sockets of this namespace (Windows: of the app's processes) while the app is fully up.
+  const appTree = WINDOWS ? (() => {
+    const rows = processes()
+    const tree = treeOf(rows, child.pid)
+    return rows.filter(row => tree.has(row.pid)).map(row => ({ pid: row.pid, cmdline: row.cmdline.join(' ') }))
+  })() : undefined
+  const open = sockets(new Set(appTree?.map(row => row.pid) ?? []))
   observations.sockets = open
-  check('every socket in the namespace is loopback', open.every(row => loopbackOrUnset(row.local) && loopbackOrUnset(row.remote)),
-    open.filter(row => !(loopbackOrUnset(row.local) && loopbackOrUnset(row.remote))))
+  check(WINDOWS ? 'every socket the app\'s processes own is loopback' : 'every socket in the namespace is loopback',
+    (!WINDOWS || open.length > 0) && open.every(row => loopbackOrUnset(row.local, row.plain) && loopbackOrUnset(row.remote, row.plain)),
+    open.filter(row => !(loopbackOrUnset(row.local, row.plain) && loopbackOrUnset(row.remote, row.plain))))
 
   // Quit like a user: the app stops the Host and closes the supervisor's stdin; nothing it started may remain.
   const running = processes().filter(row => row.pid !== process.pid && row.cmdline.length > 0)
@@ -509,13 +762,26 @@ try {
   check('app exits after quit', result !== undefined, result)
   await sleep(3000)
   // The sandbox (bwrap, xvfb-run, the shell) and this driver are ancestors of the driver, not processes the app started.
-  const parentOf = pid => { try { return Number(readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]) } catch { return 0 } }
+  // Windows: the app's own process tree as it was before quit, and anything that runs from the app's folder.
+  const now = processes()
+  const parentOf = pid => now.find(row => row.pid === pid)?.ppid ?? 0
   const driverAncestors = new Set()
   for (let pid = process.pid; pid > 0 && !driverAncestors.has(pid); pid = parentOf(pid)) driverAncestors.add(pid)
-  const leftovers = processes().filter(row => !driverAncestors.has(row.pid)
-    && row.cmdline.some(part => part.includes(values.app) || part.includes('oso_launcher') || part.includes('dsh-desktop-host') || part.includes('kit')))
+  const leftovers = now.filter(row => !driverAncestors.has(row.pid)
+    && (row.cmdline.some(part => part.includes(values.app) || part.includes('oso_launcher') || part.includes('dsh-desktop-host') || (!WINDOWS && part.includes('kit')))
+      || (appTree ?? []).some(entry => entry.pid === row.pid && entry.cmdline === row.cmdline.join(' '))))
   observations.leftovers = leftovers.map(row => row.cmdline.join(' '))
   check('no process the app started survives quit (supervisor, Viewer, Host)', leftovers.length === 0, observations.leftovers)
+
+  // The proxy verdict over the whole run: nothing for loopback reached the app's proxy (the Viewer document, its
+  // probes and sockets went direct), no request without a destination, and no outside request but the control's.
+  const record = classifyProxyRecord(proxies.app.requests)
+  const distinct = list => [...new Set(list)].slice(0, 20)
+  observations.proxy.appRecord = Object.fromEntries(Object.entries(record).map(([kind, list]) => [kind, { count: list.length, distinct: distinct(list) }]))
+  observations.proxy.controlRecord = Object.fromEntries(Object.entries(classifyProxyRecord(proxies.control.requests)).map(([kind, list]) => [kind, { count: list.length, distinct: distinct(list) }]))
+  check('no loopback request reached the app\'s proxy, and none without a destination (Chromium bypasses loopback with no bypass list)',
+    record.loopback.length === 0 && record.noDestination.length === 0, { loopback: distinct(record.loopback), noDestination: distinct(record.noDestination) })
+  check('no outside request but the smoke\'s control reached the app\'s proxy', record.outside.length === 0, distinct(record.outside))
 } catch (error) {
   check('smoke ran to completion', false, error instanceof Error ? error.stack : String(error))
 } finally {
@@ -526,6 +792,7 @@ try {
     await Promise.race([exitPromise, sleep(10_000)])
     if (exited === undefined) child.kill('SIGKILL')
   }
+  for (const proxy of Object.values(proxies)) proxy.close()
   // The Host prints its web URL with a session token; evidence keeps the URL, never the token.
   writeFileSync(join(evidence, 'app.log'), redact(appLog.join('')))
   writeFileSync(join(evidence, 'smoke-inner.json'), `${JSON.stringify({ checks, observations, exited }, null, 2)}\n`)

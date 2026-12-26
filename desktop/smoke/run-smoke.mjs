@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * Behaviour smoke of a built OS Optics desktop app (Linux AppImage), for this repository's Linux build only.
+ * Behaviour smoke of a built OS Optics desktop app: the Linux AppImage, or the Windows app as its installer installed it.
  *
  *   node desktop/smoke/run-smoke.mjs --appimage <OSO-...-linux-x64.AppImage> --work <new dir> --evidence <dir>
  *     [--driver-modules <dir with node_modules/playwright-core>] [--no-sandbox]
+ *   node desktop/smoke/run-smoke.mjs --executable <installed OS Optics.exe> --work <new dir> --evidence <dir>
+ *     [--driver-modules <dir>]                                                                       (Windows)
  *
  * The app runs with a scratch HOME that also holds a DeepSeek Harness install (~/.dsh with a profile, settings and
  * credentials), ~/.agents, ~/.claude.json, ~/.claude and ~/.codex, a login shell that exports DSH_HOME and friends,
@@ -12,20 +14,29 @@
  * inner.mjs drives the app; this script checks the foreign files are byte-identical afterwards, that nothing
  * registered a dsh:// handler or a desktop entry, and that Chromium's network log names only loopback hosts.
  * Results: <evidence>/smoke-result.json (exit 0 only when every check passed) and screenshots.
+ *
+ * Windows has neither bubblewrap nor a virtual display, and the app's folders are the user's known folders, which no
+ * variable moves: the app runs in the runner's own desktop session as the runner's user, whose profile (HOME) gets the
+ * foreign files (none of them may exist before), with the same hostile parent variables. The driver makes the same
+ * in-app checks except those that read another process's environment (Windows has no /proc; listed as not checked),
+ * checks the sockets of the app's own processes, and looks for a dsh:// handler in the registry. There is no network
+ * namespace: the network log and the recording proxy are what show that the app reached nothing but loopback.
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const { values } = parseArgs({ options: {
-  appimage: { type: 'string' }, work: { type: 'string' }, evidence: { type: 'string' },
+  appimage: { type: 'string' }, executable: { type: 'string' }, work: { type: 'string' }, evidence: { type: 'string' },
   'driver-modules': { type: 'string' }, 'no-sandbox': { type: 'boolean', default: false },
 } })
-for (const name of ['appimage', 'work', 'evidence']) if (values[name] === undefined) throw new Error(`--${name} is required`)
+const WINDOWS = process.platform === 'win32'
+for (const name of [WINDOWS ? 'executable' : 'appimage', 'work', 'evidence']) if (values[name] === undefined) throw new Error(`--${name} is required`)
 const productSource = join(here, '..', 'product.json')
 const productJson = JSON.parse(readFileSync(productSource, 'utf8'))
 const work = resolve(values.work)
@@ -44,16 +55,22 @@ const run = (command, args, options = {}) => {
   return result
 }
 
-// 1. Extract the AppImage (no FUSE inside the sandbox).
-const extracted = run(resolve(values.appimage), ['--appimage-extract'], { cwd: work })
-if (extracted.status !== 0) throw new Error(`AppImage extraction failed: ${extracted.stderr}`)
-const app = join(work, 'squashfs-root')
-// An extracted AppImage cannot keep chrome-sandbox setuid-root; without the helper Chromium uses its user-namespace
-// sandbox instead (or none with --no-sandbox, recorded in the result).
-rmSync(join(app, 'chrome-sandbox'), { force: true })
+// 1. Extract the AppImage (no FUSE inside the sandbox). Windows: the installed app's folder.
+let app
+if (WINDOWS) {
+  app = dirname(resolve(values.executable))
+} else {
+  const extracted = run(resolve(values.appimage), ['--appimage-extract'], { cwd: work })
+  if (extracted.status !== 0) throw new Error(`AppImage extraction failed: ${extracted.stderr}`)
+  app = join(work, 'squashfs-root')
+  // An extracted AppImage cannot keep chrome-sandbox setuid-root; without the helper Chromium uses its user-namespace
+  // sandbox instead (or none with --no-sandbox, recorded in the result).
+  rmSync(join(app, 'chrome-sandbox'), { force: true })
+}
 
-// 2. The scratch HOME with a user's DeepSeek Harness, agents, Claude Code and Codex files.
-const home = join(work, 'home')
+// 2. The scratch HOME (Windows: the runner user's profile) with a user's DeepSeek Harness, agents, Claude Code and
+//    Codex files. Windows has no login shell for the app to read: no .bashrc or .profile there.
+const home = WINDOWS ? homedir() : join(work, 'home')
 const files = {
   '.dsh/profiles/desktop/cordis.patch.yml': "- id: ui-theme\n  name: '@deepseek-ai/dsh-client-ui-theme'\n  config:\n    preference: dark\n",
   '.dsh/profiles/desktop/settings.yaml': 'ui-theme:\n  preference: dark\n',
@@ -68,14 +85,20 @@ const files = {
   '.codex/auth.json': '{"OPENAI_API_KEY":"fake-smoke-value-not-a-secret"}\n',
   '.bashrc': `export DSH_HOME="$HOME/.dsh"\nexport DSH_AGENTS_HOME="$HOME/.agents"\nexport CLAUDE_CONFIG_DIR="$HOME/.claude"\nexport CODEX_HOME="$HOME/.codex"\nexport PYTHONPATH="$HOME/hostile-pythonpath"\n`,
   '.profile': '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n',
-  'hostile-pythonpath/sitecustomize.py': "import os\nopen(os.path.join(os.environ.get('HOME', '/nonexistent'), 'HOSTILE-PYTHONPATH-WAS-IMPORTED'), 'w').close()\n",
+  'hostile-pythonpath/sitecustomize.py': WINDOWS
+    ? `open(${JSON.stringify(join(home, 'HOSTILE-PYTHONPATH-WAS-IMPORTED'))}, 'w').close()\n`
+    : "import os\nopen(os.path.join(os.environ.get('HOME', '/nonexistent'), 'HOSTILE-PYTHONPATH-WAS-IMPORTED'), 'w').close()\n",
 }
+if (WINDOWS) for (const shellFile of ['.bashrc', '.profile']) delete files[shellFile]
+const foreign = ['.dsh', '.agents', '.claude', '.claude.json', '.codex', ...(WINDOWS ? [] : ['.bashrc', '.profile']), 'hostile-pythonpath']
+// On Windows the profile is the runner's: the smoke writes its foreign files only where nothing is yet.
+const present = foreign.filter(entry => existsSync(join(home, entry)))
+if (present.length > 0) throw new Error(`${home} already has ${present.join(', ')}; the smoke needs a profile without them`)
 for (const [path, content] of Object.entries(files)) {
   mkdirSync(dirname(join(home, path)), { recursive: true })
   writeFileSync(join(home, path), content)
 }
-mkdirSync(join(home, 'tmp'))
-const foreign = ['.dsh', '.agents', '.claude', '.claude.json', '.codex', '.bashrc', '.profile', 'hostile-pythonpath']
+if (!WINDOWS) mkdirSync(join(home, 'tmp'))
 function snapshot() {
   const rows = []
   const walk = (path) => {
@@ -95,7 +118,7 @@ const homeBefore = readdirSync(home).sort()
 const driver = join(work, 'driver')
 mkdirSync(driver)
 copyFileSync(join(here, 'inner.mjs'), join(driver, 'inner.mjs'))
-symlinkSync(join(resolve(values['driver-modules'] ?? here), 'node_modules'), join(driver, 'node_modules'))
+symlinkSync(join(resolve(values['driver-modules'] ?? here), 'node_modules'), join(driver, 'node_modules'), WINDOWS ? 'junction' : undefined)
 const product = join(driver, 'product.json')
 copyFileSync(productSource, product)
 
@@ -104,24 +127,31 @@ copyFileSync(productSource, product)
 // namespace bubblewrap needs for an unprivileged network namespace, host root-owned folders show as "nobody"; a
 // constructed root keeps every ancestor of the app and its data owned by the user (as on a real machine), so the Kit's
 // private-folder checks see what they would see outside the sandbox.
-const system = []
-for (const top of ['/bin', '/lib', '/lib32', '/lib64', '/libx32', '/sbin']) {
-  if (!existsSync(top)) continue
-  if (lstatSync(top).isSymbolicLink()) system.push('--symlink', readlinkSync(top), top)
-  else system.push('--ro-bind', top, top)
+let sandbox
+if (WINDOWS) {
+  // No sandbox: the runner's own desktop session and network (the network log and the proxy record are the evidence).
+  sandbox = run(process.execPath, [join(driver, 'inner.mjs'), '--app', app, '--executable', resolve(values.executable), '--home', home,
+    '--evidence', evidence, '--product', product], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 1_200_000 })
+} else {
+  const system = []
+  for (const top of ['/bin', '/lib', '/lib32', '/lib64', '/libx32', '/sbin']) {
+    if (!existsSync(top)) continue
+    if (lstatSync(top).isSymbolicLink()) system.push('--symlink', readlinkSync(top), top)
+    else system.push('--ro-bind', top, top)
+  }
+  for (const top of ['/usr', '/etc', '/var', '/opt', '/sys']) if (existsSync(top)) system.push('--ro-bind', top, top)
+  const nodeHome = dirname(dirname(process.execPath))
+  const driverModules = resolve(values['driver-modules'] ?? here)
+  sandbox = run('bwrap', [
+    ...system, '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+    '--ro-bind', nodeHome, nodeHome, '--ro-bind', driverModules, driverModules,
+    '--bind', work, work, '--bind', evidence, evidence,
+    '--unshare-net', '--unshare-pid', '--unshare-ipc', '--die-with-parent', '--',
+    'xvfb-run', '-a', '-s', '-screen 0 1600x1000x24 -nolisten tcp',
+    process.execPath, join(driver, 'inner.mjs'), '--app', app, '--home', home, '--evidence', evidence, '--product', product,
+    ...(values['no-sandbox'] ? ['--no-sandbox'] : []),
+  ], { env: { PATH: process.env.PATH, HOME: home, TMPDIR: join(home, 'tmp'), USER: process.env.USER ?? 'smoke' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 1_200_000 })
 }
-for (const top of ['/usr', '/etc', '/var', '/opt', '/sys']) if (existsSync(top)) system.push('--ro-bind', top, top)
-const nodeHome = dirname(dirname(process.execPath))
-const driverModules = resolve(values['driver-modules'] ?? here)
-const sandbox = run('bwrap', [
-  ...system, '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
-  '--ro-bind', nodeHome, nodeHome, '--ro-bind', driverModules, driverModules,
-  '--bind', work, work, '--bind', evidence, evidence,
-  '--unshare-net', '--unshare-pid', '--unshare-ipc', '--die-with-parent', '--',
-  'xvfb-run', '-a', '-s', '-screen 0 1600x1000x24 -nolisten tcp',
-  process.execPath, join(driver, 'inner.mjs'), '--app', app, '--home', home, '--evidence', evidence, '--product', product,
-  ...(values['no-sandbox'] ? ['--no-sandbox'] : []),
-], { env: { PATH: process.env.PATH, HOME: home, TMPDIR: join(home, 'tmp'), USER: process.env.USER ?? 'smoke' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: 1_200_000 })
 const redact = text => text.replace(/((?:token|secret|key)=)[^\s&"']+/gi, '$1<redacted>')
 writeFileSync(join(evidence, 'driver.log'), redact(`${sandbox.stdout}\n--- stderr ---\n${sandbox.stderr}`))
 console.log(sandbox.stdout)
@@ -145,13 +175,23 @@ const scan = (path) => {
     else if (entry.isFile() && lstatSync(full).size < 1 << 20 && /x-scheme-handler\/dsh/.test(readFileSync(full, 'latin1'))) registrations.push(relative(home, full))
   }
 }
-for (const root of ['.local/share/applications', '.local/share/mime', '.config', '.local/share/icons']) scan(join(home, root))
-check('no desktop entry, MIME or dsh:// handler was registered', registrations.length === 0, registrations)
+if (WINDOWS) {
+  // The per-user URL protocol key a dsh:// handler would be (HKCU\Software\Classes\dsh); reg exits 1 when it is absent.
+  const query = run('reg', ['query', 'HKCU\\Software\\Classes\\dsh'])
+  if (query.status === 0) registrations.push('HKCU\\Software\\Classes\\dsh')
+  check('no dsh:// handler was registered (HKCU\\Software\\Classes\\dsh)', registrations.length === 0, registrations)
+} else {
+  for (const root of ['.local/share/applications', '.local/share/mime', '.config', '.local/share/icons']) scan(join(home, root))
+  check('no desktop entry, MIME or dsh:// handler was registered', registrations.length === 0, registrations)
+}
 const homeAfter = readdirSync(home).sort()
 const created = homeAfter.filter(entry => !homeBefore.includes(entry))
 
 // 6. Chromium's network log: every URL, host and socket address must be loopback. A UDP "connect" that sends no
-//    datagram is not a connection (Chromium's IPv6 reachability probe does one); it is listed but allowed.
+//    datagram is not a connection (Chromium's IPv6 reachability probe does one); it is listed but allowed. The one
+//    outside name allowed is the smoke's own proxy control (a reserved .invalid name the driver requested itself,
+//    through the recording proxy on loopback), listed separately.
+const controlHost = inner.observations?.proxy?.controlHost
 const LOOPBACK = /^(127\.\d+\.\d+\.\d+|localhost|\[?::1\]?)(:\d+)?$/
 let netlog = { hosts: [], addresses: [], probes: [] }
 try {
@@ -179,7 +219,8 @@ try {
   const probe = entry => /^UDP_/.test(entry.kind ?? '') && !sent.has(entry.source)
   const outside = connects.filter(entry => !LOOPBACK.test(entry.address.replace(/:\d+$/, '').replace(/^\[|\]$/g, '')) && !LOOPBACK.test(entry.address))
   netlog = {
-    hosts: [...hosts].sort(),
+    hosts: [...hosts].filter(host => host !== controlHost).sort(),
+    control: [...hosts].filter(host => host === controlHost),
     addresses: [...new Set(connects.map(entry => entry.address))].sort(),
     probes: outside.filter(entry => probe(entry)),
   }
@@ -193,15 +234,19 @@ try {
 
 const result = {
   schema: 'os-optics-harness.desktop-smoke',
-  appimage: resolve(values.appimage),
+  ...(WINDOWS ? { executable: resolve(values.executable) } : { appimage: resolve(values.appimage) }),
+  platform: process.platform,
   product: productJson.productName,
-  sandbox: { bwrap: ['--unshare-net', '--unshare-pid', '--unshare-ipc', 'constructed root'], display: 'xvfb-run', chromiumSandbox: values['no-sandbox'] ? 'disabled (--no-sandbox)' : 'user-namespace (setuid helper removed after extraction)' },
+  sandbox: WINDOWS ? { none: 'the runner\'s own desktop session, network and user profile', chromiumSandbox: 'default' }
+    : { bwrap: ['--unshare-net', '--unshare-pid', '--unshare-ipc', 'constructed root'], display: 'xvfb-run', chromiumSandbox: values['no-sandbox'] ? 'disabled (--no-sandbox)' : 'user-namespace (setuid helper removed after extraction)' },
   checks: [...inner.checks.map(entry => ({ ...entry, where: 'in-app' })), ...checks.map(entry => ({ ...entry, where: 'host' }))],
+  // What this platform cannot check (Windows: another process's environment); never counted as passed.
+  not_checked: inner.observations?.notChecked ?? [],
   home_entries_created: created,
   netlog,
   observations: inner.observations,
 }
 writeFileSync(join(evidence, 'smoke-result.json'), `${JSON.stringify(result, null, 2)}\n`)
 const failed = result.checks.filter(entry => !entry.ok)
-console.log(`desktop smoke: ${result.checks.length - failed.length}/${result.checks.length} checks passed`)
+console.log(`desktop smoke: ${result.checks.length - failed.length}/${result.checks.length} checks passed${result.not_checked.length > 0 ? `, ${result.not_checked.length} not checked on this platform` : ''}`)
 process.exitCode = failed.length === 0 ? 0 : 1
