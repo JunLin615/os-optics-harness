@@ -218,6 +218,8 @@ jobs:
         run: npx playwright install --only-shell chromium
 
       - name: Tests (any skip fails)
+        # Ends before the job does, so that the evidence below is kept.
+        timeout-minutes: 50
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\t" | Out-Null
           $env:TEMP = $env:TMP = "$env:RUNNER_TEMP\t"
@@ -234,8 +236,9 @@ jobs:
           $env:OS_OPTICS_KIT_PROJECT = @("$env:RUNNER_TEMP\cases\detector-measurements\project.json", "$env:RUNNER_TEMP\cases\project.json") |
             Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $env:OS_OPTICS_KIT_PROJECT) { throw 'the Kit copied no detector-measurements Project' }
-          # A test that waits forever fails after 10 minutes and says where it waited.
-          node --test --test-timeout=600000 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
+          # One file at a time (side by side, three of these files never finished on Windows). A test that waits forever
+          # fails after 10 minutes and says where it waited.
+          node --test --test-concurrency=1 --test-timeout=600000 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
             test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts `
             test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts `
             test/integration/kit-viewer-browser.test.ts ../../desktop/test/supervisor-launcher.test.mjs
