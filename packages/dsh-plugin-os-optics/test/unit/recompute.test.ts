@@ -122,7 +122,7 @@ test('every spelling argparse resolves to an Engine option is sorted as the tabl
       if (kind === 'help') continue
       for (const words of [[`--${spelling}`, '/w/value.json'], [`--${spelling}=/w/value.json`]]) {
         const parsed = parseRunArguments(KIT_ARGV('/w', ['--', ...words]))
-        const what = `${words.join(' ')} (--${name}, ${kind})`
+        const what: string = `${words.join(' ')} (--${name}, ${kind})`
         checked++
         if (kind === 'reserved') { assert.equal(parsed.ok, false, what); continue }
         assert.equal(parsed.ok, true, what)
