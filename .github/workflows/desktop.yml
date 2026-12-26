@@ -110,7 +110,6 @@ jobs:
       - name: Build the Linux app from that payload
         run: |
           node --version
-          (cd desktop && npm ci --no-audit --no-fund)
           node desktop/scripts/build.mjs --target linux-x64 --payload "$OSO_PAYLOAD" --version "$OSO_VERSION" \
             --out "$RUNNER_TEMP/desktop-out" --unsigned --work "$RUNNER_TEMP"
           appimage=$(find "$RUNNER_TEMP/desktop-out" -maxdepth 1 -name '*.AppImage')
