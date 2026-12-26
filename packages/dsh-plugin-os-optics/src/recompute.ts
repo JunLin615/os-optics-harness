@@ -9,7 +9,11 @@
  * its arguments (no shell, so no word of it is ever read as shell syntax), in the folder of the workspace the Viewer
  * serves. Nothing in the request is trusted: the list must be a `live run` the contract's allow-list accepts, the
  * workspace must be one the runtime lists, and every path in the list (the Project, the run directory, the channel,
- * an Engine output file) must stay inside that workspace, also after symbolic links are followed. One recomputation
+ * the Engine's output file, catalog and pattern folder) must stay inside that workspace as the OS resolves it: no path
+ * may hold a `..` segment (the OS follows a link before it applies `..`), and the deepest part of each path that
+ * exists is resolved with its links followed, a link that points nowhere counting as outside. `start` checks all of
+ * this again, right before the Kit starts, whatever `check` found. A `--session` in the list must be the workbench's
+ * own conversation. One recomputation
  * runs at a time (`BUSY`). The Host refuses with `WORKSPACE_READ_ONLY` while the focused conversation's permission mode
  * is Read Only, while the workbench browses every design read-only, or when the workspace folder cannot be written;
  * with `KIT_UNAVAILABLE` when there is no Kit to run.
@@ -20,10 +24,10 @@
  */
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, realpath as fsRealpath } from 'node:fs/promises'
+import { access, lstat as fsLstat, realpath as fsRealpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
-  RECOMPUTE_ARG_MAX, RECOMPUTE_ARGV_MAX, RECOMPUTE_PATH, REQUEST_ID, SESSION_ID, parseRunArguments, statusMessage,
+  RECOMPUTE_ARG_MAX, RECOMPUTE_ARGV_MAX, RECOMPUTE_PATH, REQUEST_ID, SESSION_ID, goesUp, parseRunArguments, statusMessage,
   type RecomputeAnswer, type RunArguments,
 } from './recompute-contract.ts'
 import { kitProcessEnv, resolveKitCommand, type KitCommand, type KitLaunch } from './team-observer.ts'
@@ -63,6 +67,8 @@ export interface RecomputeDeps {
   /** Whether a folder can be written; `access(W_OK)` by default. */
   readonly writable?: (dir: string) => Promise<boolean>
   readonly realpath?: (path: string) => Promise<string>
+  /** Whether something (also a link that points nowhere) is at a path; `lstat` by default. Rejects when nothing is. */
+  readonly lstat?: (path: string) => Promise<unknown>
   readonly timeoutMs?: number
   readonly log?: (message: string) => void
 }
@@ -215,6 +221,18 @@ export class Recomputations {
     }
     const writable = this.deps.writable ?? (async (dir: string) => { try { await access(dir, constants.W_OK); return true } catch { return false } })
     if (!(await writable(root))) return refused('WORKSPACE_READ_ONLY', 'The workspace folder cannot be written.')
+    const session = typeof sessionId === 'string' ? sessionId : undefined
+    if (parsed.run.session !== undefined && parsed.run.session !== session) {
+      return refused('INVALID_REQUEST', 'The arguments name another conversation (--session) than the one the workbench shows.')
+    }
+    if (goesUp(runDir) || resolve(root, runDir) !== resolve(root, parsed.run.outDir)) {
+      return refused('INVALID_REQUEST', 'The run directory does not match the arguments.')
+    }
+    const command = await (this.deps.kit ?? (() => resolveKitCommand({ env: this.deps.env, ...(this.deps.platform === undefined ? {} : { platform: this.deps.platform }) })))()
+    if ('missing' in command) {
+      return refused('KIT_UNAVAILABLE', command.missing === 'packaged' ? `The app's own Kit is missing (${command.file}).` : 'No os-optics-kit was found on PATH.')
+    }
+    // The paths last, so that `start` runs the Kit right after they were found inside (nothing else awaited between).
     const real = this.deps.realpath ?? fsRealpath
     let realRoot: string
     try { realRoot = await real(root) } catch { return refused('UNKNOWN_WORKSPACE', 'The workspace folder is not there.') }
@@ -225,28 +243,34 @@ export class Recomputations {
     if (outside.length > 0) {
       return refused('INVALID_REQUEST', `The recomputation would read or write outside the workspace: ${outside[0]!.slice(0, 160)}`)
     }
-    if (resolve(root, runDir) !== resolve(root, parsed.run.outDir)) {
-      return refused('INVALID_REQUEST', 'The run directory does not match the arguments.')
-    }
-    const command = await (this.deps.kit ?? (() => resolveKitCommand({ env: this.deps.env, ...(this.deps.platform === undefined ? {} : { platform: this.deps.platform }) })))()
-    if ('missing' in command) {
-      return refused('KIT_UNAVAILABLE', command.missing === 'packaged' ? `The app's own Kit is missing (${command.file}).` : 'No os-optics-kit was found on PATH.')
-    }
     if (this.running !== undefined) return refused('BUSY', 'The app is already recomputing a result. Try again once it ends.')
-    return { requestId, cwd: root, run: parsed.run, argv: b.argv as string[], launch: command,
-             session: typeof sessionId === 'string' ? sessionId : undefined }
+    return { requestId, cwd: root, run: parsed.run, argv: b.argv as string[], launch: command, session }
   }
 
-  /** `path` (resolved) lies inside the workspace, lexically and once its existing part's links are followed. */
+  /**
+   * `path` (absolute, no `..` segment) lies inside the workspace, lexically and as the OS resolves it: the deepest
+   * part of it that exists, with every link followed, and the rest (which does not exist, so holds no link) after it.
+   * Something there that cannot be resolved (a link that points nowhere or in a loop, a folder that cannot be read)
+   * counts as outside: the run could create the link's target wherever it points.
+   */
   private async inside(root: string, realRoot: string, path: string, real: (p: string) => Promise<string>): Promise<boolean> {
-    if (!within(root, path)) return false
+    // Lexically inside the folder as the runtime lists it or as it resolves (the Kit names its channel resolved).
+    if (goesUp(path) || (!within(root, path) && !within(realRoot, path))) return false
+    const there = this.deps.lstat ?? fsLstat
     const rest: string[] = []
     let probe = path
     for (;;) {
       try {
         const found = await real(probe)
         return within(realRoot, rest.length === 0 ? found : join(found, ...rest.reverse()))
-      } catch {
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code
+        if (code !== undefined && code !== 'ENOENT') return false
+        // ENOENT also comes for a link whose target is missing: only walk up when nothing at all is there.
+        try { await there(probe); return false } catch (missing) {
+          const missingCode = (missing as NodeJS.ErrnoException | null)?.code
+          if (missingCode !== undefined && missingCode !== 'ENOENT') return false
+        }
         const parent = dirname(probe)
         if (parent === probe) return false
         rest.push(basename(probe))

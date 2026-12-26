@@ -60,6 +60,42 @@ test('anything but an exact live run is refused', () => {
     refused([...KIT_ARGV('/w'), '--', engine, 'none'], `the Engine argument ${engine} overrides what the Kit sets`)
   }
   refused([...KIT_ARGV('/w'), '--', '-o'], 'an Engine -o without a file')
+  for (const engine of [['--catalog'], ['--catalog='], ['--cat'], ['--pattern-dir'], ['--pa=']]) {
+    refused([...KIT_ARGV('/w'), '--', ...engine], `the Engine argument ${engine[0]} without a value`)
+  }
+})
+
+test('no path may go up a folder (..), in any spelling: the OS follows a link before it applies ..', () => {
+  for (const up of ['link/../evil', '/w/link/../evil', '..', '/w/a/..', 'a\\..\\b', 'C:..\\x', '/w/a/.. /b', '/w/a/.../b']) {
+    for (const argv of [KIT_ARGV('/w').map(w => (w === '/w/runs/old-recomputed' ? up : w)),
+      KIT_ARGV('/w').map(w => (w === '/w/lens.json' ? up : w)), [...KIT_ARGV('/w'), '--', '--catalog', up], [...KIT_ARGV('/w'), '--', `-o${up}`]]) {
+      const parsed = parseRunArguments(argv)
+      assert.equal(parsed.ok, false, `${up} in ${argv.join(' ')}`)
+    }
+  }
+  for (const fine of ['/w/a..b/run', '/w/..hidden/run', '/w/.x/run', '/w/./run']) {
+    assert.equal(parseRunArguments(KIT_ARGV('/w').map(w => (w === '/w/runs/old-recomputed' ? fine : w))).ok, true, fine)
+  }
+})
+
+test('the Engine\'s catalog and pattern folder are paths in every spelling argparse takes; --session is read', () => {
+  const engine = (...words: string[]) => {
+    const parsed = parseRunArguments([...KIT_ARGV('/w'), '--', ...words])
+    assert.equal(parsed.ok, true, words.join(' '))
+    return parsed.ok ? parsed.run.paths.slice(3) : []
+  }
+  assert.deepEqual(engine('--catalog', '/x/c.json'), ['/x/c.json'])
+  assert.deepEqual(engine('--catalog=/x/c.json'), ['/x/c.json'])
+  assert.deepEqual(engine('--cat', '/x/c.json'), ['/x/c.json'])
+  assert.deepEqual(engine('--c=/x/c.json'), ['/x/c.json'], 'ambiguous (catalog, configuration): checked all the same')
+  assert.deepEqual(engine('--pattern-dir', '/x/p'), ['/x/p'])
+  assert.deepEqual(engine('--pa=/x/p'), ['/x/p'])
+  assert.deepEqual(engine('--pattern', '/x/p', '--outp', '/x/o.json'), ['/x/p', '/x/o.json'])
+  assert.deepEqual(engine('--configuration', 'a', '--co', 'b', '--model-kind', 'k', '--ray-data', 'summary'), [], 'other values are no paths')
+  const session = parseRunArguments([...KIT_ARGV('/w'), '--session', 'conv-9'])
+  assert.equal(session.ok && session.run.session, 'conv-9')
+  const none = parseRunArguments(KIT_ARGV('/w'))
+  assert.equal(none.ok && none.run.session, undefined)
 })
 
 test('a status message is cut to what the page shows; a reason must be a code', () => {
@@ -202,6 +238,77 @@ test('paths outside the workspace, also through a link, and a run directory othe
     assert.equal(await reason(KIT_ARGV(f.w), { run_dir: `${f.w}/runs/other` }), 'refused:INVALID_REQUEST', 'another run directory')
     assert.equal(await reason(swap(`${f.w}/runs/old-recomputed`, 'runs/rel'), { run_dir: 'runs/rel' }), 'started:', 'a relative path inside the workspace')
     assert.equal(h.started.length, 1)
+  } finally { f.done() }
+})
+
+test('a link followed by .., nested links, a link that points nowhere or in a loop and Engine reads elsewhere are refused', async () => {
+  const f = workspace()
+  try {
+    const h = host(f.w)
+    const check = async (argv: string[], extra: Record<string, unknown> = {}) => {
+      const answer = await h.runs.answer(h.body('check', { argv, ...extra }))
+      return `${answer.state}:${answer.reason ?? ''}`
+    }
+    const outside = join(f.root, 'outside')
+    mkdirSync(join(outside, 'a', 'b'), { recursive: true })
+    writeFileSync(join(outside, 'c.json'), '{}')
+    symlinkSync(join(outside, 'a', 'b'), join(f.w, 'link'))
+    const out = (dir: string) => KIT_ARGV(f.w).map(word => (word === `${f.w}/runs/old-recomputed` ? dir : word))
+    // The review's case: textually link/../evil is inside, but the OS (and the Kit's Path.resolve()) reach outside/a/evil.
+    assert.equal(await check(out('link/../evil'), { run_dir: 'link/../evil' }), 'refused:INVALID_REQUEST', 'link/..')
+    assert.equal(await check(out(`${f.w}/link/../evil`), { run_dir: `${f.w}/link/../evil` }), 'refused:INVALID_REQUEST', 'link/.. absolute')
+    // Nested: in -> w/inner (inside), w/inner/away -> outside.
+    mkdirSync(join(f.w, 'inner'))
+    symlinkSync(join(f.w, 'inner'), join(f.w, 'in'))
+    symlinkSync(outside, join(f.w, 'inner', 'away'))
+    assert.equal(await check(out(`${f.w}/in/run`), { run_dir: `${f.w}/in/run` }), 'ok:', 'a link that stays inside')
+    assert.equal(await check(out(`${f.w}/in/away/run`), { run_dir: `${f.w}/in/away/run` }), 'refused:INVALID_REQUEST', 'a link in a link')
+    assert.equal(await check(out('in/away/new/deeper'), { run_dir: 'in/away/new/deeper' }), 'refused:INVALID_REQUEST', 'missing folders under it')
+    // Dangling and looping links: the run would create (or fail on) whatever they point at.
+    symlinkSync(join(outside, 'not-yet'), join(f.w, 'dangling'))
+    symlinkSync(join(f.w, 'loop'), join(f.w, 'loop'))
+    assert.equal(await check(out(`${f.w}/dangling`), { run_dir: `${f.w}/dangling` }), 'refused:INVALID_REQUEST', 'a link that points nowhere')
+    assert.equal(await check(out(`${f.w}/dangling/run`), { run_dir: `${f.w}/dangling/run` }), 'refused:INVALID_REQUEST', 'under such a link')
+    assert.equal(await check(out(`${f.w}/loop/run`), { run_dir: `${f.w}/loop/run` }), 'refused:INVALID_REQUEST', 'a link loop')
+    // The Engine's own reads.
+    for (const engine of [['--catalog', join(outside, 'c.json')], [`--catalog=${join(outside, 'c.json')}`], ['--cat', 'link/c.json'],
+      ['--pattern-dir', outside], [`--pa=${outside}`], ['--pattern', `${f.w}/link`]]) {
+      assert.equal(await check([...KIT_ARGV(f.w), '--', ...engine]), 'refused:INVALID_REQUEST', engine.join(' '))
+    }
+    writeFileSync(join(f.w, 'c.json'), '{}')
+    assert.equal(await check([...KIT_ARGV(f.w), '--', '--catalog', 'c.json', '--pattern-dir', `${f.w}/inner`]), 'ok:', 'reads inside the workspace')
+    assert.equal(h.started.length, 0)
+  } finally { f.done() }
+})
+
+test('start checks every path again: a folder swapped for a link after check is refused', async () => {
+  const f = workspace()
+  try {
+    const h = host(f.w)
+    const outside = join(f.root, 'outside')
+    mkdirSync(outside)
+    mkdirSync(join(f.w, 'runs', 'swap'))
+    const argv = KIT_ARGV(f.w).map(word => (word === `${f.w}/runs/old-recomputed` ? `${f.w}/runs/swap/run` : word))
+    const extra = { argv, run_dir: `${f.w}/runs/swap/run` }
+    assert.equal((await h.runs.answer(h.body('check', extra))).state, 'ok')
+    rmSync(join(f.w, 'runs', 'swap'), { recursive: true })
+    symlinkSync(outside, join(f.w, 'runs', 'swap'))
+    assert.equal((await h.runs.answer(h.body('start', extra))).reason, 'INVALID_REQUEST')
+    assert.equal(h.started.length, 0)
+  } finally { f.done() }
+})
+
+test('a --session other than the workbench\'s conversation is refused; the workspace may be listed through a link', async () => {
+  const f = workspace()
+  try {
+    const h = host(f.w)
+    const check = async (extra: Record<string, unknown>) => (await h.runs.answer(h.body('check', extra))).reason ?? 'ok'
+    assert.equal(await check({ argv: [...KIT_ARGV(f.w), '--session', 'conv-1'] }), 'ok', 'the same conversation')
+    assert.equal(await check({ argv: [...KIT_ARGV(f.w), '--session', 'conv-2'] }), 'INVALID_REQUEST', 'another conversation')
+    assert.equal(await check({ argv: [...KIT_ARGV(f.w), '--session', 'conv-1'], session_id: undefined }), 'INVALID_REQUEST', 'no workbench conversation')
+    symlinkSync(f.w, join(f.root, 'listed'))
+    const listed = host(f.w, { registry: () => ({ resolveByPath: async () => ({ id: 'w1', path: join(f.root, 'listed') }) }) })
+    assert.equal((await listed.runs.answer(listed.body('check'))).state, 'ok', 'paths named as the workspace resolves')
   } finally { f.done() }
 })
 

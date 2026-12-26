@@ -103,16 +103,32 @@ const VALUE_OPTIONS: ReadonlySet<string> = new Set(['--case', '--stream-id', '--
 const FLAG_OPTIONS: ReadonlySet<string> = new Set(['--keep-current', '--root'])
 /** Engine options (`os-optics project run`) the Kit sets itself: an Engine argument must never name them. */
 const RESERVED_ENGINE = ['out-dir', 'progress'] as const
+/** Engine options (`os-optics project run`, os-optics `cli.py`) that name a file or folder the Engine reads or writes:
+ *  `-o`/`--output` (written), `--catalog` (read) and `--pattern-dir` (read). */
+const ENGINE_PATH_OPTIONS = ['output', 'catalog', 'pattern-dir'] as const
+
+/**
+ * Whether a path word holds a `..` segment (also `C:..` and the dot-and-space spellings Windows reads as `..`). Such a
+ * word is refused outright: the Host could only resolve it textually, whereas the OS and the Kit (`Path.resolve()`)
+ * follow a symbolic link before they apply `..`, so `link/../x` names a place under the link's target.
+ * @param path - one path word.
+ * @returns true when a segment goes up.
+ */
+export function goesUp(path: string): boolean {
+  return path.split(/[\\/]/).some(segment => /^(?:[A-Za-z]:)?[. ]*\.\.[. ]*$/.test(segment))
+}
 
 /** A checked `live run` argument list. */
 export interface RunArguments {
   readonly project: string
   readonly outDir: string
   /** Every path the run reads or writes that the list names: the Project, `--out-dir`, `--channel`,
-   *  `--parent-project` and an Engine `-o`/`--output` file. */
+   *  `--parent-project` and the Engine's `-o`/`--output` file, `--catalog` file and `--pattern-dir` folder. */
   readonly paths: readonly string[]
   /** The Engine arguments after `--` (the attempt's record), shown for confirmation. */
   readonly engineArgs: readonly string[]
+  /** `--session`, when the list names one (the Host refuses one other than the workbench's own conversation). */
+  readonly session?: string
 }
 
 /** Why an argument list is refused. */
@@ -125,8 +141,9 @@ export interface ArgumentRefusal {
  * Check the argument list of a recomputation word by word: `live`, `run`, one Project, `--out-dir` once, and only the
  * other options `live run` takes, each spelled out exactly (`--opt value`; no abbreviation, no `--opt=value`, no value
  * that looks like an option). After `--` come the Engine's arguments from the attempt's record: none may name
- * `--out-dir` or `--progress` (also abbreviated or with `=`), which the Kit sets itself; an Engine `-o`/`--output` file
- * is a path like the others.
+ * `--out-dir` or `--progress` (also abbreviated or with `=`), which the Kit sets itself; an Engine `-o`/`--output` file,
+ * `--catalog` file or `--pattern-dir` folder (in every spelling argparse takes: an unambiguous prefix, `=value`) is a
+ * path like the others. No path may hold a `..` segment (`goesUp`).
  * @param argv - the request's `argv`.
  * @returns the arguments, or why they are refused.
  */
@@ -148,6 +165,7 @@ export function parseRunArguments(argv: unknown): { ok: true; run: RunArguments 
   const seen = new Set<string>()
   let project: string | undefined
   let outDir: string | undefined
+  let session: string | undefined
   for (let i = 0; i < kit.length; i++) {
     const word = kit[i]!
     if (!word.startsWith('-')) {
@@ -165,6 +183,7 @@ export function parseRunArguments(argv: unknown): { ok: true; run: RunArguments 
     i++
     if (PATH_OPTIONS.has(word)) paths.push(value)
     if (word === '--out-dir') outDir = value
+    if (word === '--session') session = value
   }
   if (project === undefined) return refuse('The arguments name no Project.')
   if (outDir === undefined) return refuse('The arguments name no run directory (--out-dir).')
@@ -176,9 +195,12 @@ export function parseRunArguments(argv: unknown): { ok: true; run: RunArguments 
       if (name !== '' && RESERVED_ENGINE.some(reserved => reserved.startsWith(name))) {
         return refuse(`The recorded Engine argument ${word.slice(0, 60)} would override what the Kit sets.`)
       }
-      if (name.length >= 4 && 'output'.startsWith(name)) {
+      // A prefix of a path option (argparse takes the unambiguous ones; an ambiguous one fails there, and is checked
+      // here all the same): its value is a path.
+      const option = name === '' ? undefined : ENGINE_PATH_OPTIONS.find(o => o.startsWith(name))
+      if (option !== undefined) {
         const value = word.includes('=') ? word.slice(word.indexOf('=') + 1) : engineArgs[++i]
-        if (value === undefined || value === '') return refuse('The recorded Engine argument --output has no file.')
+        if (value === undefined || value === '') return refuse(`The recorded Engine argument --${option} has no value.`)
         paths.push(value)
       }
     } else if (word === '-o' || (word.startsWith('-o') && !word.startsWith('--'))) {
@@ -187,5 +209,7 @@ export function parseRunArguments(argv: unknown): { ok: true; run: RunArguments 
       paths.push(value)
     }
   }
-  return { ok: true, run: { project, outDir, paths, engineArgs } }
+  const up = paths.find(goesUp)
+  if (up !== undefined) return refuse(`A path goes up a folder (..), which the app does not follow: ${up.slice(0, 160)}`)
+  return { ok: true, run: { project, outDir, paths, engineArgs, ...(session === undefined ? {} : { session }) } }
 }
