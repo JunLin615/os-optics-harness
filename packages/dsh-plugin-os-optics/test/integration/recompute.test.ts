@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Recomputations } from '../../src/recompute.ts'
 import { resolveKitCommand } from '../../src/team-observer.ts'
+import { installedRunOptions, tableDifferences } from '../support/engine-run-options.ts'
 
 const PYTHON = process.env.OS_OPTICS_KIT_PYTHON ?? 'python3'
 const env = { ...process.env, ...(process.env.OS_OPTICS_KIT_PYTHONPATH === undefined ? {} : { PYTHONPATH: process.env.OS_OPTICS_KIT_PYTHONPATH }) }
@@ -47,6 +48,16 @@ async function unavailable(): Promise<string | undefined> {
 }
 
 const skip = await unavailable()
+
+const noEngine = spawnSync(PYTHON, ['-c', 'import os_optics.cli'], { env }).status === 0 ? false : `no Engine (os_optics) for ${PYTHON}`
+
+test('the installed Engine: the contract\'s Engine option table sorts every option of its project run', { skip: noEngine }, () => {
+  const options = installedRunOptions(PYTHON, env)
+  assert.equal(typeof options, 'object', String(options))
+  // A difference: the Engine's project run changed; sort the option in src/recompute-contract.ts (and the pin in
+  // test/support/engine-run-options.ts).
+  assert.deepEqual(tableDifferences(options as Exclude<typeof options, string>), [])
+})
 
 async function startViewer(workspace: string, channel: string): Promise<{ proc: ChildProcess; url: string }> {
   const proc = spawn(PYTHON, ['-m', 'os_optics_kit', 'view', 'p.json', '--no-open', '--live', '--channel', channel],

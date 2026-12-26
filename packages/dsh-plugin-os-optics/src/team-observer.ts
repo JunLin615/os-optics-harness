@@ -77,8 +77,12 @@
  *    side studies (`coverageReport`). Further changes of a class already named are no news. At most
  *    `MAX_COVERAGE_NOTICES` per conversation. When the lead's answer then ends its turn with the coverage it last
  *    received unchanged, promise 5 sends no notice about the reviews it named (the lead chose its answer with the
- *    facts); a host start of reviews still happens. The stored notice is read back after a restart; the side studies
- *    after a review that finished before it are unknown then and not counted.
+ *    facts); a host start of reviews still happens. What the lead received counts only in the user turn it was given in
+ *    and until a compaction (harness#170): a person's next message, or a compaction that may have summarised the notice
+ *    away, forgets it, so a change in a later turn is told again (or, untold, gets the delivery notice), never dropped.
+ *    An answer that the delivery check let stand for that reason but that names neither a review nor unreviewed scope is
+ *    logged (`answersCoverage`). The stored notice is read back after a restart; the side studies after a review that
+ *    finished before it are unknown then and not counted.
  *
  * Every intervention respects `ObserverOptions.isStopped`: a design tree the user stopped gets no checkpoint, review
  * check, failed-helper notice, host-started review or delivery check, and notices queued for it are dropped.
@@ -99,7 +103,7 @@ import { kitArguments, programOf, textLines } from './team-control/shell-rules.t
 import { UNKNOWN } from './powershell-line.ts'
 import { hostCallEnv, isSubagent, rootSessionId, type AgentLike, type HeaderLike } from './identity-env.ts'
 import {
-  COVERAGE_KIND, MAX_COVERAGE_NOTICES, coverageNews, coverageReport, coverageSummary, coverageText,
+  COVERAGE_KIND, MAX_COVERAGE_NOTICES, answersCoverage, coverageNews, coverageReport, coverageSummary, coverageText,
   DELIVERY_KIND, REVIEW_KINDS, REVIEWER_LABEL, REVIEWER_NAME, deliveryDecision, deliverySummary, MAX_DELIVERY_CHECKS, reviewCoverage, startedText,
   statesUnreviewed, summaryAttempted, surfaceText, teamsSwitchedOff, type DeliveryFacts, type ReviewKind, type StartedReview,
 } from './delivery-review.ts'
@@ -1436,7 +1440,8 @@ export class TeamObserver {
   private readonly viewDispatches = new WeakMap<object, Binding>()
   private readonly viewPrompts = new Map<string, Binding>()
   private readonly pending = new Map<string, unknown[]>()
-  /** The coverage summary the root lead last received (promise 6), per root. */
+  /** The coverage summary the root lead last received (promise 6), per root, in its current user turn and since its last
+   *  compaction (`forgetCoverage`). */
   private readonly coverageTold = new Map<string, string>()
   private readonly names = new Map<string, string>()
   private readonly inFlight = new Map<string, number>()
@@ -1543,9 +1548,13 @@ export class TeamObserver {
     let stepsAfterCheckpoint: number | undefined
     let checkpointAt: number | undefined
     for (const [index, event] of own.entries()) {
+      // A compaction may have summarised the coverage notice away: compare again at the lead's next step.
+      if (compacted(event) && this.coverageTold.delete(root)) state.coverageDirty = true
       if (event.type !== 'user/message') continue
       const message = event.data as { source?: { kind?: unknown }; content?: unknown } | undefined
       const kind = message?.source?.kind
+      // A person's message starts a new user turn: the coverage the lead received before it no longer counts.
+      if (kind === PERSON_KIND) this.coverageTold.delete(root)
       if (kind === CHECKPOINT_KIND) {
         state.checkpoint = 'queued'
         checkpointAt ??= index
@@ -2444,6 +2453,21 @@ export class TeamObserver {
       && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind === CHECKPOINT_KIND) {
       this.leadSteps.set(sessionId, 0)
     }
+    if (!isSubagent(header)) this.forgetCoverage(sessionId, event)
+  }
+
+  /**
+   * The coverage the root lead received counts only in its current user turn and until a compaction (promise 6,
+   * harness#170): a person's message forgets it (a change in the new turn is told again, and the delivery check no longer
+   * stays silent for it), and so does a finished compaction, which may have summarised the notice away; the coverage is
+   * then compared again at the lead's next step.
+   */
+  private forgetCoverage(root: string, event: SessionEventLike): void {
+    if (event.type === 'user/message' && (event.data as { source?: { kind?: unknown } } | undefined)?.source?.kind === PERSON_KIND) {
+      this.coverageTold.delete(root)
+    } else if (compacted(event) && this.coverageTold.delete(root)) {
+      void this.roots.get(root)?.then((state) => { state.coverageDirty = true }, () => undefined)
+    }
   }
 
   // ---- agent/pre-step: review coverage before the answer (promise 6)
@@ -2521,6 +2545,14 @@ export class TeamObserver {
       if (state.work === 0 && own.size === 0) return undefined
       const head = own.size === 0 ? undefined : await this.headOf(agent)
       const events = await this.ownEvents(root)
+      const answer = finalAnswer(events, turn)
+      /** The delivery check stays silent because the lead had the coverage: log an answer that ignored it (harness#170). */
+      const ignored = (): void => {
+        const told = this.coverageTold.get(root)
+        if (told === undefined || answersCoverage(answer, told)) return
+        this.ctx.logger?.warn(`os-optics team observer: coverage ignored in conversation ${root}: the final answer names no `
+          + `review and no unreviewed scope after the notice "${told}"`)
+      }
       const facts: DeliveryFacts = {
         required: this.required,
         mode: await this.options.modeInForce(), preset: this.preset(agent), isRoot: true, aborted: cancelled(),
@@ -2529,7 +2561,7 @@ export class TeamObserver {
         unchecked: state.work > state.checkedWork, outcomeAfterWork: state.workAtOutcome === state.work,
         waiting: await this.waiting(root), checks: state.deliveryChecks, covered: new Set(), ownReviews: own.size,
         attempted: state.corrective !== 'none', decided: state.decided, teamsOff: teamsSwitchedOff(events),
-        stated: statesUnreviewed(finalAnswer(events, turn)),
+        stated: statesUnreviewed(answer),
       }
       // Coverage is the Kit's judgement of finished reviews (`reviewCoverage`), never "a review was opened". The Kit
       // is asked only when this conversation opened a review and every other guard lets the check through.
@@ -2554,8 +2586,9 @@ export class TeamObserver {
           const later = reviewCoverage(rows, root, new Set(), scope, finished)
           const missing = finished.filter(kind => !later.covered.has(kind))
           state.checkedHead = head
+          if (missing.length === 0 || facts.stated) return undefined
           // The lead had this coverage before its answer (promise 6): the answer is the one it chose to write.
-          if (missing.length === 0 || facts.stated || this.informed(state, rows, root, bound)) return undefined
+          if (this.informed(state, rows, root, bound)) { ignored(); return undefined }
           state.deliveryChecks++
           this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: ${missing.join(', ')} review before the newest version`)
           return noticeMessage(DELIVERY_KIND, deliverySummary(0, false, missing), surfaceText('the newest version of the design', missing,
@@ -2584,6 +2617,7 @@ export class TeamObserver {
         // user read a second answer. The scope is checked.
         state.checkedWork = state.work
         this.ctx.logger?.info?.(`os-optics team observer: delivery check for conversation ${root}: the lead had the review coverage before its answer`)
+        ignored()
         return undefined
       }
       // Once per scope: this work is checked whatever comes of it.
@@ -2623,6 +2657,16 @@ export class TeamObserver {
     }
     return false
   }
+}
+
+/** The source kind of a person's own message (not a retry, which repeats the turn it is in). */
+const PERSON_KIND = 'user'
+
+/** A compaction that finished: what the model saw before it may now be a summary. */
+function compacted(event: SessionEventLike): boolean {
+  if (event.type !== 'compaction/end') return false
+  const error = (event.data as { error?: unknown } | undefined)?.error
+  return error === undefined || error === null
 }
 
 /** A Session's first message, the runtime's notice of its working folder aside. */

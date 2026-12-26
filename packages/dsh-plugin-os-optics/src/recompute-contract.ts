@@ -101,11 +101,21 @@ const VALUE_OPTIONS: ReadonlySet<string> = new Set(['--case', '--stream-id', '--
   '--label', '--agent', '--session'])
 /** `live run` options without a value. */
 const FLAG_OPTIONS: ReadonlySet<string> = new Set(['--keep-current', '--root'])
-/** Engine options (`os-optics project run`) the Kit sets itself: an Engine argument must never name them. */
-const RESERVED_ENGINE = ['out-dir', 'progress'] as const
-/** Engine options (`os-optics project run`, os-optics `cli.py`) that name a file or folder the Engine reads or writes:
- *  `-o`/`--output` (written), `--catalog` (read) and `--pattern-dir` (read). */
-const ENGINE_PATH_OPTIONS = ['output', 'catalog', 'pattern-dir'] as const
+/**
+ * The Engine's `os-optics project run` options (os-optics `cli.py`), sorted by what a recorded Engine argument may do
+ * with them. Every long option of `project run` but `--help` is in exactly one of the three lists, and its one short
+ * option besides `-h` is `-o` (`--output`): `test/unit/recompute.test.ts` compares them with the options pinned from
+ * the Engine's `main`, and `test/integration/recompute.test.ts` with the installed Engine's own parser (linux-kit).
+ * A new Engine option fails those tests until it is placed here.
+ */
+/** Options the Kit sets itself: an Engine argument must never name them. */
+export const RESERVED_ENGINE = Object.freeze(['out-dir', 'progress'] as const)
+/** Options that name a file or folder the Engine reads or writes: `-o`/`--output` (written), `--catalog` (read) and
+ *  `--pattern-dir` (read). Their values are checked like the other paths. */
+export const ENGINE_PATH_OPTIONS = Object.freeze(['output', 'catalog', 'pattern-dir'] as const)
+/** The other options: neither a path nor set by the Kit, passed to the Engine as they were recorded. */
+export const ENGINE_OTHER_OPTIONS = Object.freeze(['status-contract', 'pupil-rays', 'ray-data', 'max-memory-mib', 'max-artifact-mib',
+  'no-preflight', 'model-kind', 'configuration'] as const)
 
 /**
  * Whether a path word holds a `..` segment (also `C:..` and the dot-and-space spellings Windows reads as `..`). Such a

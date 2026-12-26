@@ -8,7 +8,8 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseRunArguments, statusMessage, STATUS_MESSAGE_MAX } from '../../src/recompute-contract.ts'
+import { ENGINE_OTHER_OPTIONS, ENGINE_PATH_OPTIONS, RESERVED_ENGINE, parseRunArguments, statusMessage, STATUS_MESSAGE_MAX } from '../../src/recompute-contract.ts'
+import { PINNED_RUN_OPTIONS, tableDifferences } from '../support/engine-run-options.ts'
 import { Recomputations, calculationCompleted, recomputeRequest, runProcess, type ProcessEnd, type RecomputeDeps } from '../../src/recompute.ts'
 import { acceptViewerMessage, recomputeStatus } from '../../src/client/viewer-protocol.ts'
 import { recomputeHandler, type RecomputeConfirmation } from '../../src/client/recompute-client.ts'
@@ -96,6 +97,46 @@ test('the Engine\'s catalog and pattern folder are paths in every spelling argpa
   assert.equal(session.ok && session.run.session, 'conv-9')
   const none = parseRunArguments(KIT_ARGV('/w'))
   assert.equal(none.ok && none.run.session, undefined)
+})
+
+test('the Engine option table sorts every option of the Engine\'s project run (pinned from os-optics main)', () => {
+  assert.deepEqual(tableDifferences(PINNED_RUN_OPTIONS), [])
+  // A new Engine option, or another short one, is a difference until the table sorts it.
+  assert.deepEqual(tableDifferences([...PINNED_RUN_OPTIONS, { strings: ['--input-dir'] }]), ['--input-dir is not in the contract\'s Engine option table'])
+  assert.deepEqual(tableDifferences([...PINNED_RUN_OPTIONS, { strings: ['-c', '--cache'] }]), [
+    'the short option -c (-c, --cache) is not read by the contract', '--cache is not in the contract\'s Engine option table'])
+  assert.deepEqual(tableDifferences(PINNED_RUN_OPTIONS.filter(o => !o.strings.includes('--catalog'))), ['--catalog is in the table but not an option of project run'])
+})
+
+test('every spelling argparse resolves to an Engine option is sorted as the table says', () => {
+  const names = PINNED_RUN_OPTIONS.flatMap(o => o.strings).filter(w => w.startsWith('--')).map(w => w.slice(2))
+  const sort = (name: string) => (RESERVED_ENGINE as readonly string[]).includes(name) ? 'reserved'
+    : (ENGINE_PATH_OPTIONS as readonly string[]).includes(name) ? 'path' : (ENGINE_OTHER_OPTIONS as readonly string[]).includes(name) ? 'other' : 'help'
+  let checked = 0
+  for (const name of names) {
+    for (let n = 1; n <= name.length; n++) {
+      const spelling = name.slice(0, n)
+      // argparse (allow_abbrev): an exact name, or a prefix of exactly one option.
+      if (spelling !== name && names.filter(other => other.startsWith(spelling)).length !== 1) continue
+      const kind = sort(name)
+      if (kind === 'help') continue
+      for (const words of [[`--${spelling}`, '/w/value.json'], [`--${spelling}=/w/value.json`]]) {
+        const parsed = parseRunArguments(KIT_ARGV('/w', ['--', ...words]))
+        const what = `${words.join(' ')} (--${name}, ${kind})`
+        checked++
+        if (kind === 'reserved') { assert.equal(parsed.ok, false, what); continue }
+        assert.equal(parsed.ok, true, what)
+        if (!parsed.ok) continue
+        assert.equal(parsed.run.paths.includes('/w/value.json'), kind === 'path', what)
+      }
+    }
+  }
+  assert.ok(checked > 50, `${checked} spellings`)
+  // The one short option: -o FILE, -oFILE and -o=FILE all name a path.
+  for (const words of [['-o', '/w/value.json'], ['-o/w/value.json'], ['-o=/w/value.json']]) {
+    const parsed = parseRunArguments(KIT_ARGV('/w', ['--', ...words]))
+    assert.ok(parsed.ok && parsed.run.paths.includes('/w/value.json'), words.join(' '))
+  }
 })
 
 test('a status message is cut to what the page shows; a reason must be a code', () => {
