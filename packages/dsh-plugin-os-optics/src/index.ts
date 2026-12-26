@@ -14,6 +14,7 @@ import { installDesignStop, isDesignStopped, type DesignStopHostContext } from '
 import { installRunOutcome, type RunOutcomeHostContext } from './run-outcome.ts'
 import { RUN_ENV } from './team-control/contract.ts'
 import { installWorkspaceViewer, type WorkspaceViewerHostContext } from './workspace-viewer.ts'
+import { installRecompute, type RecomputeHostContext } from './recompute.ts'
 
 export const name = 'os-optics-workbench'
 export const inject = ['skills']
@@ -65,6 +66,8 @@ export function apply(ctx: HostContext, config: HostConfig): void {
   installMemory(ctx as unknown as MemoryHostContext)
   // Project Viewers: the projects workbench windows show, listed for the OS Optics launcher (workspace-viewer.ts).
   installWorkspaceViewer(ctx as unknown as WorkspaceViewerHostContext, process.env, workspace => workspaceLost(designBindings, workspace))
+  // The Live page's "Recompute in the app": the bundled Kit's `live run`, after the user confirmed it (recompute.ts).
+  installRecompute(ctx as unknown as RecomputeHostContext, process.env)
   // The one OS Optics policy: design-mode route, default preset, Agent Teams mode for new Autonomous lead sessions.
   installPolicy(ctx as unknown as PolicyHostContext, config, process.env)
   // "Stop all work in this conversation": stop a conversation's lead and every helper it still runs, and hold late

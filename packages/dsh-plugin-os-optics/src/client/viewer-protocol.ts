@@ -54,10 +54,22 @@
  * announced `capabilities: ["download"]`. It is the one inbound message allowed above VIEWER_MESSAGE_MAX_BYTES (up to
  * DOWNLOAD_MAX_BYTES decoded); the name, type and size are checked here, the sender (authenticated, visible, with the
  * capability) by the pool, and the workbench page saves it.
+ *
+ * Recomputing (os-optics-kit#250): a workbench that runs recomputations lists `actions: ["recompute"]` in its
+ * challenge. The Live page that announced `capabilities: ["recompute"]` then sends, on the user's press only,
+ * `os-optics.recompute {request_id, attempt, case, argv, command, run_dir}`, which may exceed VIEWER_MESSAGE_MAX_BYTES
+ * (its fields are checked one by one, within the Kit bridge's own bounds); the workbench answers
+ * `os-optics.recompute.status {request_id, state, reason?, message?}`. Every field is the framed page's word: the
+ * shape is checked here, the sender by the pool, the arguments again by the plugin Host before anything runs
+ * (`../recompute-contract.ts`).
  */
 import { BRIDGE_VERSION } from './viewer-auth.ts'
 import { validInstanceId } from './viewer-endpoint.ts'
 import { isViewerLayout, type ViewerLayout, type ViewerLayoutMessage } from './viewer-layout.ts'
+import {
+  REASON, RECOMPUTE_ARG_MAX, RECOMPUTE_ARGV_MAX, RECOMPUTE_COMMAND_MAX, RECOMPUTE_TEXT_MAX, REQUEST_ID, statusMessage,
+  type RecomputeRequest, type RecomputeState,
+} from '../recompute-contract.ts'
 
 /** What a selection says besides its node id (Kit live and audit pages). */
 export interface SelectionDetail {
@@ -139,6 +151,12 @@ export type ViewerInbound =
     readonly file: ViewerDownload
   }
   | {
+    readonly type: 'os-optics.recompute'
+    /** Named when the bridge sends it (its `post` adds it); then it must be the verified instance. */
+    readonly instanceId: string | undefined
+    readonly request: RecomputeRequest
+  }
+  | {
     readonly type: 'os-optics.selection'
     readonly instanceId: string
     readonly nodeId: string | null
@@ -146,9 +164,41 @@ export type ViewerInbound =
     readonly detail: SelectionDetail
   }
 
+/** The workbench's answer to one `os-optics.recompute`. */
+export interface ViewerRecomputeStatus {
+  readonly type: 'os-optics.recompute.status'
+  readonly v: 1
+  readonly request_id: string
+  readonly state: RecomputeState
+  readonly reason?: string
+  readonly message?: string
+}
+
+/**
+ * Build an `os-optics.recompute.status`: a reason only when it is a code (`[A-Z][A-Z0-9_]{0,63}`), a message of at most
+ * STATUS_MESSAGE_MAX characters.
+ * @param requestId - the request's own id.
+ * @param state - what became of it.
+ * @param reason - why it was refused, if it was.
+ * @param message - a short text the page shows under it.
+ * @returns the message.
+ */
+export function recomputeStatus(requestId: string, state: RecomputeState, reason?: string, message?: string): ViewerRecomputeStatus {
+  const text = statusMessage(message)
+  return {
+    type: 'os-optics.recompute.status', v: BRIDGE_VERSION, request_id: requestId, state,
+    ...(typeof reason === 'string' && REASON.test(reason) ? { reason } : {}),
+    ...(text === undefined ? {} : { message: text }),
+  }
+}
+
 /** Messages the workbench sends to the Viewer. */
 export type ViewerOutbound =
-  | { readonly type: 'os-optics.auth.challenge'; readonly v: 1; readonly nonce: string; readonly instance_id: string; readonly downloads?: readonly string[] }
+  | {
+    readonly type: 'os-optics.auth.challenge'; readonly v: 1; readonly nonce: string; readonly instance_id: string
+    readonly downloads?: readonly string[]; readonly actions?: readonly string[]
+  }
+  | ViewerRecomputeStatus
   | ViewerSelectMessage
   | { readonly type: 'os-optics.insets'; readonly v: 1; readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
   | { readonly type: 'os-optics.theme'; readonly v: 1; readonly theme: 'light' | 'dark' }
@@ -237,6 +287,8 @@ export type ViewerRejection =
   | 'wrong-instance'
   /** A save from a Viewer that did not announce `download`, or one asked too soon after the last. */
   | 'download-refused'
+  /** A recomputation from a Viewer that did not announce `recompute`, or to a workbench that does not run them. */
+  | 'recompute-refused'
 
 /** The minimal shape of a `MessageEvent` the guard reads. */
 export interface ViewerMessageLike {
@@ -297,6 +349,35 @@ export function parseDownload(record: Record<string, unknown>): { ok: true; file
   return { ok: true, file: { filename, mime: mime as DownloadMime, data } }
 }
 
+/** Keys an `os-optics.recompute` may carry. */
+const RECOMPUTE_KEYS = new Set(['type', 'v', 'instance_id', 'request_id', 'attempt', 'case', 'argv', 'command', 'run_dir'])
+const ATTEMPT_NUMBER = /^[1-9][0-9]{0,8}$/
+
+/**
+ * The request of an `os-optics.recompute` message, checked field by field (it is the one message besides a download
+ * that may be larger than VIEWER_MESSAGE_MAX_BYTES): its own id, the attempt `"<case>/<n>"` of its case, `argv` of at
+ * most RECOMPUTE_ARGV_MAX strings of at most RECOMPUTE_ARG_MAX characters beginning `live`, `run`, and the one-line
+ * command and run directory as text. What the arguments ask for is the plugin Host's to check.
+ * @param record - the message.
+ * @returns the request, or the reason it is refused.
+ */
+export function parseRecompute(record: Record<string, unknown>): { ok: true; request: RecomputeRequest } | { ok: false; reason: ViewerRejection } {
+  const { request_id: requestId, attempt, case: caseKey, argv, command, run_dir: runDir } = record
+  if (typeof requestId !== 'string' || !REQUEST_ID.test(requestId)) return { ok: false, reason: 'bad-field' }
+  if (typeof caseKey !== 'string' || caseKey === '' || caseKey.length > RECOMPUTE_TEXT_MAX) return { ok: false, reason: 'bad-field' }
+  if (typeof attempt !== 'string' || attempt.length > RECOMPUTE_TEXT_MAX + 10 || !attempt.startsWith(`${caseKey}/`)
+    || !ATTEMPT_NUMBER.test(attempt.slice(caseKey.length + 1))) {
+    return { ok: false, reason: 'bad-field' }
+  }
+  if (!Array.isArray(argv) || argv.length < 3 || argv.length > RECOMPUTE_ARGV_MAX || argv[0] !== 'live' || argv[1] !== 'run'
+    || !argv.every(word => typeof word === 'string' && word.length <= RECOMPUTE_ARG_MAX)) {
+    return { ok: false, reason: 'bad-field' }
+  }
+  if (typeof command !== 'string' || command.length > RECOMPUTE_COMMAND_MAX) return { ok: false, reason: 'bad-field' }
+  if (typeof runDir !== 'string' || runDir === '' || runDir.length > RECOMPUTE_ARG_MAX) return { ok: false, reason: 'bad-field' }
+  return { ok: true, request: { requestId, attempt, case: caseKey, argv: [...argv] as string[], command, runDir } }
+}
+
 /** Keys an `os-optics.download` may carry. */
 const DOWNLOAD_KEYS = new Set(['type', 'v', 'instance_id', 'filename', 'mime', 'data'])
 
@@ -333,6 +414,15 @@ export function acceptViewerMessage(
     const file = parseDownload(record)
     if (!file.ok) return file
     return { ok: true, message: { type: 'os-optics.download', instanceId: record.instance_id as string | undefined, file: file.file } }
+  }
+  if ((data as Record<string, unknown>).type === 'os-optics.recompute') {
+    const record = data as Record<string, unknown>
+    if (Object.keys(record).some(k => !RECOMPUTE_KEYS.has(k))) return { ok: false, reason: 'bad-field' }
+    if (record.v !== BRIDGE_VERSION) return { ok: false, reason: 'bad-version' }
+    if (record.instance_id !== undefined && !validInstanceId(record.instance_id)) return { ok: false, reason: 'bad-field' }
+    const request = parseRecompute(record)
+    if (!request.ok) return request
+    return { ok: true, message: { type: 'os-optics.recompute', instanceId: record.instance_id as string | undefined, request: request.request } }
   }
   let json: string
   try {
