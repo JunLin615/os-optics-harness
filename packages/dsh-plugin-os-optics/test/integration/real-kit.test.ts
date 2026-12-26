@@ -7,8 +7,9 @@
  *   Host-started review whose digest differs);
  * - calculations that miss their requirement: their exit codes and documents still give their design signals.
  *
- * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics`, `os-optics-kit` and their `python`), and with a
- * Kit that has no `node lineage`.
+ * Skipped without `OS_OPTICS_KIT_BIN_DIR` (a folder holding `os-optics` and `os-optics-kit`, beside their Python or, on
+ * Windows, in the `Scripts` folder of its installation), and with a Kit that has no `node lineage`. The agent's shell is
+ * the platform's own: `bash`, or PowerShell on Windows.
  */
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -22,10 +23,12 @@ import { hostCallEnv } from '../../src/identity-env.ts'
 import { installRunPublish, type PublishOutcome } from '../../src/run-publish.ts'
 import { classify, kitProcessEnv, resolveKitCommand, runKitProcess } from '../../src/team-observer.ts'
 import { bothWays } from '../support/shell-results.ts'
+import { either, SHELL, WINDOWS } from '../support/agent-shell.ts'
+import { kitProgram, kitPython } from '../support/kit-bin.ts'
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
 const skip = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding os-optics and os-optics-kit'
-  : !execFileSync(join(BIN, 'os-optics-kit'), ['node', '--help'], { encoding: 'utf8' }).includes('lineage') ? 'this Kit is older than node lineage' : false
+  : !execFileSync(kitProgram(BIN, 'os-optics-kit'), ['node', '--help'], { encoding: 'utf8' }).includes('lineage') ? 'this Kit is older than node lineage' : false
 
 /** The environment of a machine that has this Kit on PATH and no other OS Optics or DSH state. */
 function kitMachine(root: string): NodeJS.ProcessEnv {
@@ -65,9 +68,9 @@ describe('a bound requirement with the real Kit and Engine', { timeout: 300_000,
     let calls = 0
     /** One shell call of the lead in its working folder, through both listeners; the hand-overs it caused. */
     const shell = async (program: 'os-optics' | 'os-optics-kit', args: string[]) => {
-      const exec = { name: 'bash', callId: `c${++calls}`, arguments: { command: `${program} ${args.join(' ')}` }, agent: { id: header.id, session: { header }, ctx: {} } }
+      const exec = { name: SHELL, callId: `c${++calls}`, arguments: { command: `${program} ${args.join(' ')}` }, agent: { id: header.id, session: { header }, ctx: {} } }
       await listeners.get('tools/pre-execute')(exec, async () => ({ kind: 'allow' }))
-      const done = spawnSync(join(BIN, program), args, { cwd: binding().dir, env: attested(), encoding: 'utf8', maxBuffer: 1 << 26 })
+      const done = spawnSync(kitProgram(BIN, program), args, { cwd: binding().dir, env: attested(), encoding: 'utf8', maxBuffer: 1 << 26 })
       const before = outcomes.length
       await listeners.get('tools/post-execute')(exec, { isError: false, value: { cwd: binding().dir, exitCode: done.status, stdout: { text: '' } } }, async () => ({ kind: 'accept' }))
       await publisher.idle()
@@ -77,7 +80,7 @@ describe('a bound requirement with the real Kit and Engine', { timeout: 300_000,
 
     const made = await act({ action: 'new', name: 'focus lens', statement: 'Focus 780 nm light at 100 mm.' })
     assert.equal(made.ok, true, JSON.stringify(made))
-    const example = execFileSync(join(BIN, 'os-optics'), ['project', 'example'], { env, encoding: 'utf8' })
+    const example = execFileSync(kitProgram(BIN, 'os-optics'), ['project', 'example'], { env, encoding: 'utf8' })
     writeFileSync(join(binding().dir!, 'project.json'), example)
 
     const first = await run('runs/a')
@@ -140,7 +143,8 @@ test('a FAREMA assignment means the same to the Host and the real Kit: accepted 
     '    except Exception as exc:', '        answers.append(getattr(exc, "code", repr(exc)))',
     'print(json.dumps(answers))',
   ].join('\n')
-  const answers = JSON.parse(execFileSync(join(BIN, 'python'), ['-I', '-c', script], { input: JSON.stringify(raws), encoding: 'utf8' })) as unknown[]
+  // UTF-8 on stdin also where the locale's code page is another (Windows): one assignment starts with a byte order mark.
+  const answers = JSON.parse(execFileSync(kitPython(BIN), ['-X', 'utf8', '-I', '-c', script], { input: JSON.stringify(raws), encoding: 'utf8' })) as unknown[]
   assert.equal(answers.filter(Array.isArray).length, raws.length - 11)
   raws.forEach((raw, i) => {
     let host: unknown = 'FAREMA_CONFIG_INVALID'
@@ -152,10 +156,13 @@ test('a FAREMA assignment means the same to the Host and the real Kit: accepted 
 test('calculations that miss their requirement give their design signals; refused ones give none', { timeout: 120_000, skip }, () => {
   const root = mkdtempSync(join(tmpdir(), 'oso-verdicts-'))
   const env = kitMachine(root)
+  // The agent's shell runs the command line; PowerShell exits with the last program's code only when told to.
   const sh = (command: string, exit: number, seen: string[] = []) => {
-    const done = spawnSync('bash', ['-c', command], { cwd: root, env, encoding: 'utf8', maxBuffer: 1 << 26 })
+    const done = WINDOWS
+      ? spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${command}; exit $LASTEXITCODE`], { cwd: root, env, encoding: 'utf8', maxBuffer: 1 << 26 })
+      : spawnSync('bash', ['-c', command], { cwd: root, env, encoding: 'utf8', maxBuffer: 1 << 26 })
     assert.equal(done.status, exit, `${command}: ${done.stdout.slice(0, 300)} ${done.stderr.slice(-600)}`)
-    const [live, stored] = bothWays({ command, exit, stdout: done.stdout, stderr: done.stderr }).map(call => classify(call, new Set(seen)))
+    const [live, stored] = bothWays({ command, exit, stdout: done.stdout, stderr: done.stderr, tool: SHELL }).map(call => classify(call, new Set(seen)))
     assert.deepEqual(stored, live, command)
     return [live!.signal?.kind, live!.branches]
   }
@@ -166,13 +173,15 @@ test('calculations that miss their requirement give their design signals; refuse
   writeFileSync(join(root, at, 'miss.json'), JSON.stringify(project))
   writeFileSync(join(root, at, 'pair.json'), JSON.stringify({ ...project, configurations: [{ configuration_id: 'a' }, { configuration_id: 'b' }] }))
   writeFileSync(join(root, at, 'partial.json'), JSON.stringify({ ...project, compute_budget: { max_trace_steps: 1 } }))
-  const optimize = (spec: string, more: string) => `cd ${at} && os-optics-kit optimize studies/${spec}.json --workspace . --commit-best ${more}`
+  /** `command` in the case's folder (Windows PowerShell 5.1 has no `&&`). */
+  const there = (command: string) => either(`cd ${at} && ${command}`, `cd ${at}; ${command}`)
+  const optimize = (spec: string, more: string) => there(`os-optics-kit optimize studies/${spec}.json --workspace . --commit-best ${more}`)
   assert.deepEqual(sh(optimize('optimize-expander-infeasible', '--branch b --out o1'), 1, ['a']), ['unmet-after-optimisation', []])
   assert.deepEqual(sh(optimize('optimize-expander', '--branch b --out o2 --max-evaluations 8'), 2, ['a']), ['routes', ['b']])
   assert.deepEqual(sh(optimize('no-such-spec', '--branch b --out o3'), 4, ['a']), [undefined, []])
-  assert.deepEqual(sh(`cd ${at} && os-optics project run miss.json --out-dir r1`, 1), ['engine', []])
-  assert.deepEqual(sh(`cd ${at} && os-optics project run pair.json`, 1), ['engine', []])
-  assert.deepEqual(sh(`cd ${at} && os-optics project evaluate miss.json --outputs requirements`, 1), ['engine', []])
-  assert.deepEqual(sh(`cd ${at} && os-optics project run partial.json`, 3), [undefined, []])
-  assert.deepEqual(sh(`cd ${at} && os-optics project run partial.json --status-contract execution`, 1), [undefined, []])
+  assert.deepEqual(sh(there(`os-optics project run miss.json --out-dir r1`), 1), ['engine', []])
+  assert.deepEqual(sh(there(`os-optics project run pair.json`), 1), ['engine', []])
+  assert.deepEqual(sh(there(`os-optics project evaluate miss.json --outputs requirements`), 1), ['engine', []])
+  assert.deepEqual(sh(there(`os-optics project run partial.json`), 3), [undefined, []])
+  assert.deepEqual(sh(there(`os-optics project run partial.json --status-contract execution`), 1), [undefined, []])
 })

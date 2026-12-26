@@ -1,7 +1,12 @@
 /**
  * A managed run with the real OS Optics Kit: its meter runs and measures the jobs, and its delivery ledger records the run
  * through the one host writer (src/run-host). The model is scripted. Needs `OS_OPTICS_KIT_BIN_DIR`, a folder that holds
- * `os-optics-kit` and the `python3` it is installed in, of a Kit with numerical jobs and delivery portfolios.
+ * `os-optics-kit` beside the Python it is installed in (on Windows also the `Scripts` folder of that installation), of a
+ * Kit with numerical jobs and delivery portfolios.
+ *
+ * On Windows the Kit has no boundary to measure jobs in (os-optics-kit docs/en/numerical-jobs.md), so the tests that
+ * measure jobs are not defined there; one test instead shows that a managed run is refused before its first model call,
+ * and fails once the Kit can measure jobs on Windows. The blind reader needs no meter and runs everywhere.
  */
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
@@ -15,7 +20,8 @@ import type { HostReport } from '../../src/run-host/index.ts'
 import { KitMeter } from '../../src/run-host/numerical.ts'
 import { sha256 } from '../../src/team-control/canonical.ts'
 import type { LedgerSummary } from '../../src/run-host/ledger.ts'
-import { sh } from '../support/agent-shell.ts'
+import { sh, WINDOWS } from '../support/agent-shell.ts'
+import { kitProgram, kitPython } from '../support/kit-bin.ts'
 import { fixture, type Row } from '../support/headless-run.ts'
 // @ts-expect-error -- plain ESM harness without declarations
 import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
@@ -23,18 +29,23 @@ import { PKG_DIR, readJsonl } from '../harness/runtime.mjs'
 import { scriptMarker } from '../fixtures/mock-model/server.mjs'
 
 const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
-const usable = (): string | false => {
-  if (BIN === '') return 'set OS_OPTICS_KIT_BIN_DIR to a folder holding a real os-optics-kit and its python3'
-  const { status, stdout } = spawnSync(join(BIN, 'python3'), ['-I', '-m', 'os_optics_kit.numerical_jobs', 'probe'], { encoding: 'utf8' })
-  return status === 0 && JSON.parse(stdout).local?.available === true ? false : 'this Kit cannot measure jobs here'
+const PYTHON = kitPython(BIN)
+const kit = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding a real os-optics-kit and its Python' : false
+/** What the Kit's meter can measure here (`numerical_jobs probe`). */
+const probe = (): { exit: number | null; output: string; local?: { available?: boolean; gaps?: string[] } } => {
+  const { status, stdout, stderr } = spawnSync(PYTHON, ['-I', '-m', 'os_optics_kit.numerical_jobs', 'probe'], { encoding: 'utf8' })
+  try { return { ...JSON.parse(stdout), exit: status, output: stderr } } catch { return { exit: status, output: `${stdout}${stderr}` } }
 }
-const skip = usable()
+const usable = (): string | false => kit || (probe().local?.available === true ? false : 'this Kit cannot measure jobs here')
+const skip = WINDOWS ? kit : usable()
+/** A test that measures jobs: not defined on Windows, where the Kit cannot (see above). */
+const measured = (WINDOWS ? () => {} : test) as typeof test
 const HOST = join(PKG_DIR, 'lib/os-optics-run-host.mjs')
 const MANIFEST: RunManifest = { schema: 'os-optics.run.v1', run_id: 'demo-01', task: 'neutral', arm: 'B0', capacity: 2, budget_us: 60_000_000,
   wall_limit_us: 100_000_000, physical_cores: 1, max_calls: 4, model_ref: 'local-fixture', meter: 'host' }
 /** A public case of the Kit. Its source comes first. */
 function seed(root: string, name = 'beam-expander'): Row {
-  const { status, stderr } = spawnSync(join(BIN, 'os-optics-kit'), ['cases', 'copy', name, '--dest', join(root, 'case')], { cwd: root, encoding: 'utf8' })
+  const { status, stderr } = spawnSync(kitProgram(BIN, 'os-optics-kit'), ['cases', 'copy', name, '--dest', join(root, 'case')], { cwd: root, encoding: 'utf8' })
   assert.equal(status, 0, stderr)
   const file = (readdirSync(join(root, 'case'), { recursive: true }) as string[]).find(file => file.endsWith('project.json'))!
   return JSON.parse(readFileSync(join(root, 'case', file), 'utf8'))
@@ -64,8 +75,8 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {}, settin
   writeFileSync(at('seed.json'), JSON.stringify(design))
   writeFileSync(at('host.json'), JSON.stringify({
     observation: { stream: at('stream.ndjson'), local: at('local.ndjson'), report: at('report.json') },
-    numerical: { python: join(BIN, 'python3'), state: at('meter'), boundary: 'local', accept: ['local'], ...settings.numerical },
-    delivery: { python: join(BIN, 'python3'), seed: at('seed.json'), export: at('export'), ...settings.delivery },
+    numerical: { python: PYTHON, state: at('meter'), boundary: 'local', accept: ['local'], ...settings.numerical },
+    delivery: { python: PYTHON, seed: at('seed.json'), export: at('export'), ...settings.delivery },
   }))
   writeFileSync(at('run.json'), JSON.stringify({ ...MANIFEST, ...change }))
   return {
@@ -87,7 +98,7 @@ const results = (trace: readonly Row[]): string[] => trace.filter(row => row.typ
   .map(row => row.data.message.content.map((block: { text?: string }) => block.text ?? '').join(''))
 const wrong = (ledger: readonly Row[]): Row[] => ledger.filter(event => !event.accepted)
 
-test('one designer: measured jobs, a second design and the owner\'s closure in one ledger', { skip }, async (t) => {
+measured('one designer: measured jobs, a second design and the owner\'s closure in one ledger', { skip }, async (t) => {
   const { start, at, base, design } = await managed(t)
   const second = structuredClone(design)
   second.components[0].source_model.waist_radius_mm = 0.5
@@ -128,7 +139,7 @@ test('one designer: measured jobs, a second design and the owner\'s closure in o
   assert.deepEqual(JSON.parse(again.stdout), observed)
 })
 
-test('a model that fails for good ends the run as a fault: the ledger settles and the finished designs are exported', { skip }, async (t) => {
+measured('a model that fails for good ends the run as a fault: the ledger settles and the finished designs are exported', { skip }, async (t) => {
   const { start, at, design } = await managed(t)
   const second = structuredClone(design)
   second.components[0].source_model.waist_radius_mm = 0.5
@@ -147,7 +158,7 @@ test('a model that fails for good ends the run as a fault: the ledger settles an
   assert.ok(run.report!.spent_us! >= 200_000)
 })
 
-test('a Kit command that outlasts the time limit of the shell, or is sent to the background, still ends before its call', { skip }, async (t) => {
+measured('a Kit command that outlasts the time limit of the shell, or is sent to the background, still ends before its call', { skip }, async (t) => {
   const { start } = await managed(t)
   const slow = (command: string, more: object) => ({ tool: 'bash', args: { command: `sleep 2; ${command}`, description: 'Use the Kit', ...more } })
   const run = await start({ lead: { steps: [
@@ -164,7 +175,7 @@ test('a Kit command that outlasts the time limit of the shell, or is sent to the
   assert.deepEqual([run.control?.qualified, run.control?.missing], [true, []], run.why)
 })
 
-test('a team with a mission review reads the ledger\'s own packets, the disclosure after its first judgement', { skip }, async (t) => {
+measured('a team with a mission review reads the ledger\'s own packets, the disclosure after its first judgement', { skip }, async (t) => {
   const { start, mock } = await managed(t, { arm: 'Full' })
   const submit = (stage: string, verdict: string, finding: string) => ({ tool: 'review_submit', args: { stage, verdict, finding } })
   const run = await start({
@@ -192,7 +203,7 @@ test('a team with a mission review reads the ledger\'s own packets, the disclosu
   assert.deepEqual(asked[0].tools.map((tool: any) => tool.function.name), ['review_submit'])
 })
 
-test('a team: overlapping work, a failed job, a successor whose predecessor\'s job is cancelled, and nothing left out of the ledger', { skip }, async (t) => {
+measured('a team: overlapping work, a failed job, a successor whose predecessor\'s job is cancelled, and nothing left out of the ledger', { skip }, async (t) => {
   const { start, base, workspace } = await managed(t, { arm: 'B1', physical_cores: 2 })
   const delegate = (post: string, task_id: string, steps: object[]) => ({ tool: 'team_delegate', args: { post, task_id, brief: scriptMarker({ steps, final: 'Reported.' }) } })
   const finish = (task_id: string) => ({ tool: 'team_finish_task', args: { task_id, result: 'Done.' } })
@@ -226,7 +237,7 @@ test('a team: overlapping work, a failed job, a successor whose predecessor\'s j
   assert.ok(run.stream.some(row => row.action === 'authorize' && row.args.allowed === false && row.args.code === 'OWNER_ONLY'))
   assert.equal(of('add').length, 0)
   // Another process of the Kit reads the same from the ledger alone.
-  const replay = spawnSync(join(BIN, 'os-optics-kit'), ['node', 'portfolio', 'replay', run.delivery!.ledger!], { cwd: workspace, encoding: 'utf8', env: base as NodeJS.ProcessEnv })
+  const replay = spawnSync(kitProgram(BIN, 'os-optics-kit'), ['node', 'portfolio', 'replay', run.delivery!.ledger!], { cwd: workspace, encoding: 'utf8', env: base as NodeJS.ProcessEnv })
   assert.equal(replay.status, 0, replay.stderr)
 })
 
@@ -234,7 +245,7 @@ const delegate = (post: string, task_id: string, steps: object[]) => ({ tool: 't
 const finish = (task_id: string) => ({ tool: 'team_finish_task', args: { task_id, result: 'Done.' } })
 const wait = { tool: 'wait_agent', args: { timeout_ms: 20_000 } }
 
-test('a post that the lead adds, and one that gets a second task later, are in the ledger and in a complete record', { skip }, async (t) => {
+measured('a post that the lead adds, and one that gets a second task later, are in the ledger and in a complete record', { skip }, async (t) => {
   const { start } = await managed(t, { arm: 'Full' })
   const run = await start(scriptMarker({ steps: [
     [{ tool: 'team_reorganize', args: { action: 'add-post', post: 'thermal-check' } }],
@@ -249,7 +260,7 @@ test('a post that the lead adds, and one that gets a second task later, are in t
   assert.equal(run.ledger.filter(event => event.action === 'job').length, 2)
 })
 
-test('a lead that only directs: posts compute and keep the record, the lead selects, reviews and closes, and the ledger agrees', { skip }, async (t) => {
+measured('a lead that only directs: posts compute and keep the record, the lead selects, reviews and closes, and the ledger agrees', { skip }, async (t) => {
   const assignment = { schema: 'os-optics.assignment.v1', roster: 'fixed', execution: 'posts', reviews: ['optical', 'mission'], secretary: true } as const
   const { start, design } = await managed(t, { arm: 'B1', assignment })
   const second = structuredClone(design)
@@ -281,7 +292,7 @@ test('a lead that only directs: posts compute and keep the record, the lead sele
   assert.deepEqual(run.stream.filter(row => row.action === 'record').map(row => row.args.kind), ['brief', 'decisions'])
 })
 
-test('the lead closes the delivery while one post waits for a command and another one thinks, and both stop', { skip }, async (t) => {
+measured('the lead closes the delivery while one post waits for a command and another one thinks, and both stop', { skip }, async (t) => {
   const { start } = await managed(t, { arm: 'B1' })
   const run = await start(scriptMarker({ steps: [
     [delegate('lens-designer', 't1', [[PREPARE], [job(0.2)], [sh('sleep 40')], [finish('t1')]]),
@@ -296,7 +307,7 @@ test('the lead closes the delivery while one post waits for a command and anothe
   assert.ok(run.stream.findLast(row => row.action === 'run-state')!.at_us < 35_000_000, 'the run does not wait for the command')
 })
 
-test('a flexible team without reviews adds a post and moves a task in the ledger', { skip }, async (t) => {
+measured('a flexible team without reviews adds a post and moves a task in the ledger', { skip }, async (t) => {
   const { start } = await managed(t, { arm: 'Full', assignment: { schema: 'os-optics.assignment.v1', roster: 'flexible', execution: 'posts', reviews: [], secretary: false } })
   const run = await start(scriptMarker({ steps: [
     [{ tool: 'team_reorganize', args: { action: 'add-post', post: 'helper' } }],
@@ -311,17 +322,17 @@ test('a flexible team without reviews adds a post and moves a task in the ledger
   assert.deepEqual(run.ledger.filter(event => event.action === 'reassign').map(event => event.args), [{ task_id: 't1', post: 'helper' }], run.why)
 })
 
-test('a command whose exit code is a verdict keeps its result, and any other nonzero code is a failure', { skip }, async (t) => {
+measured('a command whose exit code is a verdict keeps its result, and any other nonzero code is a failure', { skip }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-verdict-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
-  const meter = new KitMeter({ python: join(BIN, 'python3'), state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
-  t.after(() => meter.close())
+  const meter = new KitMeter({ python: PYTHON, state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
+  // Its folder goes once its process has: Windows keeps the folder that a process works in.
+  t.after(async () => { await meter.close(); rmSync(root, { recursive: true, force: true }) })
   await meter.prepare()
   const origin_us = Number(process.hrtime.bigint() / 1000n)
   const input_document = '{}'
   const run = (job: string, argv: string[]) => meter.run({ run_id: MANIFEST.run_id, job, attempt: 1, kind: 'optics', input_sha256: sha256(input_document), remaining_us: 60_000_000,
     deadline_us: 100_000_000, now_us: 1, origin_us, physical_cores: 1, argv, cwd: root, input_document, inputs: [], environment: {},
-    launch: [join(BIN, 'python3'), '-c', `print('{"measurements": [{"quantity": "mtf", "unit": "1", "value": 0.2}]}'); raise SystemExit(1)`] },
+    launch: [PYTHON, '-c', `print('{"measurements": [{"quantity": "mtf", "unit": "1", "value": 0.2}]}'); raise SystemExit(1)`] },
   { signal: new AbortController().signal, onReceipt: () => {} })
   const verdict = await run('j1', ['os-optics-kit', 'study', 'imaging', 'evaluate', 'project.json'])
   assert.deepEqual([verdict.receipt.status, verdict.receipt.measurements?.length], ['succeeded', 1])
@@ -329,7 +340,7 @@ test('a command whose exit code is a verdict keeps its result, and any other non
   assert.equal((await run('j2', ['python3', 'evaluate.py'])).receipt.status, 'failed')
 })
 
-test('a host that is killed leaves an interrupted run, which is never reported as settled', { skip }, async (t) => {
+measured('a host that is killed leaves an interrupted run, which is never reported as settled', { skip }, async (t) => {
   const { start, at, base } = await managed(t)
   const run = await start({ lead: { steps: [[PREPARE], [job(0.2)], [job(60)]], final: 'Never said.' } }, (proc) => {
     const watch = setInterval(() => {
@@ -356,17 +367,17 @@ test('a host that is killed leaves an interrupted run, which is never reported a
   assert.equal(again.first_stop, null)
 })
 
-test('a job that prints NaN has no readings and harms nothing else', { skip }, async (t) => {
+measured('a job that prints NaN has no readings and harms nothing else', { skip }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-nan-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
-  const meter = new KitMeter({ python: join(BIN, 'python3'), state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
-  t.after(() => meter.close())
+  const meter = new KitMeter({ python: PYTHON, state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
+  // Its folder goes once its process has: Windows keeps the folder that a process works in.
+  t.after(async () => { await meter.close(); rmSync(root, { recursive: true, force: true }) })
   await meter.prepare()
   const origin_us = Number(process.hrtime.bigint() / 1000n)
   const input_document = '{}'
   const run = (job: string, value: string) => meter.run({ run_id: MANIFEST.run_id, job, attempt: 1, kind: 'optics', input_sha256: sha256(input_document), remaining_us: 60_000_000,
     deadline_us: 100_000_000, now_us: 1, origin_us, physical_cores: 1, argv: [], cwd: root, input_document, inputs: [], environment: {},
-    launch: [join(BIN, 'python3'), '-c', `print('{"measurements": [{"quantity": "mtf", "unit": "1", "value": ${value}}], "conditions": {"cutoff": 50}}')`] },
+    launch: [PYTHON, '-c', `print('{"measurements": [{"quantity": "mtf", "unit": "1", "value": ${value}}], "conditions": {"cutoff": 50}}')`] },
   { signal: new AbortController().signal, onReceipt: () => {} })
   for (const [job, value] of [['j1', 'NaN'], ['j2', '1e999']] as const) {
     const { receipt, output } = await run(job, value)
@@ -376,9 +387,8 @@ test('a job that prints NaN has no readings and harms nothing else', { skip }, a
   assert.deepEqual((await run('j3', '0.4')).receipt.measurements, [{ quantity: 'mtf', unit: '1', value: 0.4 }])
 })
 
-test('text that the team wrote into a design does not reach a blind reader', { skip }, async (t) => {
+test('text that the team wrote into a design does not reach a blind reader', { skip: kit }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-neutral-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const design = seed(root, 'achromatic-imaging')
   writeFileSync(join(root, 'case.json'), JSON.stringify(design))
   const [first, second] = design.model_materials
@@ -398,8 +408,8 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   const broken = structuredClone(design)
   broken.observations[0].medium = 'no-such-medium'
   writeFileSync(join(root, 'broken.json'), JSON.stringify(broken))
-  const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
-  t.after(() => bridge.close())
+  const bridge = await Bridge.start('ledger', PYTHON, { cwd: root })
+  t.after(async () => { await bridge.close(); rmSync(root, { recursive: true, force: true }) })
   type Neutral = { project: Row | null; refused: string[] }
   const control = await bridge.call<Neutral>('neutral', { files: [join(root, 'case.json')] })
   assert.ok(control.project !== null && control.refused.length === 0, `the Kit shows the case as it copied it: ${JSON.stringify(control.refused)}`)
@@ -420,7 +430,7 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   assert.ok(media.includes('material-1') && !media.includes(chosen), 'the name the team chose is renamed wherever it is used')
 })
 
-test('the CPU limit is the first stop, and what still ran is cancelled and charged after it', { skip }, async (t) => {
+measured('the CPU limit is the first stop, and what still ran is cancelled and charged after it', { skip }, async (t) => {
   const { start } = await managed(t, { budget_us: 1_500_000, physical_cores: 2 })
   const run = await start({ lead: { steps: [[PREPARE], [job(60), job(60)]], final: 'Never said.' } })
   assert.equal(run.code, 1)
@@ -432,7 +442,7 @@ test('the CPU limit is the first stop, and what still ran is cancelled and charg
   assert.ok(run.report!.spent_us! >= 1_500_000 && run.report!.spent_us! < 6_000_000, String(run.report?.spent_us))
 })
 
-test('a run that could not be measured or delivered is refused before the first model call', { skip }, async (t) => {
+measured('a run that could not be measured or delivered is refused before the first model call', { skip }, async (t) => {
   await t.test('a boundary this machine lacks', async (part) => {
     const { start } = await managed(part, {}, { numerical: { boundary: 'cgroup', cgroup: '/nonexistent' } })
     const run = await start({ lead: { steps: [], final: 'Never said.' } })
@@ -453,4 +463,15 @@ test('a run that could not be measured or delivered is refused before the first 
     assert.notEqual(run.code, 0)
     assert.equal(run.requests.length, 0, run.why)
   })
+})
+
+if (WINDOWS) test('on Windows the Kit cannot measure jobs, so a managed run is refused before its first model call', { skip: kit }, async (t) => {
+  const found = probe()
+  assert.equal(found.exit, 0, found.output)
+  assert.equal(found.local?.available, false, 'the Kit can measure jobs on Windows now: define the tests that measure jobs here too')
+  const { start } = await managed(t)
+  const run = await start({ lead: { steps: [], final: 'Never said.' } })
+  assert.notEqual(run.code, 0)
+  assert.equal(run.requests.length, 0, run.why)
+  assert.match(run.stderr, /cannot measure jobs in boundary local/, run.why)
 })

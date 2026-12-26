@@ -25,7 +25,7 @@
  *
  * The Kit's Python: `OS_OPTICS_KIT_PYTHON` when set; else in the packaged app the bundle's own Python (with the flags
  * and environment its Kit wrapper uses); else the Python beside the `os-optics-kit` executable found on PATH (its
- * sibling `python`, or the interpreter its script names).
+ * sibling `python`, on Windows also the `python.exe` above its `Scripts` folder, or the interpreter its script names).
  */
 import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
@@ -266,11 +266,17 @@ export async function resolveKitPython(input: {
       },
     }
   }
-  // A Kit on PATH: the Python of its environment (a venv's `bin/` or `Scripts\`), also through a symlink.
+  // A Kit on PATH: the Python of its environment (a venv's `bin/` or `Scripts\`), also through a symlink. On Windows an
+  // installation that is no venv (python.org, Conda) keeps its console scripts in `Scripts\` and `python.exe` one
+  // folder up; pip's `.exe` launchers name their interpreter at their end, not on a first line.
   const names = platform === 'win32' ? ['python.exe'] : ['python', 'python3']
   let real = command.file
   try { real = await realpath(command.file) } catch { /* as found */ }
-  for (const dir of new Set([dirname(command.file), dirname(real)])) {
+  const folders = [dirname(command.file), dirname(real)]
+  if (platform === 'win32') {
+    folders.push(...folders.filter(dir => win32.basename(dir).toLowerCase() === 'scripts').map(dir => win32.dirname(dir)))
+  }
+  for (const dir of new Set(folders)) {
     const found = await findOnPath(names[0]!, dir, platform, '.EXE', input.exists) ?? (names[1] === undefined ? undefined
       : await findOnPath(names[1], dir, platform, '.EXE', input.exists))
     if (found !== undefined) return plain(found)
