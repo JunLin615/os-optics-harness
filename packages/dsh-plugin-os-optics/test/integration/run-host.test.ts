@@ -380,6 +380,7 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   const root = mkdtempSync(join(tmpdir(), 'oso-neutral-'))
   t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const design = seed(root, 'achromatic-imaging')
+  writeFileSync(join(root, 'case.json'), JSON.stringify(design))
   const [first, second] = design.model_materials
   Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass',
     copied_from: { catalog_version: '2026-12-03.1', material_id: 'THE_BEST_GLASS', source_edition: 'datasheet' } })
@@ -398,13 +399,16 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   writeFileSync(join(root, 'broken.json'), JSON.stringify(broken))
   const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
   t.after(() => bridge.close())
-  const refusal = await bridge.call<{ project: Row | null; refused: string[] }>('neutral', { files: [join(root, 'broken.json')] })
+  type Neutral = { project: Row | null; refused: string[] }
+  const control = await bridge.call<Neutral>('neutral', { files: [join(root, 'case.json')] })
+  assert.ok(control.project !== null && control.refused.length === 0, `the Kit shows the case as it copied it: ${JSON.stringify(control.refused)}`)
+  const refusal = await bridge.call<Neutral>('neutral', { files: [join(root, 'broken.json')] })
   assert.equal(refusal.project, null)
   assert.equal(refusal.refused.length, 1, JSON.stringify(refusal))
   assert.match(refusal.refused[0]!, /^broken\.json: /)
 
-  const { project: shown, refused } = await bridge.call<{ project: Row | null; refused: string[] }>('neutral', { files: [join(root, 'design.json')] })
-  assert.deepEqual(refused, [])
+  const { project: shown, refused } = await bridge.call<Neutral>('neutral', { files: [join(root, 'design.json')] })
+  assert.deepEqual(refused, [], `the Kit shows the design that the team edited: ${JSON.stringify(refused)}`)
   assert.notEqual(shown, null, 'the Kit makes the design anonymous')
   assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one|THE_BEST_GLASS/)
   assert.deepEqual(shown!.model_materials[0].copied_from, { catalog_version: '2026-12-03.1' })

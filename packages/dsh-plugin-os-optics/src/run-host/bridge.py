@@ -259,7 +259,9 @@ class Ledger:
             try:
                 found.append(quiet(native.anonymous_project(document)))
             except wc.WorkflowError as exc:
-                refused.append(f"{Path(file).name}: {exc.code}: {exc}"[:500])
+                details = {k: v for k, v in exc.as_dict().items() if k not in ("code", "message")}
+                more = f" {json.dumps(details, default=str, sort_keys=True)}" if details else ""
+                refused.append(f"{Path(file).name}: {exc.code}: {exc}{more}"[:1000])
             except Exception as exc:  # noqa: BLE001 - the host decides what a refusal means
                 refused.append(f"{Path(file).name}: {type(exc).__name__}: {exc}"[:500])
         return {"project": found[0] if len(found) == 1 else None, "refused": refused}
