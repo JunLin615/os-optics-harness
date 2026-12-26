@@ -431,13 +431,14 @@ try {
   const PRESETS_NAV = { 'en-US': 'Agent presets', 'zh-CN': 'Agent 预设' }
   const RUNTIME_NAME = /\bDSH\b|DeepSeek|深度求索/u
   observations.agentPresets = {}
-  for (const [locale, preference] of [['en-US', 'en'], ['zh-CN', 'zh']]) {
+  // The client's <html lang> for each (the locale feature writes zh-CN for zh and the id otherwise).
+  for (const [locale, preference, documentLang] of [['en-US', 'en', 'en'], ['zh-CN', 'zh', 'zh-CN']]) {
     const seen = { localeUpdate: await updateLocale(preference) }
     observations.agentPresets[locale] = seen
     try {
       seen.documentLang = await until(`document language ${locale}`, async () => {
         const lang = await main.evaluate(() => document.documentElement.lang)
-        return lang === locale ? lang : undefined
+        return lang === documentLang ? lang : undefined
       }, 30_000)
       // Settings opens with the desktop's Settings command (Mod+,), else from the account menu, as a user would.
       const dialogs = main.locator('[role="dialog"]')
