@@ -50,6 +50,8 @@ const hostile = {
   OSO_ROOT: join(home, 'portable', 'OSO-0.9.0-linux-x64'),
   OSO_DATA_DIR: join(home, 'portable', 'OSO-0.9.0-linux-x64', 'data'),
   OSO_LAN_ONLY: '1',
+  // A stale language from a portable run: the app sets OSO_LANG itself, from its own language (patch 5), never this.
+  OSO_LANG: 'de',
 }
 const environment = {
   PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -253,7 +255,31 @@ try {
   const ancestors = await viewerFrame.evaluate(() => [...location.ancestorOrigins])
   observations.viewerAncestors = ancestors
   check('Viewer is framed under the renderer origin', ancestors.at(-1) === product.rendererOrigin, ancestors)
+  // Exactly: the workbench's boundary document and the window, both the renderer origin (never opaque, never another).
+  check('Viewer frame chain is exactly the boundary and the window, both at the renderer origin',
+    ancestors.length === 2 && ancestors.every(origin => origin === product.rendererOrigin), ancestors)
+  const viewerOrigin = await viewerFrame.evaluate(() => location.origin)
+  check('Viewer document has exactly the descriptor\'s origin (http://127.0.0.1:<port>)',
+    viewerOrigin === viewer.endpoint.origin && /^http:\/\/127\.0\.0\.1:\d+$/.test(viewerOrigin), { document: viewerOrigin, descriptor: viewer.endpoint.origin })
   check('Viewer runs on loopback', ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(viewer.endpoint.origin).hostname), viewer.endpoint.origin)
+  // The message source: the workbench takes Viewer messages only from the Viewer's own window. A selection posted by
+  // the workbench window into the boundary, and into itself, is refused (wrong-source) and changes nothing.
+  const sourceBefore = await main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer())
+  await main.evaluate((instance) => {
+    const forged = { type: 'os-optics.selection', v: 1, instance_id: instance, page: 'live', case: 'forged-by-smoke' }
+    document.querySelector('iframe[data-os-optics-pool-frame]')?.contentWindow?.postMessage(forged, '*')
+    window.postMessage(forged, '*')
+  }, viewer.verifiedInstanceId)
+  const wrongSource = view => view?.rejected?.['wrong-source'] ?? 0
+  const sourceAfter = await until('forged Viewer messages refused', async () => {
+    const now = await main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer())
+    return wrongSource(now) >= wrongSource(sourceBefore) + 2 ? now : false
+  }, 20_000).catch(() => main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer()))
+  observations.messageSource = { before: { rejected: sourceBefore?.rejected, accepted: sourceBefore?.accepted }, after: { rejected: sourceAfter?.rejected, accepted: sourceAfter?.accepted } }
+  check('Viewer messages are taken from its own window and no other (forged ones refused as wrong-source, never taken)',
+    (sourceBefore?.accepted ?? 0) > 0 && wrongSource(sourceAfter) >= wrongSource(sourceBefore) + 2
+      && sourceAfter?.selectionDetail?.case !== 'forged-by-smoke',
+    observations.messageSource)
 
   // Window title and identity seen by the main process.
   const title = await main.title()
@@ -298,8 +324,11 @@ try {
     OSO_DESKTOP_PATCH_FILES: host.environ.OSO_DESKTOP_PATCH_FILES }
   observations.supervisor = supervisor?.cmdline
   check('supervisor runs the bundled launcher isolated (-I -B)', supervisor !== undefined && supervisor.cmdline.includes('-I') && supervisor.cmdline.includes('-B'), supervisor?.cmdline)
-  const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => /^OSO_/i.test(name) || name === 'ELECTRON_RUN_AS_NODE')
+  // After the scrub the app adds one variable of its own, OSO_LANG (desktop/README.md); every other OSO_* is the parent's.
+  const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => (/^OSO_/i.test(name) && name !== 'OSO_LANG') || name === 'ELECTRON_RUN_AS_NODE')
   check('supervisor inherits no OSO_* variable from the parent', supervisor !== undefined && inheritedOso.length === 0, inheritedOso)
+  check('supervisor\'s OSO_LANG is the app\'s own language, not the parent\'s',
+    typeof supervisor?.environ.OSO_LANG === 'string' && supervisor.environ.OSO_LANG !== hostile.OSO_LANG, supervisor?.environ.OSO_LANG)
   check('the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', ['OSO_ROOT', 'OSO_DATA_DIR']
     .every(name => supervisor?.environ[name] !== hostile[name] && host?.environ[name] !== hostile[name]), { host: { OSO_ROOT: host?.environ.OSO_ROOT, OSO_DATA_DIR: host?.environ.OSO_DATA_DIR } })
   check('Host DSH_HOME is the app\'s', host?.environ.DSH_HOME === identity.dshHome, observations.host)

@@ -402,8 +402,12 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   skips into failures.
 - [`.github/workflows/desktop.yml`](../.github/workflows/desktop.yml) runs only when someone
   starts it. It checks the pin, fetches the tag, applies the series, installs the desktop app's own
-  dependencies (no Electron download, no install scripts) and runs `npm test` with the tree required. It does not
-  build the app.
+  dependencies (no Electron download, no install scripts) and runs `npm test` with the tree required. With
+  `-f smoke=true` (`gh workflow run desktop.yml --ref <branch> -f smoke=true`) its `linux-smoke` job also builds the
+  Linux app with `build.mjs`, from a fresh extract of the latest published OS Optics Linux portable archive (checked
+  against its `.sha256`), and runs the smoke below on it on the hosted Ubuntu runner (bubblewrap, `xvfb-run`,
+  unprivileged user namespaces allowed for the job). Only the smoke's evidence and `desktop-build-info.json` are
+  uploaded; the app is not.
 - The smoke runs on Linux only:
 
   ```
@@ -415,7 +419,10 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   namespace, under `xvfb-run`. Its scratch HOME also holds a DeepSeek Harness install, `~/.agents`, Claude Code and
   Codex files, a hostile login shell and a hostile `PYTHONPATH`. It checks:
   - identity and welcome (no runtime footer; Get started marks it seen);
-  - the workbench and the real Kit Viewer under `dsh-app://app` with the HMAC challenge;
+  - the workbench and the real Kit Viewer under `dsh-app://app` with the HMAC challenge: the Viewer document has
+    exactly the descriptor's `http://127.0.0.1:<port>` origin, its frame chain is exactly the boundary document and
+    the window, both `dsh-app://app`, and the workbench takes Viewer messages only from the Viewer's own window
+    (selections posted into the boundary and the window are refused as `wrong-source` and never taken);
   - the theme;
   - the data folders;
   - the Host environment;
@@ -452,7 +459,7 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 | A launcher that ends while the app runs is started again, a bounded number of times, and not during a quit or with an import pending (patch 30) | `npm test` (from the series with stand-in launchers; with the tree, the main wiring) |
 | Starting the app while it quits opens it again, once, and not at a log-off (patch 32) | `npm test` (from the series; with the tree, the main wiring) |
 | Build and tests independent of Git line-ending settings | `npm test` (`GIT_CONFIG_*` simulation); a `core.autocrlf=true` clone by hand |
-| Linux build and behaviour | Linux build plus smoke, run by hand, not in CI (about 7 minutes on 16 CPUs, 1 GB artifact) |
+| Linux build and behaviour | Linux build plus smoke: `desktop.yml` with `-f smoke=true` (on demand, from the latest published Linux portable archive), or by hand (about 7 minutes on 16 CPUs, 1 GB artifact) |
 | Windows NSIS per-user installer, macOS dmg | Wired (`build.mjs` targets, upstream packager) but **not built or run**: needs those hosts. The Agent release workflow is the first place they build. |
 | Signing, notarization, SmartScreen and Gatekeeper, coexistence with a real DeepSeek Harness Desktop | Not verified |
 
