@@ -253,7 +253,31 @@ try {
   const ancestors = await viewerFrame.evaluate(() => [...location.ancestorOrigins])
   observations.viewerAncestors = ancestors
   check('Viewer is framed under the renderer origin', ancestors.at(-1) === product.rendererOrigin, ancestors)
+  // Exactly: the workbench's boundary document and the window, both the renderer origin (never opaque, never another).
+  check('Viewer frame chain is exactly the boundary and the window, both at the renderer origin',
+    ancestors.length === 2 && ancestors.every(origin => origin === product.rendererOrigin), ancestors)
+  const viewerOrigin = await viewerFrame.evaluate(() => location.origin)
+  check('Viewer document has exactly the descriptor\'s origin (http://127.0.0.1:<port>)',
+    viewerOrigin === viewer.endpoint.origin && /^http:\/\/127\.0\.0\.1:\d+$/.test(viewerOrigin), { document: viewerOrigin, descriptor: viewer.endpoint.origin })
   check('Viewer runs on loopback', ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(viewer.endpoint.origin).hostname), viewer.endpoint.origin)
+  // The message source: the workbench takes Viewer messages only from the Viewer's own window. A selection posted by
+  // the workbench window into the boundary, and into itself, is refused (wrong-source) and changes nothing.
+  const sourceBefore = await main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer())
+  await main.evaluate((instance) => {
+    const forged = { type: 'os-optics.selection', v: 1, instance_id: instance, page: 'live', case: 'forged-by-smoke' }
+    document.querySelector('iframe[data-os-optics-pool-frame]')?.contentWindow?.postMessage(forged, '*')
+    window.postMessage(forged, '*')
+  }, viewer.verifiedInstanceId)
+  const wrongSource = view => view?.rejected?.['wrong-source'] ?? 0
+  const sourceAfter = await until('forged Viewer messages refused', async () => {
+    const now = await main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer())
+    return wrongSource(now) >= wrongSource(sourceBefore) + 2 ? now : false
+  }, 20_000).catch(() => main.evaluate(() => globalThis.__OS_OPTICS_WORKBENCH__?.viewer()))
+  observations.messageSource = { before: { rejected: sourceBefore?.rejected, accepted: sourceBefore?.accepted }, after: { rejected: sourceAfter?.rejected, accepted: sourceAfter?.accepted } }
+  check('Viewer messages are taken from its own window and no other (forged ones refused as wrong-source, never taken)',
+    (sourceBefore?.accepted ?? 0) > 0 && wrongSource(sourceAfter) >= wrongSource(sourceBefore) + 2
+      && sourceAfter?.selectionDetail?.case !== 'forged-by-smoke',
+    observations.messageSource)
 
   // Window title and identity seen by the main process.
   const title = await main.title()

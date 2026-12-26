@@ -3,11 +3,20 @@
 # A cheap check, not a build: checks desktop/upstream.json against the runtime pin in dsh/package.json, exports the
 # pinned tag, applies desktop/patches (any hunk that does not apply fails the job), installs only the desktop app's
 # own dependencies (no Electron binary, no install scripts) and runs desktop/test against the applied tree. Packaging
-# (desktop/scripts/build.mjs) runs in the Agent release workflow on each target's own OS.
+# (desktop/scripts/build.mjs) runs in the Agent release workflow on each target's own OS. With `-f smoke=true` the
+# linux-smoke job also packages the Linux app (never a release target) from the latest published Linux portable
+# archive and runs desktop/smoke/run-smoke.mjs on it: the workbench and the real Kit Viewer under dsh-app://app (exact
+# frame origins, the HMAC handshake, the message source), the theme, data folders, menus, foreign files and the network
+# log, in a bubblewrap sandbox whose only network is loopback. Nothing is uploaded but the smoke's evidence.
 name: desktop
 
 on:
   workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'Also build the Linux app (payload: the latest published OS Optics Linux portable archive) and run its behaviour smoke, desktop/smoke, in a loopback-only sandbox (about 45 minutes)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,3 +62,83 @@ jobs:
           OSO_DESKTOP_TREE: ${{ runner.temp }}/tree
           OSO_DESKTOP_UPSTREAM_GIT: ${{ runner.temp }}/upstream.git
         run: npm test
+
+  linux-smoke:
+    name: linux app build and behaviour smoke
+    if: inputs.smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+
+      - name: Room for the payload, the build and the app
+        # The unpacked bundle is about 2.8 GB, the build folder several more and the AppImage about 1 GB.
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h "$RUNNER_TEMP"
+
+      - name: The latest published Linux portable archive, freshly extracted (the app's payload)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api repos/JunLin615/os-optics-agent/releases/latest)
+          tag=$(jq -r .tag_name <<<"$release")
+          echo "payload release: $tag" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/dist"
+          jq -r '.assets[] | select(.name | test("^OSO-[0-9A-Za-z.+-]+-linux-x64\\.tar\\.gz(\\.sha256)?$")) | .browser_download_url' <<<"$release" > "$RUNNER_TEMP/assets.txt"
+          test "$(wc -l < "$RUNNER_TEMP/assets.txt")" = 2 || { cat "$RUNNER_TEMP/assets.txt"; echo 'expected one archive and its .sha256' >&2; exit 1; }
+          (cd "$RUNNER_TEMP/dist" && xargs -n 1 curl -fsSLO --retry 3 < "$RUNNER_TEMP/assets.txt" && sha256sum -c ./*.sha256)
+          # a new folder: nothing has run in it, so every file is the archive's and matches its SHA256SUMS
+          mkdir "$RUNNER_TEMP/payload"
+          tar -xzf "$RUNNER_TEMP"/dist/OSO-*-linux-x64.tar.gz -C "$RUNNER_TEMP/payload"
+          rm -rf "$RUNNER_TEMP/dist"
+          payload=$(find "$RUNNER_TEMP/payload" -mindepth 1 -maxdepth 1 -type d)
+          test -n "$payload" && test "$(wc -l <<<"$payload")" = 1
+          echo "OSO_PAYLOAD=$payload" >> "$GITHUB_ENV"
+          echo "OSO_VERSION=${tag#v}" >> "$GITHUB_ENV"
+          # the build runs on a copy of the bundle's own Node.js, never inside the payload it packs (as the Agent's)
+          cp -R "$payload/runtime/node" "$RUNNER_TEMP/node"
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+
+      - name: Build the Linux app from that payload
+        run: |
+          node --version
+          (cd desktop && npm ci --no-audit --no-fund)
+          node desktop/scripts/build.mjs --target linux-x64 --payload "$OSO_PAYLOAD" --version "$OSO_VERSION" \
+            --out "$RUNNER_TEMP/desktop-out" --unsigned --work "$RUNNER_TEMP"
+          appimage=$(find "$RUNNER_TEMP/desktop-out" -maxdepth 1 -name '*.AppImage')
+          test -n "$appimage"
+          echo "OSO_APPIMAGE=$appimage" >> "$GITHUB_ENV"
+          rm -rf "$RUNNER_TEMP/payload"
+
+      - name: The smoke's sandbox (bubblewrap, a virtual display) and its driver
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends bubblewrap xvfb xauth
+          # Ubuntu 24.04 restricts unprivileged user namespaces, which bubblewrap needs for the private network namespace.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          (cd desktop/smoke && npm ci --no-audit --no-fund)
+
+      - name: Behaviour smoke (loopback-only network namespace)
+        # --no-sandbox: an extracted AppImage cannot keep chrome-sandbox setuid-root (desktop/README.md).
+        run: |
+          node desktop/smoke/run-smoke.mjs --appimage "$OSO_APPIMAGE" --work "$RUNNER_TEMP/smoke-work" \
+            --evidence "$RUNNER_TEMP/smoke-evidence" --driver-modules desktop/smoke --no-sandbox
+
+      - name: Upload the smoke's evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-smoke-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/smoke-evidence
+            ${{ runner.temp }}/desktop-out/desktop-build-info.json
+          if-no-files-found: ignore
+          retention-days: 14
