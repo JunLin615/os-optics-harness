@@ -424,6 +424,11 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
     the window, both `dsh-app://app`, and the workbench takes Viewer messages only from the Viewer's own window
     (selections posted into the boundary and the window are refused as `wrong-source` and never taken);
   - the theme;
+  - Settings → Agent presets in English and Chinese (switched through the `locale` setting): the section, Creator
+    mode's card (`data-agent-preset-id="cordis"`) and its guide name OS Optics and neither DSH nor DeepSeek (patch 12;
+    the `dsh-doc` skill name is allowed), with `settings-agent-presets-<locale>.png`. The app loads the payload's
+    workbench plugin (patch 5, recorded as `workbenchPlugin`), so this checks the desktop's own dictionaries, not the
+    plugin's slot shadowing;
   - the data folders;
   - the Host environment;
   - the menus;

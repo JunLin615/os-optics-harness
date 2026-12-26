@@ -136,6 +136,31 @@ function processes() {
   return rows
 }
 
+/**
+ * The workbench plugin the Host loads: the payload's tarball, installed into the desktop profile (series patch 5), found
+ * as `<profile>/node_modules/@os-optics/dsh-plugin-os-optics` below DSH_HOME. Recorded, not checked.
+ */
+function installedWorkbenchPlugin(root) {
+  const found = []
+  const walk = (directory, depth) => {
+    if (depth > 4 || root === undefined) return
+    let entries
+    try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const path = join(directory, entry.name)
+      if (entry.name === 'node_modules') {
+        try {
+          const manifest = JSON.parse(readFileSync(join(path, '@os-optics', 'dsh-plugin-os-optics', 'package.json'), 'utf8'))
+          found.push({ path, version: manifest.version, engines: manifest.engines })
+        } catch { /* not here */ }
+      } else walk(path, depth + 1)
+    }
+  }
+  walk(root, 0)
+  return found
+}
+
 /** Every socket in this network namespace with its remote address (IPv4 and IPv6, TCP and UDP). */
 function sockets() {
   const rows = []
@@ -389,6 +414,82 @@ try {
   observations.themeRestore = await update('light')
   const afterLight = await until('light appearance', async () => { const state = await appearance(); return isLight(state) ? state : undefined }, 30_000)
   check('setting Appearance back to light restores both', afterLight.dom.source === 'light' && isLight(afterLight), afterLight)
+
+  // Settings → Agent presets is the runtime's own page: in English and Chinese it names OS Optics, not the runtime or
+  // its vendor, Creator mode's card and guide included (issue #8). In this app the copy is the client's own dictionaries
+  // (series patch 12); the workbench plugin's slot shadowing (plugin README, Agent presets copy) changes nothing here.
+  observations.workbenchPlugin = installedWorkbenchPlugin(identity.dshHome)
+  const updateLocale = async (preference) => main.evaluate(async (value) => {
+    const rpcId = crypto.randomUUID()
+    const response = await fetch('/api/settings/update', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId, method: 'settings/update', payload: { args: { ns: 'locale', patch: { preference: value } } } }),
+    })
+    const body = await response.json()
+    return { status: response.status, ok: body?.result?.ok, preference: body?.result?.value?.value?.preference }
+  }, preference)
+  const PRESETS_NAV = { 'en-US': 'Agent presets', 'zh-CN': 'Agent 预设' }
+  const RUNTIME_NAME = /\bDSH\b|DeepSeek|深度求索/u
+  observations.agentPresets = {}
+  // The client's <html lang> for each (the locale feature writes zh-CN for zh and the id otherwise).
+  for (const [locale, preference, documentLang] of [['en-US', 'en', 'en'], ['zh-CN', 'zh', 'zh-CN']]) {
+    const seen = { localeUpdate: await updateLocale(preference) }
+    observations.agentPresets[locale] = seen
+    try {
+      seen.documentLang = await until(`document language ${locale}`, async () => {
+        const lang = await main.evaluate(() => document.documentElement.lang)
+        return lang === documentLang ? lang : undefined
+      }, 30_000)
+      // Settings opens with the desktop's Settings command (Mod+,), else from the account menu, as a user would.
+      const dialogs = main.locator('[role="dialog"]')
+      const baseline = await dialogs.count()
+      const nav = dialogs.last().getByText(PRESETS_NAV[locale], { exact: true }).first()
+      await main.bringToFront()
+      await main.keyboard.press('Control+Comma')
+      seen.openedWith = 'Mod+,'
+      if (!await nav.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false)) {
+        await main.keyboard.press('Escape').catch(() => undefined)
+        await main.locator('button[data-signed-out]').first().click({ timeout: 10_000 })
+        await main.getByRole('menuitem').first().click({ timeout: 10_000 })
+        seen.openedWith = 'account menu'
+        await nav.waitFor({ state: 'visible', timeout: 30_000 })
+      }
+      await nav.click()
+      const settings = dialogs.last()
+      const section = settings.locator('section').filter({ has: main.getByRole('heading', { level: 2, name: PRESETS_NAV[locale] }) }).first()
+      const cordis = section.locator('[data-agent-preset-id="cordis"]')
+      await cordis.waitFor({ state: 'visible', timeout: 30_000 })
+      seen.sectionText = await section.innerText()
+      seen.cordisText = await cordis.innerText()
+      seen.presetIds = await section.locator('[data-agent-preset-id]').evaluateAll(rows => rows.map(row => row.getAttribute('data-agent-preset-id')))
+      check(`Settings → Agent presets (${locale}) names no runtime or vendor`, !RUNTIME_NAME.test(seen.sectionText),
+        seen.sectionText.split('\n').filter(line => RUNTIME_NAME.test(line)))
+      check(`Settings → Agent presets (${locale}) Creator mode card names ${product.productName}`, seen.cordisText.includes(product.productName), seen.cordisText)
+      await sleep(500)
+      await capture(main, `settings-agent-presets-${locale}.png`)
+      // Creator mode's guide, opened from its card's first help button (after the card's own button).
+      const before = await dialogs.count()
+      await cordis.locator('button').nth(1).click()
+      await until('Creator mode guide', async () => (await dialogs.count()) > before, 15_000)
+      const guide = dialogs.last()
+      seen.guideText = await guide.innerText()
+      check(`Creator mode guide (${locale}) names ${product.productName} and no runtime or vendor`,
+        seen.guideText.includes(product.productName) && !RUNTIME_NAME.test(seen.guideText),
+        seen.guideText.split('\n').filter(line => RUNTIME_NAME.test(line) || line.includes(product.productName)))
+      await capture(main, `settings-agent-presets-guide-${locale}.png`)
+      // Close the guide, then Settings.
+      await main.keyboard.press('Escape')
+      await until('guide closed', async () => (await dialogs.count()) === before, 10_000)
+      await main.keyboard.press('Escape')
+      seen.settingsClosed = await until('Settings closed', async () => (await dialogs.count()) === baseline, 10_000).then(() => true, () => false)
+    } catch (error) {
+      await capture(main, `settings-agent-presets-${locale}-failure.png`).catch(() => undefined)
+      check(`Settings → Agent presets (${locale}) could be opened and read`, false, error instanceof Error ? error.message : String(error))
+      await main.keyboard.press('Escape').catch(() => undefined)
+      await main.keyboard.press('Escape').catch(() => undefined)
+    }
+  }
+  observations.localeRestore = await updateLocale('en')
 
   // Sockets of this namespace while the app is fully up.
   const open = sockets()
