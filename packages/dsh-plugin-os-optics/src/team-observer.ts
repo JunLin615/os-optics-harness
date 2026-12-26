@@ -69,8 +69,9 @@
  *
  * 6. **Review coverage before the answer** (`delivery-review.ts`, harness#163, kit#229 item 4). The check of promise 5 runs
  *    after the lead wrote its answer, so whatever it says reaches the user as a second answer. So once the conversation
- *    (bound: its design) has a finished review of a required kind, a Kit command, a workspace script or design work
- *    marks the coverage as possibly changed, and at the root lead's next step with no helper at work the host compares
+ *    (bound: its design) has a finished review of a required kind and the lead had its checkpoint, a Kit command, a
+ *    workspace script or design work marks the coverage as possibly changed, and at the root lead's next step with no
+ *    helper at work the host compares
  *    it once (`team status`) and, when it changed in kind, gives the lead one notice (`os-optics-review-coverage`): which
  *    review covered which basis node, and after it the prescription changes, criterion changes, record-only edits and
  *    side studies (`coverageReport`). Further changes of a class already named are no news. At most
@@ -2459,7 +2460,9 @@ export class TeamObserver {
     if (isSubagent(agent.session.header)) return
     const root = agent.id
     const state = await this.state(root)
-    if (!state.coverageDirty || state.delivering || state.coverageNotices >= MAX_COVERAGE_NOTICES || this.stopped(root)) return
+    // Only once the lead had its organisation checkpoint (as for the delivery check): before it, nothing is its design work.
+    if (!state.coverageDirty || state.delivering || state.coverageNotices >= MAX_COVERAGE_NOTICES || this.stopped(root)
+      || !this.delivered.has(root)) return
     if (this.preset(agent) !== LEAD_PRESET || await this.options.modeInForce() !== 'autonomous') return
     const journal = await this.journal(agent)
     noteFinished(state, journal)

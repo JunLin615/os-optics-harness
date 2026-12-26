@@ -2121,6 +2121,13 @@ test('review coverage: not while a helper still works, not in User-Directed mode
     await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
     assert.deepEqual((await step(f, 'S-lead')).filter(m => m.source.kind === COVERAGE_KIND), [], JSON.stringify(Object.keys(opts)))
   }
+  // Before the lead's checkpoint reached it: nothing (the checkpoint step carries the checkpoint alone).
+  const early = deliveryRuntime({ status: () => statusOf(stale) })
+  finishedReviews(early, [['R1', 'optical'], ['R2', 'mission']])
+  await call(early, 'S-lead', 'os-optics-kit node commit --branch a')
+  await call(early, 'S-lead', 'os-optics-kit node commit --branch b')
+  assert.deepEqual((await step(early, 'S-lead')).map(m => m.source.kind), [CHECKPOINT_KIND])
+  assert.equal(early.kitCalls.filter(c => c.args[1] === 'status').length, 0)
   // Another conversation's finished reviews in a shared workspace are not this lead's coverage.
   const other = deliveryRuntime({ status: () => statusOf(stale) })
   await delegateThenWork(other)
