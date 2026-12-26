@@ -244,17 +244,27 @@ class Ledger:
         return {"packets": item["packets"], "receipts": {f"case-{i}": k for i, k in enumerate(order)}}
 
     def neutral(self, files):
-        """The one native Project among these files, without names and references. None when there is none or it needs a person."""
+        """The one native Project among these files, without names and references, and why a Project among them is not shown.
+        The Project is None when there is none, more than one, or the Kit refuses to make one anonymous (it needs a person);
+        each refusal is named in `refused` (the file's name, the Kit's code and message), so the host can say why."""
         from os_optics_kit.delivery import native
-        found = []
+        found, refused = [], []
         for file in files:
             try:
                 document = json.loads(Path(file).read_bytes())
-                if isinstance(document, dict) and "components" in document:
-                    found.append(quiet(native.anonymous_project(document)))
             except Exception:  # noqa: BLE001 - other input files are no Projects
                 continue
-        return found[0] if len(found) == 1 else None
+            if not isinstance(document, dict) or "components" not in document:
+                continue
+            try:
+                found.append(quiet(native.anonymous_project(document)))
+            except wc.WorkflowError as exc:
+                details = {k: v for k, v in exc.as_dict().items() if k not in ("code", "message")}
+                more = f" {json.dumps(details, default=str, sort_keys=True)}" if details else ""
+                refused.append(f"{Path(file).name}: {exc.code}: {exc}{more}"[:1000])
+            except Exception as exc:  # noqa: BLE001 - the host decides what a refusal means
+                refused.append(f"{Path(file).name}: {type(exc).__name__}: {exc}"[:500])
+        return {"project": found[0] if len(found) == 1 else None, "refused": refused}
 
     def export(self, instance, out, cuts):
         portfolio = self._act(instance)

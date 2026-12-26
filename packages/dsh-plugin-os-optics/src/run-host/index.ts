@@ -119,7 +119,7 @@ export function apply(ctx: ObservationHost & { get?(service: string): unknown },
     }
     ledger = new KitLedger(delivery, found.manifest, stream, meter.records, (place) => {
       writeFileSync(join(numerical.state, PLACE_FILE), JSON.stringify(place), { flag: 'wx', mode: 0o600 })
-    })
+    }, (message) => { process.stderr.write(`[${name}] ${message}\n`) })
     found.provideDelivery(ledger)
     found.provideReviewPackets(ledger)
   })
