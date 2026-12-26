@@ -324,9 +324,9 @@ measured('a flexible team without reviews adds a post and moves a task in the le
 
 measured('a command whose exit code is a verdict keeps its result, and any other nonzero code is a failure', { skip }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-verdict-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const meter = new KitMeter({ python: PYTHON, state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
-  t.after(() => meter.close())
+  // Its folder goes once its process has: Windows keeps the folder that a process works in.
+  t.after(async () => { await meter.close(); rmSync(root, { recursive: true, force: true }) })
   await meter.prepare()
   const origin_us = Number(process.hrtime.bigint() / 1000n)
   const input_document = '{}'
@@ -369,9 +369,9 @@ measured('a host that is killed leaves an interrupted run, which is never report
 
 measured('a job that prints NaN has no readings and harms nothing else', { skip }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-nan-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const meter = new KitMeter({ python: PYTHON, state: join(root, 'meter'), boundary: 'local', accept: ['local'] }, MANIFEST)
-  t.after(() => meter.close())
+  // Its folder goes once its process has: Windows keeps the folder that a process works in.
+  t.after(async () => { await meter.close(); rmSync(root, { recursive: true, force: true }) })
   await meter.prepare()
   const origin_us = Number(process.hrtime.bigint() / 1000n)
   const input_document = '{}'
@@ -389,7 +389,6 @@ measured('a job that prints NaN has no readings and harms nothing else', { skip 
 
 test('text that the team wrote into a design does not reach a blind reader', { skip: kit }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'oso-neutral-'))
-  t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const design = seed(root, 'achromatic-imaging')
   writeFileSync(join(root, 'case.json'), JSON.stringify(design))
   const [first, second] = design.model_materials
@@ -410,7 +409,7 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   broken.observations[0].medium = 'no-such-medium'
   writeFileSync(join(root, 'broken.json'), JSON.stringify(broken))
   const bridge = await Bridge.start('ledger', PYTHON, { cwd: root })
-  t.after(() => bridge.close())
+  t.after(async () => { await bridge.close(); rmSync(root, { recursive: true, force: true }) })
   type Neutral = { project: Row | null; refused: string[] }
   const control = await bridge.call<Neutral>('neutral', { files: [join(root, 'case.json')] })
   assert.ok(control.project !== null && control.refused.length === 0, `the Kit shows the case as it copied it: ${JSON.stringify(control.refused)}`)
