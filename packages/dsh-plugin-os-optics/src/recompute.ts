@@ -21,6 +21,14 @@
  * A run that exits 0 has `finished`; so has one that exits 1 or 2 after its Engine calculation completed (a target
  * that is not met: the new attempt's own result says so). Any other end is `failed`, with the Kit's refusal or the
  * last line it printed as the message.
+ *
+ * What the Host does not check (harness#170), because the route is the owner's own: the confirmation is the workbench
+ * client's dialog, and `start` needs no earlier `check` and carries no token from one, so a caller of the route can
+ * start a recomputation the user never saw (only the owner reaches the route, and the owner can run the Kit). `start`
+ * checks everything `check` does again. `browsing` is the client's word: the Host cannot see what the workbench
+ * shows, so it can only refuse more (the permission mode and the folder's writability are the Host's own checks). The
+ * paths are resolved right before the Kit starts, but the Kit resolves them again itself: something that can write
+ * in the workspace and swaps a folder for a link in that moment can still race it.
  */
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'

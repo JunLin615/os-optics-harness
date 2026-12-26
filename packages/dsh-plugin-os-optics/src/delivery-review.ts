@@ -421,6 +421,18 @@ export function coverageSummary(entries: readonly CoverageEntry[]): string {
 }
 
 /**
+ * Whether the lead's final answer takes up a coverage notice it received (`summary`): it names one of the reviews in it,
+ * states unreviewed scope (`statesUnreviewed`) or speaks of review at all. Deliberately loose: it only decides whether
+ * the host logs an answer that ignored the notice (harness#170), never whether a notice is sent.
+ */
+export function answersCoverage(answer: string, summary: string): boolean {
+  if (statesUnreviewed(answer) || /\breview|评审|审查|复核/i.test(answer)) return true
+  // Review ids are the Kit's (R1, R12): no pattern characters, matched as whole words.
+  const ids = [...summary.matchAll(/\b(?:optical|mission) (R\d+) (?:covers|stale)\b/g)].map(match => match[1]!)
+  return ids.some(id => new RegExp(`(?<![\\w-])${id}(?![\\w-])`).test(answer))
+}
+
+/**
  * The notice the lead gets before its final answer when what its reviews cover changed: which review covered which basis
  * node, the later changes by class, and how to use it in the one answer it writes. `commission` is false when the lead
  * recorded its organisation decision or Agent Teams is off (then nothing is offered to start).

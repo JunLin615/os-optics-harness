@@ -14,7 +14,7 @@ import {
 } from '../../src/team-observer.ts'
 import type { DesignBinding } from '../../src/design-binding-contract.ts'
 import {
-  COVERAGE_KIND, MAX_COVERAGE_NOTICES, coverageNews, coverageReport, coverageSummary, coverageText,
+  COVERAGE_KIND, MAX_COVERAGE_NOTICES, answersCoverage, coverageNews, coverageReport, coverageSummary, coverageText,
   DELIVERY_KIND, MAX_DELIVERY_CHECKS, deliveryDecision, deliverySummary, reviewCoverage, startedText, statesUnreviewed, summaryAttempted, surfaceText,
   teamsSwitchedOff, type DeliveryFacts,
 } from '../../src/delivery-review.ts'
@@ -2168,6 +2168,104 @@ test('review coverage: a notice given before a restart is not repeated after it'
   finishedReviews(h, [['R1', 'optical'], ['R2', 'mission']])
   await call(h, 'S-lead', 'os-optics-kit node commit p.json -m "fix"')
   assert.deepEqual((await step(h, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary), [summary])
+})
+
+// ---- the coverage the lead received counts in its own user turn (harness#170)
+
+/** A person's message into the root lead's Session, as the runtime records it: a new user turn. */
+function personSays(f: Fake, text: string): void {
+  const data = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }
+  f.events.push({ type: 'user/message', data })
+  f.listeners.get('session/event')!(f.agents.get('S-lead').session, { type: 'user/message', data })
+}
+
+/** R1/R2 (optical) and R3 (mission) after `n` prescription changes. */
+const changedBy = (n: number) => [kitRow('R1', 'optical', { basis: BASIS, commits_since_start: n + 1, project_changes_since_start: n + 1 }),
+  kitRow('R2', 'optical', { basis: BASIS, commits_since_start: n, project_changes_since_start: n }),
+  kitRow('R3', 'mission', { basis: BASIS, commits_since_start: n, project_changes_since_start: n })]
+const STALE_SUMMARY = 'Review coverage: optical R2 stale (prescription); mission R3 stale (prescription)'
+
+test('review coverage: a change in a later user turn is told again, never dropped because an earlier turn heard the same', async () => {
+  const { f, set } = await s4b()
+  set(changedBy(1))
+  await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  assert.deepEqual((await step(f, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary), [STALE_SUMMARY])
+  answered(f, 'Best design: 12.1 mm. R2 and R3 judged the version before the re-optimisation.')
+  assert.deepEqual(await stopTurn(f), [], 'turn 1: the lead had the coverage')
+  // Turn 2: the user asks for more, and more prescription changes follow. The same summary is news in this turn.
+  personSays(f, 'Now make it shorter.')
+  set(changedBy(3))
+  await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  assert.deepEqual((await step(f, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary), [STALE_SUMMARY],
+    'told again in the new turn (it may have been compacted away)')
+  answered(f, 'Shorter: 90 mm. R2 and R3 do not cover this version.')
+  assert.deepEqual(await stopTurn(f), [], 'turn 2: told in this turn')
+  // Turn 3: a change the lead was not told of in this turn (no step before its answer): the delivery check speaks.
+  personSays(f, 'And lighter.')
+  set(changedBy(5))
+  await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  answered(f, 'Lighter: 40 g.')
+  assert.deepEqual((await stopTurn(f)).map(m => m.source.kind), [DELIVERY_KIND], 'an earlier turn\'s notice does not silence it')
+})
+
+test('review coverage: a finished compaction forgets the notice and the coverage is compared again; a failed one does not', async () => {
+  const { f, set } = await s4b()
+  set(changedBy(1))
+  await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+  assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [COVERAGE_KIND])
+  const record = f.listeners.get('session/event')!
+  record(f.agents.get('S-lead').session, { type: 'compaction/end', data: { turn: 1, error: 'context window too small' } })
+  assert.deepEqual(await step(f, 'S-lead'), [], 'a failed compaction kept what the lead saw')
+  record(f.agents.get('S-lead').session, { type: 'compaction/end', data: { turn: 1, compactionId: 'k1' } })
+  assert.deepEqual((await step(f, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary), [STALE_SUMMARY],
+    'given again before the answer, with no new change')
+  answered(f, 'Best design: 12.1 mm. R2 and R3 judged the version before the re-optimisation.')
+  assert.deepEqual(await stopTurn(f), [])
+})
+
+test('review coverage: an answer that ignores the coverage notice it received is logged; one that takes it up is not', async () => {
+  const run = async (answer: string) => {
+    const { f, set } = await s4b()
+    const warnings: string[] = []
+    ;(f.ctx as { logger?: unknown }).logger = { warn: (m: string) => warnings.push(m), info: () => {} }
+    set(changedBy(1))
+    await call(f, 'S-lead', 'os-optics-kit optimize spec.json --commit-best')
+    assert.deepEqual((await step(f, 'S-lead')).map(m => m.source.kind), [COVERAGE_KIND])
+    answered(f, answer)
+    assert.deepEqual(await stopTurn(f), [], 'still one final answer')
+    return warnings.filter(w => w.includes('coverage ignored'))
+  }
+  const ignored = await run('Best design: 12.1 mm focal length.')
+  assert.equal(ignored.length, 1)
+  assert.match(ignored[0]!, /conversation S-lead: the final answer names no review and no unreviewed scope after the notice "Review coverage: optical R2 stale/)
+  assert.deepEqual(await run('Best design: 12.1 mm; R3 judged the version before it.'), [])
+  assert.deepEqual(await run('Best design: 12.1 mm. 最新版本未经独立评审。'), [])
+  // The pure rule: a review id of the summary as a whole word, unreviewed scope, or review named at all.
+  assert.equal(answersCoverage('R2 covers node n-1', STALE_SUMMARY), true)
+  assert.equal(answersCoverage('R22 and RR2 and R2x', STALE_SUMMARY), false)
+  assert.equal(answersCoverage('the reviewers judged it', STALE_SUMMARY), true)
+  assert.equal(answersCoverage('Focal length 12 mm.', STALE_SUMMARY), false)
+})
+
+test('review coverage: after a restart, a stored notice from an earlier user turn is not what the lead last received', async () => {
+  const rows = [kitRow('R1', 'optical', { basis: BASIS, commits_since_start: 1, project_changes_since_start: 1 }),
+                kitRow('R2', 'mission', { basis: BASIS, commits_since_start: 1, project_changes_since_start: 1 })]
+  const summary = 'Review coverage: optical R1 stale (prescription); mission R2 stale (prescription)'
+  const prior = [
+    { type: 'user/message', data: { source: { kind: CHECKPOINT_KIND, form: 'notice', summary: 's' }, content: [] } },
+    { type: 'user/message', data: { source: { kind: COVERAGE_KIND, form: 'notice', summary }, content: [] } },
+    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Now make it shorter.' }] } },
+  ]
+  const g = deliveryRuntime({ prior, status: () => statusOf(rows) })
+  finishedReviews(g, [['R1', 'optical'], ['R2', 'mission']])
+  await call(g, 'S-lead', 'os-optics-kit node commit p.json -m "fix"')
+  assert.deepEqual((await step(g, 'S-lead') as unknown as { source: { summary: string } }[]).map(m => m.source.summary), [summary])
+  // A retry repeats the turn it is in: the notice still counts.
+  const h = deliveryRuntime({ prior: [...prior.slice(0, 2), { type: 'user/message', data: { source: { kind: 'retry' }, content: [] } }],
+                              status: () => statusOf(rows) })
+  finishedReviews(h, [['R1', 'optical'], ['R2', 'mission']])
+  await call(h, 'S-lead', 'os-optics-kit node commit p.json -m "fix"')
+  assert.deepEqual(await step(h, 'S-lead'), [])
 })
 
 // ---- design bindings (H1's `designBindings`, injected): the observer reads and asks the bound design's own team
