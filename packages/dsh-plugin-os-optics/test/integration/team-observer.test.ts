@@ -910,7 +910,7 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     await call('os-optics-kit node commit --branch b')
     assert.equal((await step()).length, 1, 'the checkpoint')
     await call('os-optics project run deliverable/p.json --out-dir results/runs/a')
-    return { stop, kitCalls }
+    return { stop, step, call, kitCalls }
   }
 
   function workspaceDir(label: string): string {
@@ -926,7 +926,7 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     const o = await observerIn(ws, bound, opts)
     kit(ws, opts.init ?? lead(), ['team', 'init', '--text', 'Design a 4f relay for 532 nm.', '--source', 'user'], bound)
     act(ws)
-    return { ws, said: await o.stop(), kitCalls: o.kitCalls, stop: o.stop }
+    return { ws, said: await o.stop(), kitCalls: o.kitCalls, stop: o.stop, step: o.step, call: o.call }
   }
 
   /** A folder holding an `os-optics-kit` that answers every call with `script` (a POSIX shell body). */
@@ -1030,6 +1030,45 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
     status = 'idle'
     assert.deepEqual(await stop(), [])
     assert.deepEqual(kitCalls, [['team', 'status', '--workspace', ws]])
+  })
+
+  test('kit#229 S4b: after finished reviews the lead gets their coverage by class of change before its answer, and one answer stands', async () => {
+    // Versions differ in where their image plane is (catalog-free Projects: no network).
+    const project = (n: number) => `${JSON.stringify({ schema: 'opensci.project', project_schema_version: '2.0', components: [], observations: [{
+      observation_id: 'image', pose: { position_mm: [100 * n, 0, 0], quaternion_wxyz: [0.5, 0.5, 0.5, 0.5] }, aperture: { shape: 'circle', radius_mm: 5 } }] })}\n`
+    // The reviewed version first, then two fresh reviews of it.
+    const { ws, said, step, stop, call, kitCalls } = await scenario('s4b', (ws) => {
+      writeFileSync(join(ws, 'p.json'), project(1))
+      assert.equal(kit(ws, lead(), ['node', 'commit', 'p.json', '-m', 'the reviewed version']).status, 'COMPLETED')
+      bothReviewed(ws)
+    })
+    assert.deepEqual(said, [], 'covered: nothing to say at an answer now')
+    // After the reviews: a record-only commit (same Project), a changed criterion and a side study.
+    kit(ws, lead(), ['node', 'commit', 'p.json', '-m', 'report of the reviewed version'])
+    kit(ws, lead(), ['team', 'ledger', 'add', 'criterion', 'RMS spot below 4 um'])
+    await call('os-optics-kit tolerance tol.json')
+    const rowsNow = () => kit(ws, lead(), ['team', 'status', '--workspace', ws]).observations.reviews as any[]
+    const recordsOf = (row: any) => Number(row.commits_since_start) - Number(row.project_changes_since_start ?? row.commits_since_start)
+    let rows = rowsNow()
+    const classes = (row: any, extra: string[] = []) => [...extra, 'criteria', ...(recordsOf(row) > 0 ? ['records'] : []), 'side studies'].join(', ')
+    const first = await step() as { source: { kind: string; summary: string }; content: { text: string }[] }[]
+    assert.deepEqual(first.map(m => m.source.kind), ['os-optics-review-coverage'])
+    assert.equal(first[0]!.source.summary, `Review coverage: optical R1 stale (${classes(rows[0])}); mission R2 stale (${classes(rows[1])})`)
+    const text = first[0]!.content[0]!.text
+    if (typeof rows[0].basis?.node === 'string') assert.match(text, new RegExp(`optical review R1 reviewed solution main at node ${rows[0].basis.node}\\.`))
+    assert.match(text, /1 criterion change\(s\) \([^)]+\)/)
+    assert.match(text, /Side studies after it: 1 study run\(s\)/)
+    // A prescription change: a new class, so the lead hears of it before it answers.
+    writeFileSync(join(ws, 'p.json'), project(2))
+    kit(ws, lead(), ['node', 'commit', 'p.json', '-m', 'corrected after the reviews'])
+    await call('os-optics-kit optimize spec.json --commit-best')
+    rows = rowsNow()
+    const second = await step() as { source: { summary: string }; content: { text: string }[] }[]
+    assert.equal(second[0]?.source.summary, `Review coverage: optical R1 stale (${classes(rows[0], ['prescription'])}); mission R2 stale (${classes(rows[1], ['prescription'])})`)
+    assert.match(second[0]!.content[0]!.text, /optical review R1 reviewed solution main[^\n]*After it: 1 prescription change\(s\) \(the Project changed\)/)
+    // Its answer: no delivery notice after it, so the user reads one final answer.
+    assert.deepEqual(await stop(), [])
+    assert.deepEqual(kitCalls.filter(args => args[1] === 'status').length, 4, 'one status at the first answer, two comparisons, one at the last answer')
   })
 
   test('inside a bound design: the design\'s own team record, its reviews cover, the workspace-wide one is untouched', async (t) => {

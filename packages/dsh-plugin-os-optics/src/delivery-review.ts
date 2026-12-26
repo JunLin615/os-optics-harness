@@ -169,6 +169,8 @@ export interface KitReviewRow {
    *  `project_changes_since_start` stays above 0). Absent on Kits that do not compare it. */
   readonly head_is_reviewed_project?: unknown
   readonly mandate_changes_since_start?: unknown
+  /** The ids of those mandate changes (ledger entries). */
+  readonly mandate_changes?: unknown
   /** `invalid`: a brief or judgement of this review no longer matches the hash the Kit recorded for it. Every other value
    *  (`changed` compares the caller's input folder, not the design) says nothing against the review. Absent on older Kits. */
   readonly input_state?: unknown
@@ -225,6 +227,24 @@ function scopeGap(row: KitReviewRow, kind: ReviewKind, scope: ReviewScope): stri
 }
 
 /**
+ * The rows of one review kind as `reviewCoverage` sorts them: all of them, this conversation's (bound: the bound
+ * design's), those that can count (final, independent, inputs intact, the Kit's counts present) and of those the ones of
+ * the bound solution (`scoped`), in the Kit's order (oldest first).
+ */
+function countedRows(rows: readonly unknown[], kind: ReviewKind, root: string, scope?: ReviewScope):
+{ everyone: KitReviewRow[]; mine: KitReviewRow[]; good: KitReviewRow[]; scoped: KitReviewRow[] } {
+  const everyone = rows.filter((row): row is KitReviewRow => row !== null && typeof row === 'object' && !Array.isArray(row)
+    && (row as KitReviewRow).kind === kind)
+  const mine = everyone.filter(row => (scope === undefined
+    ? typeof row.started_by?.root === 'string' && row.started_by.root === root
+    : typeof row.started_by?.design === 'string' && row.started_by.design === scope.design))
+  const good = mine.filter(row => row.stage === 'final' && row.independent === true && row.input_state !== 'invalid'
+    && designChanges(row) !== undefined && count(row.mandate_changes_since_start) !== undefined)
+  const scoped = scope === undefined ? good : good.filter(row => scopeGap(row, kind, scope) === undefined)
+  return { everyone, mine, good, scoped }
+}
+
+/**
  * Which review kinds the Kit's record covers for conversation `root`, and the unreviewed scope of the others. A kind is
  * covered only by a row whose `stage` is `final`, that the Kit judged `independent` (one fresh staff writer per review,
  * not the starter: a reviewer reused for both kinds or the lead's own review is not), that still covers the design, and
@@ -251,16 +271,8 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
   if (rows === null) {
     return { covered, gaps: ['the team record could not be read (os-optics-kit team status failed)'], records }
   }
-  const all = rows.filter((row): row is KitReviewRow => row !== null && typeof row === 'object' && !Array.isArray(row))
-  const ours = (row: KitReviewRow): boolean => (scope === undefined
-    ? typeof row.started_by?.root === 'string' && row.started_by.root === root
-    : typeof row.started_by?.design === 'string' && row.started_by.design === scope.design)
   for (const kind of required) {
-    const everyone = all.filter(row => row.kind === kind)
-    const mine = everyone.filter(ours)
-    const good = mine.filter(row => row.stage === 'final' && row.independent === true && row.input_state !== 'invalid'
-      && designChanges(row) !== undefined && count(row.mandate_changes_since_start) !== undefined)
-    const scoped = scope === undefined ? good : good.filter(row => scopeGap(row, kind, scope) === undefined)
+    const { everyone, mine, good, scoped } = countedRows(rows, kind, root, scope)
     const fresh = scoped.filter(row => designChanges(row) === 0 && count(row.mandate_changes_since_start) === 0
       && !atWork.has(String(row.id)))
     if (fresh.length > 0) { covered.add(kind); continue }
@@ -303,6 +315,160 @@ export function reviewCoverage(rows: readonly unknown[] | null, root: string, at
     }
   }
   return { covered, gaps, records }
+}
+
+// ---- review coverage before the answer (harness#163, kit#229 item 4)
+
+export const COVERAGE_KIND = 'os-optics-review-coverage'
+/** Coverage notices per conversation: one per change of what the reviews cover, never one per commit. */
+export const MAX_COVERAGE_NOTICES = 4
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** What the finished reviews cover and which later changes they do not, before the lead's final answer. */
+    'os-optics-review-coverage': { kind: 'os-optics-review-coverage'; form: 'notice'; summary: string }
+  }
+}
+
+/**
+ * What the newest counted review of one kind covers (`coverageReport`), its later changes sorted by what they change:
+ * - **prescription**: commits on the reviewed solution whose Project differs from the reviewed one (the Kit's
+ *   `project_changes_since_start`; on an older Kit every commit). They stale the review.
+ * - **criteria**: ledger entries that change what the design must achieve (requirement, user change, constraint,
+ *   criterion; the Kit's `mandate_changes`). They stale the review.
+ * - **records**: commits that kept the reviewed Project (reports, ledger entries, diagnostics). They do not.
+ * - **studies**: side studies (tolerance, sensitivity, DFX, CAD export or Kit `study` runs) the host saw after the
+ *   review finished. They change no Project by themselves and do not stale it, but their conclusions are not reviewed.
+ */
+export interface CoverageEntry {
+  readonly kind: ReviewKind
+  /** The newest finished review of this kind that can count here; undefined: none (`gaps` says why). */
+  readonly review?: string
+  readonly solution?: string
+  readonly node?: string
+  /** It covers the design now (the rule `reviewCoverage` applies). */
+  readonly covers: boolean
+  readonly prescription: number
+  /** The newest version is the reviewed Project again (a change tried and undone). */
+  readonly restored: boolean
+  readonly criteria: number
+  readonly criteriaIds: readonly string[]
+  readonly records: number
+  /** Undefined when the host cannot tell (the review finished before an app restart). */
+  readonly studies: number | undefined
+  /** Design work came after its start that the Kit's counts do not show (not committed: an optimisation run, a study). */
+  readonly uncommitted: boolean
+  readonly gaps: readonly string[]
+}
+
+/**
+ * Per required kind, what its newest counted review covers and what came after it (`CoverageEntry`), from the same rows
+ * and by the same rule as `reviewCoverage`. `studiesAfter(id)`: the side studies the host saw after review `id`
+ * finished, undefined when unknown.
+ */
+export function coverageReport(rows: readonly unknown[], root: string, atWork: ReadonlySet<string>, scope: ReviewScope | undefined,
+                               required: readonly ReviewKind[], studiesAfter: (review: string) => number | undefined): CoverageEntry[] {
+  const coverage = reviewCoverage(rows, root, atWork, scope, required)
+  return required.map((kind): CoverageEntry => {
+    const covers = coverage.covered.has(kind)
+    const { scoped } = countedRows(rows, kind, root, scope)
+    // A covering kind is described by its newest review that covers; any other by its newest counted review.
+    const row = (covers ? scoped.filter(r => designChanges(r) === 0 && count(r.mandate_changes_since_start) === 0
+      && !atWork.has(String(r.id))) : scoped).at(-1)
+    if (row === undefined) {
+      return { kind, covers, prescription: 0, restored: false, criteria: 0, criteriaIds: [], records: 0, studies: undefined,
+               uncommitted: false, gaps: coverage.gaps.filter(gap => gap.includes(`${kind} review`)) }
+    }
+    const id = String(row.id)
+    const prescription = designChanges(row)!
+    const commits = count(row.commits_since_start)
+    const projectChanges = count(row.project_changes_since_start)
+    const records = commits === undefined ? 0 : Math.max(0, commits - (projectChanges ?? prescription))
+    const criteria = count(row.mandate_changes_since_start)!
+    const ids = Array.isArray(row.mandate_changes) ? row.mandate_changes.filter((e): e is string => typeof e === 'string') : []
+    const basis = row.basis ?? undefined
+    return {
+      kind, review: id, solution: solutionName(basis?.branch),
+      ...(typeof basis?.node === 'string' && basis.node !== '' ? { node: basis.node } : {}),
+      covers, prescription, restored: row.head_is_reviewed_project === true && (projectChanges ?? 0) > 0,
+      criteria, criteriaIds: ids, records, studies: studiesAfter(id),
+      uncommitted: !covers && prescription === 0 && criteria === 0 && atWork.has(id), gaps: [],
+    }
+  })
+}
+
+/** Whether an entry has nothing to say beyond "covered, nothing after it". */
+const quiet = (entry: CoverageEntry): boolean => entry.review !== undefined && entry.covers && entry.records === 0
+  && (entry.studies ?? 0) === 0 && entry.prescription === 0 && entry.criteria === 0
+
+/** Whether a report is news on its own: some kind is not covered, or something came after a covering review. */
+export function coverageNews(entries: readonly CoverageEntry[]): boolean {
+  return entries.some(entry => !quiet(entry))
+}
+
+/**
+ * The notice summary, which is also what the host compares: per kind, the review and whether it covers, and which
+ * classes of later change exist (never their counts, so further commits of a class already named are no news).
+ */
+export function coverageSummary(entries: readonly CoverageEntry[]): string {
+  return 'Review coverage: ' + entries.map((entry) => {
+    if (entry.review === undefined) return `${entry.kind} none counted`
+    const after = [entry.prescription > 0 ? 'prescription' : '', entry.criteria > 0 ? 'criteria' : '',
+                   entry.uncommitted ? 'uncommitted work' : '', entry.records > 0 ? 'records' : '', (entry.studies ?? 0) > 0 ? 'side studies' : '']
+      .filter(Boolean)
+    return `${entry.kind} ${entry.review} ${entry.covers ? 'covers' : 'stale'}${after.length > 0 ? ` (${after.join(', ')})` : ''}`
+  }).join('; ')
+}
+
+/**
+ * The notice the lead gets before its final answer when what its reviews cover changed: which review covered which basis
+ * node, the later changes by class, and how to use it in the one answer it writes. `commission` is false when the lead
+ * recorded its organisation decision or Agent Teams is off (then nothing is offered to start).
+ */
+export function coverageText(entries: readonly CoverageEntry[], commission: boolean): string {
+  const lines = ['OS Optics review coverage (facts from the Kit\'s team record for your final answer; nothing was started):']
+  const stale: ReviewKind[] = []
+  for (const entry of entries) {
+    if (entry.review === undefined) {
+      stale.push(entry.kind)
+      lines.push(`- ${entry.kind}: no finished independent review counts here${entry.gaps.length > 0 ? ` (${entry.gaps.slice(0, 3).join('; ')})` : ''}.`)
+      continue
+    }
+    const name = `${entry.kind} review ${entry.review}`
+    const basis = `reviewed solution ${entry.solution}${entry.node === undefined ? '' : ` at node ${entry.node}`}`
+    const staled: string[] = []
+    if (entry.prescription > 0) staled.push(`${entry.prescription} prescription change(s) (the Project changed)`)
+    if (entry.criteria > 0) {
+      staled.push(`${entry.criteria} criterion change(s)${entry.criteriaIds.length > 0 ? ` (${entry.criteriaIds.slice(0, 6).join(', ')})` : ''}`
+        + ' (a requirement, user change, constraint or criterion entry)')
+    }
+    if (entry.uncommitted) staled.push('design work that is not committed, so the Kit\'s counts do not show what it changed')
+    if (entry.covers) {
+      lines.push(`- ${name} ${basis} and covers the design as it stands.`)
+    } else {
+      stale.push(entry.kind)
+      lines.push(`- ${name} ${basis}. After it: ${staled.length > 0 ? staled.join('; ') : 'changes the record cannot place'}`
+        + ', so it does not cover the newest version.')
+    }
+    if (entry.restored) lines.push(`  The newest version is the reviewed Project again (a change after ${name} was undone).`)
+    if (entry.records > 0) {
+      lines.push(`  Record-only edits after it: ${entry.records} commit(s) that kept the reviewed Project (reports, ledger `
+        + 'entries, diagnostics); they do not change what it covers.')
+    }
+    if ((entry.studies ?? 0) > 0) {
+      lines.push(`  Side studies after it: ${entry.studies} study run(s) (tolerance, sensitivity, DFX, CAD export or a Kit `
+        + 'study); they do not change what it covers, but their conclusions were not reviewed.')
+    }
+  }
+  lines.push('- Write one final answer with this in it: which results each review covers, and the later changes and side-study '
+    + 'conclusions above as unreviewed, apart from the physical results. Never call uncovered work reviewed, and do not '
+    + 'add a separate note about review after your answer.')
+  if (commission && stale.length > 0) {
+    lines.push('- Or have the newest version reviewed first: ' + stale.map(kind => `\`os-optics-kit team review start ${kind}\``).join(' and ')
+      + ', then `subagent` with `agent_preset: "os-optics-staff"` and only the returned prompt, one fresh helper per review; '
+      + 'answer once their results are in.')
+  }
+  return lines.join('\n')
 }
 
 /** One review the host started. */
