@@ -624,7 +624,8 @@ try {
         const lang = await main.evaluate(() => document.documentElement.lang)
         return lang === documentLang ? lang : undefined
       }, 30_000)
-      // Settings opens with the desktop's Settings command (Mod+,), else from the account menu, as a user would.
+      // Settings opens with the desktop's Settings command (Mod+,), else from the account menu, else (no account
+      // launcher in the sidebar, as in the Windows app) from the shell's own Settings button, as a user would.
       const dialogs = main.locator('[role="dialog"]')
       const baseline = await dialogs.count()
       const nav = dialogs.last().getByText(PRESETS_NAV[locale], { exact: true }).first()
@@ -633,11 +634,29 @@ try {
       seen.openedWith = 'Mod+,'
       if (!await nav.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false)) {
         await main.keyboard.press('Escape').catch(() => undefined)
-        await main.locator('button[data-signed-out]').first().click({ timeout: 10_000 })
-        await main.getByRole('menuitem').first().click({ timeout: 10_000 })
-        seen.openedWith = 'account menu'
+        // What the sidebar offers: the account launcher (data-signed-out) and the buttons that open a dialog.
+        seen.launchers = await main.locator('button[data-signed-out], button[aria-haspopup="dialog"]').evaluateAll(buttons => buttons.map((button) => {
+          const box = button.getBoundingClientRect()
+          return { account: button.hasAttribute('data-signed-out'), label: button.getAttribute('aria-label'), keys: button.getAttribute('aria-keyshortcuts'),
+            visible: box.width > 0 && box.height > 0 }
+        }))
+        seen.viewport = await main.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+        const account = seen.launchers.findIndex(entry => entry.account && entry.visible)
+        if (account >= 0) {
+          await main.locator('button[data-signed-out], button[aria-haspopup="dialog"]').nth(account).click({ timeout: 10_000 })
+          await main.getByRole('menuitem').first().click({ timeout: 10_000 })
+          seen.openedWith = 'account menu'
+        } else {
+          // The shell's Settings button: the one bound to the Settings shortcut, else the one named Settings.
+          let button = seen.launchers.findIndex(entry => !entry.account && entry.visible && /comma|,/i.test(entry.keys ?? ''))
+          if (button < 0) button = seen.launchers.findIndex(entry => !entry.account && entry.visible && /^(settings|设置)/iu.test(entry.label ?? ''))
+          if (button < 0) throw new Error('neither Mod+, nor an account launcher nor a Settings button opened Settings')
+          await main.locator('button[data-signed-out], button[aria-haspopup="dialog"]').nth(button).click({ timeout: 10_000 })
+          seen.openedWith = 'Settings button'
+        }
         await nav.waitFor({ state: 'visible', timeout: 30_000 })
       }
+      console.log(`Settings → Agent presets (${locale}) opened with ${seen.openedWith}`)
       await nav.click()
       const settings = dialogs.last()
       const section = settings.locator('section').filter({ has: main.getByRole('heading', { level: 2, name: PRESETS_NAV[locale] }) }).first()
@@ -668,7 +687,8 @@ try {
       seen.settingsClosed = await until('Settings closed', async () => (await dialogs.count()) === baseline, 10_000).then(() => true, () => false)
     } catch (error) {
       await capture(main, `settings-agent-presets-${locale}-failure.png`).catch(() => undefined)
-      check(`Settings → Agent presets (${locale}) could be opened and read`, false, error instanceof Error ? error.message : String(error))
+      check(`Settings → Agent presets (${locale}) could be opened and read`, false,
+        { error: error instanceof Error ? error.message.split('\n')[0] : String(error), openedWith: seen.openedWith, launchers: seen.launchers, viewport: seen.viewport })
       await main.keyboard.press('Escape').catch(() => undefined)
       await main.keyboard.press('Escape').catch(() => undefined)
     }
