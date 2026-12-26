@@ -384,8 +384,9 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   const [first, second] = design.model_materials
   Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass',
     copied_from: { catalog_version: '2026-12-03.1', material_id: 'THE_BEST_GLASS', source_edition: 'datasheet' } })
-  // The team names the second glass itself, and the lens uses it by that name: a Project the Engine can still lower.
-  const chosen = 'the-second-one-is-better'
+  // The team names the second glass itself, and the lens uses it by that name: a Project the Engine can still lower
+  // (material ids are upper case).
+  const chosen = 'THE-SECOND-ONE-IS-BETTER'
   const renamed = second.material_id
   second.material_id = chosen
   for (const model of design.optical_models) {
@@ -410,7 +411,7 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   const { project: shown, refused } = await bridge.call<Neutral>('neutral', { files: [join(root, 'design.json')] })
   assert.deepEqual(refused, [], `the Kit shows the design that the team edited: ${JSON.stringify(refused)}`)
   assert.notEqual(shown, null, 'the Kit makes the design anonymous')
-  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one|THE_BEST_GLASS/)
+  assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|SECOND-ONE|THE_BEST_GLASS/)
   assert.deepEqual(shown!.model_materials[0].copied_from, { catalog_version: '2026-12-03.1' })
   assert.deepEqual(shown!.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
   assert.deepEqual(shown!.model_materials[0].dispersion, first.dispersion)
