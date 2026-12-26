@@ -46,7 +46,8 @@
  * Design scope (round 8): a Viewer whose `ready` lists `capabilities: ["design-scope"]` also takes `design` (the
  * conversation's bound design id, or null when it has none) and `scope` (`design` | `conversation` | `workspace`) in
  * `os-optics.select`, and scopes its stage, design tree, details and links to them; `workspace` is read-only browsing
- * of every design. A Viewer without the capability gets neither key (its select is exactly what it was).
+ * of every design, and its selection then echoes `scope: 'workspace'`. A Viewer without the capability gets neither
+ * key (its select is exactly what it was).
  *
  * Host-mediated save (contract C8): a Viewer framed without downloads (the Desktop sandbox) hands a file the user
  * saves to the workbench instead: `os-optics.download {filename, mime, data}` (base64), from the Live page that
@@ -80,8 +81,8 @@ export type ViewerScope = typeof VIEWER_SCOPES[number]
 const DESIGN_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/
 /** At most this many rewound-from Sessions go in `lineage`. */
 export const LINEAGE_MAX = 8
-/** The scope states a Live page echoes. */
-export const SCOPE_STATES = ['off', 'waiting', 'own', 'reference'] as const
+/** The scope states a Live page echoes (`workspace`: a design-scoped Viewer browsing every design, read-only). */
+export const SCOPE_STATES = ['off', 'waiting', 'own', 'reference', 'workspace'] as const
 export type ScopeState = typeof SCOPE_STATES[number]
 
 /** The example a Viewer opens when asked for its default one (C9). */
