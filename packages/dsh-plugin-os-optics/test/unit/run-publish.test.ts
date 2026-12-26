@@ -267,6 +267,17 @@ test('the Kit\'s Python on Windows: the environment beside the Kit, the packaged
     for (const name of ['os-optics-kit.exe', 'python.exe']) writeFileSync(join(scripts, name), '')
     assert.equal((await resolveKitPython({ env: { PATH: scripts } }))?.file.toLowerCase(), join(scripts, 'python.exe').toLowerCase())
   }
+  // An installation that is no venv (python.org, Conda): the Kit in its Scripts folder, python.exe one folder up. (Files
+  // are joined with this host's own separator, so the comparison takes either.)
+  const windowsPath = (file: string | undefined) => file?.replace(/\//g, '\\').toLowerCase()
+  const files = new Set(['C:\\Python312\\Scripts\\os-optics-kit.exe', 'C:\\Python312\\python.exe'].map(file => file.toLowerCase()))
+  const exists = async (file: string) => files.has(windowsPath(file)!)
+  const installed = await resolveKitPython({ env: { PATH: 'C:\\Python312\\Scripts;C:\\Windows' }, platform: 'win32', exists, readText: async () => 'MZ' })
+  assert.equal(windowsPath(installed?.file), 'c:\\python312\\python.exe')
+  // A Kit in any other folder without a Python: none.
+  files.clear()
+  files.add('c:\\tools\\os-optics-kit.exe').add('c:\\python.exe')
+  assert.equal(await resolveKitPython({ env: { PATH: 'C:\\tools' }, platform: 'win32', exists, readText: async () => 'MZ' }), undefined)
   const win = await resolveKitPython({ env: { OS_OPTICS_ROOT: 'C:\\OS Optics', PATH: '' }, platform: 'win32', exists: async () => true })
   assert.match(win!.file, /python\.exe$/)
   assert.deepEqual(win?.args, ['-X', 'utf8', '-s', '-P'])

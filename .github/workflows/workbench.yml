@@ -173,10 +173,10 @@ jobs:
 
   windows-kit:
     # The installed app's own path on Windows: its launcher and its Kit, each from the current main.
-    name: windows project Viewer, Kit Viewer (also in Chromium) and agent shell with the real Kit
+    name: windows desktop supervisor, run publication, run host, project and Kit Viewers and agent shells with the real Kit
     if: inputs.platform == 'windows' || inputs.platform == 'all'
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: packages/dsh-plugin-os-optics
@@ -223,6 +223,8 @@ jobs:
           $env:TEMP = $env:TMP = "$env:RUNNER_TEMP\t"
           $env:OS_OPTICS_WB_RUNTIME_DIR = "$env:RUNNER_TEMP\wb"
           $env:OSO_AGENT_REPO = "$env:GITHUB_WORKSPACE\agent"
+          $env:OS_OPTICS_WB_TARBALL = node scripts/pack.mjs | Select-Object -Last 1
+          # The Python installation itself, as the bundle's runtime\python is: the Kit is in its Scripts folder.
           $env:OS_OPTICS_KIT_VENV = $env:pythonLocation
           $env:OS_OPTICS_KIT_BIN_DIR = "$env:pythonLocation\Scripts"
           # kit-viewer.test.ts: the Kit's own Python, and a Project it ships (an installed Kit has no checkout beside it).
@@ -233,8 +235,9 @@ jobs:
             Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $env:OS_OPTICS_KIT_PROJECT) { throw 'the Kit copied no detector-measurements Project' }
           node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
+            test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts `
             test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts `
-            test/integration/kit-viewer-browser.test.ts
+            test/integration/kit-viewer-browser.test.ts ../../desktop/test/supervisor-launcher.test.mjs
           $tests = $LASTEXITCODE
           # Each of these tests skips by itself when its Kit or launcher is missing or too old: here that is a failure.
           node ../../scripts/no-skips.mjs "$env:RUNNER_TEMP\kit.tap"
@@ -244,7 +247,7 @@ jobs:
 
   linux-kit:
     # The tests with the real Engine and Kit, each from the current main. They skip in `checks`, which has neither.
-    name: linux run publication, run host, team observer, Kit Viewer and project Viewer with the real Engine and Kit
+    name: linux run publication, run host, team observer, Kit Viewer, project Viewer and desktop supervisor with the real Engine and Kit
     if: inputs.platform == 'linux-kit' || inputs.platform == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -317,7 +320,8 @@ jobs:
           node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/kit.tap" \
             test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts \
             test/integration/team-observer.test.ts test/integration/kit-viewer.test.ts test/integration/kit-shell.test.ts \
-            test/integration/workspace-viewer.test.ts test/integration/kit-viewer-browser.test.ts || tests=$?
+            test/integration/workspace-viewer.test.ts test/integration/kit-viewer-browser.test.ts \
+            ../../desktop/test/supervisor-launcher.test.mjs || tests=$?
           # Each of these tests skips by itself when its Kit, Engine or launcher is missing or too old: here that is a failure.
           skips=0
           node ../../scripts/no-skips.mjs "$RUNNER_TEMP/kit.tap" || skips=$?
