@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { inspect } from 'node:util'
 import {
-  DOWNLOAD_CAPABILITY, DOWNLOAD_MIN_INTERVAL_MS, frameDisplayable, PROBE_TIMEOUT_MAX_MS, PROOF_TTL_MS, RECOVERY_RECHALLENGES, REFUSALS_BEFORE_DISCONNECT, SLOW_GRACE_MS, SLOW_MISSES_BEFORE_DISCONNECT, ViewerPool, type EndpointRead, type ViewerPoolDeps,
+  DOWNLOAD_CAPABILITY, DOWNLOAD_MIN_INTERVAL_MS, RECOMPUTE_HOLD_MS, frameDisplayable, PROBE_TIMEOUT_MAX_MS, PROOF_TTL_MS, RECOVERY_RECHALLENGES, REFUSALS_BEFORE_DISCONNECT, SLOW_GRACE_MS, SLOW_MISSES_BEFORE_DISCONNECT, ViewerPool, type EndpointRead, type ViewerPoolDeps,
 } from '../../src/client/viewer-pool.ts'
 import { PROBE_TIMEOUT_MS } from '../../src/client/viewer-frame.ts'
 
@@ -28,7 +28,7 @@ const tick = (): Promise<void> => new Promise(r => { setImmediate(r) })
  * instance's secret, then posts `ready`; a challenge for another instance is
  * ignored.
  */
-function harness(capacity?: number, hostOrigin?: string, save?: ViewerPoolDeps['save']) {
+function harness(capacity?: number, hostOrigin?: string, save?: ViewerPoolDeps['save'], recompute?: ViewerPoolDeps['recompute']) {
   const files = new Map<string, EndpointRead>()
   const alive = new Map<string, boolean>()
   /** URLs whose probe reports a redirect out of their origin. */
@@ -85,6 +85,7 @@ function harness(capacity?: number, hostOrigin?: string, save?: ViewerPoolDeps['
     ...(capacity === undefined ? {} : { capacity }),
     ...(hostOrigin === undefined ? {} : { hostOrigin }),
     ...(save === undefined ? {} : { save }),
+    ...(recompute === undefined ? {} : { recompute }),
   })
   const frame = (url: string) => {
     let f = frames.get(url)
@@ -2046,4 +2047,126 @@ test('a paused pool reads nothing and keeps its entries; start goes on', async (
   pool.start()
   await reached(before + 3)
   pool.dispose()
+})
+
+// ---- Recomputing (os-optics-kit#250) ----
+
+/** A recompute request as the Kit bridge posts it. */
+const recomputeData = (extra: Record<string, unknown> = {}) => ({
+  type: 'os-optics.recompute', v: 1, instance_id: 'a', request_id: 'r0123456789abcdef01234567', attempt: 'stale/1', case: 'stale',
+  argv: ['live', 'run', '/w/lens.json', '--out-dir', '/w/old-recomputed', '--case', 'stale'], command: 'os-optics-kit live run ...',
+  run_dir: '/w/old-recomputed', ...extra,
+})
+
+test('recompute: the challenge lists the action only when the workbench runs recomputations', async () => {
+  const runs: unknown[] = []
+  const h = harness(undefined, undefined, undefined, (request) => { runs.push(request) })
+  const url = 'http://127.0.0.1:43123/'
+  h.pool.focus({ sessionId: 'A' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', ['context', 'recompute']), true)
+  assert.deepEqual(h.challenges(url).at(-1)?.actions, ['recompute'])
+
+  const bare = harness()
+  bare.pool.focus({ sessionId: 'A' })
+  bare.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await bare.poll()
+  assert.equal(await bare.mountAndReady(url, 'a', ['context', 'recompute']), true)
+  assert.equal(bare.challenges(url).at(-1)?.actions, undefined, 'an earlier workbench\'s challenge: no action')
+  assert.equal(bare.receive({ source: bare.frame(url), origin: new URL(url).origin, data: recomputeData() }), false)
+  assert.equal(bare.snap().rejected['recompute-refused'], 1)
+})
+
+test('recompute: only the visible, authenticated Live page that announced it is heard; the answer goes back to that document only', async () => {
+  const asked: { request: any; context: any; reply: (s: any) => boolean }[] = []
+  const h = harness(undefined, undefined, undefined, (request, context, reply) => { asked.push({ request, context, reply }) })
+  const urlA = 'http://127.0.0.1:43123/'
+  const urlB = 'http://127.0.0.1:43124/'
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  h.manual()
+  await h.load(urlA, 'a', ['context', 'recompute'])
+  const send = (url: string, data: unknown, origin = new URL(url).origin) => h.receive({ source: h.frame(url), origin, data })
+  assert.equal(send(urlA, recomputeData()), false, 'before the proof')
+  assert.equal(h.snap().rejected.unauthenticated, 1)
+  h.automatic()
+  await h.load(urlA, 'a', ['context', 'recompute'])
+  assert.equal(send(urlA, recomputeData({ instance_id: 'other' })), false, 'another instance')
+  assert.equal(send(urlA, recomputeData(), 'http://127.0.0.1:1'), false, 'another origin')
+  assert.equal(send(urlA, recomputeData({ argv: ['view', 'x', 'y'] })), false, 'not a live run')
+  assert.equal(send(urlA, recomputeData({ extra: 1 })), false, 'an unknown member')
+  assert.equal(send(urlA, recomputeData({ request_id: 'short' })), false, 'a malformed id')
+  assert.equal(send(urlA, recomputeData({ attempt: 'other/1' })), false, 'an attempt of another case')
+  assert.equal(asked.length, 0)
+  // A long argument list (larger than the 4 KiB bound of other messages) is still one request.
+  const long = ['live', 'run', `/w/${'p'.repeat(3000)}.json`, '--out-dir', `/w/${'r'.repeat(3000)}`]
+  assert.equal(send(urlA, recomputeData({ argv: long, run_dir: long[4] })), true)
+  assert.equal(asked.length, 1)
+  assert.deepEqual(asked[0]!.request.argv, long)
+  assert.equal(asked[0]!.context.workspacePath, '/w')
+  assert.equal(asked[0]!.context.focus.sessionId, 'A')
+  const before = h.posted.length
+  assert.equal(asked[0]!.reply({ type: 'os-optics.recompute.status', v: 1, request_id: 'r0123456789abcdef01234567', state: 'started' }), true)
+  const status = h.posted.slice(before)
+  assert.deepEqual(status.map(p => [p.url, p.target, p.data.state]), [[urlA, 'http://127.0.0.1:43123', 'started']])
+  assert.equal(asked[0]!.reply({ type: 'os-optics.recompute.status', v: 1, request_id: 'another-request-id', state: 'finished' }), false,
+    'only its own request')
+  assert.equal(asked[0]!.reply({ type: 'os-optics.recompute.status', v: 1, request_id: 'r0123456789abcdef01234567', state: 'finished' }), true)
+  assert.equal(asked[0]!.reply({ type: 'os-optics.recompute.status', v: 1, request_id: 'r0123456789abcdef01234567', state: 'failed' }), false,
+    'nothing after a final state')
+
+  // A Viewer without the capability, and a hidden one, are not heard.
+  h.pool.focus({ sessionId: 'B', workspacePath: '/v' })
+  h.files.set('B', { kind: 'ok', text: endpointText(43124, 'b') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(urlB, 'b', ['context']), true)
+  assert.equal(send(urlB, recomputeData({ instance_id: 'b' })), false, 'no `recompute` capability')
+  assert.equal(send(urlA, recomputeData()), false, 'not the visible Viewer')
+  assert.equal(asked.length, 1)
+})
+
+test('recompute: a reloaded document gets no answer meant for the one before it', async () => {
+  const asked: ((s: any) => boolean)[] = []
+  const h = harness(undefined, undefined, undefined, (_request, _context, reply) => { asked.push(reply) })
+  const url = 'http://127.0.0.1:43123/'
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', ['context', 'recompute']), true)
+  assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data: recomputeData() }), true)
+  await h.load(url, 'a', ['context', 'recompute'])
+  const before = h.posted.length
+  assert.equal(asked[0]!({ type: 'os-optics.recompute.status', v: 1, request_id: 'r0123456789abcdef01234567', state: 'started' }), false)
+  assert.equal(h.posted.length, before)
+})
+
+test('recompute: while a request waits for its end the proof is not refreshed for age alone; after it, it is', async () => {
+  const asked: ((s: any) => boolean)[] = []
+  const h = harness(undefined, undefined, undefined, (_request, _context, reply) => { asked.push(reply) })
+  const url = 'http://127.0.0.1:43123/'
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w' })
+  h.files.set('A', { kind: 'ok', text: endpointText(43123, 'a') })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', ['context', 'recompute']), true)
+  assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data: recomputeData() }), true)
+  const challenged = h.challenges(url).length
+  h.advance(PROOF_TTL_MS * 0.75)
+  await h.poll()
+  assert.equal(h.challenges(url).length, challenged, 'no refresh while the page waits for its answer')
+  assert.equal(asked[0]!({ type: 'os-optics.recompute.status', v: 1, request_id: 'r0123456789abcdef01234567', state: 'started' }), true,
+    'the answer reaches the page that asked, its proof not refreshed in between')
+  assert.equal(asked[0]!({ type: 'os-optics.recompute.status', v: 1, request_id: 'r0123456789abcdef01234567', state: 'finished' }), true)
+  await h.poll()
+  assert.equal(h.challenges(url).length, challenged + 1, 'refreshed once the request ended')
+
+  // A request that never gets its end holds the refresh back for RECOMPUTE_HOLD_MS at most.
+  await h.settle()
+  h.advance(PROOF_TTL_MS)
+  assert.equal(h.receive({ source: h.frame(url), origin: new URL(url).origin, data: recomputeData({ request_id: 'r-second-request-0001' }) }), true)
+  const now = h.challenges(url).length
+  h.advance(RECOMPUTE_HOLD_MS + 1)
+  await h.poll()
+  assert.equal(h.challenges(url).length, now + 1)
 })

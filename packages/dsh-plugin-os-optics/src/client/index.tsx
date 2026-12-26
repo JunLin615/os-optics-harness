@@ -62,6 +62,7 @@ import type { ConnectionTestRequest } from '../connection-check.ts'
 import { unseenImportKey, type ImportStatusView } from '../import-contract.ts'
 import { startEn, startZh, type StartDict } from './start-locales.ts'
 import { START_CSS } from './start-styles.ts'
+import { confirmRecompute, recomputeHandler } from './recompute-client.ts'
 import { registerBrand } from './brand.tsx'
 import { registerPresetCopy } from './preset-copy-slots.tsx'
 import { HIDDEN as DESIGN_STOP_HIDDEN, installDesignStopClient, type DesignActivity, type DesignStopClientFaces, type DesignStopView } from './design-stop.ts'
@@ -358,7 +359,11 @@ export function apply(ctx: Context): void {
   let viewerLease: WorkspaceViewerLease | undefined
   const viewer = new ViewerKeep(() => {
     // A file the Viewer hands over (C8) is saved from this page: the Viewer frames may not download themselves.
-    const made = new ViewerPool({ readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) } })
+    // A recomputation the Live page asks for (os-optics-kit#250) runs on the plugin Host after the user confirms it here.
+    const made = new ViewerPool({
+      readEndpoint, probe: probeViewer, hostOrigin: location.origin, save: (file) => { saveViewerFile(file) },
+      recompute: recomputeHandler({ fetcher: (input, init) => globalThis.fetch(input, init), confirm: view => confirmRecompute(view, locale.getSnapshot()) }),
+    })
     return { pool: made, frames: new ViewerFrames(made), lease: new WorkspaceViewerLease({ fetcher: (input, init) => globalThis.fetch(input, init) }) }
   }, (shown) => { pool = shown?.pool; viewerLease = shown?.lease })
   ctx.effect(() => () => { viewer.close() }, 'os-optics: Viewer')

@@ -76,8 +76,9 @@ import {
   DOWNLOADS_ANNOUNCED,
   acceptViewerMessage, DESIGN_SCOPE_CAPABILITY, selectMessage,
   type SelectionDetail, type ViewerContextMessage, type ViewerDownload, type ViewerExample, type ViewerInbound, type ViewerMessageLike,
-  type ViewerOutbound, type ViewerRejection, type ViewerScope,
+  type ViewerOutbound, type ViewerRecomputeStatus, type ViewerRejection, type ViewerScope,
 } from './viewer-protocol.ts'
+import { RECOMPUTE_ACTION, RECOMPUTE_CAPABILITY, type RecomputeRequest } from '../recompute-contract.ts'
 
 /** Connection state shown for the focused Session. */
 export type ViewerState = 'no-session' | 'no-endpoint' | 'refused' | 'connecting' | 'connected' | 'disconnected'
@@ -278,9 +279,32 @@ export interface ViewerPoolDeps {
    * it such messages are refused.
    */
   readonly save?: (file: ViewerDownload) => void
+  /**
+   * Handle a recomputation the visible, authenticated Live page asked for (os-optics-kit#250, `os-optics.recompute`,
+   * shape already checked); with it every challenge lists `actions: ["recompute"]`, without it none does and such
+   * messages are refused. `reply` posts one `os-optics.recompute.status` to the very document that asked, at its exact
+   * origin, while that document is still the authenticated one (false when it was not sent); after a final state
+   * (anything but `started`) it sends nothing more.
+   */
+  readonly recompute?: (request: RecomputeRequest, context: RecomputeContext, reply: (status: ViewerRecomputeStatus) => boolean) => void
   /** Run `fn` after `ms` (tests pass a manual one); returns a cancel function. Defaults to setTimeout. */
   readonly schedule?: (fn: () => void, ms: number) => () => void
 }
+
+/** Where a recomputation was asked for: the focused Session then, and the workspace the Viewer's descriptor names. */
+export interface RecomputeContext {
+  readonly focus: FocusTarget | undefined
+  /** The workspace folder the endpoint file was read from (the focused Session's workspace registration root). */
+  readonly workspacePath: string | undefined
+}
+
+/**
+ * While a recomputation the page asked for has no final answer yet, the visible Viewer is not challenged again only
+ * because its proof is getting old: the Kit bridge forgets every request at a new challenge, so the page would never
+ * hear how its run ended. A challenge that is needed (a message to send with an old proof, a focus change, a reload)
+ * still goes out. At most this long after the request.
+ */
+export const RECOMPUTE_HOLD_MS = 65 * 60_000
 
 /** The bridge capability of a Viewer page that hands files to the workbench to save (C8). */
 export const DOWNLOAD_CAPABILITY = 'download'
@@ -628,6 +652,7 @@ export class ViewerPool {
     }
     if (!entry.authed) return this.reject('unauthenticated')
     if (message.type === 'os-optics.download') return this.receiveDownload(entry, snapshot, message)
+    if (message.type === 'os-optics.recompute') return this.receiveRecompute(entry, snapshot, message)
     if (message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
     if (message.type === 'os-optics.ready') {
       const contextAware = entry.contextAware || message.capabilities.includes('context')
@@ -712,6 +737,55 @@ export class ViewerPool {
   }
 
   // ---- internals ----
+
+  /** Recomputations without a final answer, per entry URL: when each was asked for. */
+  private readonly recomputing = new Map<string, Set<{ readonly at: number }>>()
+
+  /**
+   * A recomputation the Live page asks for: only from the visible, connected Viewer that proved itself, that announced
+   * `recompute`, as the verified instance when it names one, and only when this workbench runs recomputations. The
+   * request goes to `deps.recompute` with a `reply` bound to the document that asked.
+   */
+  private receiveRecompute(entry: PoolEntry, snapshot: PoolSnapshot, message: Extract<ViewerInbound, { type: 'os-optics.recompute' }>): boolean {
+    if (message.instanceId !== undefined && message.instanceId !== entry.verifiedInstanceId) return this.reject('wrong-instance')
+    if (entry.url !== snapshot.visibleUrl) return this.reject('not-focused')
+    const run = this.deps.recompute
+    if (run === undefined || !entry.capabilities.includes(RECOMPUTE_CAPABILITY)) return this.reject('recompute-refused')
+    if (entry.state !== 'connected') return this.reject('not-ready')
+    const asked = { url: entry.url, frameKey: entry.frameKey, loadSeq: entry.loadSeq, instance: entry.verifiedInstanceId }
+    const hold = { at: this.now() }
+    const holds = this.recomputing.get(asked.url) ?? new Set<{ readonly at: number }>()
+    holds.add(hold)
+    this.recomputing.set(asked.url, holds)
+    let open = true
+    const reply = (status: ViewerRecomputeStatus): boolean => {
+      if (!open || status.request_id !== message.request.requestId) return false
+      if (status.state !== 'started') {
+        open = false
+        holds.delete(hold)
+        if (holds.size === 0 && this.recomputing.get(asked.url) === holds) this.recomputing.delete(asked.url)
+      }
+      const now = this.cell.getSnapshot().entries.find(e => e.url === asked.url)
+      const frame = this.frames.get(asked.url)
+      if (now === undefined || frame === undefined || now.frameKey !== asked.frameKey || now.loadSeq !== asked.loadSeq || !now.authed
+        || now.verifiedInstanceId !== asked.instance) {
+        return false
+      }
+      return frame.post(status, now.origin)
+    }
+    this.cell.update(s => ({ ...s, accepted: s.accepted + 1 }))
+    run(message.request, { focus: snapshot.focus, workspacePath: snapshot.focus?.workspacePath }, reply)
+    return true
+  }
+
+  /** A recomputation of this entry waits for its final answer (within RECOMPUTE_HOLD_MS). */
+  private holdsRecompute(url: string): boolean {
+    const holds = this.recomputing.get(url)
+    if (holds === undefined) return false
+    for (const hold of holds) if (this.now() - hold.at > RECOMPUTE_HOLD_MS) holds.delete(hold)
+    if (holds.size === 0) this.recomputing.delete(url)
+    return holds.size > 0
+  }
 
   private lastSave = Number.NEGATIVE_INFINITY
   /** The one save waiting for its turn (DOWNLOAD_MIN_INTERVAL_MS after the last), and how to cancel its timer. */
@@ -849,6 +923,7 @@ export class ViewerPool {
     const at = this.provedAt.get(url)
     const age = at === undefined ? Number.POSITIVE_INFINITY : this.now() - at
     if (age <= (force ? this.proofTtlMs : this.proofTtlMs / 2)) return
+    if (!force && this.holdsRecompute(url)) return
     this.challenge(url, 'refresh')
   }
 
@@ -916,6 +991,7 @@ export class ViewerPool {
       frame.post({
         type: 'os-optics.auth.challenge', v: BRIDGE_VERSION, nonce, instance_id: endpoint.instanceId,
         ...(this.deps.save === undefined ? {} : { downloads: DOWNLOADS_ANNOUNCED }),
+        ...(this.deps.recompute === undefined ? {} : { actions: [RECOMPUTE_ACTION] }),
       }, entry.origin)
     }
     this.challenges.delete(url)
@@ -1128,6 +1204,7 @@ export class ViewerPool {
     this.hiddenRefusals.delete(url)
     this.invalidate(url)
     this.epochs.delete(url)
+    this.recomputing.delete(url)
   }
 
   /** Add an entry for a live descriptor and show it, evicting the least recently used hidden entries at capacity. */
