@@ -143,7 +143,8 @@ test('a FAREMA assignment means the same to the Host and the real Kit: accepted 
     '    except Exception as exc:', '        answers.append(getattr(exc, "code", repr(exc)))',
     'print(json.dumps(answers))',
   ].join('\n')
-  const answers = JSON.parse(execFileSync(kitPython(BIN), ['-I', '-c', script], { input: JSON.stringify(raws), encoding: 'utf8' })) as unknown[]
+  // UTF-8 on stdin also where the locale's code page is another (Windows): one assignment starts with a byte order mark.
+  const answers = JSON.parse(execFileSync(kitPython(BIN), ['-X', 'utf8', '-I', '-c', script], { input: JSON.stringify(raws), encoding: 'utf8' })) as unknown[]
   assert.equal(answers.filter(Array.isArray).length, raws.length - 11)
   raws.forEach((raw, i) => {
     let host: unknown = 'FAREMA_CONFIG_INVALID'

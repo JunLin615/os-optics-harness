@@ -176,7 +176,7 @@ jobs:
     name: windows desktop supervisor, run publication, run host, project and Kit Viewers and agent shells with the real Kit
     if: inputs.platform == 'windows' || inputs.platform == 'all'
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: packages/dsh-plugin-os-optics
@@ -234,7 +234,8 @@ jobs:
           $env:OS_OPTICS_KIT_PROJECT = @("$env:RUNNER_TEMP\cases\detector-measurements\project.json", "$env:RUNNER_TEMP\cases\project.json") |
             Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $env:OS_OPTICS_KIT_PROJECT) { throw 'the Kit copied no detector-measurements Project' }
-          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
+          # A test that waits forever fails after 10 minutes and says where it waited.
+          node --test --test-timeout=600000 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
             test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts `
             test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts `
             test/integration/kit-viewer-browser.test.ts ../../desktop/test/supervisor-launcher.test.mjs
@@ -244,6 +245,19 @@ jobs:
           $skips = $LASTEXITCODE
           if ($tests -ne 0) { exit $tests }
           exit $skips
+
+      - name: Upload test evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workbench-evidence-${{ github.run_id }}-windows-kit-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kit.tap
+            ${{ runner.temp }}/wb/**/*.jsonl
+            ${{ runner.temp }}/wb/**/logs/*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
 
   linux-kit:
     # The tests with the real Engine and Kit, each from the current main. They skip in `checks`, which has neither.

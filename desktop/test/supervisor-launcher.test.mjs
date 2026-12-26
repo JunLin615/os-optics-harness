@@ -14,7 +14,7 @@
  *                        whose `python.exe` is at its top as in the bundle
  */
 import assert from 'node:assert/strict'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -117,6 +117,9 @@ test('the real launcher as the desktop supervisor starts a listed project\'s Kit
     t.after(async () => {
       if (supervisor !== undefined && !stopped) await supervisor.stop(5_000)
       await supervisor?.exited
+      // The link first, by itself: a removal must never reach into the Kit's own installation.
+      const python = join(root, 'OS Optics 程序', 'runtime', 'python')
+      if (WINDOWS && existsSync(python)) rmdirSync(python)
       rmSync(root, { recursive: true, force: true, maxRetries: 10 })
     })
     const payload = payloadWithLauncher(root)
