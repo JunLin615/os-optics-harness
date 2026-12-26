@@ -34,8 +34,10 @@ function asciiJson(value) {
   return JSON.stringify(value).replace(/[\u007f-\uffff]/g, unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
 
-/** Python 3 on this host, or undefined. */
-const python = ['python3', 'python'].find(command => spawnSync(command, ['-c', 'import sys; assert sys.version_info >= (3, 8)'], { encoding: 'utf8' }).status === 0)
+/** Python 3.10+ on this host (the Windows stand-in launcher below reads `sys.orig_argv`, new in 3.10), or undefined. */
+const python = ['python3', 'python'].find(command => spawnSync(command, ['-c', 'import sys; assert sys.version_info >= (3, 10)'], { encoding: 'utf8' }).status === 0)
+/** Set to 1 (CI does) so that a missing Python fails the real-process tests on Windows instead of skipping them. */
+const requirePython = process.env.OSO_DESKTOP_REQUIRE_PYTHON === '1'
 
 /** @returns `<kind> <json>` from Python's json module (ensure_ascii, sort_keys), as the launcher writes it. */
 function pythonLine(kind, value) {
@@ -106,7 +108,7 @@ test('machine lines are ASCII and carry CJK, Latin-1 and non-BMP text exactly', 
     // The local encoder writes what Python writes (up to Python's ", " and ": " separators).
     assert.deepEqual(JSON.parse(fromPython.slice(fromPython.indexOf(' ') + 1)), JSON.parse(lines[0].slice(lines[0].indexOf(' ') + 1)))
   } else {
-    t.diagnostic('no Python 3 on PATH: the line comes from the local ensure_ascii encoder only')
+    t.diagnostic('no Python 3.10+ on PATH: the line comes from the local ensure_ascii encoder only')
   }
   for (const line of lines) {
     assert.match(line, /^[\u0020-\u007e]*$/u, 'the line is printable ASCII')
@@ -322,10 +324,10 @@ test('a mounted Linux AppImage restarts from its file; every other app restarts 
  * Real child processes: the supervisor starts the payload's runtime exactly as it starts the bundled one
  * (osoSupervisorCommand: `<runtime> -I -B <payload>/app/launcher/oso_launcher.py --desktop-supervisor ...`, stdin, stdout
  * and stderr piped). On Windows that runtime is `runtime\\python\\python.exe`, which must be a real program, so the stand-in
- * there needs a Python 3 on PATH.
+ * there needs a Python 3.10+ on PATH; with OSO_DESKTOP_REQUIRE_PYTHON=1 its absence fails these tests.
  */
-const realProcess = skip || (process.platform === 'win32' && python === undefined
-  ? 'Windows runs runtime\\python\\python.exe: the stand-in runtime needs a Python 3 on PATH'
+const realProcess = skip || (process.platform === 'win32' && python === undefined && !requirePython
+  ? 'Windows runs runtime\\python\\python.exe: the stand-in runtime needs a Python 3.10+ on PATH'
   : false)
 
 /**
@@ -350,6 +352,7 @@ function writeStandInRuntime(payload, source) {
     writeFileSync(join(launcher, 'oso_launcher.py'), '# the fake runtime above stands in for the launcher\n')
     return
   }
+  assert.ok(python !== undefined, 'no Python 3.10+ on PATH for the stand-in runtime (OSO_DESKTOP_REQUIRE_PYTHON=1)')
   const runtime = join(payload, 'runtime', 'python')
   const venv = spawnSync(python, ['-m', 'venv', '--without-pip', runtime], { encoding: 'utf8' })
   assert.equal(venv.status, 0, `python -m venv: ${venv.stderr}`)
@@ -411,15 +414,28 @@ test('a real supervisor process: scrubbed environment, exact non-ASCII ready lin
       await supervisor.stop(2_000)
     }
     await supervisor.exited
-    // The log is a write stream: the exit line lands shortly after the process has gone.
-    let log = ''
-    for (const deadline = Date.now() + 5_000; Date.now() < deadline; await new Promise((resolve) => { setTimeout(resolve, 20) })) {
-      log = readFileSync(join(logs, 'supervisor.log'), 'utf8')
-      if (/supervisor exited/u.test(log)) break
-    }
+    const log = await supervisorLog(logs)
     assert.match(log, /OSO_DESKTOP_RELAUNCH/u)
-    assert.match(log, /supervisor exited 0/u)
+    assert.match(log, /supervisor exited 0$/mu)
   })
+
+/**
+ * The supervisor's log in `logs` once it records the exit (a write stream: the line lands shortly after the process has
+ * gone). `supervisor exited 0` means the launcher ended by itself; one stopped by a signal shows another code (POSIX:
+ * the stand-in's SIGTERM handler exits 143) or the signal's name, and on Windows, where a kill delivers no signal to any
+ * handler, exit code 1.
+ */
+async function supervisorLog(logs) {
+  let log = ''
+  for (const deadline = Date.now() + 5_000; Date.now() < deadline; await new Promise((resolve) => { setTimeout(resolve, 20) })) {
+    log = existsSync(join(logs, 'supervisor.log')) ? readFileSync(join(logs, 'supervisor.log'), 'utf8') : ''
+    if (/supervisor exited/u.test(log)) break
+  }
+  return log
+}
+
+/** Whether the supervisor process is still running: a stop by a signal during the start would have ended it. */
+const stillRunning = async (supervisor) => await Promise.race([supervisor.exited.then(() => false), new Promise((resolve) => { setImmediate(resolve, true) })])
 
 /**
  * A payload whose launcher is a Node program running `body` with `send(kind, value)` (an ASCII machine line, as the
@@ -497,7 +513,9 @@ const beat = setInterval(() => {
       assert.ok(Date.now() - began > 3 * timeoutMs, 'the start outlasted several deadlines')
       assert.equal(progress.length, 11, 'each line before ready reaches the listener, none after it')
       assert.ok(progress.every(item => item.action === 'import'))
+      // POSIX: the stand-in notes a SIGTERM. Windows delivers none to it, so there only the running process says so.
       assert.doesNotMatch(events(), /SIGTERM/u)
+      assert.ok(await stillRunning(supervisor), 'the supervisor was not stopped during the long start')
     } finally {
       await supervisor.stop(2_000)
     }
@@ -531,8 +549,9 @@ test('a relaunch request quits through will-quit: the app exits only after the s
     const { payload, events } = scriptedPayload(t, `
 send('OSO_DESKTOP_READY', ready)
 setTimeout(() => { send('OSO_DESKTOP_RELAUNCH', { reason: 'import' }) }, 50)`, { stopDelayMs: 300 })
+    const logs = temporaryDirectory(t, 'oso-desktop-logs-')
     const supervisor = await OsoSupervisor.start(payload, process.env, {
-      parentOrigin: 'dsh-app://app', logDirectory: temporaryDirectory(t, 'oso-desktop-logs-'), timeoutMs: 20_000,
+      parentOrigin: 'dsh-app://app', logDirectory: logs, timeoutMs: 20_000,
     })
     const pid = Number(supervisor.ready.env.PID)
     const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
@@ -559,7 +578,9 @@ setTimeout(() => { send('OSO_DESKTOP_RELAUNCH', { reason: 'import' }) }, 50)`, {
     await done
     assert.deepEqual(calls, ['relaunch', 'quit', 'exit (supervisor gone)'])
     assert.match(events(), /stdin closed[\s\S]*exit/u, 'the supervisor stopped the documented way (stdin), not by a signal')
+    // POSIX: the stand-in notes a SIGTERM. Windows delivers none to it, so the exit code says it on both.
     assert.doesNotMatch(events(), /SIGTERM/u)
+    assert.match(await supervisorLog(logs), /supervisor exited 0$/mu, 'the launcher ended by itself, not by a signal')
   })
 
 test('a build without an update feed gets no update-channel bridge (no channel row, toast or nightly unlock)', { skip }, async (t) => {

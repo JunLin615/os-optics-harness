@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { CORE, ROOT, browserSupport, changedFiles, existingSpecs, gate, headTreeLanded, plan, specReach, unlistedSpecs } from '../ci-plan.mjs'
+import { CORE, PLATFORM_JOBS, ROOT, browserSupport, changedFiles, existingSpecs, gate as gateOf, headTreeLanded, plan, specReach, unlistedSpecs } from '../ci-plan.mjs'
 
 const P = 'packages/dsh-plugin-os-optics/'
 const specs = existingSpecs()
@@ -131,10 +131,12 @@ test('the run after a merge adds what the pull request skipped, and repeats ever
 })
 
 test('the result fails unless each chosen job passed and only the others were skipped', () => {
+  const gate = (needs) => gateOf(needs, 'linux')
   const needs = (browserOutput, plan, checks, browser) => ({
     plan: { result: plan, outputs: { browser: browserOutput, integration: 'true' } }, checks: { result: checks }, browser: { result: browser },
     windows: { result: 'skipped' },
     'windows-kit': { result: 'skipped' },
+    'linux-kit': { result: 'skipped' },
   })
   assert.deepEqual(gate(needs('true', 'success', 'success', 'success')), [])
   assert.deepEqual(gate(needs('false', 'success', 'success', 'skipped')), [])
@@ -146,17 +148,32 @@ test('the result fails unless each chosen job passed and only the others were sk
   assert.notDeepEqual(gate(needs('false', 'success', 'success', 'success')), [], 'a job nobody chose ran')
   assert.notDeepEqual(gate(needs(undefined, 'success', 'success', 'skipped')), [], 'the plan said nothing')
   assert.notDeepEqual(gate({}), [])
-  for (const job of ['windows', 'windows-kit']) {
-    const windows = (result) => gate({ ...needs('true', 'success', 'success', 'success'), [job]: { result } })
-    assert.deepEqual(windows('success'), [], 'the run asked for Windows')
-    for (const bad of ['failure', 'cancelled', undefined]) assert.notDeepEqual(windows(bad), [], `${job} ${bad}`)
+  // Each platform job passes where the run's platform chose it, and is skipped everywhere else.
+  const jobs = ['windows', 'windows-kit', 'linux-kit']
+  for (const platform of ['linux', 'linux-kit', 'all']) {
+    const run = (job, result) => gateOf({ ...needs('true', 'success', 'success', 'success'),
+      ...Object.fromEntries(jobs.map((name) => [name, { result: PLATFORM_JOBS[platform].includes(name) ? 'success' : 'skipped' }])),
+      ...job === undefined ? {} : { [job]: { result } } }, platform)
+    assert.deepEqual(run(), [], platform)
+    for (const job of jobs) {
+      const chosen = PLATFORM_JOBS[platform].includes(job)
+      for (const bad of ['failure', 'cancelled', undefined, chosen ? 'skipped' : 'success']) {
+        assert.notDeepEqual(run(job, bad), [], `${platform}: ${job} ${bad}`)
+      }
+    }
+  }
+  assert.deepEqual(PLATFORM_JOBS['linux-kit'], ['linux-kit'])
+  assert.deepEqual([...PLATFORM_JOBS.all].sort(), [...jobs].sort())
+  for (const platform of ['windows', '', undefined, 'constructor']) {
+    assert.notDeepEqual(gateOf(needs('true', 'success', 'success', 'success'), platform), [], `platform ${platform}`)
   }
   const quiet = needs('true', 'success', 'success', 'success')
   delete quiet.plan.outputs.integration
   assert.notDeepEqual(gate(quiet), [], 'the plan said nothing about the integration tests')
   const script = join(ROOT, 'scripts/ci-plan.mjs')
-  const run = (value) => spawnSync(process.execPath, [script, '--gate'], { env: { ...process.env, NEEDS: JSON.stringify(value) } }).status
+  const run = (value, platform = 'linux') => spawnSync(process.execPath, [script, '--gate'], { env: { ...process.env, NEEDS: JSON.stringify(value), PLATFORM: platform } }).status
   assert.deepEqual([run(needs('true', 'success', 'success', 'success')), run(needs('true', 'success', 'success', 'failure'))], [0, 1])
+  assert.equal(run(needs('true', 'success', 'success', 'success'), 'all'), 1, 'platform all with no Windows or real-Kit job')
 })
 
 test('the workflow gives the gate every job, and each job name the gate reads exists', () => {
@@ -165,8 +182,23 @@ test('the workflow gives the gate every job, and each job name the gate reads ex
   const needed = /needs: \[([^\]]+)\]\n {4}if: always\(\)/.exec(workflow)[1].split(',').map((name) => name.trim())
   assert.deepEqual(needed.sort(), jobs.filter((job) => job !== 'workbench').sort())
   const passed = Object.fromEntries(needed.map((job) => [job, { result: 'success', outputs: { browser: 'true', integration: 'true' } }]))
-  assert.deepEqual(gate(passed), [])
-  for (const job of needed) assert.notDeepEqual(gate({ ...passed, [job]: { ...passed[job], result: 'failure' } }), [], job)
+  assert.deepEqual(gateOf(passed, 'all'), [])
+  for (const job of needed) assert.notDeepEqual(gateOf({ ...passed, [job]: { ...passed[job], result: 'failure' } }, 'all'), [], job)
+  // The input's choices are the platforms the gate knows, and Windows alone, which runs no gate.
+  const head = readFileSync(join(ROOT, '.github/workflows/workbench.yml'), 'utf8').split('\njobs:\n')[0]
+  const choices = /^ {8}options: \[([^\]]+)\]$/m.exec(head)[1].split(',').map((name) => name.trim())
+  assert.deepEqual(choices.sort(), [...Object.keys(PLATFORM_JOBS), 'windows'].sort())
+  assert.match(workflow, /^ {2}workbench:\n(?: {4}.*\n)*? {4}if: always\(\) && inputs\.platform != 'windows'\n/m)
+  assert.match(workflow, /^ {6}- name: Every chosen job passed\n {8}env:\n(?: {10}.*\n)*? {10}PLATFORM: \$\{\{ inputs\.platform \}\}\n/m)
+  // Each platform job runs exactly for the platforms that choose it.
+  for (const job of ['windows', 'windows-kit', 'linux-kit']) {
+    const condition = new RegExp(`^ {2}${job}:\\n(?: {4}.*\\n)*? {4}if: (.*)$`, 'm').exec(workflow)?.[1]
+    const platforms = [...(condition ?? '').matchAll(/inputs\.platform == '([\w-]+)'/g)].map((match) => match[1]).sort()
+    const expected = [...Object.entries(PLATFORM_JOBS).filter(([, chosen]) => chosen.includes(job)).map(([name]) => name),
+      ...job.startsWith('windows') ? ['windows'] : []].sort()
+    assert.deepEqual(platforms, expected, `${job}: ${condition}`)
+    assert.doesNotMatch(condition ?? '', /!=|&&/, `${job}: only == alternatives`)
+  }
 })
 
 test('the change is read from the merge commit: deletions, both names of a rename, and odd names', (t) => {

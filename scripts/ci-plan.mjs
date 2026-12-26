@@ -4,7 +4,8 @@
 // `npm ci`.
 //
 //   node scripts/ci-plan.mjs [--base <ref>] [--landing] [--json]   plan the change <base>...HEAD (default origin/main)
-//   node scripts/ci-plan.mjs --gate                                check the finished jobs ($NEEDS: `toJSON(needs)`)
+//   node scripts/ci-plan.mjs --gate                                check the finished jobs ($NEEDS: `toJSON(needs)`,
+//                                                                  $PLATFORM: the run's `platform` input)
 //
 // Build, types, unit tests and the pin smoke always run. Integration tests run for anything but prose. Browser specs
 // run by area; a module without a rule runs one spec of every host or interface feature. A path no rule names, or a
@@ -218,15 +219,30 @@ export function plan({ files, specs, support, reach, problem, landing = false, r
 }
 const round = (minutes) => Math.round(minutes * 10) / 10
 
-/** The jobs that must have run and passed, and those that must have been skipped, against what happened. */
-export function gate(needs) {
+/** The workflow's `platform` input: the values that run the gate, and the platform jobs each of them chooses. */
+export const PLATFORM_JOBS = {
+  linux: [],
+  'linux-kit': ['linux-kit'],
+  all: ['windows', 'windows-kit', 'linux-kit'],
+}
+const OPTIONAL_JOBS = ['windows', 'windows-kit', 'linux-kit']
+
+/**
+ * The jobs that must have run and passed, and those that must have been skipped, against what happened.
+ * `platform`: the run's `platform` input, which chooses the Windows and the real-Kit jobs.
+ */
+export function gate(needs, platform) {
   const problems = []
   const result = (job) => needs?.[job]?.result ?? 'missing'
   if (result('plan') !== 'success') problems.push(`plan: ${result('plan')}, so nothing says what had to run`)
   if (result('checks') !== 'success') problems.push(`checks: ${result('checks')}, expected success`)
-  // On Windows only when the run asked for it.
-  for (const job of ['windows', 'windows-kit']) {
-    if (!['success', 'skipped'].includes(result(job))) problems.push(`${job}: ${result(job)}, expected success or skipped`)
+  const chosen = Object.hasOwn(PLATFORM_JOBS, platform ?? '') ? PLATFORM_JOBS[platform] : undefined
+  if (chosen === undefined) problems.push(`platform: ${JSON.stringify(platform)}, expected one of ${Object.keys(PLATFORM_JOBS).join(', ')}`)
+  else {
+    for (const job of OPTIONAL_JOBS) {
+      const expected = chosen.includes(job) ? 'success' : 'skipped'
+      if (result(job) !== expected) problems.push(`${job}: ${result(job)}, expected ${expected} for platform ${platform}`)
+    }
   }
   const integration = needs?.plan?.outputs?.integration
   if (integration !== 'true' && integration !== 'false') problems.push(`plan: its integration output is ${JSON.stringify(integration)}`)
@@ -354,7 +370,7 @@ function markdown(p) {
 
 function main(argv) {
   if (argv.includes('--gate')) {
-    const problems = gate(JSON.parse(process.env.NEEDS ?? '{}'))
+    const problems = gate(JSON.parse(process.env.NEEDS ?? '{}'), process.env.PLATFORM)
     for (const problem of problems) console.log(`::error title=workbench::${problem}`)
     if (problems.length === 0) console.log('every job the plan chose passed, and only the others were skipped')
     return problems.length === 0 ? 0 : 1
