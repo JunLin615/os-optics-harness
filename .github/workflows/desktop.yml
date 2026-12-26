@@ -7,7 +7,11 @@
 # linux-smoke job also packages the Linux app (never a release target) from the latest published Linux portable
 # archive and runs desktop/smoke/run-smoke.mjs on it: the workbench and the real Kit Viewer under dsh-app://app (exact
 # frame origins, the HMAC handshake, the message source), the theme, data folders, menus, foreign files and the network
-# log, in a bubblewrap sandbox whose only network is loopback. Nothing is uploaded but the smoke's evidence.
+# log, in a bubblewrap sandbox whose only network is loopback, with the app behind a recording proxy (--proxy-server, no
+# bypass list) that no loopback request may reach. The windows-smoke job builds the Windows app from the latest
+# published win-x64 portable archive, installs it with its own installer (silent, per user) and runs the same smoke in
+# the runner's desktop session (no sandbox there; the network log and the proxy record are the evidence).
+# `-f smoke_platforms=linux|windows` runs one of the two. Nothing is uploaded but the smoke's evidence.
 name: desktop
 
 on:
@@ -17,6 +21,11 @@ on:
         description: 'Also build the Linux app (payload: the latest published OS Optics Linux portable archive) and run its behaviour smoke, desktop/smoke, in a loopback-only sandbox (about 45 minutes)'
         type: boolean
         default: false
+      smoke_platforms:
+        description: 'With smoke: build and smoke the Linux app, the Windows app (installed by its installer), or both'
+        type: choice
+        options: [both, linux, windows]
+        default: both
 
 permissions:
   contents: read
@@ -65,7 +74,7 @@ jobs:
 
   linux-smoke:
     name: linux app build and behaviour smoke
-    if: inputs.smoke
+    if: inputs.smoke && inputs.smoke_platforms != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -136,6 +145,117 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-smoke-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/smoke-evidence
+            ${{ runner.temp }}/desktop-out/desktop-build-info.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  windows-smoke:
+    name: windows app build, install and behaviour smoke
+    if: inputs.smoke && inputs.smoke_platforms != 'linux'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Long paths
+        # the upstream export and its pnpm install go deeper than MAX_PATH in Git's own operations
+        run: git config --system core.longpaths true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+
+      - name: The latest published win-x64 portable archive, freshly extracted (the app's payload)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          release=$(gh api repos/JunLin615/os-optics-agent/releases/latest)
+          tag=$(jq -r .tag_name <<<"$release")
+          echo "payload release: $tag" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$temp/dist"
+          jq -r '.assets[] | select(.name | test("^OSO-[0-9A-Za-z.+-]+-win-x64\\.zip(\\.sha256)?$")) | .browser_download_url' <<<"$release" > "$temp/assets.txt"
+          test "$(wc -l < "$temp/assets.txt")" = 2 || { cat "$temp/assets.txt"; echo 'expected one archive and its .sha256' >&2; exit 1; }
+          (cd "$temp/dist" && xargs -n 1 curl -fsSLO --retry 3 < "$temp/assets.txt" && sha256sum -c ./*.sha256)
+          # a new folder: nothing has run in it, so every file is the archive's and matches its SHA256SUMS
+          archive=$(cygpath -w "$(ls "$temp"/dist/OSO-*-win-x64.zip)")
+          payload=$(python -I - "$archive" "$(cygpath -w "$temp/payload")" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          archive, dest = Path(sys.argv[1]), Path(sys.argv[2])
+          dest.mkdir()
+          with zipfile.ZipFile(archive) as zf:
+              for info in zf.infolist():
+                  if not (dest / info.filename).resolve().is_relative_to(dest.resolve()):
+                      raise SystemExit(f"{archive.name}: unsafe member {info.filename}")
+              zf.extractall(dest)
+          tops = [p for p in dest.iterdir()]
+          if len(tops) != 1 or not tops[0].is_dir():
+              raise SystemExit(f"{archive.name}: expected one top folder, found {[p.name for p in tops]}")
+          print(tops[0])
+          PY
+          )
+          payload=${payload%$'\r'}
+          rm -rf "$temp/dist"
+          echo "OSO_PAYLOAD=$payload" >> "$GITHUB_ENV"
+          echo "OSO_VERSION=${tag#v}" >> "$GITHUB_ENV"
+          # the build runs on a copy of the bundle's own Node.js, never inside the payload it packs (as the Agent's)
+          cp -R "$(cygpath -u "$payload")/runtime/node" "$temp/node"
+          test -f "$temp/node/node.exe"
+          cygpath -w "$temp/node" >> "$GITHUB_PATH"
+
+      - name: Build the Windows app from that payload
+        run: |
+          node --version
+          node desktop/scripts/build.mjs --target win-x64 --payload "$OSO_PAYLOAD" --version "$OSO_VERSION" \
+            --out "$RUNNER_TEMP/desktop-out" --unsigned --work "$RUNNER_TEMP"
+          setup=$(find "$(cygpath -u "$RUNNER_TEMP")/desktop-out" -maxdepth 1 -name '*-setup.exe')
+          test -n "$setup" && test "$(wc -l <<<"$setup")" = 1
+          echo "OSO_SETUP=$(cygpath -w "$setup")" >> "$GITHUB_ENV"
+          rm -rf "$(cygpath -u "$OSO_PAYLOAD")"
+
+      - name: Install it with its own installer (silent, per user)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Start-Process -FilePath $env:OSO_SETUP -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "the installer exited with $($setup.ExitCode)" }
+          $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+            Get-ItemProperty | Where-Object { $_.DisplayName -eq 'OS Optics' }
+          if (@($entry).Count -ne 1) { throw "expected one per-user uninstall entry named OS Optics, found $(@($entry).Count)" }
+          $entry | Select-Object DisplayName, DisplayVersion, Publisher, InstallLocation | Format-List | Out-String | Write-Host
+          if ($entry.DisplayVersion -ne $env:OSO_VERSION) { throw "DisplayVersion $($entry.DisplayVersion), not $env:OSO_VERSION" }
+          if ($entry.Publisher -ne 'OpenSci') { throw "Publisher $($entry.Publisher)" }
+          $folder = Join-Path $env:LOCALAPPDATA 'Programs\OS Optics'
+          if ($entry.InstallLocation) { $folder = $entry.InstallLocation.TrimEnd('\') }
+          $exe = Join-Path $folder 'OS Optics.exe'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "no $exe" }
+          if (-not $folder.StartsWith($env:LOCALAPPDATA, [StringComparison]::OrdinalIgnoreCase)) { throw "installed outside the user's folders: $folder" }
+          if (Get-Process | Where-Object { $_.Path -eq $exe }) { throw 'the silent install started the app' }
+          "installed: $folder ($($entry.DisplayVersion))" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          "OSO_EXE=$exe" >> $env:GITHUB_ENV
+
+      - name: The smoke's driver
+        run: (cd desktop/smoke && npm ci --no-audit --no-fund)
+
+      - name: Behaviour smoke (the runner's desktop session)
+        run: |
+          node desktop/smoke/run-smoke.mjs --executable "$OSO_EXE" --work "$RUNNER_TEMP/smoke-work" \
+            --evidence "$RUNNER_TEMP/smoke-evidence" --driver-modules desktop/smoke
+
+      - name: Upload the smoke's evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-smoke-evidence-windows-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/smoke-evidence
             ${{ runner.temp }}/desktop-out/desktop-build-info.json

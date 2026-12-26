@@ -406,9 +406,13 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   `-f smoke=true` (`gh workflow run desktop.yml --ref <branch> -f smoke=true`) its `linux-smoke` job also builds the
   Linux app with `build.mjs`, from a fresh extract of the latest published OS Optics Linux portable archive (checked
   against its `.sha256`), and runs the smoke below on it on the hosted Ubuntu runner (bubblewrap, `xvfb-run`,
-  unprivileged user namespaces allowed for the job). Only the smoke's evidence and `desktop-build-info.json` are
-  uploaded; the app is not.
-- The smoke runs on Linux only:
+  unprivileged user namespaces allowed for the job). Its `windows-smoke` job builds the Windows app on
+  `windows-latest` from a fresh extract of the latest published win-x64 portable archive (checked against its
+  `.sha256`), installs it with its own installer (`/S`, per user: one uninstall entry `OS Optics` under HKCU with the
+  product version and publisher, the app under `%LOCALAPPDATA%`, not started by the install) and runs the same smoke on
+  the installed app. `-f smoke_platforms=linux` or `windows` runs one of the two jobs (default `both`). Only the
+  smoke's evidence and `desktop-build-info.json` are uploaded; the app is not.
+- The smoke on Linux:
 
   ```
   node desktop/smoke/run-smoke.mjs --appimage <OSO-…-linux-x64.AppImage> --work <new dir> --evidence <dir> \
@@ -435,10 +439,31 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   - that the foreign files are byte-identical;
   - that nothing registered a handler;
   - the network log;
+  - the proxy: the app runs with `--proxy-server` pointing at a recording proxy on loopback, with no bypass list (a
+    user's proxy setting as the browser gets it; never `<-loopback>`, which proxies loopback too). The proxy records
+    each request as method and host:port and refuses it with 502. Two controls: the window's session sends the
+    smoke's own outside name (`oso-proxy-control.invalid`, over http and https) to that proxy, so the app does use it;
+    and a session the smoke makes, told to proxy loopback too (`<-loopback>`), sends the Viewer URL to a second
+    recorder, so a recorder would see loopback traffic. The verdict, over the whole run up to quit: no request for
+    127.0.0.0/8, `localhost` or `::1` (the Viewer document, its probes and sockets) and none without a destination
+    reached the app's proxy, and no outside request but the control. The control's name is the one outside host the
+    network log may name (listed as `netlog.control`);
   - a clean quit.
 
   `--no-sandbox` is needed here: an extracted AppImage cannot keep `chrome-sandbox` setuid-root, and Ubuntu 23.10+
   blocks unprivileged user namespaces for Chromium.
+- The smoke on Windows (`run-smoke.mjs --executable <installed OS Optics.exe> …`) has neither bubblewrap nor a virtual
+  display: the app runs in the runner's desktop session as the runner's user, with Chromium's own sandbox. The app's
+  folders are the user's known folders, which no variable moves, so the foreign files go into the runner's profile
+  (none of them may exist before; no `.bashrc` or `.profile`, there is no login shell to read) with the same hostile
+  parent variables. It makes the same in-app checks: welcome, the exact frame origins, the HMAC challenge and the
+  message source, theme, Agent presets in English and Chinese, `userData` in `%APPDATA%\OS Optics` and `DSH_HOME` and
+  `DSH_AGENTS_HOME` under `%LOCALAPPDATA%`, menus, the supervisor's `-I -B`, the proxy and the network log. It checks
+  the sockets of the app's own processes (there is no namespace), that no `HKCU\Software\Classes\dsh` key was
+  written, and that nothing in the app's process tree or folder survives quit. The supervisor's and the Host's
+  environments are not checked there (Windows gives no other process's environment); `smoke-result.json` lists them
+  under `not_checked`. Without a network namespace, the network log and the proxy record are what show that the app
+  reached nothing but loopback.
 
 ### What is verified where
 
@@ -465,7 +490,9 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 | Starting the app while it quits opens it again, once, and not at a log-off (patch 32) | `npm test` (from the series; with the tree, the main wiring) |
 | Build and tests independent of Git line-ending settings | `npm test` (`GIT_CONFIG_*` simulation); a `core.autocrlf=true` clone by hand |
 | Linux build and behaviour | Linux build plus smoke: `desktop.yml` with `-f smoke=true` (on demand, from the latest published Linux portable archive), or by hand (about 7 minutes on 16 CPUs, 1 GB artifact) |
-| Windows NSIS per-user installer, macOS dmg | Wired (`build.mjs` targets, upstream packager) but **not built or run**: needs those hosts. The Agent release workflow is the first place they build. |
+| Windows NSIS per-user installer and the installed app's behaviour | `desktop.yml` with `-f smoke=true` (`windows-smoke`): built from the latest published win-x64 portable archive, installed silently per user, the smoke above on the installed app; the installer's pages, an upgrade and uninstall only by hand |
+| Chromium's loopback bypass under a user's proxy (`--proxy-server`, no bypass list) | the Linux and Windows smokes (recording proxy with both controls) |
+| macOS dmg | Wired (`build.mjs` targets, upstream packager) but **not built or run here**: the Agent release workflow is the first place it builds; no behaviour smoke |
 | Signing, notarization, SmartScreen and Gatekeeper, coexistence with a real DeepSeek Harness Desktop | Not verified |
 
 ## harness#11 status
@@ -473,5 +500,6 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 The Linux build of the pinned tag (0.3.0-rc.2) with this series runs the real Kit Viewer from the OS Optics bundle,
 not a stub. The Viewer is framed in the workbench under `dsh-app://app`; the Viewer document's `ancestorOrigins` ends
 in `dsh-app://app`. It answers the workbench's HMAC challenge. The smoke drives it in a loopback-only namespace. The
-issue's steps 1–3 (install the plugin, point the Viewer, framing and handshake) are covered on Linux. Step 4 (two
-Desktop windows with independent focus and layout) and every Windows and macOS check remain open.
+issue's steps 1–3 (install the plugin, point the Viewer, framing and handshake) are covered on Linux and, by the
+Windows smoke, on Windows. Step 4 (two Desktop windows with independent focus and layout) and every macOS check
+remain open.
