@@ -713,8 +713,22 @@ try {
       viewer: await appSession.resolveProxy(${JSON.stringify(viewerUrl)}) }
     const control = session.fromPartition('oso-smoke-proxy-control')
     await control.setProxy({ proxyRules: ${JSON.stringify(proxies.control.url)}, proxyBypassRules: '<-loopback>' })
-    const loopback = await attempt(control, ${JSON.stringify(viewerUrl)})
-    return { outside, resolved, loopback, controlResolved: await control.resolveProxy(${JSON.stringify(viewerUrl)}) }
+    await control.forceReloadProxyConfig()
+    // setProxy resolves before the network service applies the rules to every request (a first request can still
+    // go direct): wait until the session resolves the Viewer URL to the recorder, then try up to three times until the
+    // answer is the recorder's 502.
+    let controlResolved
+    for (let tries = 0; tries < 50; tries++) {
+      controlResolved = await control.resolveProxy(${JSON.stringify(viewerUrl)})
+      if (controlResolved.startsWith('PROXY')) break
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    const loopback = []
+    for (let tries = 0; tries < 3 && loopback.at(-1)?.status !== 502; tries++) {
+      await control.closeAllConnections()
+      loopback.push(await attempt(control, ${JSON.stringify(viewerUrl)}))
+    }
+    return { outside, resolved, loopback, controlResolved }
   })()`).catch(error => ({ error: String(error) }))
   await sleep(1000)
   const appProxyControl = classifyProxyRecord(proxies.app.requests).control
