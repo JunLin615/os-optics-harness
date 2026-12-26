@@ -50,6 +50,8 @@ const hostile = {
   OSO_ROOT: join(home, 'portable', 'OSO-0.9.0-linux-x64'),
   OSO_DATA_DIR: join(home, 'portable', 'OSO-0.9.0-linux-x64', 'data'),
   OSO_LAN_ONLY: '1',
+  // A stale language from a portable run: the app sets OSO_LANG itself, from its own language (patch 5), never this.
+  OSO_LANG: 'de',
 }
 const environment = {
   PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -322,8 +324,11 @@ try {
     OSO_DESKTOP_PATCH_FILES: host.environ.OSO_DESKTOP_PATCH_FILES }
   observations.supervisor = supervisor?.cmdline
   check('supervisor runs the bundled launcher isolated (-I -B)', supervisor !== undefined && supervisor.cmdline.includes('-I') && supervisor.cmdline.includes('-B'), supervisor?.cmdline)
-  const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => /^OSO_/i.test(name) || name === 'ELECTRON_RUN_AS_NODE')
+  // After the scrub the app adds one variable of its own, OSO_LANG (desktop/README.md); every other OSO_* is the parent's.
+  const inheritedOso = Object.keys(supervisor?.environ ?? {}).filter(name => (/^OSO_/i.test(name) && name !== 'OSO_LANG') || name === 'ELECTRON_RUN_AS_NODE')
   check('supervisor inherits no OSO_* variable from the parent', supervisor !== undefined && inheritedOso.length === 0, inheritedOso)
+  check('supervisor\'s OSO_LANG is the app\'s own language, not the parent\'s',
+    typeof supervisor?.environ.OSO_LANG === 'string' && supervisor.environ.OSO_LANG !== hostile.OSO_LANG, supervisor?.environ.OSO_LANG)
   check('the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', ['OSO_ROOT', 'OSO_DATA_DIR']
     .every(name => supervisor?.environ[name] !== hostile[name] && host?.environ[name] !== hostile[name]), { host: { OSO_ROOT: host?.environ.OSO_ROOT, OSO_DATA_DIR: host?.environ.OSO_DATA_DIR } })
   check('Host DSH_HOME is the app\'s', host?.environ.DSH_HOME === identity.dshHome, observations.host)
