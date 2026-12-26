@@ -1033,8 +1033,10 @@ describe('team observer, review coverage judged by the real Kit', { timeout: TIM
   })
 
   test('kit#229 S4b: after finished reviews the lead gets their coverage by class of change before its answer, and one answer stands', async () => {
-    const project = (n: number) => `{"schema":"opensci.project","project_schema_version":"2.0","name":"relay v${n}","components":[]}\n`
-    // The reviewed version first (catalog-free Projects: no network), then two fresh reviews of it.
+    // Versions differ in where their image plane is (catalog-free Projects: no network).
+    const project = (n: number) => `${JSON.stringify({ schema: 'opensci.project', project_schema_version: '2.0', components: [], observations: [{
+      observation_id: 'image', pose: { position_mm: [100 * n, 0, 0], quaternion_wxyz: [0.5, 0.5, 0.5, 0.5] }, aperture: { shape: 'circle', radius_mm: 5 } }] })}\n`
+    // The reviewed version first, then two fresh reviews of it.
     const { ws, said, step, stop, call, kitCalls } = await scenario('s4b', (ws) => {
       writeFileSync(join(ws, 'p.json'), project(1))
       assert.equal(kit(ws, lead(), ['node', 'commit', 'p.json', '-m', 'the reviewed version']).status, 'COMPLETED')
