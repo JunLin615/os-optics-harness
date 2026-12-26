@@ -101,6 +101,16 @@ The agent the user talks to is asked to write short progress updates while it wo
 
 On Windows every agent but Chat reads one more system-prompt section (`src/windows-shell-note.ts`): what Windows PowerShell 5.1, the shell of a stock Windows, does to redirected files, `2>&1` and a pipe cut with `Select-Object -First`, and how to write, read and shorten output instead. Other platforms get no section.
 
+## Sandbox: /dev/shm under Landlock
+
+On Linux the runtime confines the agent's shell with bubblewrap, or with its Landlock launcher where bubblewrap cannot start (stock Ubuntu 23.10 and later, where AppArmor restricts unprivileged user namespaces). bubblewrap gives the shell a fresh `/dev`. The Landlock profile of the pinned `@deepseek-ai/dsh-sandbox-local` (`landlockProfileArgs`) grants read-write only to `/dev/null`, `/tmp` and the workspace-write roots, so Python's `multiprocessing` cannot create its semaphores in `/dev/shm`, and a Kit study with `--workers 2` stops with `WRITE_DENIED` ([#160](https://github.com/JunLin615/os-optics-harness/issues/160); the Windows counterpart is [os-optics-kit#195](https://github.com/JunLin615/os-optics-kit/issues/195)).
+
+`src/shared-memory.ts` grants `/dev/shm` through the runtime's supported per-Session hook (`ctx.sandboxPolicy.registerWritableRoot`), once per live Session, and only when the sandbox provider runs the Landlock launcher (`ctx.sandbox.describe()`; the provider's own cached runner choice is made first when it has not been made yet). bubblewrap, an operator-configured `runnerCommand`, macOS and Windows get no grant, and a `/dev/shm` that is missing, not a directory or a symlink is not granted. The grant is a policy grant, so under Landlock the file tools may also write under `/dev/shm`, and the model's policy context lists it as an additional writable directory.
+
+To report upstream (DeepSeek Harness, `packages/sandbox-local`): the narrower change is `/dev/shm` beside `/dev/null` in `landlockProfileArgs` under `workspace-write`, when it exists, which matches what bubblewrap's fresh `/dev` gives and needs no policy grant. Once a pinned runtime does that, remove `src/shared-memory.ts`.
+
+- Tests: `test/unit/shared-memory.test.ts` (which runner gets the grant, once per Session, a provider that cannot tell, a refused or impossible grant) and, in the `linux-kit` job where the shell runs under Landlock, `test/integration/kit-shell.test.ts` (a Kit study with two worker processes).
+
 ## Blocked commands
 
 OS Optics never asks for approval, so a request for wider sandbox access is refused without a person seeing it. The runtime's texts assume one: a blocked command invites a retry with `sandbox_permissions`, and the refusal says the user rejected it and tells the agent to stop. While a conversation's approval policy is `never`, the plugin replaces both (`src/unattended-refusal.ts`): nobody can approve wider access, so write inside the working folder or go on without the step and say so. A tool that needs approval for each call, such as `plugin_manager` below `danger-full-access`, gets its own wording: do not repeat the call, go on, and say what is left for the user. The conversation shows a call's error as the agent reads it, so the user reads the same.

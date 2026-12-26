@@ -380,20 +380,39 @@ test('text that the team wrote into a design does not reach a blind reader', { s
   const root = mkdtempSync(join(tmpdir(), 'oso-neutral-'))
   t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const design = seed(root, 'achromatic-imaging')
-  const [first] = design.model_materials
+  const [first, second] = design.model_materials
   Object.assign(first, { basis: 'Best of three candidates, see https://example.com/fit', display_name: 'Preferred glass',
     copied_from: { catalog_version: '2026-12-03.1', material_id: 'THE_BEST_GLASS', source_edition: 'datasheet' } })
-  design.observations[0].medium = 'the-second-one-is-better'
+  // The team names the second glass itself, and the lens uses it by that name: a Project the Engine can still lower.
+  const chosen = 'the-second-one-is-better'
+  const renamed = second.material_id
+  second.material_id = chosen
+  for (const model of design.optical_models) {
+    if (Array.isArray(model.model?.media)) model.model.media = model.model.media.map((medium: string) => medium === renamed ? chosen : medium)
+  }
+  assert.ok(JSON.stringify(design.optical_models).includes(chosen), 'the case uses its second glass in a lens')
   writeFileSync(join(root, 'design.json'), JSON.stringify(design))
+  // A design whose observation names a medium that does not exist is refused by the Kit, and the reason comes back.
+  const broken = structuredClone(design)
+  broken.observations[0].medium = 'no-such-medium'
+  writeFileSync(join(root, 'broken.json'), JSON.stringify(broken))
   const bridge = await Bridge.start('ledger', join(BIN, 'python3'), { cwd: root })
   t.after(() => bridge.close())
-  const shown = await bridge.call<Row>('neutral', { files: [join(root, 'design.json')] })
+  const refusal = await bridge.call<{ project: Row | null; refused: string[] }>('neutral', { files: [join(root, 'broken.json')] })
+  assert.equal(refusal.project, null)
+  assert.equal(refusal.refused.length, 1, JSON.stringify(refusal))
+  assert.match(refusal.refused[0]!, /^broken\.json: /)
+
+  const { project: shown, refused } = await bridge.call<{ project: Row | null; refused: string[] }>('neutral', { files: [join(root, 'design.json')] })
+  assert.deepEqual(refused, [])
+  assert.notEqual(shown, null, 'the Kit makes the design anonymous')
   assert.doesNotMatch(JSON.stringify(shown), /Best of|example\.com|Preferred|datasheet|second-one|THE_BEST_GLASS/)
-  assert.deepEqual(shown.model_materials[0].copied_from, { catalog_version: '2026-12-03.1' })
-  assert.deepEqual(shown.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
-  assert.deepEqual(shown.model_materials[0].dispersion, first.dispersion)
-  const media: string[] = shown.optical_models.flatMap((model: Row) => model.model.media ?? [])
+  assert.deepEqual(shown!.model_materials[0].copied_from, { catalog_version: '2026-12-03.1' })
+  assert.deepEqual(shown!.model_materials.map((material: Row) => material.material_id), design.model_materials.map((_: unknown, index: number) => `material-${index}`))
+  assert.deepEqual(shown!.model_materials[0].dispersion, first.dispersion)
+  const media: string[] = shown!.optical_models.flatMap((model: Row) => model.model.media ?? [])
   assert.ok(media.includes('material-0') && !media.includes(first.material_id), 'a renamed material is renamed wherever it is used')
+  assert.ok(media.includes('material-1') && !media.includes(chosen), 'the name the team chose is renamed wherever it is used')
 })
 
 test('the CPU limit is the first stop, and what still ran is cancelled and charged after it', { skip }, async (t) => {

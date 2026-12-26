@@ -150,7 +150,7 @@ test('an answer that is no JSON fails the job, not the host', { skip }, async (t
 })
 
 /** One run, reported by hand. */
-async function delivery(t: TestContext, environment: Record<string, string> = {}) {
+async function delivery(t: TestContext, environment: Record<string, string> = {}, design = '{"glass":1}', warn?: (message: string) => void) {
   const root = folder(t)
   const work = join(root, 'work')
   mkdirSync(work)
@@ -163,9 +163,9 @@ async function delivery(t: TestContext, environment: Record<string, string> = {}
     ledger?.notify(record)
   } })
   const file = join(root, 'design.json')
-  writeFileSync(file, '{"glass":1}')
+  writeFileSync(file, design)
   ledger = new KitLedger({ python, seed: file }, manifest, () => ({ header: header!, records: seen }), new Map([['j1', { files: [file], conditions: { cutoff: 50 } }]]),
-    (place) => { writeFileSync(join(root, PLACE_FILE), JSON.stringify(place)) })
+    (place) => { writeFileSync(join(root, PLACE_FILE), JSON.stringify(place)) }, warn)
   t.after(() => ledger!.finish().catch(() => {}))
   await ledger.issue({ instance: 'owner', brief: 'Design a lens.', folder: work, environment })
   let next = 0
@@ -214,6 +214,17 @@ test('a review gets the ledger\'s packets with the run\'s own names for the resu
   const { receipts, evidence } = await ledger.freeze({ review: 'v1' })
   assert.deepEqual(receipts, { 'case-0': receipt })
   assert.deepEqual(evidence, { 'case-0': { prescription: { glass: 1 }, conditions: { cutoff: 50 } } })
+  await ledger.finish().catch(() => {})
+})
+
+test('a prescription the Kit refuses to show is left out, and the host\'s log says why', { skip }, async (t) => {
+  const warnings: string[] = []
+  const { ledger, work1 } = await delivery(t, {}, '{"refuse":true}', (message) => { warnings.push(message) })
+  work1()
+  const { evidence } = await ledger.freeze({ review: 'v1' })
+  assert.deepEqual(evidence, { 'case-0': { conditions: { cutoff: 50 } } })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0]!, /case-0 of job j1: the Kit refused design\.json: PROJECT_INCOMPLETE/)
   await ledger.finish().catch(() => {})
 })
 

@@ -63,7 +63,10 @@ const ops = {
     return { packets: { initial: { raw: found.map((event, index) => ({ case: `case-${index}`, readings: event.args.measurements })) } },
       receipts: Object.fromEntries(found.map((event, index) => [`case-${index}`, event.id])) }
   },
-  neutral: ({ files }) => JSON.parse(readFileSync(files[0], 'utf8')),
+  neutral: ({ files }) => {
+    const project = JSON.parse(readFileSync(files[0], 'utf8'))
+    return project.refuse ? { project: null, refused: ['design.json: PROJECT_INCOMPLETE: the Engine could not lower the entire Project'] } : { project, refused: [] }
+  },
   replay() {
     const { events, head } = JSON.parse(readFileSync(FILE, 'utf8'))
     const last = new Map(events.filter(event => event.action === 'receipt').map(({ args }) => [args.job, args.user_us + args.system_us]))

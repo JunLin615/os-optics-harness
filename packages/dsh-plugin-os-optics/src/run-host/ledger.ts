@@ -156,8 +156,12 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
   private readonly stream: () => ReadStream
   private readonly jobs: ReadonlyMap<string, JobRecord>
   private readonly remember: (place: LedgerPlace) => void
+  private readonly warn: (message: string) => void
 
-  constructor(config: DeliveryConfig, manifest: RunManifest, stream: () => ReadStream, jobs: ReadonlyMap<string, JobRecord>, remember: (place: LedgerPlace) => void) {
+  /** @param warn - the host's log, for what the run goes on without (a prescription the Kit refused to show). */
+  constructor(config: DeliveryConfig, manifest: RunManifest, stream: () => ReadStream, jobs: ReadonlyMap<string, JobRecord>, remember: (place: LedgerPlace) => void,
+              warn: (message: string) => void = () => {}) {
+    this.warn = warn
     this.config = config
     this.manifest = manifest
     this.stream = stream
@@ -234,7 +238,10 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
         if (source === undefined) throw new ObservationError('LEDGER_DIVERGED', 'the ledger shows a result that this run did not report')
         named[name] = source
         const { files, conditions } = this.jobs.get(String(records.get(source)?.args.job)) ?? { files: [] }
-        const prescription = files.length === 0 ? null : await this.bridge!.call<object | null>('neutral', { files })
+        const { project: prescription, refused } = files.length === 0 ? { project: null, refused: [] }
+          : await this.bridge!.call<{ project: object | null; refused: string[] }>('neutral', { files })
+        // The reviewer is told that a prescription is missing (`omits`); the host's log says why the Kit gave none.
+        for (const reason of refused) this.warn(`no prescription for ${name} of job ${String(records.get(source)?.args.job)}: the Kit refused ${reason}`)
         evidence[name] = { ...prescription === null ? {} : { prescription }, ...conditions === undefined ? {} : { conditions } }
       }
       return { ...packets, receipts: named, evidence }
