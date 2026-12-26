@@ -344,7 +344,7 @@ jobs:
             test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts \
             test/integration/team-observer.test.ts test/integration/kit-viewer.test.ts test/integration/kit-shell.test.ts \
             test/integration/workspace-viewer.test.ts test/integration/kit-viewer-browser.test.ts \
-            ../../desktop/test/supervisor-launcher.test.mjs || tests=$?
+            test/integration/recompute.test.ts ../../desktop/test/supervisor-launcher.test.mjs || tests=$?
           # Each of these tests skips by itself when its Kit, Engine or launcher is missing or too old: here that is a failure.
           skips=0
           node ../../scripts/no-skips.mjs "$RUNNER_TEMP/kit.tap" || skips=$?
