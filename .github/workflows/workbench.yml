@@ -236,9 +236,9 @@ jobs:
           $env:OS_OPTICS_KIT_PROJECT = @("$env:RUNNER_TEMP\cases\detector-measurements\project.json", "$env:RUNNER_TEMP\cases\project.json") |
             Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $env:OS_OPTICS_KIT_PROJECT) { throw 'the Kit copied no detector-measurements Project' }
-          # One file at a time (side by side, three of these files never finished on Windows). A test that waits forever
-          # fails after 10 minutes and says where it waited.
-          node --test --test-concurrency=1 --test-timeout=600000 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
+          # One file at a time, each ended once its tests have (on Windows run-host, run-publish and workspace-viewer kept
+          # their processes alive after their tests). A test that waits forever fails after 10 minutes.
+          node --test --test-concurrency=1 --test-timeout=600000 --test-force-exit --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination="$env:RUNNER_TEMP\kit.tap" `
             test/integration/real-kit.test.ts test/integration/run-publish.test.ts test/integration/run-host.test.ts `
             test/integration/workspace-viewer.test.ts test/integration/kit-shell.test.ts test/integration/kit-viewer.test.ts `
             test/integration/kit-viewer-browser.test.ts ../../desktop/test/supervisor-launcher.test.mjs
@@ -248,6 +248,12 @@ jobs:
           $skips = $LASTEXITCODE
           if ($tests -ne 0) { exit $tests }
           exit $skips
+
+      - name: Failed tests, as reported so far
+        if: failure()
+        run: |
+          $tap = "$env:RUNNER_TEMP\kit.tap"
+          if (Test-Path $tap) { Select-String -Path $tap -Pattern '^\s*not ok ' -Context 0,60 | ForEach-Object { $_.ToString() } }
 
       - name: Upload test evidence
         if: failure()

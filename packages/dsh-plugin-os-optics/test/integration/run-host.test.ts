@@ -32,9 +32,9 @@ const BIN = process.env.OS_OPTICS_KIT_BIN_DIR ?? ''
 const PYTHON = kitPython(BIN)
 const kit = BIN === '' ? 'set OS_OPTICS_KIT_BIN_DIR to a folder holding a real os-optics-kit and its Python' : false
 /** What the Kit's meter can measure here (`numerical_jobs probe`). */
-const probe = (): { status: number | null; local?: { available?: boolean; gaps?: string[] } } => {
-  const { status, stdout } = spawnSync(PYTHON, ['-I', '-m', 'os_optics_kit.numerical_jobs', 'probe'], { encoding: 'utf8' })
-  try { return { status, ...JSON.parse(stdout) } } catch { return { status } }
+const probe = (): { exit: number | null; output: string; local?: { available?: boolean; gaps?: string[] } } => {
+  const { status, stdout, stderr } = spawnSync(PYTHON, ['-I', '-m', 'os_optics_kit.numerical_jobs', 'probe'], { encoding: 'utf8' })
+  try { return { ...JSON.parse(stdout), exit: status, output: stderr } } catch { return { exit: status, output: `${stdout}${stderr}` } }
 }
 const usable = (): string | false => kit || (probe().local?.available === true ? false : 'this Kit cannot measure jobs here')
 const skip = WINDOWS ? kit : usable()
@@ -468,7 +468,7 @@ measured('a run that could not be measured or delivered is refused before the fi
 
 if (WINDOWS) test('on Windows the Kit cannot measure jobs, so a managed run is refused before its first model call', { skip: kit }, async (t) => {
   const found = probe()
-  assert.equal(found.status, 0)
+  assert.equal(found.exit, 0, found.output)
   assert.equal(found.local?.available, false, 'the Kit can measure jobs on Windows now: define the tests that measure jobs here too')
   const { start } = await managed(t)
   const run = await start({ lead: { steps: [], final: 'Never said.' } })
