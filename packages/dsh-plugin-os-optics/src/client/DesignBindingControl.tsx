@@ -109,7 +109,7 @@ export function RequirementSwitchLine({ controls, t, onMore }: {
   )
 }
 
-export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, listRequest }: {
+export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, viewerBrowsing, onBrowse, listRequest }: {
   readonly controls: DesignBindingControls
   readonly t: DesignBindingT
   readonly open: boolean
@@ -118,6 +118,8 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
   readonly listRequest?: number | undefined
   /** The visible Viewer scopes by requirement (`design-scope`): "Browse all requirements" is offered. */
   readonly canBrowse: boolean
+  readonly viewerBrowsing: boolean | undefined
+  readonly onBrowse: (on: boolean) => void
 }): ReactNode {
   const view = useView(controls)
   const [panel, setPanel] = useState<Panel>('menu')
@@ -150,6 +152,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
     if (open) panelRef.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)')?.focus()
   }, [open, panel])
   if (view.state === 'hidden') return null
+  const browsing = viewerBrowsing ?? view.browsing
   const bound = view.binding
   // An unbound conversation gets the control only when the workspace has a requirement it could continue: no setup
   // step, and nothing in the header of a first conversation (its first change registers its requirement).
@@ -189,7 +192,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
         ref={buttonRef}
         className="osw-hbtn osw-binding"
         data-os-optics-design-binding={bound === undefined ? 'unbound' : 'bound'}
-        data-os-optics-design-browsing={view.browsing ? 'true' : undefined}
+        data-os-optics-design-browsing={browsing ? 'true' : undefined}
         aria-haspopup="true"
         aria-expanded={open}
         aria-controls={open ? 'os-optics-design-menu' : undefined}
@@ -200,7 +203,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
       >
         <span className="osw-binding-name" data-os-optics-design-title="">{label}</span>
         {solutionLabel === undefined ? null : <span className="osw-binding-tag" data-os-optics-design-solution={solution}>{solutionLabel}</span>}
-        {view.browsing ? <span className="osw-binding-tag" data-os-optics-design-browse-tag="">{t('binding.browse')}</span> : null}
+        {browsing ? <span className="osw-binding-tag" data-os-optics-design-browse-tag="">{t('binding.browse')}</span> : null}
       </button>
       {open
         ? (
@@ -226,11 +229,11 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
             {panel === 'menu'
               ? (
                 <>
-                  {view.browsing
+                  {browsing
                     ? (
                       <>
                         <p className="osw-binding-note">{t('binding.browsing')}</p>
-                        {item('back', t('binding.back'), t('binding.currentHint'), () => { controls.browse(false); close() })}
+                        {item('back', t('binding.back'), t('binding.currentHint'), () => { onBrowse(false); close() })}
                       </>
                     )
                     : null}
@@ -244,7 +247,7 @@ export function DesignBindingControl({ controls, t, open, setOpen, canBrowse, li
                   {bound === undefined || view.design === undefined
                     ? null
                     : item('rename', t('binding.rename'), t('binding.renameHint'), () => { setTitle(view.design?.title ?? ''); setSpec(statement); setRenaming(bound.design); setPanel('rename') })}
-                  {canBrowse && !view.browsing ? item('browse', t('binding.browse'), t('binding.browseHint'), () => { controls.browse(true); close() }) : null}
+                  {canBrowse && !browsing ? item('browse', t('binding.browse'), t('binding.browseHint'), () => { onBrowse(true); close() }) : null}
                 </>
               )
               : null}

@@ -6,7 +6,7 @@
  *   workbench -> Viewer  os-optics.auth.challenge {nonce, instance_id}
  *   Viewer -> workbench  os-optics.auth.proof     {nonce, instance_id, proof}
  *   Viewer -> workbench  os-optics.ready          {instance_id, page}        after the proof
- *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?, session?, lineage?, design?, scope?}
+ *   workbench -> Viewer  os-optics.select         {node_id?, branch?, context?, session?, lineage?, design?, scope?, user_choice?}
  *   workbench -> Viewer  os-optics.insets         {top, right, bottom, left}
  *   workbench -> Viewer  os-optics.theme          {theme: 'light' | 'dark'}
  *   workbench -> Viewer  os-optics.locale         {locale: 'en' | 'zh-CN'}   (os-optics-kit#163)
@@ -19,10 +19,9 @@
  * endpoint origin; an opaque `"null"` origin never is. Which of them may act
  * (only after a verified proof) is the pool's decision.
  *
- * Fixture extension (not part of the Kit bridge): a Viewer whose `ready` lists
+ * A Viewer whose `ready` lists
  * `capabilities: ["context"]` also gets `os-optics.context` and echoes its
- * `context_id` in every selection. The Kit Viewer does not announce it and gets
- * the focus context through `os-optics.select` instead.
+ * `context_id` in every selection.
  *
  * Proposed extension (not yet in the Kit): a Viewer whose `ready` lists
  * `capabilities: ["examples"]` accepts `os-optics.example.show {case?}` and shows
@@ -47,7 +46,8 @@
  * conversation's bound design id, or null when it has none) and `scope` (`design` | `conversation` | `workspace`) in
  * `os-optics.select`, and scopes its stage, design tree, details and links to them; `workspace` is read-only browsing
  * of every design, and its selection then echoes `scope: 'workspace'`. A Viewer without the capability gets neither
- * key (its select is exactly what it was).
+ * key (its select is exactly what it was). With `scope-choice`, a header click sends `user_choice: true` to
+ * replace the page's own choice even if the requested scope did not change.
  *
  * Host-mediated save (contract C8): a Viewer framed without downloads (the Desktop sandbox) hands a file the user
  * saves to the workbench instead: `os-optics.download {filename, mime, data}` (base64), from the Live page that
@@ -86,6 +86,7 @@ export interface SelectionDetail {
 export const SCOPE_CAPABILITY = 'scope'
 /** The `design-scope` capability (round 8): the Viewer takes `design` and `scope` in `os-optics.select`. */
 export const DESIGN_SCOPE_CAPABILITY = 'design-scope'
+export const SCOPE_CHOICE_CAPABILITY = 'scope-choice'
 /** What a design-scoped Viewer shows: the bound design, this conversation's runs, or every design (read-only). */
 export const VIEWER_SCOPES = ['design', 'conversation', 'workspace'] as const
 export type ViewerScope = typeof VIEWER_SCOPES[number]
@@ -137,7 +138,7 @@ export type ViewerInbound =
     readonly type: 'os-optics.ready'
     readonly instanceId: string
     readonly page: string | undefined
-    /** Fixture extension: `context` means the Viewer echoes `context_id` in every selection. */
+    /** `context` means the Viewer echoes `context_id` in every selection. */
     readonly capabilities: readonly string[]
     /** The layout the Viewer says it shows (C4 echo), when it says one this workbench knows. */
     readonly layout?: ViewerLayout
@@ -238,6 +239,7 @@ export interface ViewerSelectMessage {
   readonly design?: string | null
   /** What the Viewer shows (`design-scope` Viewers only). */
   readonly scope?: ViewerScope
+  readonly user_choice?: true
 }
 
 /**

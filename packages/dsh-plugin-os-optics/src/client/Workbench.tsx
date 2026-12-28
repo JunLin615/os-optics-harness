@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import { clampDockWidth, clampFloat, DOCK_MIN_WIDTH, FLOAT_MIN_WIDTH, floatMaxWidth, resizeFloatByKey, type ChatMode, type FloatRect, type WorkbenchLayoutState } from './layout.ts'
 import { VIEWER_POOL_CAPACITY, type FocusTarget, type PoolEntry, type PoolSnapshot, type ViewerPool, type ViewerState } from './viewer-pool.ts'
 import { BRIDGE_VERSION } from './viewer-auth.ts'
-import { computeInsets, DESIGN_SCOPE_CAPABILITY, LINEAGE_MAX, liveConversation, rewindLineage, SCOPE_CAPABILITY, selectionLabel, type Box, type ViewerLocale } from './viewer-protocol.ts'
+import { computeInsets, DESIGN_SCOPE_CAPABILITY, LINEAGE_MAX, liveConversation, rewindLineage, SCOPE_CAPABILITY, SCOPE_CHOICE_CAPABILITY, selectionLabel, selectMessage, type Box, type ViewerLocale } from './viewer-protocol.ts'
 import type { LayoutFollowState } from './layout-events.ts'
 import type { ViewerKeep, ViewerSeat } from './viewer-keep.ts'
 import type { Observable } from './observable.ts'
@@ -470,6 +470,20 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
   // Command Center, before this conversation's own first scene: what its lead and helpers are doing now (the Host's
   // status answer only; nothing is shown while nothing runs). The Viewer's connection state stays its own.
   const root = focus.target === undefined ? undefined : focus.target.conversationId ?? focus.target.sessionId
+  const canBrowse = !chatOnly && connected === true && visible?.capabilities.includes(DESIGN_SCOPE_CAPABILITY) === true
+  const scopeChoice = canBrowse && visible?.capabilities.includes(SCOPE_CHOICE_CAPABILITY)
+  // Keep the page's echo out of viewerTarget: changing the host scope would discard the page's own choices.
+  const echoedScope = scopeChoice ? viewer.selectionDetail?.scope : undefined
+  const browse = (on: boolean): void => {
+    if (scopeChoice) {
+      const select = selectMessage(undefined, {
+        session: root, lineage: focus.target?.lineage,
+        designScope: true, design: boundDesign, scope: on ? 'workspace' : 'design',
+      })
+      if (select !== undefined) pool?.post({ ...select, user_choice: true })
+    }
+    controls.designBinding?.browse(on)
+  }
   const ownScene = viewer.selectionDetail?.scope === 'own'
   const activityText = activeLayout === 'presentation' && team !== undefined && team.rootSessionId === root && !ownScene
     ? (status === 'waiting' && team.activeCount === 0 ? t('status.waiting') : teamActivityText(team, t))
@@ -529,7 +543,9 @@ export function WorkbenchPanel({ renderSlot, renderFactorySlot, controls }: Pane
                 open={bindingOpen}
                 setOpen={(open) => { setBindingOpen(open); if (open) { setAboutOpen(false); setReasonOpen(false) } }}
                 listRequest={bindingList}
-                canBrowse={!chatOnly && connected === true && visible?.capabilities.includes(DESIGN_SCOPE_CAPABILITY) === true}
+                canBrowse={canBrowse}
+                viewerBrowsing={echoedScope === undefined ? undefined : echoedScope === 'workspace'}
+                onBrowse={browse}
               />
             )}
           {selection !== null

@@ -194,6 +194,7 @@ test('bound: the name and the solution in the header, the menu\'s choices reach 
   await control(page).click()
   await menu.locator('[data-os-optics-design-action="browse"]').click()
   await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D2, scope: 'workspace' })
+  expect(selects().at(-1)).not.toHaveProperty('user_choice')
   await expect(control(page)).toHaveAttribute('data-os-optics-design-browsing', 'true')
   await control(page).click()
   await menu.locator('[data-os-optics-design-action="back"]').click()
@@ -433,6 +434,37 @@ test('unbound, in Chinese, with requirements to continue: a quiet "选择需求"
   expect(host.requests[0]).toMatchObject({ action: 'status', locale: 'zh-CN' })
   expect(await menu.innerText()).not.toMatch(/设计|变体|工作副本/)
   await context.close()
+})
+
+test('the header follows Live without sending its echo back, and a header click overrides the page', async ({ page }) => {
+  await rt.restartViewer({ capabilities: ['scope', 'design-scope', 'scope-choice'], page: 'live' })
+  rt.writeViewerEndpoint()
+  const host = fakeHost()
+  host.bind(host.designs.find(d => d.id === D1)!, 'main', 'agent')
+  await page.route('**/api/os-optics.design-binding', host.handler)
+  const session = await openWorkbench(page, rt)
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D1, scope: 'design' })
+  const echo = (scope: string) => page.frameLocator('[data-os-optics-viewer-frame]').frameLocator('iframe').locator('body').evaluate((_, { scope, origin }) => {
+    const instance_id = document.querySelector<HTMLMetaElement>('meta[name="os-optics-instance-id"]')!.content
+    window.parent.postMessage({ type: 'os-optics.selection', v: 1, instance_id, page: 'live', scope }, origin)
+  }, { scope, origin: new URL(page.url()).origin })
+  const tag = control(page).locator('[data-os-optics-design-browse-tag]')
+  const before = selects().length
+  await echo('workspace')
+  await expect(tag).toBeVisible()
+  await echo('own')
+  await expect(tag).toHaveCount(0)
+  await echo('workspace')
+  await expect(tag).toBeVisible()
+  expect(selects().slice(before)).toEqual([])
+  await control(page).click()
+  await page.locator('[data-os-optics-design-action="back"]').click()
+  await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D1, scope: 'design', user_choice: true })
+  await expect(tag).toHaveCount(0)
+  await control(page).click()
+  await page.locator('[data-os-optics-design-action="browse"]').click()
+  await expect.poll(() => selects().slice(before)).toContainEqual(expect.objectContaining({ scope: 'workspace', user_choice: true }))
+  expect(host.actions().filter(r => r.action !== 'list')).toEqual([])
 })
 
 test('an earlier Viewer (no design-scope) gets the earlier select, without design or scope', async ({ page }) => {
