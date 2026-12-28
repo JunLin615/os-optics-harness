@@ -11,20 +11,20 @@
 # bypass list) that no loopback request may reach. The windows-smoke job builds the Windows app from the latest
 # published win-x64 portable archive, installs it with its own installer (silent, per user) and runs the same smoke in
 # the runner's desktop session (no sandbox there; the network log and the proxy record are the evidence).
-# `-f smoke_platforms=linux|windows` runs one of the two. Nothing is uploaded but the smoke's evidence.
+# macos-smoke copies both native builds from their DMGs on separate hosted runners. Only evidence is uploaded.
 name: desktop
 
 on:
   workflow_dispatch:
     inputs:
       smoke:
-        description: 'Also build the Linux app (payload: the latest published OS Optics Linux portable archive) and run its behaviour smoke, desktop/smoke, in a loopback-only sandbox (about 45 minutes)'
+        description: 'Build and smoke the selected desktop apps from published portable payloads'
         type: boolean
         default: false
       smoke_platforms:
-        description: 'With smoke: build and smoke the Linux app, the Windows app (installed by its installer), or both'
+        description: 'With smoke: both (Linux and Windows), one OS, or all. macos includes Apple silicon and Intel.'
         type: choice
-        options: [both, linux, windows]
+        options: [both, linux, windows, macos, all]
         default: both
 
 permissions:
@@ -74,7 +74,7 @@ jobs:
 
   linux-smoke:
     name: linux app build and behaviour smoke
-    if: inputs.smoke && inputs.smoke_platforms != 'windows'
+    if: inputs.smoke && (inputs.smoke_platforms == 'both' || inputs.smoke_platforms == 'all' || inputs.smoke_platforms == 'linux')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -153,7 +153,7 @@ jobs:
 
   windows-smoke:
     name: windows app build, install and behaviour smoke
-    if: inputs.smoke && inputs.smoke_platforms != 'linux'
+    if: inputs.smoke && (inputs.smoke_platforms == 'both' || inputs.smoke_platforms == 'all' || inputs.smoke_platforms == 'windows')
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:
@@ -257,6 +257,92 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-smoke-evidence-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/smoke-evidence
+            ${{ runner.temp }}/desktop-out/desktop-build-info.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  macos-smoke:
+    name: ${{ matrix.target }} app build, DMG install and behaviour smoke
+    if: inputs.smoke && (inputs.smoke_platforms == 'macos' || inputs.smoke_platforms == 'all')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64, runner: macos-15-intel }
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.23.0'
+
+      - name: Verify and extract the latest published macOS portable archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          host=$(node -p "process.platform + '-' + process.arch")
+          test "$host" = "$TARGET"
+          release=$(gh api repos/JunLin615/os-optics-agent/releases/latest)
+          tag=$(jq -er .tag_name <<<"$release")
+          echo "payload release: $tag ($TARGET)" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/payload"
+          cd "$RUNNER_TEMP/dist"
+          archive="OSO-${tag#v}-$TARGET.tar.gz"
+          for asset in "$archive" "$archive.sha256"; do
+            url=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .browser_download_url' <<<"$release")
+            curl -fsSL --retry 3 -o "$asset" "$url"
+          done
+          shasum -a 256 -c "$archive.sha256"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/payload"
+          payload="$RUNNER_TEMP/payload/${archive%.tar.gz}"
+          test -x "$payload/runtime/node/bin/node"
+          echo "OSO_PAYLOAD=$payload" >> "$GITHUB_ENV"
+          echo "OSO_VERSION=${tag#v}" >> "$GITHUB_ENV"
+          cp -R "$payload/runtime/node" "$RUNNER_TEMP/node"
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+
+      - name: Build the DMG and install the app from it
+        run: |
+          set -euo pipefail
+          node desktop/scripts/build.mjs --target "$TARGET" --payload "$OSO_PAYLOAD" --version "$OSO_VERSION" \
+            --out "$RUNNER_TEMP/desktop-out" --unsigned --work "$RUNNER_TEMP"
+          mount="$RUNNER_TEMP/volume"
+          dmg="$RUNNER_TEMP/desktop-out/OSO-$OSO_VERSION-$TARGET.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          mkdir -p "$HOME/Applications"
+          app="$HOME/Applications/OS Optics.app"
+          test ! -e "$app"
+          ditto "$mount/OS Optics.app" "$app"
+          test -x "$app/Contents/MacOS/OS Optics"
+          echo "OSO_EXE=$app/Contents/MacOS/OS Optics" >> "$GITHUB_ENV"
+
+      - name: The smoke's driver
+        run: (cd desktop/smoke && npm ci --no-audit --no-fund)
+
+      - name: Behaviour smoke (the runner's desktop session)
+        run: |
+          node desktop/smoke/run-smoke.mjs --executable "$OSO_EXE" --work "$RUNNER_TEMP/smoke-work" \
+            --evidence "$RUNNER_TEMP/smoke-evidence" --driver-modules desktop/smoke
+
+      - name: Upload the smoke's evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-smoke-evidence-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/smoke-evidence
             ${{ runner.temp }}/desktop-out/desktop-build-info.json

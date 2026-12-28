@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } fr
 import { createServer, isIP } from 'node:net'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { macProcesses, macSockets } from './macos.mjs'
 import { chromium } from 'playwright-core'
 
 const { values } = parseArgs({ options: {
@@ -25,6 +26,8 @@ const { values } = parseArgs({ options: {
   product: { type: 'string' }, 'no-sandbox': { type: 'boolean', default: false },
 } })
 const WINDOWS = process.platform === 'win32'
+const MAC = process.platform === 'darwin'
+const NATIVE = WINDOWS || MAC
 const product = JSON.parse(readFileSync(values.product, 'utf8'))
 const home = values.home
 const evidence = values.evidence
@@ -142,9 +145,9 @@ const hostile = {
   // A stale language from a portable run: the app sets OSO_LANG itself, from its own language (patch 5), never this.
   OSO_LANG: 'de',
 }
-// Windows: the runner user's own environment (the app's folders are the user's known folders, which no variable
+// Windows and macOS: the runner user's own environment (the app's folders are the user's known folders, which no variable
 // moves), plus the hostile parent variables.
-const environment = WINDOWS ? { ...process.env, ...hostile } : {
+const environment = NATIVE ? { ...process.env, ...hostile } : {
   PATH: '/usr/local/bin:/usr/bin:/bin',
   HOME: home,
   USER: process.env.USER ?? 'smoke',
@@ -159,13 +162,14 @@ const environment = WINDOWS ? { ...process.env, ...hostile } : {
   ...hostile,
 }
 /** Where the app keeps its settings (userData) and its data (DSH_HOME and the agents' folders) on this platform. */
-const configRoot = WINDOWS ? process.env.APPDATA : environment.XDG_CONFIG_HOME
-const dataRoot = WINDOWS ? process.env.LOCALAPPDATA : environment.XDG_DATA_HOME
+const support = join(home, 'Library', 'Application Support')
+const configRoot = MAC ? support : WINDOWS ? process.env.APPDATA : environment.XDG_CONFIG_HOME
+const dataRoot = MAC ? join(support, product.userDataName) + '/' : WINDOWS ? process.env.LOCALAPPDATA : environment.XDG_DATA_HOME
 const appArgs = [
   `--remote-debugging-port=${CDP_PORT}`, `--inspect=${INSPECT_PORT}`,
   `--log-net-log=${join(evidence, 'netlog.json')}`, '--net-log-capture-mode=Default',
   // The virtual display has no GPU: software WebGL lets the Viewer draw its 3D view in the screenshots.
-  '--enable-unsafe-swiftshader',
+  ...(MAC ? [] : ['--enable-unsafe-swiftshader']),
   // A user's proxy setting as the browser gets it, with no bypass list (never <-loopback>, which proxies loopback too).
   `--proxy-server=${proxies.app.url}`,
   ...(values['no-sandbox'] ? ['--no-sandbox'] : []),
@@ -275,10 +279,15 @@ function treeOf(rows, root) {
 }
 
 /**
- * Running processes: pid, parent, argument list, executable and (Linux, /proc) initial environment. Windows gives
- * no other process's environment: `environ` is then undefined.
+ * Running processes: pid, parent, argument list, executable and (Linux, /proc) initial environment. On macOS and Windows
+ * this smoke omits process environments: `environ` is then undefined.
  */
 function processes() {
+  if (MAC) {
+    const ps = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 1 << 24 })
+    if (ps.status !== 0) throw new Error('failed to list macOS processes')
+    return macProcesses(ps.stdout)
+  }
   if (WINDOWS) {
     return powershellJson('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath')
       .map(row => ({ pid: row.ProcessId, ppid: row.ParentProcessId, cmdline: splitCommandLine(row.CommandLine ?? ''), environ: undefined, exe: row.ExecutablePath ?? '' }))
@@ -326,10 +335,15 @@ function installedWorkbenchPlugin(root) {
 
 /**
  * Linux: every socket in this network namespace with its remote address (IPv4 and IPv6, TCP and UDP), as /proc/net
- * gives it (hex). Windows (no namespace of its own): the TCP connections and UDP endpoints the given processes own,
+ * gives it (hex). Windows and macOS (no private namespace): the TCP connections and UDP endpoints the given processes own,
  * with their addresses as text (`plain`).
  */
 function sockets(pids) {
+  if (MAC) {
+    const lsof = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', [...pids].join(','), '-iTCP', '-iUDP', '-F', 'pfPn'], { encoding: 'utf8' })
+    if (lsof.status !== 0) throw new Error('failed to list macOS app sockets')
+    return macSockets(lsof.stdout)
+  }
   if (WINDOWS) {
     const owned = powershellJson("$rows = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Select-Object @{n='file';e={'tcp'}},LocalAddress,LocalPort,RemoteAddress,RemotePort,@{n='state';e={[string]$_.State}},OwningProcess) + @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Select-Object @{n='file';e={'udp'}},LocalAddress,LocalPort,@{n='RemoteAddress';e={''}},@{n='RemotePort';e={0}},@{n='state';e={''}},OwningProcess); $rows")
       .filter(row => pids.has(row.OwningProcess))
@@ -514,19 +528,20 @@ try {
   check('no update feed, so no update-channel bridge (no channel row, toast or nightly unlock)', bridge.updates === 'object' && bridge.channels === 'undefined', bridge)
 
   // The Host runs with the supervisor's environment, not the parent's or the login shell's.
-  const all = processes()
-  const host = all.find(row => row.cmdline.some(part => part.includes('dsh-desktop-host')) && (WINDOWS || row.environ.DSH_HOME !== undefined))
+  const snapshot = processes()
+  const descendants = MAC ? treeOf(snapshot, child.pid) : undefined
+  const all = MAC ? snapshot.filter(row => descendants.has(row.pid)) : snapshot
+  const host = all.find(row => row.cmdline.some(part => part.includes('dsh-desktop-host')) && (NATIVE || row.environ.DSH_HOME !== undefined))
   const supervisor = all.find(row => row.cmdline.some(part => part.endsWith('oso_launcher.py')) && row.cmdline.includes('--desktop-supervisor'))
   observations.supervisor = supervisor?.cmdline
   check('supervisor runs the bundled launcher isolated (-I -B)', supervisor !== undefined && supervisor.cmdline.includes('-I') && supervisor.cmdline.includes('-B'), supervisor?.cmdline)
-  if (WINDOWS) {
-    // Windows gives no other process's environment (there is no /proc): the supervisor's and the Host's are checked on
-    // Linux, and the desktop tests run the real supervisor on Windows (docs/ci.md).
+  if (NATIVE) {
+    // The Linux smoke reads /proc. Never put the runner user's process environments in the evidence.
     observations.host = host === undefined ? undefined : { cmdline: host.cmdline.slice(0, 4) }
     for (const name of ['supervisor inherits no OSO_* variable from the parent', 'supervisor\'s OSO_LANG is the app\'s own language',
       'the parent\'s OSO_ROOT and OSO_DATA_DIR reach neither the supervisor nor the Host', 'Host DSH_HOME, CLAUDE_CONFIG_DIR, CODEX_HOME are the app\'s',
       'Host has no parent PYTHONPATH or PYTHONHOME', 'Host overlays (the desktop layer, not LAN-only)']) {
-      notChecked(name, 'Windows exposes no other process\'s environment')
+      notChecked(name, 'the smoke reads child environments only on Linux')
     }
   } else {
     observations.host = host === undefined ? undefined : { cmdline: host.cmdline.slice(0, 4), DSH_HOME: host.environ.DSH_HOME, DSH_AGENTS_HOME: host.environ.DSH_AGENTS_HOME,
@@ -630,7 +645,7 @@ try {
       const baseline = await dialogs.count()
       const nav = dialogs.last().getByText(PRESETS_NAV[locale], { exact: true }).first()
       await main.bringToFront()
-      await main.keyboard.press('Control+Comma')
+      await main.keyboard.press(MAC ? 'Meta+Comma' : 'Control+Comma')
       seen.openedWith = 'Mod+,'
       if (!await nav.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true, () => false)) {
         await main.keyboard.press('Escape').catch(() => undefined)
@@ -738,21 +753,21 @@ try {
   check('proxy control: a session told to proxy loopback (<-loopback>) sends the Viewer URL to its recorder (an empty loopback record proves something)',
     controlLoopback.length > 0, { recorded: [...new Set(controlLoopback)] })
 
-  // Sockets of this namespace (Windows: of the app's processes) while the app is fully up.
-  const appTree = WINDOWS ? (() => {
+  // Sockets of this namespace (Windows and macOS: of the app's processes) while the app is fully up.
+  const appTree = NATIVE ? (() => {
     const rows = processes()
     const tree = treeOf(rows, child.pid)
     return rows.filter(row => tree.has(row.pid)).map(row => ({ pid: row.pid, cmdline: row.cmdline.join(' ') }))
   })() : undefined
   const open = sockets(new Set(appTree?.map(row => row.pid) ?? []))
   observations.sockets = open
-  check(WINDOWS ? 'every socket the app\'s processes own is loopback' : 'every socket in the namespace is loopback',
-    (!WINDOWS || open.length > 0) && open.every(row => loopbackOrUnset(row.local, row.plain) && loopbackOrUnset(row.remote, row.plain)),
+  check(NATIVE ? 'every socket the app\'s processes own is loopback' : 'every socket in the namespace is loopback',
+    (!NATIVE || open.length > 0) && open.every(row => loopbackOrUnset(row.local, row.plain) && loopbackOrUnset(row.remote, row.plain)),
     open.filter(row => !(loopbackOrUnset(row.local, row.plain) && loopbackOrUnset(row.remote, row.plain))))
 
   // Quit like a user: the app stops the Host and closes the supervisor's stdin; nothing it started may remain.
-  const running = processes().filter(row => row.pid !== process.pid && row.cmdline.length > 0)
-  observations.processesBeforeQuit = running.map(row => row.cmdline.slice(0, 3).join(' '))
+  observations.processesBeforeQuit = MAC ? appTree.map(row => row.pid)
+    : processes().filter(row => row.pid !== process.pid && row.cmdline.length > 0).map(row => row.cmdline.slice(0, 3).join(' '))
   await inspector.evaluate(`(() => { const { app } = require('electron'); setTimeout(() => app.quit(), 100); return true })()`)
   inspector.close()
   inspector = undefined
@@ -762,15 +777,15 @@ try {
   check('app exits after quit', result !== undefined, result)
   await sleep(3000)
   // The sandbox (bwrap, xvfb-run, the shell) and this driver are ancestors of the driver, not processes the app started.
-  // Windows: the app's own process tree as it was before quit, and anything that runs from the app's folder.
+  // Windows and macOS: the app's own process tree as it was before quit, and anything that runs from the app's folder.
   const now = processes()
   const parentOf = pid => now.find(row => row.pid === pid)?.ppid ?? 0
   const driverAncestors = new Set()
   for (let pid = process.pid; pid > 0 && !driverAncestors.has(pid); pid = parentOf(pid)) driverAncestors.add(pid)
   const leftovers = now.filter(row => !driverAncestors.has(row.pid)
-    && (row.cmdline.some(part => part.includes(values.app) || part.includes('oso_launcher') || part.includes('dsh-desktop-host') || (!WINDOWS && part.includes('kit')))
+    && ((MAC ? row.command.includes(values.app) : row.cmdline.some(part => part.includes(values.app) || part.includes('oso_launcher') || part.includes('dsh-desktop-host') || (!WINDOWS && part.includes('kit'))))
       || (appTree ?? []).some(entry => entry.pid === row.pid && entry.cmdline === row.cmdline.join(' '))))
-  observations.leftovers = leftovers.map(row => row.cmdline.join(' '))
+  observations.leftovers = leftovers.map(row => MAC ? row.pid : row.cmdline.join(' '))
   check('no process the app started survives quit (supervisor, Viewer, Host)', leftovers.length === 0, observations.leftovers)
 
   // The proxy verdict over the whole run: nothing for loopback reached the app's proxy (the Viewer document, its
