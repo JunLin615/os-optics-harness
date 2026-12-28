@@ -17,6 +17,7 @@ export type Row = { [key: string]: any }
 type Options = { trial?: string; resume?: string; lan?: boolean; stdin?: boolean; plain?: boolean; legacy?: boolean
   /** A run manifest file for `OS_OPTICS_RUN_MANIFEST`. */
   manifest?: string
+  history?: string
   /** Gets the started process, so a test can end it. */
   started?: (proc: ChildProcess) => void }
 
@@ -45,12 +46,12 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text,
     ...(WINDOWS ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
       LOCALAPPDATA: join(root, 'local'), APPDATA: join(root, 'appdata') } : {}),
   }
-  async function run(task: string, { trial, resume, lan, stdin, plain, legacy, manifest, started }: Options = {}) {
+  async function run(task: string, { trial, resume, lan, stdin, plain, legacy, manifest, history, started }: Options = {}) {
     const before = mock.requests().length
     const patches = compositionOverlays(['common', ...legacy ? [] : ['headless'], ...lan ? ['lanOnly'] : []])
     const args = [DSH_BIN, '--profile', 'headless', ...patches.flatMap((p: string) => ['--patch', p]),
       ...plain ? [] : ['--json'], ...resume ? ['--session-id', resume] : [], stdin ? '-' : task]
-    const env = { ...base, OS_OPTICS_FAREMA: trial, OS_OPTICS_RUN_MANIFEST: manifest }
+    const env = { ...base, OS_OPTICS_FAREMA: trial, OS_OPTICS_RUN_MANIFEST: manifest, OS_OPTICS_RUN_HISTORY: history }
     const proc = spawn(process.execPath, args, { cwd: workspace, env, timeout: 120_000 })
     started?.(proc)
     let stdout = ''

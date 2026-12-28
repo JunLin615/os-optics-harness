@@ -62,7 +62,7 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {},
   writeFileSync(file, JSON.stringify(manifest))
   return {
     ...setup, file,
-    async start(task: string, options: { trial?: string; resume?: string } = {}) {
+    async start(task: string, options: { trial?: string; resume?: string; history?: string } = {}) {
       const result = await setup.run(task, { ...options, manifest: file })
       const log: RunEvent[] = existsSync(events) ? readJsonl(events) : []
       const line = /OS Optics managed run: (\{.*\})/.exec(result.stderr)?.[1]
@@ -74,6 +74,73 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {},
     },
   }
 }
+
+for (const long of [false, true]) test('a settled history enters the first native request ' + (long ? 'after pruning' : 'unchanged'), async t => {
+  const { root, start, mock } = await managed(t, { arm: 'B0' })
+  mock.limitContext(128_000, 'context')
+  mock.script({ lead: { steps: [], final: 'The next decision.' } })
+  const history = join(root, 'history.json')
+  const task = 'Inspect the evidence.'
+  const messages = [
+    { role: 'user', text: task },
+    { role: 'assistant', text: 'Inspect the evidence.', calls: [{ id: 'prior-1', name: 'read', arguments: { file_path: 'prior.json' } }] },
+    { role: 'tool', id: 'prior-1', name: 'read', text: 'prior result ' + (long ? 'x'.repeat(300000) : 'ready') },
+    { role: 'assistant', calls: [{ id: 'prior-2', name: 'read', arguments: { file_path: 'next.json' } }] },
+    { role: 'tool', id: 'prior-2', name: 'read', text: 'last result ' + (long ? 'x'.repeat(100) : 'ready') },
+  ]
+  writeFileSync(history, JSON.stringify({ schema: 'os-optics.run-history.v1', messages }))
+  const run = await start(task, { history })
+  run.ok()
+  assert.equal(run.requests.length, 1)
+  assert.equal(run.events.at(-1)?.text, 'The next decision.')
+  assert.equal(run.trace.filter(row => row.type === 'user/message' && row.data.source.kind === 'user').length, 1)
+  assert.equal(run.trace.filter(row => row.type === 'tool/call').length, 0)
+  assert.equal(run.trace.filter(row => row.type === 'compaction/prune').length, Number(long), run.diagnostic)
+  assert.deepEqual(run.of('job'), [])
+  const initial = run.of('history-loaded')[0].args
+  const first = run.of('call-input')[0].args
+  assert.equal(first.purpose, 'conversation')
+  assert.equal(initial.messages, 5)
+  assert.ok(initial.estimated_tokens > 0)
+  if (long) assert.deepEqual(run.trace.find(row => row.type === 'compaction/prune')?.data.shadowedSeqs, [initial.seqs[2]])
+  for (const [index, id] of initial.ids.entries()) {
+    const at = first.ids.indexOf(id)
+    assert.ok(at >= 0)
+    assert.equal(initial.digests[index] === first.digests[at], !(long && index === 2))
+  }
+  assert.ok(!JSON.stringify(run.log).includes('prior.json'))
+  consistent(run.log)
+})
+
+test('a settled history can trigger a native summary before the first live decision', async t => {
+  const { root, start, mock } = await managed(t, { arm: 'B0' })
+  mock.limitContext(128_000, 'context')
+  mock.script({ lead: { steps: [], final: 'The next decision.' } })
+  const history = join(root, 'history.json')
+  const task = 'Inspect the evidence.'
+  const messages = [{ role: 'user', text: task }, ...Array.from({ length: 36 }, (_, index) => {
+    const id = 'prior-' + index
+    return [
+      { role: 'assistant', calls: [{ id, name: 'read', arguments: { file_path: 'prior.json' } }] },
+      { role: 'tool', id, name: 'read', text: 'x'.repeat(8000) },
+    ]
+  }).flat()]
+  writeFileSync(history, JSON.stringify({ schema: 'os-optics.run-history.v1', messages }))
+  const run = await start(task, { history })
+  run.ok()
+  assert.deepEqual(run.of('call-input').map(row => row.args.purpose), ['compaction', 'conversation'], run.diagnostic)
+  assert.equal(run.trace.filter(row => row.type === 'compaction/summary').length, 1)
+  assert.equal(run.trace.filter(row => row.type === 'compaction/prune').length, 0)
+  const loaded = run.of('history-loaded')[0].args
+  const next = run.of('call-input')[1].args
+  assert.equal(next.ids.includes(loaded.ids[0]), false)
+  assert.equal(next.ids.includes(loaded.ids.at(-1)), true)
+  const checkpoint = run.trace.find(row => row.type === 'user/message' && row.surfaceOp?.op === 'replace')
+  assert.ok(next.ids.includes(checkpoint?.data.id))
+  assert.equal(run.report?.calls, 2)
+  assert.equal(run.report?.spent_us, 0)
+  consistent(run.log)
+})
 
 /** Every ledger-relevant rule that must hold for any managed run. */
 function consistent(log: readonly RunEvent[]): void {

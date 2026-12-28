@@ -157,6 +157,44 @@ node os-optics-run-host.mjs reconcile LOCAL_STREAM NUMERICAL_STATE [--export FOL
 nothing twice and ends with 1 when the ledger stays open, for example because a job has no final receipt. It invents none.
 The commands of the reader above work with this file too.
 
+## A managed root with prior visible work
+
+An external driver can set `OS_OPTICS_RUN_HISTORY` to an absolute path outside the workspace in addition to the run
+manifest. The private UTF-8 file below starts a new root with a completed exchange on the native session surface.
+Send the identical brief as the command's task. The launcher checks it and stores the brief once. The first new
+step uses the runtime's usual context and tool catalog, with no user message asking the agent to continue.
+
+```json
+{"schema":"os-optics.run-history.v1","messages":[
+  {"role":"user","text":"Inspect the evidence."},
+  {"role":"assistant","text":"Read the result.","calls":[{"id":"r1","name":"read","arguments":{"file_path":"prior.json"}}]},
+  {"role":"tool","id":"r1","name":"read","text":"Three readings."}
+]}
+```
+
+After the brief, repeat an assistant entry with optional visible text and one or more calls, then one result per
+call in order. IDs are unique, names and IDs must match and arguments must be objects. A failed result can add
+`"is_error":true`. The driver supplies public, sanitized text and arguments. The importer accepts no additional
+fields, hidden blocks, permissions, provider state or ledger events. It removes the path from the environment.
+Historical tools do not execute. No child inherits this history automatically. A host must keep the profile, source
+history and run records private, isolate each workspace, and supply separate approved review evidence. Loading a
+message confers no authority and proves no measurement.
+
+- `history-loaded` gives the file SHA-256, initial token estimate when available, message count and parallel
+  `seqs`, `ids` and `digests` in order. These session sequence numbers identify the imported surface nodes.
+- For this mode `call-input` records the ordered IDs (null if absent) and digests at each gated model attempt,
+  including summaries. Each digest covers canonical JSON of the message's role and content. It can change when
+  a tool result is shortened in place. A call records the adapter input. Provider-side delivery remains unknown.
+- Match a session's `compaction.shadowed_seqs` to the seed and check the following call's IDs. `model-context`
+  records the advertised context window. A prune can happen without a summary. Check `call-route` and
+  `call-outcome` for summary attempts, errors and retries, and the session events for actual replacements.
+
+After `npm ci` and `npm run build` in the plugin, run
+`node --test --test-name-pattern "settled history" test/integration/team-control.test.ts`.
+Under the same 128000-token loopback model setting, a short exchange survives, one long tool result is pruned,
+and 36 shorter results trigger one native summary before the live decision. The summary takes a model slot and
+no optical job. These are synthetic fixtures. Keep the runtime policy unchanged for comparisons.
+
 ## What a record contains
 
 The local stream keeps visible messages, tool inputs and tool outputs. Known credential formats, model reasoning

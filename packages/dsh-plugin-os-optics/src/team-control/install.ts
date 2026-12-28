@@ -17,6 +17,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-token-meter'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type {} from '@deepseek-ai/dsh-user-approval'
@@ -34,6 +35,7 @@ import { parseManifest, RUN_ENV, RunControlError, type DeliveryProvider, type Nu
 import { isReviewPrompt, NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type JobTicket, type Outbound } from './controller.ts'
 import { inspectionRefusal, kitUse, launches, portfolioRefusal, shellRefusal, type Refusal } from './shell-rules.ts'
 import { teamTools, toolNames } from './tools.ts'
+import { messageRefs, type RunHistory } from './history.ts'
 
 /** What a plugin of the same profile can connect to while a managed run is on. */
 export interface RunControlService {
@@ -209,7 +211,7 @@ export interface RunControl {
   /** Get the connected providers ready and issue the delivery. A rejection refuses the run before any model call. */
   prepare(agent: Agent, task: string): Promise<void>
   /** Report time zero and start the wall clock. Call it right before the assignment enters the conversation. */
-  begin(task: string): void
+  begin(task: string, history?: RunHistory): void
   /** The conversation is quiet: report its closing answer and the end state. */
   finish(failed: boolean, answer?: string): Promise<RunReport>
 }
@@ -521,8 +523,13 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
       if (bound?.dir === undefined) throw new RunControlError('DELIVERY_UNAVAILABLE', 'no requirement could be registered for the delivery')
       return { instance: agent.id, brief: task, folder: bound.dir, environment: shellEnv.collect({ agent } as unknown as ToolExecution) }
     }),
-    begin(task) {
+    begin(task, history) {
       controller.commission(task)
+      if (history) {
+        const { provider, model, reasoningEffort } = history.selection
+        const estimated_tokens = root?.ctx.get('tokenMeter')?.measure(root.session).totalTokens ?? null
+        controller.historyLoaded({ ...history.receipt, estimated_tokens }, { provider, model, effort: reasoningEffort ?? null })
+      }
       armWallClock(performance.now() + manifest.wall_limit_us / 1000)
     },
     async finish(failed, answer) {
@@ -564,6 +571,7 @@ async function* gated(controller: RunController, options: GenerateOptions, next:
       provider: options.provider, model: options.model, effort: options.reasoningEffort ?? null, purpose: options.purpose ?? 'conversation',
     }, options.signal)
     if (controller.isReviewer(call.instance)) call.sends(outbound(options))
+    controller.callInput(call, () => ({ purpose: options.purpose ?? 'conversation', ...messageRefs(options.messages) }))
   } catch (error) {
     call?.end(error instanceof RunControlError ? error.code : 'refused')
     yield failed(error)

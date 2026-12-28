@@ -106,6 +106,7 @@ test('retry, queue, compression, child and artifact records keep identity withou
     ['llm/retry-started', { turn: 1, step: 1, retryId: 'r1', retry: 1 }],
     answer([{ type: 'tool-call' }]), call('c1', 'subagent', { prompt: 'Read the facts.' }), ['subagent/catalog', { childId: 'child-1', mode: 'fresh', name: 'second' }],
     ['agent/inbox/spliced', { target: 'step', inserted: [{ id: 'u-late' }], removedCount: 0 }],
+    ['request/context', { provider: 'mock', model: 'fixture', contextWindow: 128000 }],
     ['compaction/end', { turn: 1, compactionId: 'k1', shadowedSeqs: [1, 2], shadowedTokenCount: 900 }],
     ['user/message', { id: 'u-late', content: [{ type: 'text', text: 'A finding.' }], source: { kind: 'subagent', senderSessionId: 'child-1' } }],
     ['deliverables/presented', { callId: 'c1', files: [{ path: 'report.md' }] }],
@@ -114,6 +115,8 @@ test('retry, queue, compression, child and artifact records keep identity withou
   assert.equal(of('model-response')[0]!.args.requested_model, 'm-1')
   assert.deepEqual(of('child-registered')[0]!.causes, [of('tool-call')[0]!.source_id])
   assert.equal(of('compaction')[0]!.args.replaced_events, 2)
+  assert.deepEqual(of('compaction')[0]!.args.shadowed_seqs, [1, 2])
+  assert.equal(of('model-context')[0]!.args.context_window, 128000)
   // Queued at one instant, delivered at another. Neither is measured by a replay.
   const late = of('message').at(-1)!
   assert.ok(late.times.generated_us! < late.times.delivered_us!)
