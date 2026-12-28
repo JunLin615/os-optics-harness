@@ -18,7 +18,7 @@ import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } fr
 import { createServer, isIP } from 'node:net'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { macProcesses, macSockets } from './macos.mjs'
+import { macProcesses, appSockets } from './macos.mjs'
 import { chromium } from 'playwright-core'
 
 const { values } = parseArgs({ options: {
@@ -339,11 +339,7 @@ function installedWorkbenchPlugin(root) {
  * with their addresses as text (`plain`).
  */
 function sockets(pids) {
-  if (MAC) {
-    const lsof = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', [...pids].join(','), '-iTCP', '-iUDP', '-F', 'pfPn'], { encoding: 'utf8' })
-    if (lsof.status !== 0) throw new Error('failed to list macOS app sockets')
-    return macSockets(lsof.stdout)
-  }
+  if (MAC) return appSockets(pids)
   if (WINDOWS) {
     const owned = powershellJson("$rows = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Select-Object @{n='file';e={'tcp'}},LocalAddress,LocalPort,RemoteAddress,RemotePort,@{n='state';e={[string]$_.State}},OwningProcess) + @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Select-Object @{n='file';e={'udp'}},LocalAddress,LocalPort,@{n='RemoteAddress';e={''}},@{n='RemotePort';e={0}},@{n='state';e={''}},OwningProcess); $rows")
       .filter(row => pids.has(row.OwningProcess))

@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+
 /** The macOS runner has no /proc. Keep ps output local and record only the app's processes.
  * ps prints one command string, not argv. Keep it intact for paths with spaces and split only to find flags. */
 export function macProcesses(output) {
@@ -36,4 +38,10 @@ export function macSockets(output) {
     } else throw new Error('unexpected lsof socket row')
   }
   return rows
+}
+
+// Separate -iTCP and -iUDP selectors can return status 1 when the app has only TCP listeners.
+export function appSockets(pids, executable = '/usr/sbin/lsof') {
+  if (!pids.size) throw new Error('no macOS app processes')
+  return macSockets(execFileSync(executable, ['-nP', '-a', '-p', [...pids].join(','), '-i', '-F', 'pfPn'], { encoding: 'utf8' }))
 }

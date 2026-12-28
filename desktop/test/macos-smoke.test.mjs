@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { existsSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { test } from 'node:test'
-import { macProcesses, macSockets } from '../smoke/macos.mjs'
+import { macProcesses, macSockets, appSockets } from '../smoke/macos.mjs'
 
 test('macOS smoke retains the bundle path with spaces and finds launcher flags', () => {
   const launcher = '/Users/runner/Applications/OS Optics.app/Contents/Resources/payload/oso_launcher.py'
@@ -26,4 +29,14 @@ test('macOS smoke keeps listeners, IPv6, UDP and outside peers for the loopback 
   ])
   assert.throws(() => macSockets('p123\nf3\nPTCP\nn127.0.0.1:80->malformed\n'))
   assert.throws(() => macSockets('n127.0.0.1:80\n'))
+})
+
+const lsof = process.platform === 'darwin' ? '/usr/sbin/lsof' : '/usr/bin/lsof'
+test('lsof reports a TCP-only app without requiring any UDP sockets', { skip: !existsSync(lsof) }, async t => {
+  const server = createServer()
+  t.after(() => server.close())
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const rows = appSockets(new Set([process.pid]), lsof)
+  assert.ok(rows.some(row => row.pid === process.pid && row.file === 'tcp' && row.local === '127.0.0.1'))
 })
