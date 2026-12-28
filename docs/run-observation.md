@@ -143,8 +143,11 @@ the Kit refuses ends the run before its first model call. The plugin needs no en
 - **Report.** The run report with `numerical` and `delivery`. `delivery.state` is `settled` when the ledger has ended, has no open
   work and agrees with the recorded run, `different` with the facts in `membership.differences` or the event in `refused`, `open` with the reason,
   `interrupted` when the run did not reach its end, or `refused` when no delivery was issued.
-  `delivery.organization` has the ledger's `arm` and who enforces the rights of the team: the `ledger`, or for a team with an
-  assignment the `host`, because the Kit has no rights that narrow.
+  `delivery.organization` names the ledger's `arm` and reports `ledger` when the ledger enforces the assignment.
+  For a team using an older Kit without assignment support, it reports `host` and the ledger uses `Full`.
+  Only a ledger with an explicit assignment receives secretary record digests and team job attribution. Each attributed job
+  identifies the originating call or decision and, when unique, its input design digest. The operation describes the requested
+  command. Scripts remain `other` and searches with internal evaluations are `mixed`. A single receipt cannot split those costs.
 
 After the run, or after its host was interrupted:
 

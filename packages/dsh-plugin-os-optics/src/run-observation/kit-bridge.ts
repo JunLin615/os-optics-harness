@@ -10,6 +10,7 @@ import { RunState, boundaryFlags, classifyBoundary, type BoundaryResult } from '
 
 /** Fields of each ledger event the bridge may propose. Everything else an observation carries stays in the stream. */
 const FIELDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  record: ['kind', 'sha256'],
   assign: ['post', 'previous', 'instance'], delegate: ['task_id', 'post'], reassign: ['task_id', 'post'], 'finish-task': ['task_id'],
   'call-start': ['call', 'model', 'started_us', 'task_id', 'inputs'], 'call-end': ['call', 'ended_us', 'provider_us'],
   decision: ['decision', 'task_id', 'call'], observe: ['task_id', 'call'], job: ['job', 'kind', 'input_sha256', 'task_id', 'revises', 'call'],
@@ -65,6 +66,8 @@ export interface Plan {
 }
 
 export interface PlanOptions {
+  /** The issue event carries the assignment, so the Kit accepts secretary records and job attribution. */
+  readonly assigned?: boolean
   /** Jobs the ledger already holds, for example those a designer issued with the Kit, those dispatched again, and calls. */
   readonly ledgerJobs?: Iterable<string>
   readonly ledgerRetries?: Iterable<string>
@@ -128,6 +131,7 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
     // After the stop the ledger takes no boundary. Evidence that the scheduler drained is its `settle`.
     if (action === 'boundary' && stopped && open.pending === false && !reconciled && state.reconciled) action = 'settle'
     if (!FIELDS[action] && !MEMBERSHIP.has(action)) continue
+    if (action === 'record' && !options.assigned) continue
     const hold = (reason: string): void => { withheld.push({ source_id, action, reason }) }
     // After the stop the ledger takes no more work, so nothing can wait for it.
     const lack = (reason: string): void => {
@@ -158,6 +162,7 @@ export function planSubmissions(run: ReadStream, options: PlanOptions = {}): Pla
       if (causes.length === 0) { hold('CAUSE_MISSING'); continue }
     }
     if (action === 'job') {
+      if (options.assigned && isObject(args.attribution)) data.attribution = args.attribution
       causes = causes.filter(id => kindOf(id) === 'decision')
       if (causes.length !== 1) {
         if (jobs.has(String(data.job))) hold('DECISION_MISSING')
@@ -330,7 +335,10 @@ export function reconcile(plan: Plan, ledger: unknown): Reconciliation {
     if (key !== undefined) {
       const event = accepted.find(item => item.action === submission.action && item.args[key] === submission.data[key])
       if (!event) continue
-      if (event.args.input_sha256 !== submission.data.input_sha256) throw new ObservationError('LEDGER_DIVERGED', `the ledger's job is not ${submission.source_id}`)
+      if (event.args.input_sha256 !== submission.data.input_sha256 || (submission.action === 'job'
+          && canonical(event.args.attribution ?? null) !== canonical(submission.data.attribution ?? null))) {
+        throw new ObservationError('LEDGER_DIVERGED', `the ledger's job is not ${submission.source_id}`)
+      }
       committed.set(submission.source_id, event.id)
     } else if (submission.authority === 'host') {
       if (submission.action !== 'settle') passSettle()
@@ -401,7 +409,9 @@ export function nextSubmission({ pending, committed, causesOf, ledgerRunId, wait
 export function ledgerWork(ledger: unknown): PlanOptions {
   const { events } = checkLedger(ledger).document
   const named = (action: string, key: string): string[] => events.filter(event => event.accepted && event.action === action).map(event => String(event.args[key]))
-  return { ledgerJobs: named('job', 'job'), ledgerRetries: named('retry', 'job'), ledgerCalls: named('call-start', 'call') }
+  const config = events[0]!.args.config
+  return { assigned: isObject(config) && config.assignment !== undefined,
+    ledgerJobs: named('job', 'job'), ledgerRetries: named('retry', 'job'), ledgerCalls: named('call-start', 'call') }
 }
 
 export interface CutReference {

@@ -43,8 +43,7 @@ export interface LedgerSummary {
   readonly refused?: { readonly action: string; readonly code: string }
   readonly membership: MembershipReference
   /**
-   * The Kit's name for the rights in the ledger. In a team with an assignment the ledger allows its lead more than the assignment
-   * does, and `enforced_by` says that this runtime refuses the difference before it reaches the ledger.
+   * The ledger's actual arm. With an older Kit, only the host enforces a team's explicit assignment.
    */
   readonly organization: { readonly arm: string; readonly enforced_by: 'ledger' | 'host' }
   /** Reported events that the ledger does not take, by reason. */
@@ -57,9 +56,6 @@ const CUTS = [50, 100]
 const DEBOUNCE_MS = 5
 /** A counter of a job that still runs. The next event of any other kind takes the latest one along. */
 const isLive = (record: StreamRecord | undefined): boolean => record?.type === 'event' && record.action === 'receipt' && record.args.status === 'running'
-/** The Kit knows three fixed organizations. Only `Full` takes the posts of an assignment and follows its other choices. */
-export const ledgerArm = ({ arm, assignment }: Pick<RunManifest, 'arm' | 'assignment'>): RunManifest['arm'] =>
-  assignment === undefined || assignment.roster === 'single' ? arm : 'Full'
 const seconds = (us: number): string => `${us / 1e6} s`
 
 export class LedgerWriter {
@@ -126,13 +122,13 @@ export class LedgerWriter {
     const membership = membershipReference(view, report(foldStream(run)), run.header.budget_us)
     const events = this.read().events
     const { settled } = workOf(events.filter(event => event.accepted))
-    const { arm } = events[0]!.args.config as { arm: string }
+    const { arm, assignment } = events[0]!.args.config as { arm: string; assignment?: unknown }
     const chosen = run.records.some(record => record.type === 'event' && record.action === 'run-start' && record.args.assignment !== undefined)
     const open = this.blocked ?? (settled ? undefined : { reason: 'STOP_MISSING', at: membership.head })
     return { ledger: this.place.ledger, run_id: membership.ledger_run_id, head: membership.head, stop: view.stop,
       state: open !== undefined ? 'open' : membership.differences.length > 0 || this.refused !== undefined ? 'different' : 'settled',
       ...open === undefined ? {} : { open }, ...this.refused === undefined ? {} : { refused: this.refused },
-      organization: { arm, enforced_by: chosen && arm !== 'B0' ? 'host' : 'ledger' }, membership, withheld: this.withheld }
+      organization: { arm, enforced_by: chosen && !assignment && arm !== 'B0' ? 'host' : 'ledger' }, membership, withheld: this.withheld }
   }
 
   async export(folder: string): Promise<NonNullable<LedgerSummary['export']>> {
@@ -173,11 +169,11 @@ export class KitLedger implements DeliveryProvider, ReviewPacketProvider {
 
   async issue({ instance, brief, folder, environment }: DeliveryStart): Promise<void> {
     const { python, seed } = this.config
-    const { task, meter, capacity, budget_us, wall_limit_us, physical_cores } = this.manifest
+    const { task, meter, arm, assignment, capacity, budget_us, wall_limit_us, physical_cores } = this.manifest
     const constraints = this.config.constraints ?? `At most ${capacity} designs, ${seconds(budget_us)} of optical CPU time, ${seconds(wall_limit_us)} of time and ${physical_cores} CPU cores.`
     this.bridge = await Bridge.start('ledger', python, { cwd: folder, environment })
     const { path } = await this.bridge.call<{ path: string }>('issue', { instance, seed,
-      config: { task, arm: ledgerArm(this.manifest), meter, capacity, budget_us, host: HOST_ACTOR, public: { brief, constraints } } })
+      config: { task, arm, assignment, meter, capacity, budget_us, host: HOST_ACTOR, public: { brief, constraints } } })
     const place = { python, folder, environment, ledger: path, owner: instance }
     this.remember(place)
     this.writer = new LedgerWriter(this.bridge, place, this.stream)

@@ -102,6 +102,24 @@ interface Track {
 export interface JobTicket { readonly instance: string; /** Absent for the owner's own work. */ readonly task?: { readonly id: string } }
 export type JobInput = Pick<NumericalRequest, 'kind' | 'input_sha256' | 'input_document' | 'inputs' | 'environment' | 'argv' | 'launch' | 'cwd'>
   & { readonly source?: Pick<DiagnosticArgs['job-source'], 'call' | 'launched' | 'designs'> }
+
+/** Only a directly named operation gets an exclusive charge. Never infer it from a script name or the team's job label. */
+export function jobOperation(argv: readonly string[]): string {
+  const [program, command, subcommand] = argv
+  if (argv.some(word => ['--plan-only', '--verify-seed', '--describe', '--help', '-h'].includes(word))) return 'other'
+  if (program === 'os-optics' && command === 'project' && subcommand === 'evaluate') return 'nominal'
+  if (program !== 'os-optics-kit') return 'other'
+  if (command === 'dfx' && subcommand === 'check') return 'dfx'
+  if (command === 'tolerance') {
+    if (argv.includes('--draw-only')) return 'tolerance-sampling'
+    return argv.includes('--replay-samples') ? 'tolerance-evaluation' : 'mixed'
+  }
+  if (command === 'edit') return 'edit'
+  if (command === 'study' && subcommand === 'imaging' && argv[3] === 'evaluate') return 'nominal'
+  // A search can include tolerance and other internal evaluations. Its receipt cannot partition their costs.
+  if (command === 'optimize' || command === 'sweep') return 'mixed'
+  return 'other'
+}
 interface Judgment { readonly stage: Stage; readonly verdict: Verdict; readonly finding: string }
 interface Review {
   readonly id: string
@@ -992,6 +1010,11 @@ export class RunController {
     const id = this.next('job-')
     const event = this.emit('job', {
       job: id, kind: input.kind, input_sha256: input.input_sha256, ...(task === undefined ? {} : { task_id: task.id }),
+      ...this.manifest.assignment === undefined || !input.source ? {} : { attribution: {
+        action: input.source.call && TOKEN.test(input.source.call) ? input.source.call : cause,
+        origin: 'team' as const, operation: jobOperation(input.argv),
+        ...input.source.designs.length === 1 ? { design_sha256: input.source.designs[0] } : {},
+      } },
     }, { actor, causes: [cause] })
     if (input.source !== undefined) this.emit('job-source', { job: id, origin: 'team', ...input.source }, { actor, causes: [event] })
     const job: Job = { id, kind: input.kind, event, task: task?.id, terminal: false, charged: 0, started: false, withdrawn: new AbortController() }

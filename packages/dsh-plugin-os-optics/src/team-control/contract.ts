@@ -174,7 +174,8 @@ export interface LedgerArgs {
    */
   observe: { call: string }
   decision: { decision: string; task_id?: string }
-  job: { job: string; kind: JobKind; input_sha256: string; task_id?: string }
+  job: { job: string; kind: JobKind; input_sha256: string; task_id?: string
+         attribution?: { action: string; origin: 'team'; operation: string; design_sha256?: string } }
   cancel: { job: string }
   retry: { job: string }
   receipt: Receipt
