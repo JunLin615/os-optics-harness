@@ -63,11 +63,12 @@ test('the header shows the Kit setting and saves a change in the Kit file, keepi
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).design_mode, 'user-directed')
 
     // `os-optics-kit mode set autonomous` from a shell: the header follows on its next read.
-    writeFileSync(file, JSON.stringify({ schema: 'os-optics-kit.settings', schema_version: 1, design_mode: 'autonomous', other: 1 }))
+    writeFileSync(file, JSON.stringify({ schema: 'os-optics-kit.settings', schema_version: 1, design_mode: 'autonomous', lens_guidance: 'off', other: 1 }))
     await until(() => view.getSnapshot().mode === 'autonomous')
     bound.set('user-directed')
     await until(() => JSON.parse(readFileSync(file, 'utf8')).design_mode === 'user-directed')
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).other, 1, 'other keys are kept')
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).lens_guidance, 'off')
   } finally {
     bound.dispose()
     rmSync(dir, { recursive: true, force: true })

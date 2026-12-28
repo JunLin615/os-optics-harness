@@ -14,7 +14,7 @@ const FILE_PROGRAMS: ReadonlySet<string> = new Set(['basename', 'cat', 'cd', 'cm
   'readlink', 'realpath', 'rg', 'rm', 'rmdir', 'sed', 'sha256sum', 'sort', 'stat', 'tail', 'tee', 'test', '[', '[[', 'read', 'touch', 'tr', 'tree',
   'true', 'uniq', 'wc', 'which', ':', 'sleep', 'exit', 'set', 'export', 'break', 'chmod', 'continue', 'local', 'return', 'shift', 'type', 'unset', 'wait',
   'md5sum', 'nl', 'seq', 'tac'])
-/** Kit commands that keep or read records and compute no optics. `node` and `cases` have rules of their own. */
+/** Kit commands that keep or read records and compute no optics. `node`, `cases` and `materials` have rules of their own. */
 const KIT_RECORDS: ReadonlySet<string> = new Set(['mode', 'team', 'requirement', 'skills', 'summary', 'compare', 'help', '--help', '-h', '--version', '-V'])
 /** `verify` re-reads and validates stored designs. `reproduce` runs the Engine, so it needs a numerical job. */
 const KIT_NODE: ReadonlySet<string> = new Set(Object.keys(KIT_COMMANDS.node).filter(name => name !== 'reproduce'))
@@ -592,6 +592,13 @@ function portfolioRule(words: readonly string[], owner: boolean): Refusal | unde
 function kitRecords(args: readonly string[]): boolean {
   const [command, ...rest] = args
   if (command === undefined || KIT_RECORDS.has(command)) return true
+  // --nm filters declared bands. With --id it evaluates refractive indices and needs a numerical job.
+  if (command === 'materials') {
+    if (rest.some(word => word.includes(UNKNOWN))) return false
+    const options = rest.filter(word => word.startsWith('-')).map(word => word.split('=', 1)[0]!)
+    return options.every(option => ['--list', '--nm', '--id', '--offset', '--limit', '-h', '--help'].includes(option))
+      && !(options.includes('--id') && options.includes('--nm'))
+  }
   const known = command === 'node' ? KIT_NODE : command === 'cases' ? KIT_CASES : undefined
   if (known === undefined) return false
   // The options before a subcommand may have values, so the first word that names a subcommand counts.

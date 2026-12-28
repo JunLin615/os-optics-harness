@@ -44,6 +44,7 @@ test('the classifier maps design work to signal classes', () => {
     [ok('os-optics-kit cad export project.json --step out.step'), none, 'manufacturing'],
     // kit#216: a catalog or lens lookup is how a quick check is made, not manufacturing work.
     [ok('os-optics-kit candidates --requirement r.json'), none, undefined],
+    [ok('os-optics-kit materials --id G1 --nm 450 550'), none, undefined],
     [ok('os-optics-lens query --focal 50'), none, undefined],
     // The same for reading a study's records and the screening rules.
     [ok('os-optics-kit study status st && os-optics-kit study budget st'), none, undefined],
@@ -1137,11 +1138,11 @@ test('a reviewer the host starts through the fresh provider is fresh, rooted at 
 })
 
 test('a Kit command the host runs for the lead carries exactly the lead\'s identity, never an inherited one', () => {
-  const env = hostCallEnv({ PATH: '/bin', DSH_SESSION_ID: 'S-host', DSH_OSO_PRESET: 'stale', DSH_OSO_AGENT_NAME: 'stale', DSH_HOME: '/h' },
+  const env = hostCallEnv({ OS_OPTICS_LENS_GUIDANCE: 'off', PATH: '/bin', DSH_SESSION_ID: 'S-host', DSH_OSO_PRESET: 'stale', DSH_OSO_AGENT_NAME: 'stale', DSH_HOME: '/h' },
     { header: { id: 'S-lead', agentPreset: 'os-optics-lead' }, root: 'S-lead', preset: 'os-optics-lead', reviewExpected: true })
   assert.deepEqual(env, {
     PATH: '/bin', DSH_HOME: '/h', DSH_SESSION_ID: 'S-lead', DSH_OSO_ROOT_SESSION_ID: 'S-lead', DSH_OSO_PRESET: 'os-optics-lead',
-    DSH_OSO_CONTEXT: 'root', DSH_OSO_REVIEW_EXPECTED: '1',
+    OS_OPTICS_LENS_GUIDANCE: 'off', DSH_OSO_CONTEXT: 'root', DSH_OSO_REVIEW_EXPECTED: '1',
   })
 })
 
