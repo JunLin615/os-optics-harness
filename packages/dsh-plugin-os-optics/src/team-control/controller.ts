@@ -191,6 +191,7 @@ export class RunController {
   /** Why a connected plugin does not let this run start. */
   private refusal: Error | undefined
   private route: Pick<Route, 'provider' | 'model' | 'effort'> | undefined
+  private seeded = false
   private brief = ''
   private zero: number | undefined
   private at = 0
@@ -349,6 +350,17 @@ export class RunController {
     })
     const owner = this.instances.get(root)!
     owner.lastEvent = owner.assigned = this.emit('assign', { post: this.rights.owner, previous: null, instance: root }, { causes: [start] })
+  }
+
+  /** A native compaction may precede the first live conversation. Pin both to the launcher's selection. */
+  historyLoaded(receipt: DiagnosticArgs['history-loaded'], route: Pick<Route, 'provider' | 'model' | 'effort'>): void {
+    this.route = route
+    this.seeded = true
+    this.emit('history-loaded', receipt)
+  }
+
+  callInput(call: Call, refs: () => Omit<DiagnosticArgs['call-input'], 'call'>): void {
+    if (this.seeded) this.emit('call-input', { call: call.id, ...refs() }, { actor: call.instance })
   }
 
   /** Stop all work for good. The first reason stands. */

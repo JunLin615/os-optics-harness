@@ -196,6 +196,9 @@ export class SessionProjector {
         this.stepAt = at_us
         break
       case 'user/message': this.message(event, data, at_us, add); break
+      case 'request/context':
+        add('model-context', { provider: str(data.provider), model: str(data.model), context_window: num(data.contextWindow) })
+        break
       case 'request/header': {
         this.requested = row(row(data.header).config)
         this.request = add('model-request', { provider: str(this.requested.provider), model: str(this.requested.model),
@@ -226,7 +229,8 @@ export class SessionProjector {
       }
       case 'compaction/start': case 'compaction/end': case 'compaction/summary': case 'compaction/prune':
         add('compaction', { phase: event.type.slice('compaction/'.length), compaction: opaque(data.compactionId), turn: place.turn, provider: str(data.provider),
-          model: str(data.model), replaced_events: list(data.shadowedSeqs).length, replaced_tokens: num(data.shadowedTokenCount), failed: data.error !== undefined })
+          model: str(data.model), shadowed_seqs: list(data.shadowedSeqs).map(num), replaced_events: list(data.shadowedSeqs).length,
+          replaced_tokens: num(data.shadowedTokenCount), failed: data.error !== undefined })
         break
       case 'subagent/catalog': {
         // The log does not say which call created the child. Only a single open delegation leaves no doubt.

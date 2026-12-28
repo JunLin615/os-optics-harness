@@ -180,6 +180,7 @@ starting reviewers. The two components must support the same settings.
 
 A managed run enforces one team organization on every real dispatch and reports what happened. It is off unless the
 host names a run manifest. Ordinary sessions, the FAREMA settings above and the workbench behave as before.
+An external driver may also [start a fresh managed root with a settled visible history](../../docs/run-observation.md#a-managed-root-with-prior-visible-work).
 
 ```sh
 OS_OPTICS_RUN_MANIFEST=/absolute/path/run.json launch.sh --headless "TASK"

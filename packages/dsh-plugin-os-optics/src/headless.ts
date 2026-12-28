@@ -24,7 +24,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import { boundJsonLine, projectJsonRun } from '@deepseek-ai/dsh-headless/src/json-stream.ts'
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { readHistory, type RunHistory } from './team-control/history.ts'
 import { LEAD_PRESET, modeNow } from './policy.ts'
 import { installTeamMode, savedTeamSelection, type PolicyHostContext } from './policy-host.ts'
 import { installRuntime, type RuntimeContext } from './runtime.ts'
@@ -58,10 +59,10 @@ function validateRoot(header: { cwd?: string; origin?: string }, cwd: string, pr
   }
 }
 
-async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promise<Agent> {
+async function openRoot(ctx: Context, expected: Assignment, cwd: string, history?: RunHistory): Promise<Agent> {
   const resume = ctx.headlessStartup.sessionId
   const id = (resume ?? 'session-' + randomUUID()) as SessionId
-  const selection = ctx.agentDefaultModel.currentSelection()
+  const selection = history?.selection ?? ctx.agentDefaultModel.currentSelection()
   let legacy = false
   const setup = async (scope: Context, agent: Agent) => {
     if (resume !== undefined) {
@@ -93,7 +94,8 @@ async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promis
     }
   }
   if (resume === undefined) {
-    return (await ctx.agents.create({ sessionId: id, meta: { cwd, agentPreset: expected.preset },
+    return (await ctx.agents.create({ sessionId: id, meta: { cwd, agentPreset: expected.preset, ...(history && { isSeeded: true }) },
+      ...(history && { seed: history.seed, inheritedEventCount: SessionLogOffset(history.seed.length) }),
       agentOptions: { ...selection }, setup })).agent
   }
   if (!id.trim() || ctx.agents.get(id)) throw new Error('Expected a saved, idle session ID')
@@ -110,7 +112,7 @@ async function openRoot(ctx: Context, expected: Assignment, cwd: string): Promis
 }
 
 /** Finish only after the delivery check and every helper wake. */
-async function drive(ctx: Context, agent: Agent, cwd: string, task: string, control?: RunControl): Promise<number> {
+async function drive(ctx: Context, agent: Agent, cwd: string, task: string, control?: RunControl, history?: RunHistory): Promise<number> {
   const json = ctx.headlessStartup.json
   const projection = json ? projectJsonRun(ctx, agent, process.stdout, { cwd }) : undefined
   let answer = ''
@@ -151,8 +153,11 @@ async function drive(ctx: Context, agent: Agent, cwd: string, task: string, cont
   })
   let ended = false
   try {
-    control?.begin(task)
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: task }], source: { kind: 'user' } }))
+    control?.begin(task, history)
+    // The pinned loop needs a wake even with a settled history. It replaces a runtime-context input
+    // with its own current snapshot (or omits it), once, before building the request.
+    agent.followup(history ? createUserMessage({ content: [], source: { kind: 'runtime-context' } as never })
+      : createUserMessage({ content: [{ type: 'text', text: task }], source: { kind: 'user' } }))
     for (;;) {
       await agent.whenIdle()
       const seq = agent.session.seq
@@ -219,7 +224,8 @@ async function run(ctx: Context): Promise<number> {
   if (!prompt.trim()) throw new Error('A task is required')
   const preset = mode === 'autonomous' ? LEAD_PRESET : 'standard'
   const cwd = ctx.fs.processPath(await ctx.fs.resolve('.'))
-  const agent = await openRoot(ctx, { v: 1, preset, sha256: trial?.sha256 ?? null }, cwd)
+  const history = readHistory(process.env, managed !== undefined, cwd, prompt, ctx.agentDefaultModel.currentSelection())
+  const agent = await openRoot(ctx, { v: 1, preset, sha256: trial?.sha256 ?? null }, cwd, history)
   await agent.whenIdle()
   if (!ctx.headlessStartup.sessionId && preset === LEAD_PRESET && !ctx.agentTeams.isEnabled(agent)) {
     throw new Error('OS Optics lead started without the shared team board')
@@ -229,7 +235,7 @@ async function run(ctx: Context): Promise<number> {
     setApprovalPolicy(agent.session, approvalPolicy)
   }
   await control?.prepare(agent, prompt)
-  return drive(ctx, agent, cwd, prompt, control)
+  return drive(ctx, agent, cwd, prompt, control, history)
 }
 
 export function apply(ctx: Context): void {

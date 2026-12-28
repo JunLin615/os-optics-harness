@@ -186,8 +186,12 @@ export interface LedgerArgs {
   close: Record<string, never>
 }
 
+interface MessageRefs { messages: number; ids: readonly (string | null)[]; digests: readonly string[] }
+
 /** The runtime's own facts, never ledger transitions. */
 export interface DiagnosticArgs {
+  'history-loaded': MessageRefs & { sha256: string; seqs: readonly number[]; estimated_tokens: number | null }
+  'call-input': MessageRefs & { call: string; purpose: string }
   /** First event. `utc` is the wall clock at `at_us` 0; `clock` names the source of every `at_us`. */
   'run-start': { utc: string; clock: 'process-monotonic'; arm: Arm; owner: DesignPost; posts: readonly DesignPost[]
                  max_calls: { requested: number; effective: number }; model_ref: string; coverage: Coverage
@@ -244,7 +248,7 @@ export type RecordPart = typeof RECORD_PARTS[number]
 
 export type LedgerAction = keyof LedgerArgs
 export type DiagnosticAction = keyof DiagnosticArgs
-export const DIAGNOSTIC_ACTIONS: readonly DiagnosticAction[] = Object.freeze(['run-start', 'authorize', 'call-route', 'call-outcome', 'call-wait',
+export const DIAGNOSTIC_ACTIONS: readonly DiagnosticAction[] = Object.freeze(['run-start', 'authorize', 'call-route', 'call-outcome', 'call-wait', 'history-loaded', 'call-input',
   'review-material', 'review-late', 'job-unsettled', 'job-source', 'job-design', 'kit-command', 'record', 'question-text', 'run-state'])
 
 type ArgsOf = LedgerArgs & DiagnosticArgs
