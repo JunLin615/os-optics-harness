@@ -63,6 +63,20 @@ publishes the local choice immediately. Its form listener can still adopt the ol
 completes. A separate jsdom check exercised the published Settings General language row with a stub menu and
 form. The button read English, 中文, English, 中文 in the second case.
 
+## Workbench protection and regression check
+
+In the portable web client and the desktop client, the workbench now defers the locale service's adoption
+of a form snapshot while its newest preference write is pending. The pinned form queues writes and publishes
+the latest accepted view or reloads after refusal before its promise settles. The service then reads that
+snapshot once. A transport failure also returns to the last available view. No write is repeated, and later
+external changes still take effect.
+
+Run `node --test test/unit/locale-preference.test.ts` in the plugin after `npm ci`. The test loads the
+published locale bundle, exercises two quick choices, refusal, rejection and unloading, and demonstrates
+the reversion with the workbench protection removed. This small compatibility layer depends on the pinned
+client's private `host` and `adopt` members. Recheck those members and remove the layer when the runtime
+protects its own pending preference.
+
 ## Proposed upstream regression check
 
 In the upstream locale suite, publish a ready English preference at revision 1, hold the form write, choose

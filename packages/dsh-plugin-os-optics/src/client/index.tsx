@@ -27,6 +27,7 @@ import type { UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import { cell } from './observable.ts'
+import { keepPendingLocale } from './locale-preference.ts'
 import {
   parseUiLayout, persistedLayout, resetLayout, restoreLayout, withMode,
   type ApplyUiLayoutResult, type ChatMode, type FloatRect, type WorkbenchLayoutState,
@@ -246,6 +247,7 @@ export function apply(ctx: Context): void {
   ctx.on('theme/change', (snapshot) => { scheme.set(snapshot.active.colorScheme) })
 
   // ---- Locale for the Viewer bridge (os-optics.locale), sent like the theme ----
+  ctx.effect(() => keepPendingLocale(ctx.locale), 'os-optics: keep the pending language choice')
   const hostLocale = (): string => ctx.locale.getLocale().active
   const locale = cell<ViewerLocale>(viewerLocale(hostLocale()))
   ctx.on('locale/change', (snapshot) => { locale.set(viewerLocale(snapshot.active)) })
