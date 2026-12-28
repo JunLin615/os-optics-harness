@@ -257,8 +257,9 @@ ledger would allow the lead more, such as a job of its own. This runtime refuses
   and does not continue a finished run.
 - **Outside information.** No agent has the web, MCP or desktop tools, even if the profile offers them.
 - **Numerical work.** With `meter` set to `host` or `synthetic`, a connected provider runs every `numerical_job` and returns
-  cumulative CPU receipts. The shell then only handles files and Kit records. A Kit command that runs the Engine, such as
-  `node reproduce`, needs a job too. A job runs in the solution folder of the conversation's requirement, under the same rules as
+  cumulative CPU receipts. The shell then only handles files and Kit records. For example, `os-optics-kit materials --list --nm 550`
+  filters stored bands before a conversation has a requirement. Evaluating a refractive index with `materials --id ID --nm 550`
+  or running `node reproduce` needs a job. A job runs in the solution folder of the conversation's requirement, under the same rules as
   a write: the first one registers a requirement, and none starts in a solution another conversation took over. Its input digest
   covers the command, the declared inputs and every file of the folder that the command names. The provider gets the variables a
   shell of that agent would have, and starts the program in the file sandbox of that shell. The agent reads the program's output, also when it failed, but not after a cancellation or once

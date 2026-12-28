@@ -21,7 +21,7 @@ export interface CommandTable { readonly [command: string]: CommandKind | Comman
  * - `node checkout` writes a Project file into the working folder (and outside a host moves HEAD). `node layout` journals a hint.
  */
 export const KIT_COMMANDS = {
-  summary: 'read', compare: 'read', candidates: 'read', fans: 'read', field: 'read', view: 'read', mode: 'read', skills: 'read', contrib: 'read',
+  summary: 'read', compare: 'read', candidates: 'read', materials: 'read', fans: 'read', field: 'read', view: 'read', mode: 'read', skills: 'read', contrib: 'read',
   edit: 'write', sweep: 'write', plot: 'write', report: 'write', sensitivity: 'write', tolerance: 'write', measurements: 'write', sfr: 'write',
   image: 'write', mtf: 'write', 'field-points': 'write', optimize: 'write', architecture: 'write', zos: 'write', zoom: 'write', render: 'write',
   'import-prescription': 'write', export: 'write', figure: 'write',

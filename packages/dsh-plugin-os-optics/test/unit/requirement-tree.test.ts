@@ -1943,6 +1943,7 @@ const NO_KIT_SOURCE = KIT_SOURCE === '' ? 'set OS_OPTICS_KIT_SOURCE to the Kit\'
 
 test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound conversation runs them without a choice and without a new requirement', async () => {
   const reads = ['os-optics-kit requirement list', 'os-optics-kit node status', 'os-optics-kit node status --solution s1',
+    'os-optics-kit materials', 'os-optics-kit materials --list --offset 10 --limit 5', 'os-optics-kit materials --id G1 --nm 450 550',
     'os-optics-kit node status --requirement d-0123456789ab', 'os-optics-kit node verify', 'os-optics-kit node verify HEAD --no-engine',
     'os-optics-kit node solution list', 'os-optics-kit node solution list --workspace .', 'os-optics-kit node lineage', 'os-optics-kit node lineage --requirement d-0123456789ab',
     'os-optics-kit node reproduce abcdef12',
@@ -1973,6 +1974,7 @@ test('gate-and-binding-4: the Kit\'s lookups are reads at the gate: an unbound c
   // An empty workspace: a lookup registers nothing either.
   const empty = tmp()
   const alone = h.addAgent('S-alone', empty)
+  allowed(await h.call(alone, 'bash', { command: 'os-optics-kit mode && os-optics-kit materials' }))
   allowed(await h.call(alone, 'bash', { command: 'os-optics-kit requirement list' }))
   allowed(await h.call(alone, 'bash', { command: 'os-optics-kit node status' }))
   assert.equal(listDesigns(empty).length, 0)

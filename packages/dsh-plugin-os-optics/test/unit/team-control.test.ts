@@ -97,14 +97,15 @@ describe('assignment', () => {
   test('the shell of a member that executes nothing only reads, and the owner may select what exists', () => {
     const rule = (command: string, owner: boolean) => inspectionRefusal(command, { owner, pwsh: false })?.code
     for (const command of ['ls -la', 'cat project.json', "sed -n '1,5p' a.txt", 'jq .components project.json', 'os-optics-kit node show HEAD', 'os-optics-kit summary run',
-      'os-optics-kit node portfolio list', 'grep -c x a.json 2>/dev/null', 'cd out && ls | head']) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, undefined], command)
+      'os-optics-kit materials', 'os-optics-kit materials --id G1', 'os-optics-kit node portfolio list',
+      'grep -c x a.json 2>/dev/null', 'cd out && ls | head']) assert.deepEqual([rule(command, true), rule(command, false)], [undefined, undefined], command)
     for (const command of ['os-optics-kit node commit project.json --message x', 'os-optics-kit node portfolio add HEAD --expect 0', 'os-optics-kit node mark HEAD chosen',
       'ls && os-optics-kit node portfolio close --expect 1']) assert.equal(rule(command, true), undefined, command)
     assert.equal(rule('os-optics-kit node commit project.json', false), 'EXECUTION_RESERVED')
     assert.equal(rule('os-optics-kit node portfolio close', false), 'OWNER_ONLY')
     for (const command of ['cat > project.json <<EOF\n{}\nEOF', 'echo {} > a.json', 'cp a.json project.json', 'mv a b', 'rm a', "sed -i 's/1/2/' project.json", 'touch run.py',
       'python3 run.py', 'os-optics-kit edit project.json', 'os-optics-kit dfx project.json', 'os-optics-kit tolerance x', 'os-optics-kit node checkout HEAD',
-      'os-optics-kit node reproduce HEAD', 'os-optics project run project.json', 'bash -c "cp a b"', 'echo $(cp a b)', 'git checkout -- .', 'tee a', 'find . -delete', 'ln -s a b', 'mkdir x',
+      'os-optics-kit materials --id G1 --nm 550', 'os-optics-kit node reproduce HEAD', 'os-optics project run project.json', 'bash -c "cp a b"', 'echo $(cp a b)', 'git checkout -- .', 'tee a', 'find . -delete', 'ln -s a b', 'mkdir x',
       'os-optics-kit node commit $(python3 x)', 'os-optics-kit node commit a > project.json']) {
       for (const owner of [true, false]) assert.equal(rule(command, owner), 'EXECUTION_RESERVED', command)
     }
@@ -225,6 +226,7 @@ describe('shell rules', () => {
       '[[ -f a && -d b ]] && echo yes', 'if [[ -f a || ( x =~ ^(a|b)$ ) ]]; then ls; fi', 'case $x in a) ls;; b|c) cat y;; (d|e) ls ;; esac; ls',
       'if true; then case $x in a|b) ls;; esac; fi', '(case x in a) ls;; b) ls;; esac)', 'case x in\n  a)\n    ls\n    ;;\n  *)\n    cat y\nesac\nls',
       'git -c core.quotepath=off status', 'git -c user.name=x commit -m y', 'seq 3 | tac', 'os-optics-kit skills show', 'os-optics-kit skills list',
+      'os-optics-kit materials', 'os-optics-kit materials --list --nm 450 550 --limit=5 --offset 10', 'os-optics-kit materials --id G1',
       'os-optics-kit cases show x', 'os-optics-kit -V', 'os-optics-kit summary run', 'os-optics-kit node verify', 'os-optics-kit node --help',
       'os-optics-kit node solution list', 'os-optics-kit node show reproduce', 'python3 -m os_optics_kit node log', 'os-optics-kit node portfolio status', "echo $'it\\'s'; ls", "cat > notes.md <<'EOF'\nuse $(python3 x)\nEOF"]) {
       assert.equal(metered(command), undefined, command)
@@ -235,6 +237,7 @@ describe('shell rules', () => {
       "sed '1e python3 x' a", "sed 's/a/python3 x/e' a", "git -c alias.x='!python3 x' x", 'rg --pre python3 x', "sed -n -e 's/a/b/e' x", 'git rebase -x "python3 x" main',
       'git submodule foreach "python3 x"', "git config alias.x '!python3 x'", "echo $'\\'' ; python3 a", 'case x in x) python3 a;; esac',
       'echo $(case x in x) python3 a;; esac)', 'a=($(python3 x))', 'command python3 x', 'os-optics-kit node reproduce HEAD; echo ran', 'python3 -m os_optics_kit node reproduce HEAD',
+      'os-optics-kit materials --id G1 --nm 550', 'os-optics-kit materials --nm=550 --id=G1', 'os-optics-kit materials --i G1 --n=550',
       'os-optics-kit cases verify x', 'os-optics-kit node teleport', 'python3 -m os_optics_kit optimize x', 'python3 x -m os_optics_kit node log',
       '[[ -f a ]] && python3 x', '[[ -f a ]]; python3 x', '[[ -n $(python3 x) && y ]]', 'echo [[ ; python3 x', "'[[' a ; python3 x", 'case x in a|b) ls;; c|d) python3 x;; esac',
       'case x in a) ls;; esac; python3 x', 'case x in a) ls;; esac | python3 x', 'case x in esac; python3 x', 'case x in $(python3 x)) ls;; esac',
