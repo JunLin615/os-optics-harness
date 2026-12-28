@@ -9,7 +9,7 @@ import { CallGate } from '../../src/team-control/call-gate.ts'
 import { capabilitiesOf, trialFor } from '../../src/team-control/capabilities.ts'
 import { canonicalDigest, canonicalJson, sha256 } from '../../src/team-control/canonical.ts'
 import { parseManifest, PROVIDER_GRACE_MS, RUN_ENV, RunControlError, type DeliveryProvider, type NumericalProvider, type NumericalRequest, type Receipt, type Assignment, type RunEvent, type RunManifest } from '../../src/team-control/contract.ts'
-import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, type Call, type HistoryEntry, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
+import { NEUTRAL_REPLY, REVIEWER_PERSONA, RunController, jobOperation, type Call, type HistoryEntry, type JobInput, type Outbound, type TeamHost } from '../../src/team-control/controller.ts'
 import { CONDITIONS, PRESCRIPTIONS, RESULTS, RUNTIME_OMITS } from '../../src/team-control/review-packet.ts'
 import { endOf, readManagedRun } from '../../src/team-control/install.ts'
 import { inspectionRefusal, kitUse, launched, portfolioRefusal, shellCommands, shellRefusal } from '../../src/team-control/shell-rules.ts'
@@ -49,6 +49,15 @@ const TEAM = { arm: 'B1', assignment: ASSIGNMENT } as const
 const REVIEWS = ['optical', 'mission'] as const
 
 describe('assignment', () => {
+  test('job operation is limited to the directly requested command', () => {
+    assert.equal(jobOperation(['os-optics-kit', 'tolerance', '--draw-only']), 'tolerance-sampling')
+    assert.equal(jobOperation(['os-optics-kit', 'tolerance', 'plate.json']), 'mixed')
+    assert.equal(jobOperation(['os-optics-kit', 'tolerance', '--replay-samples', 'frozen']), 'tolerance-evaluation')
+    assert.equal(jobOperation(['os-optics-kit', 'tolerance', '--plan-only']), 'other')
+    assert.equal(jobOperation(['os-optics-kit', 'optimize']), 'mixed')
+    assert.equal(jobOperation(['python', 'os-optics-kit', 'dfx', 'check']), 'other')
+    assert.equal(jobOperation(['os-optics-kit', 'dfx', 'check']), 'dfx')
+  })
   const parsed = (assignment: unknown, arm = 'B1') => parseManifest({ ...MANIFEST, arm, assignment })
   const rights = (change: Partial<Assignment>, arm: RunManifest['arm'] = 'B1', env = {}) => {
     const manifest = { arm, max_calls: 4, assignment: { ...ASSIGNMENT, ...change } }
@@ -421,6 +430,7 @@ describe('controller', () => {
       assert.throws(() => controller.checkJob('root', undefined), code('EXECUTION_RESERVED'))
       await controller.delegate('root', { post: 'executor', task_id: 't1', brief: 'x' }, never)
       await compute(controller, 's1', { ...JOB, source: { call: 'c1', launched: ['python'], designs: ['d'.repeat(64)] } }, never)
+      assert.deepEqual(of('job')[0].attribution, { action: 'c1', origin: 'team', operation: 'other', design_sha256: 'd'.repeat(64) })
       assert.deepEqual(of('job-source'), [{ job: 'job-1', origin: 'team', call: 'c1', launched: ['python'], designs: ['d'.repeat(64)] }])
       await assert.rejects(controller.delegate('root', { post: 'helper', task_id: 't2', brief: 'x' }, never), code('POST_UNKNOWN'))
       const move = controller.reorganize('root', { action: 'move-task', post: 'secretary', task_id: 't1' }, never)

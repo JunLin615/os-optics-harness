@@ -51,6 +51,40 @@ function seed(root: string, name = 'beam-expander'): Row {
   return JSON.parse(readFileSync(join(root, 'case', file), 'utf8'))
 }
 
+test('an explicit assignment reaches the Kit ledger before any computation', { skip: kit }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'oso-roles-'))
+  const bridge = await Bridge.start('ledger', PYTHON, { cwd: root })
+  t.after(async () => { await bridge.close(); rmSync(root, { recursive: true, force: true }) })
+  const file = join(root, 'seed.json')
+  writeFileSync(file, JSON.stringify(seed(root)))
+  const assignment = { schema: 'os-optics.assignment.v1', roster: 'fixed', execution: 'posts', secretary: true, reviews: [] }
+  const { path, run_id } = await bridge.call<{ path: string; run_id: string }>('issue', { instance: 'lead-1', seed: file,
+    config: { task: 'neutral', arm: 'B1', assignment, host: 'host-1', meter: 'synthetic', capacity: 2, budget_us: 10000 } })
+  const init = JSON.parse(readFileSync(path, 'utf8')).events[0]
+  const config = init.args.config
+  if (!config.assignment) {
+    assert.equal(config.arm, 'Full')
+    return
+  }
+  assert.deepEqual([config.arm, config.assignment], ['B1', assignment])
+  const write = (instance: string, action: string, data: object, causes: string[] = []) =>
+    bridge.call<Row>('write', { instance, fresh: false, action, data, causes })
+  await write('lead-1', 'assign', { post: 'secretary', previous: null, instance: 'sec-1' })
+  const data = { kind: 'brief', sha256: 'a'.repeat(64) }
+  const row = await write('sec-1', 'record', data)
+  assert.deepEqual([row.accepted, row.args], [true, data])
+  await write('lead-1', 'assign', { post: 'executor', previous: null, instance: 'ex-1' })
+  await write('lead-1', 'delegate', { post: 'executor', task_id: 't1' })
+  const decision = await write('ex-1', 'decision', { decision: 'd1' }, [init.id])
+  const attribution = { action: 'call-1', origin: 'team', operation: 'other', design_sha256: data.sha256 }
+  const job = { job: 'j1', input_sha256: data.sha256 }
+  const started = await write('ex-1', 'job', { ...job, kind: 'optics', attribution, task_id: 't1' }, [decision.id])
+  assert.deepEqual([started.accepted, started.args.attribution], [true, attribution])
+  await write('host-1', 'receipt', { ...job, run_id, execution: 'exec-1', status: 'succeeded', attempt: 1, started_us: 1,
+    user_us: 5, system_us: 0, wall_us: 10, verified: true, result_sha256: 'b'.repeat(64) })
+  await bridge.call('replay', { path, cuts: [50, 100] })
+})
+
 /** Burns `seconds` of CPU time and prints a reading of the design it was given. */
 const PROGRAM = `import json, sys, time
 design = json.load(open(sys.argv[1])); seconds = float(sys.argv[2])
@@ -282,12 +316,17 @@ measured('a lead that only directs: posts compute and keep the record, the lead 
   const refused = run.stream.filter(row => row.action === 'authorize' && !row.args.allowed).map(row => row.args.code)
   assert.deepEqual(refused.sort(), ['CAPABILITY_ABSENT', 'EXECUTION_RESERVED', 'EXECUTION_RESERVED', 'EXECUTION_RESERVED'])
   assert.ok(!JSON.stringify(run.stream).includes('"key-'), 'the shared stream knows every field of this run')
-  // The ledger would let this lead do more. This runtime refused it, and the report says so.
-  assert.deepEqual(run.delivery?.organization, { arm: 'Full', enforced_by: 'host' })
+  const assigned = run.ledger[0]!.args.config.assignment
+  assert.deepEqual(run.delivery?.organization, assigned ? { arm: 'B1', enforced_by: 'ledger' } : { arm: 'Full', enforced_by: 'host' })
+  if (assigned) assert.deepEqual(assigned, assignment)
+  assert.deepEqual(run.ledger.filter(event => event.action === 'record').map(event => event.args.kind), assigned ? ['brief', 'decisions'] : [])
   assert.equal(run.delivery?.membership.cuts['100']?.members, 2)
   // One file name, two designs, each reading with its own.
   const designs = run.stream.filter(row => row.action === 'job-design').map(row => row.args.design)
   const inputs = run.stream.filter(row => row.action === 'job-source').map(row => row.args.designs)
+  const sources = run.stream.filter(row => row.action === 'job-source')
+  assert.deepEqual(run.ledger.filter(event => event.action === 'job').map(event => event.args.attribution),
+    sources.map(row => assigned ? { action: row.args.call, origin: 'team', operation: 'other', design_sha256: row.args.designs[0] } : undefined))
   assert.deepEqual([designs.length, new Set(designs).size, inputs], [2, 2, designs.map(design => [design])], run.why)
   assert.deepEqual(run.stream.filter(row => row.action === 'record').map(row => row.args.kind), ['brief', 'decisions'])
 })

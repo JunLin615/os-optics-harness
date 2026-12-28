@@ -26,6 +26,22 @@ const plans = (events: readonly unknown[], over = {}) => {
 const at = (source_id: string, causes: string[] = []) => ({ source_id, causes })
 const cli = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8' })
 
+test('only a ledger with an assignment receives record hashes and job attribution', () => {
+  const attribution = { action: 'read1', operation: 'tolerance-sampling', origin: 'team', design_sha256: INPUT }
+  const stream = runOf([
+    event('delegate', { post: 'executor', task_id: 't1' }, { actor: 'root', role: 'lead', ...at('task') }),
+    event('decision', { decision: 'd1', task_id: 't1' }, { actor: 'ex', role: 'executor', ...at('decision', ['task']) }),
+    event('job', { job: 'job-9', kind: 'optics', input_sha256: INPUT, task_id: 't1', attribution },
+      { actor: 'ex', role: 'executor', ...at('job', ['decision']) }),
+    event('record', { kind: 'brief', sha256: INPUT }, { actor: 'sec', role: 'secretary' }),
+  ])
+  const planned = (assigned: boolean, action: string) => planSubmissions(stream, { assigned }).submissions.find(row => row.action === action)?.data
+  assert.deepEqual(planned(true, 'job')?.attribution, attribution)
+  assert.deepEqual(planned(true, 'record'), { kind: 'brief', sha256: INPUT })
+  assert.equal(planned(false, 'job')?.attribution, undefined)
+  assert.equal(planned(false, 'record'), undefined)
+})
+
 test('the plan of the recorded run is what the Kit committed', () => {
   const document = ledger()
   const plan = planSubmissions(run(), ledgerWork(document))

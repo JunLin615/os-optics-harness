@@ -4,6 +4,7 @@ One JSON request per line on stdin, one JSON answer per line on stdout. The host
 the Kit reads the identity of a ledger writer from the environment of the process. End of input ends the process, and the
 meter then cancels and settles the jobs that still run.
 """
+import inspect
 import json
 import math
 import os
@@ -216,6 +217,10 @@ class Ledger:
         file.write_bytes(data)
         node = tree.commit(file)["node_id"]
         portfolio = self._act(instance)
+        if "assignment" in config and "assignment" not in inspect.signature(portfolio.init).parameters:
+            # Older Kits only accept the preset arms. Keep the host's stricter gates in force.
+            if config.pop("assignment")["roster"] != "single":
+                config["arm"] = "Full"
         event = portfolio.init(node, **config)
         return {"path": str(portfolio.path.resolve()), "event_id": event["event_id"], "run_id": event["args"]["config"]["run_id"]}
 

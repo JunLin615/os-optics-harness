@@ -215,7 +215,7 @@ A manifest can instead put a team together choice by choice. `arm` then selects 
 - `roster`: `single` (arm `B0`, one `designer`), `fixed` (`B1`, a `lead` and an `executor`) or `flexible` (`Full`, the same at the start, and
   the lead may add and dissolve posts and move tasks). Nothing else differs between a fixed and a flexible team with the same other choices.
 - `execution`: with `posts` the lead directs, inspects, delegates, selects and closes, and executes nothing. It has no `numerical_job`.
-  Its shell reads files and records and may commit, mark or select a design that a post made. It writes only Markdown notes, which it cannot
+  Its shell reads files and records and may mark or select a design that a post committed. It writes only Markdown notes, which it cannot
   commit as a design or as evidence, and any tool that is
   not known to be harmless is refused (`EXECUTION_RESERVED`). With `owner` it may also do the work itself. A single designer needs `owner`.
 - `reviews`: the independent reviews the lead may ask for, in either roster.
@@ -223,8 +223,9 @@ A manifest can instead put a team together choice by choice. `arm` then selects 
   starts with them. It executes nothing.
 
 Nobody has to use a review or the secretary, and the host never asks for it. `run-start` reports the assignment as requested and in force.
-The Kit's delivery ledger knows only the three arms, so a team with an assignment gets a ledger of arm `Full` with the same reviews. That
-ledger would allow the lead more, such as a job of its own. This runtime refuses it first, and the report's `delivery.organization` says so.
+The host gives the delivery ledger the same arm and assignment. With `execution: posts`, have the executor commit the design before
+the lead selects it. If the installed Kit lacks the assignment parameter, a team gets a `Full` ledger and the host enforces its
+narrower rights. The report's `delivery.organization` identifies this fallback. A rejected assignment stops delivery.
 
 - **Calls.** Every model attempt passes one gate, including reviewers, repeats and compaction. A post has at most one call at a time.
   A call without a free slot waits. All calls use the provider, model and effort of the first one, the runtime's own compaction
