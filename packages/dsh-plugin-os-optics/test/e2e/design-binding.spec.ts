@@ -444,7 +444,7 @@ test('the header follows Live without sending its echo back, and a header click 
   await page.route('**/api/os-optics.design-binding', host.handler)
   const session = await openWorkbench(page, rt)
   await expect.poll(() => selects().at(-1)).toMatchObject({ session, design: D1, scope: 'design' })
-  const echo = (scope: string) => page.frameLocator('[data-os-optics-viewer-frame]').locator('body').evaluate((_, { scope, origin }) => {
+  const echo = (scope: string) => page.frameLocator('[data-os-optics-viewer-frame]').frameLocator('iframe').locator('body').evaluate((_, { scope, origin }) => {
     const instance_id = document.querySelector<HTMLMetaElement>('meta[name="os-optics-instance-id"]')!.content
     window.parent.postMessage({ type: 'os-optics.selection', v: 1, instance_id, page: 'live', scope }, origin)
   }, { scope, origin: new URL(page.url()).origin })
