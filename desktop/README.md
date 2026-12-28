@@ -16,7 +16,7 @@ environment. The product decision is D4 of the product review. Tracking issue:
 | [`brand/`](brand) | Rendered OS Optics images that replace every upstream image, and `brand.json`. |
 | [`scripts/`](scripts) | `build.mjs` (spec D3), `apply-patches.mjs`, `check-pin.mjs`, `check-windows-paths.mjs`, `render-brand.mjs` and their library. |
 | [`test/`](test) | `node:test` unit tests (`npm test`). |
-| [`smoke/`](smoke) | Behaviour smoke for a Linux build (`run-smoke.mjs`), with its own `package.json`. |
+| [`smoke/`](smoke) | Behaviour smoke for Linux, Windows and macOS builds (`run-smoke.mjs`), with its own `package.json`. |
 
 `desktop/` has no root lockfile and no dependencies. The scripts use only Node and git; the upstream build brings
 its own toolchain (pnpm, Electron, electron-builder) through its frozen lockfile.
@@ -410,7 +410,8 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   `windows-latest` from a fresh extract of the latest published win-x64 portable archive (checked against its
   `.sha256`), installs it with its own installer (`/S`, per user: one uninstall entry `OS Optics` under HKCU with the
   product version and publisher, the app under `%LOCALAPPDATA%`, not started by the install) and runs the same smoke on
-  the installed app. `-f smoke_platforms=linux` or `windows` runs one of the two jobs (default `both`). Only the
+  the installed app. `-f smoke_platforms=linux` or `windows` runs one of the two jobs (default `both`).
+  Use `-f smoke_platforms=macos` for Apple silicon and Intel, or `all` for all four builds. Only the
   smoke's evidence and `desktop-build-info.json` are uploaded; the app is not.
 - The smoke on Linux:
 
@@ -465,6 +466,19 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
   under `not_checked`. Without a network namespace, the network log and the proxy record are what show that the app
   reached nothing but loopback.
 
+- To request the macOS smoke alone, run
+  `gh workflow run desktop.yml --ref <branch> -f smoke=true -f smoke_platforms=macos`.
+  The two `macos-smoke` jobs each verify the latest matching portable archive against its checksum, build an
+  unsigned DMG on the target architecture, mount it read-only, copy `OS Optics.app` to `~/Applications`, detach
+  the image and run `run-smoke.mjs --executable "$HOME/Applications/OS Optics.app/Contents/MacOS/OS Optics" …`.
+  Use a disposable account. Like Windows, the smoke writes foreign files in the runner's profile, refuses existing
+  ones and leaves them in place. It also refuses existing OS Optics data. It checks the bundle ID, executable and
+  protocol declarations in Info.plist, `userData`, `DSH_HOME` and `DSH_AGENTS_HOME` under
+  `~/Library/Application Support/OS Optics`, the same in-app behaviour as Windows (including the real Viewer and
+  Agent presets), the network log, proxy, app sockets (`lsof`) and clean quit (`ps`). Child process environments
+  are listed under `not_checked`. The runner uses its own desktop session and network. These builds do not check
+  Gatekeeper on a downloaded release, tracked separately in [agent#122](https://github.com/JunLin615/os-optics-agent/issues/122).
+
 ### What is verified where
 
 | Item | Where |
@@ -491,8 +505,8 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 | Build and tests independent of Git line-ending settings | `npm test` (`GIT_CONFIG_*` simulation); a `core.autocrlf=true` clone by hand |
 | Linux build and behaviour | Linux build plus smoke: `desktop.yml` with `-f smoke=true` (on demand, from the latest published Linux portable archive), or by hand (about 7 minutes on 16 CPUs, 1 GB artifact) |
 | Windows NSIS per-user installer and the installed app's behaviour | `desktop.yml` with `-f smoke=true` (`windows-smoke`): built from the latest published win-x64 portable archive, installed silently per user, the smoke above on the installed app; the installer's pages, an upgrade and uninstall only by hand |
-| Chromium's loopback bypass under a user's proxy (`--proxy-server`, no bypass list) | the Linux and Windows smokes (recording proxy with both controls) |
-| macOS dmg | Wired (`build.mjs` targets, upstream packager) but **not built or run here**: the Agent release workflow is the first place it builds; no behaviour smoke |
+| Chromium's loopback bypass under a user's proxy (`--proxy-server`, no bypass list) | the Linux, Windows and macOS smokes (recording proxy with both controls) |
+| macOS DMG and installed app | `desktop.yml` with `-f smoke=true -f smoke_platforms=macos` for `darwin-arm64` and `darwin-x64`. Check each job's evidence for the result. |
 | Signing, notarization, SmartScreen and Gatekeeper, coexistence with a real DeepSeek Harness Desktop | Not verified |
 
 ## harness#11 status
@@ -500,6 +514,5 @@ The desktop tag follows the runtime pin: `upstream.json` `tag` must be `dsh-v<@d
 The Linux build of the pinned tag (0.3.0-rc.2) with this series runs the real Kit Viewer from the OS Optics bundle,
 not a stub. The Viewer is framed in the workbench under `dsh-app://app`; the Viewer document's `ancestorOrigins` ends
 in `dsh-app://app`. It answers the workbench's HMAC challenge. The smoke drives it in a loopback-only namespace. The
-issue's steps 1–3 (install the plugin, point the Viewer, framing and handshake) are covered on Linux and, by the
-Windows smoke, on Windows. Step 4 (two Desktop windows with independent focus and layout) and every macOS check
-remain open.
+issue's steps 1–3 (install the plugin, point the Viewer, framing and handshake) have smoke tests on Linux,
+Windows and macOS. Step 4 (two Desktop windows with independent focus and layout) remains open.
