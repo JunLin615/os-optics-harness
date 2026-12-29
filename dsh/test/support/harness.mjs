@@ -26,7 +26,7 @@ export const DSH_BIN = path.join(path.dirname(require.resolve('@deepseek-ai/dsh/
 export const LAUNCHER = JSON.parse(fs.readFileSync(path.join(COMPOSITION_DIR, 'launcher-environment.json'), 'utf8'))
 export const PROBE_PATCH = path.join(SUPPORT_DIR, 'catalog-probe.patch.yml')
 export const PROBE_PATCH_WEB = path.join(SUPPORT_DIR, 'catalog-probe-web.patch.yml')
-export const NETLOG_PRELOAD = path.join(SUPPORT_DIR, 'netlog.mjs')
+export const NETLOG_PRELOAD = new URL('./netlog.mjs', import.meta.url).href
 
 /** Overlay files for the given launcher overlay groups, in the contract's order. */
 export function overlays(...groups) {
