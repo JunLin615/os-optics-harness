@@ -326,7 +326,7 @@ export function specReach(root = ROOT, specs = existingSpecs(root)) {
 }
 
 /** `support/<name>` or `fixtures/<folder>` of a path below test/, without the extension. */
-const supportEntry = (path) => /(?:^|\/)((?:support|fixtures)\/[\w-]+)/.exec(path)?.[1]
+const supportEntry = (path) => /(?:^|\/)((?:support|fixtures)\/[\w-]+)/.exec(path.replaceAll('\\', '/'))?.[1]
 
 /**
  * The test support files and fixture folders the browser specs load, directly or through each other. Undefined when
