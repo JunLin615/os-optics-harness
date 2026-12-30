@@ -13,6 +13,7 @@
 - id: subagent
   config:
     maxDepth: 3
+    maxActiveSubagents: 16
 # Parallel-safe tool calls per agent step; shell, edit and write calls stay serial.
 - id: agent-loop
   config:

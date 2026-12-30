@@ -14,7 +14,7 @@ import {
   settingsPath, writeSettings, type DesignMode, type FileRead, type TeamSelection,
 } from '../../src/policy.ts'
 // @ts-expect-error -- plain ESM generator without declarations
-import { BUNDLE_PATCH, bundlePatchText } from '../../scripts/generate-bundle-patch.mjs'
+import { PRODUCT_DEFAULTS, productDefaultsText, BUNDLE_PATCH, bundlePatchText } from '../../scripts/generate-bundle-patch.mjs'
 
 function withDir(run: (dir: string) => Promise<void> | void): () => Promise<void> {
   return async () => {
@@ -224,14 +224,14 @@ test('the plugin bundle patch is generated from the tuning values and sets nothi
   const text = readFileSync(BUNDLE_PATCH, 'utf8')
   assert.equal(text, bundlePatchText(TUNING), 'cordis.patch.yml is current: run node scripts/generate-bundle-patch.mjs')
   const rows = parseYaml(text) as { id?: string; insert?: { id: string }[]; config?: Record<string, unknown> }[]
-  assert.deepEqual(rows.find(r => r.id === 'subagent')?.config, { maxDepth: TUNING.maxDepth })
+  assert.deepEqual(rows.find(r => r.id === 'subagent')?.config, { maxDepth: TUNING.maxDepth, maxActiveSubagents: 16 })
   assert.deepEqual(rows.find(r => r.id === 'agent-loop')?.config, { maxParallelToolCalls: TUNING.maxParallelToolCalls })
   assert.deepEqual(rows.flatMap(r => r.insert ?? []).map(r => r.id), ['os-optics-workbench'])
-  // The tree-wide helper cap stays the runtime's own: not restated.
-  assert.ok(!text.includes('maxActiveSubagents'))
+  assert.equal(readFileSync(PRODUCT_DEFAULTS, 'utf8'), productDefaultsText())
+  assert.deepEqual(parseYaml(productDefaultsText()), [{ id: 'subagent', config: { maxDepth: 3, maxActiveSubagents: 16 } }])
   // A different tuning yields a different patch (the values are not fixed in the template).
-  const other = parseYaml(bundlePatchText({ maxDepth: 2, maxParallelToolCalls: 5 })) as typeof rows
-  assert.deepEqual(other.find(r => r.id === 'subagent')?.config, { maxDepth: 2 })
+  const other = parseYaml(bundlePatchText({ maxDepth: 2, maxActiveSubagents: 4, maxParallelToolCalls: 5 })) as typeof rows
+  assert.deepEqual(other.find(r => r.id === 'subagent')?.config, { maxDepth: 2, maxActiveSubagents: 4 })
   assert.deepEqual(other.find(r => r.id === 'agent-loop')?.config, { maxParallelToolCalls: 5 })
   for (const value of Object.values(TUNING)) assert.ok(Number.isSafeInteger(value) && value >= 1)
 })
