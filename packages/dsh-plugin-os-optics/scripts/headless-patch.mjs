@@ -44,7 +44,7 @@ export function headlessPatch(composition) {
     { id: 'headless-runner', disabled: true },
     { id: 'session-title-llm', disabled: true },
     ...globals.map(id => ({ id, disabled: true })),
-    { id: 'subagent', config: { maxDepth: TUNING.maxDepth } },
+    // Subagent settings come from os-optics-defaults.patch.yml below the profile.
     { id: 'agent-loop', config: { maxParallelToolCalls: TUNING.maxParallelToolCalls } },
     { insert: [
       { id: 'subagent-model-selection-settings', name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings' },

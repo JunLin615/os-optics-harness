@@ -13,9 +13,9 @@
  *   deployment default back. The policy moves the registry's `selectedDefault` only while it is unset or still holds
  *   the value the policy itself wrote (recorded in a hidden marker), so a preset the user picked is never replaced
  *   (`defaultPresetPlan`).
- * - **Resources** (`TUNING`): one delegation-depth setting and the parallel-call budget, shipped as product defaults
+ * - **Resources** (`TUNING`): tree capacity, delegation depth and parallel-call budget, shipped as product defaults
  *   in the plugin's own bundle patch, below the profile, so Settings edits and Reset keep working. They are deployment
- *   tuning, not principles: change them here and regenerate `cordis.patch.yml` (`npm run generate:bundle`).
+ *   tuning, not principles: change them here and regenerate `cordis.patch.yml` (`node scripts/generate-bundle-patch.mjs`).
  *   Role rights (staff cannot delegate, who may start whom) stay in the team presets (`dsh/scripts/lib/team.mjs`).
  *
  * Pure decisions and constants; the Host wiring is `policy-host.ts`.
@@ -47,10 +47,11 @@ export const SETTINGS_VERSION = 1
 export const TUNING = Object.freeze({
   /**
    * Delegation depth (Settings -> Subagent `maxDepth`), the single depth setting for every preset: 3 keeps the
-   * nested roles (lead -> commander -> staff, with room for a successor). The tree-wide cap of active helpers stays
-   * the runtime's own (8 per session tree) and is not restated.
+   * nested roles (lead -> commander -> staff, with room for a successor). All levels share the same pool.
    */
   maxDepth: 3,
+  /** Active children across a root session tree. No role reservations or automatic starts. */
+  maxActiveSubagents: 16,
   /**
    * Parallel-safe tool calls in flight per agent step (Settings -> Agent loop `maxParallelToolCalls`). Only
    * concurrency-safe tools (reads, searches, web fetches, helper starts) share it; shell commands, edits and writes

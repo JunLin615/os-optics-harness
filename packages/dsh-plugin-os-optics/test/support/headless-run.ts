@@ -2,7 +2,7 @@
 import type { TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathWith, WINDOWS } from './agent-shell.ts'
@@ -35,7 +35,9 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text,
     rmSync(root, { recursive: true, force: true, maxRetries: 4 })
   })
   for (const folder of [workspace, profile, join(root, 'tmp'), join(root, 'data')]) mkdirSync(folder, { recursive: true })
-  writeFileSync(join(profile, 'cordis.patch.yml'), patch(profilePatch(mock.baseURL, { gui: false })) + rows)
+  // The source fixture has no packaged DSH base. Compose the same product defaults below profile overrides.
+  const defaults = readFileSync(join(PKG_DIR, '../../dsh/composition/os-optics-defaults.patch.yml'), 'utf8')
+  writeFileSync(join(profile, 'cordis.patch.yml'), defaults + patch(profilePatch(mock.baseURL, { gui: false })) + rows)
   const base = {
     HOME: root, USERPROFILE: root, DSH_HOME: home, DSH_AGENTS_HOME: join(root, 'agents'),
     OS_OPTICS_DATA_DIR: join(root, 'data'), OS_OPTICS_MOCK_API_KEY: 'test-only',

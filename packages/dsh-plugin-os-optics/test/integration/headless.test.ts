@@ -19,6 +19,19 @@ const delegate = (role?: string) => scriptMarker({
     prompt: scriptMarker({ steps: [], final: 'An independent judgement.' }),
   } }]], final: 'Answer after delegation.',
 })
+test('CLI list_agents observes product defaults or an explicit profile and starts nobody', async t => {
+  for (const limit of [16, 2]) {
+    const rows = limit === 16 ? '' : '- id: subagent\n  config: { maxActiveSubagents: 2 }\n'
+    const { run } = await fixture(t, { rows })
+    const result = await run(scriptMarker({ steps: [[{ tool: 'list_agents', args: {} }]], final: 'OK' }))
+    result.ok()
+    const answer = result.requests.at(-1)?.toolResult
+    assert.match(answer, new RegExp('running=0, limit=' + limit))
+    assert.match(answer, /remainingAgentSlots/)
+    assert.equal(result.children.length, 0)
+  }
+})
+
 test('default CLI mounts a real lead and scoped staff, waits for the child, and resumes the exact root', async t => {
   const { run } = await fixture(t)
   const first = await run(delegate('os-optics-staff'), { stdin: true })

@@ -1,4 +1,5 @@
 /** OS Optics runtime for all front ends. Requires no browser, settings UI or HTTP connection. */
+import { installTeamResources } from './team-resources.ts'
 import { ProjectSkillProvider, type Control, type Logger } from './project-skills.ts'
 import { installTrial, installTrialEnv, readTrial, type Trial } from './farema.ts'
 import { currentMode } from './policy.ts'
@@ -82,6 +83,7 @@ export function installRuntime(ctx: RuntimeContext, isStopped: (root: string) =>
   installUnattendedRefusal(ctx as unknown as RefusalContext)
   // Work that is going on waits for a model that is away. An experiment keeps the runtime's own rule, and a managed run its own.
   if (!trial) {
+    installTeamResources(ctx as unknown as Parameters<typeof installTeamResources>[0])
     // A long conversation with a model that has a short context. An experiment stays comparable with earlier runs without it.
     installModelContext(ctx as unknown as ModelContextHost)
     installModelPatience(ctx as unknown as PatienceContext)

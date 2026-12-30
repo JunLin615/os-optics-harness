@@ -43,6 +43,7 @@ interface Runtime {
   waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number }): Promise<Rec[]>
   mock: { origin: string; requests(): MockEntry[] }
   dshLog(): string
+  restart(): Promise<void>
   stop(): Promise<void>
 }
 
@@ -134,6 +135,7 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
 
   test('the product defaults come from the plugin bundle, below the profile', async () => {
     assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth)
+    assert.equal((await settingsRow(rt, 'subagent'))?.maxActiveSubagents, 16)
     assert.equal((await settingsRow(rt, 'agent-loop'))?.maxParallelToolCalls, TUNING.maxParallelToolCalls)
     const answer = await (await fetch(`${rt.origin}${DESIGN_MODE_PATH}`, { headers: { cookie: rt.cookie } })).json()
     assert.deepEqual([answer.mode, answer.source, answer.writable], ['autonomous', 'default', true])
@@ -209,6 +211,33 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
       await rt.api('settings', 'mutate', undefined, { args: { ns: 'subagent', ops: [{ op: 'unset', path: ['maxDepth'] }] } })
     }
     assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth, 'Reset gives the product default back')
+  })
+
+  test('a shared slot survives Settings restart, rejects nested work, frees and resets', async () => {
+    const path = ['maxActiveSubagents']
+    await rt.api('settings', 'mutate', undefined, { args: { ns: 'subagent', ops: [{ op: 'set', path, value: 1 }] } })
+    try {
+      await rt.restart()
+      assert.equal((await settingsRow(rt, 'subagent'))?.maxActiveSubagents, 1)
+      assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth)
+      const sessionId = await create(rt, LEAD_PRESET)
+      await prompt(rt, sessionId, `Lead the relay design. ${chainScript()}`)
+      await turnEnded(rt, sessionId)
+      const [commander] = await descendants(rt, sessionId, 1)
+      assert.match(results(commander!.trace, 'subagent')[0]!.text, /ACTIVATION_LIMIT_REACHED|active child limit: 1/)
+      const follow = scriptMarker({ steps: [[{ tool: 'list_agents', args: {} }], [{ tool: 'subagent', args: {
+        description: 'Check lens', agent_preset: 'os-optics-staff', prompt: scriptMarker({ steps: [], final: 'OK' }),
+      } }]], final: 'DONE' })
+      await prompt(rt, sessionId, follow)
+      const trace = await rt.waitForTrace(sessionId, rows => results(rows, 'subagent').length >= 2)
+      const listing = results(trace, 'list_agents')[0]!.text
+      assert.match(listing, /running=0, limit=1/)
+      assert.match(listing, /remainingAgentSlots/)
+      assert.equal(results(trace, 'subagent')[1]!.isError, false)
+    } finally {
+      await rt.api('settings', 'mutate', undefined, { args: { ns: 'subagent', ops: [{ op: 'unset', path }] } })
+    }
+    assert.equal((await settingsRow(rt, 'subagent'))?.maxActiveSubagents, 16)
   })
 
   test('parallel-safe calls in one step overlap; shell calls in the same step run one at a time', async (t) => {
