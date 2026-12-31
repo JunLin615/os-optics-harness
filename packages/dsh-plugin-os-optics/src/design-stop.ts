@@ -669,9 +669,13 @@ class HelperClaims {
         if (outcome === 'canceled') this.stopped.delete(id)
         else this.claimed.add(id)
       }
-    } else if (type === 'step/start' || type === 'session/end-seed') {
+    } else if (type === 'step/start') {
       this.claimed.clear()
-      if (type === 'session/end-seed') this.stopped.clear()
+    } else if (type === 'session/end-seed' && (data as { inherited?: boolean })?.inherited === true) {
+      // A fork inherits the queues without the parent's claims. An ordinary restore appends an
+      // untagged marker before agent/created and still owns its returned, stopped input.
+      this.claimed.clear()
+      this.stopped.clear()
     } else if (type === 'turn/end') {
       const { reason } = data as { reason: { kind: string; reason?: { kind: string } } }
       const cause = reason.reason?.kind
