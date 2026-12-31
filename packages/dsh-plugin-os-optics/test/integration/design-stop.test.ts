@@ -44,8 +44,9 @@ interface Runtime {
   addWorkspace(options: { name: string }): Promise<{ workspaceId: string; path: string }>
   sessionTrace(sessionId: string): Rec[]
   childTraces(sessionId: string): { sessionId: string; parentSessionId: string; trace: Rec[] }[]
-  waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number }): Promise<Rec[]>
-  mock: { requests(): { seq: number; classification: string }[] }
+  waitForTrace(sessionId: string, predicate: (records: Rec[]) => boolean, options?: { timeoutMs?: number; intervalMs?: number }): Promise<Rec[]>
+  mock: { requests(): { seq: number; classification: string }[]; bodies(): { messages?: { role: string }[] }[] }
+  restart(): Promise<void>
   dshLog(): string
   stop(): Promise<void>
 }
@@ -200,6 +201,66 @@ describe('Stop all work in this conversation in the product composition', { time
     assert.ok(read.includes('QUEUED-BY-USER'), 'the queued message was kept and is read now')
     assert.ok(read.includes('SLEEPER') || read.includes('sleeper'), `the helper's held result is read now: ${read.slice(0, 2000)}`)
     assert.equal((await route(rt, 'status', lead)).body.stopped, false)
+  })
+
+  test('stop before first step releases capacity and delivers only the new instruction live and after restart', async () => {
+    const original = 'CANCELLED-ASSIGNMENT'
+    const task = original + ' ' + scriptMarker({
+      steps: [[{ tool: 'todo_write', args: { todos: [{ content: 'old marker', status: 'completed' }] } }]], final: 'OLD DONE.',
+    })
+    const helper = (name: string, prompt: string) => ({
+      tool: 'subagent', args: { name, description: name, agent_preset: 'os-optics-staff', prompt },
+    })
+    const list = { tool: 'list_agents', args: {} }
+    // Race actual admission, with a larger batch if the host has already entered the steps.
+    for (const count of [6, 12, 16]) {
+      const lead = await create(rt)
+      await prompt(rt, lead, scriptMarker({
+        steps: [Array.from({ length: count }, (_, i) => helper('prior' + i, task))], final: 'LAUNCHED.',
+      }))
+      const accepted = await rt.waitForTrace(lead, t => t.filter(r => r.type === 'tool/result').length >= count, { intervalMs: 2 })
+      const stop = await route(rt, 'stop', lead)
+      assert.equal(stop.status, 200)
+      assert.ok(accepted.filter(r => r.type === 'tool/result').every(r => !r.data.message.isError))
+      assert.equal((await route(rt, 'status', lead)).body.activeCount, 0)
+      const children = rt.childTraces(lead)
+      const early = children.filter(c => steps(c.trace, -1).length === 0 && ends(c.trace).at(-1)?.kind === 'aborted')
+      if (early.length < 2) continue
+
+      const statusOnly = async (childSessionId: string) => {
+        const mark = rt.mock.bodies().length
+        const text = 'STATUS-ONLY. Do not resume or call tools. ' + scriptMarker({ steps: [], final: 'STATUS.' })
+        await rt.api('subagents', 'prompt', {
+          requestId: randomUUID(), childSessionId, delivery: 'queue', content: [{ type: 'text', text }],
+        })
+        const trace = await rt.waitForTrace(childSessionId, t => !running(t) && userTexts(t, -1).some(s => s.includes('STATUS-ONLY')))
+        const requests = rt.mock.bodies().slice(mark)
+          .map(b => JSON.stringify(b.messages?.filter(m => m.role === 'user') ?? []))
+          .filter(s => s.includes(original) || s.includes('STATUS-ONLY'))
+        assert.match(requests[0] ?? '', /STATUS-ONLY/)
+        assert.ok(!requests.some(s => s.includes(original)))
+        assert.ok(!trace.some(r => r.type === 'tool/call'))
+        assert.equal(ends(trace).at(-1)?.kind, 'completed')
+      }
+      const fresh = helper('fresh', scriptMarker({ steps: [], final: 'FRESH DONE.' }))
+      await prompt(rt, lead, scriptMarker({ steps: [[list], [fresh]], final: 'CHECKED.' }))
+      const checked = await rt.waitForTrace(lead, t => t.filter(r => r.type === 'tool/result').length >= count + 2 && !running(t))
+      assert.match(JSON.stringify(checked.filter(r => r.type === 'tool/result').at(count)?.data), /running=0, limit=/)
+      await until(() => rt.childTraces(lead), rows => rows.some(c => !children.some(old => old.sessionId === c.sessionId)
+        && ends(c.trace).at(-1)?.kind === 'completed' && JSON.stringify(c.trace).includes('FRESH DONE.')), 'replacement finished')
+      await statusOnly(early[0]!.sessionId)
+
+      const id = early[1]!.sessionId
+      const before = rt.sessionTrace(id)
+      assert.equal(steps(before, -1).length, 0)
+      await rt.restart()
+      await prompt(rt, lead, scriptMarker({ steps: [[list]], final: 'REOPENED.' }))
+      await rt.waitForTrace(lead, t => !running(t) && t.some(r => r.type === 'assistant/message' && JSON.stringify(r).includes('REOPENED.')))
+      assert.deepEqual(rt.sessionTrace(id).slice(0, before.length), before)
+      await statusOnly(id)
+      return
+    }
+    assert.fail('missed the stop-before-first-step window')
   })
 
   test('a command moved to the background at its time limit ends with its child process; one started there on purpose goes on', async () => {

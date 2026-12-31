@@ -42,6 +42,13 @@ function runtime() {
       session: { header: { id, ...(parent === undefined ? {} : { origin: 'subagent', parentSession: parent }) } },
       inbox: {
         nextTurn: [] as Msg[], nextStep: [] as Msg[],
+        remove(id) {
+          for (const queue of [a.inbox.nextTurn, a.inbox.nextStep]) {
+            const at = queue.findIndex(m => m.id === id)
+            if (at !== -1) { queue.splice(at, 1); return true }
+          }
+          return false
+        },
         splice(target, start, deleteCount, inserted) {
           const list = target === 'next-turn' ? a.inbox.nextTurn : a.inbox.nextStep
           list.splice(start, deleteCount, ...(inserted as Msg[]))
@@ -228,8 +235,13 @@ test('stop with only helpers running (the lead already stopped) stops the helper
   const rt = runtime()
   rt.agent('lead', undefined, 'idle')
   rt.child('lead', 'c1', 'commander')
+  rt.deps.subagents.waitForTreeWork = async root => {
+    await Promise.resolve()
+    rt.calls.push('settle ' + root.id)
+    return true
+  }
   const body = (await stopDesign(rt.deps, 'lead')).body as DesignStopAnswer
-  assert.deepEqual(rt.calls, ['interrupt c1 user recorded=true'])
+  assert.deepEqual(rt.calls, ['interrupt c1 user recorded=true', 'settle lead'])
   assert.equal(body.root, 'already-finished')
   assert.deepEqual(body.helpers.map(h => h.outcome), ['stopped'])
 })
@@ -460,7 +472,7 @@ test('the route: POST status and stop on the authenticated /api channel, refusal
   assert.equal((await h.post({ action: 'stop', rootSessionId: 'c1' })).body.error, 'not-a-root')
 })
 
-test('the gate: a stopped tree enters no step, its claimed messages go back to the inbox; others pass', async () => {
+test('the gate holds lead messages, ends late helper assignments and lets other trees pass', async () => {
   const h = host()
   const lead = h.rt.agent('lead', undefined, 'idle')
   h.rt.child('lead', 'c1', 'commander', 'idle')
@@ -482,8 +494,11 @@ test('the gate: a stopped tree enters no step, its claimed messages go back to t
   aborted.abort()
   assert.deepEqual(await preStep({ agent: lead, messages: [{ id: 'x', source: { kind: 'user' } }], signal: aborted.signal }, next), { kind: 'reject' })
   assert.deepEqual(lead.inbox.nextTurn.map(m => m.id), ['report-1'])
-  // A helper of the stopped tree too.
-  assert.deepEqual(await preStep({ agent: h.rt.agents.get('c1'), messages: [], signal: new AbortController().signal }, next), { kind: 'reject' })
+  // A helper accepted during stop must not park its assignment for a later wake.
+  const helper = h.rt.agents.get('c1')!
+  const task = { id: 'late', source: { kind: 'agent-message' } }
+  assert.deepEqual(await preStep({ agent: helper, messages: [task], signal: new AbortController().signal }, next), { kind: 'reject' })
+  assert.deepEqual(helper.inbox.nextTurn, [])
   // An unrelated conversation is not touched.
   assert.deepEqual(await preStep({ agent: other, messages: [], signal: new AbortController().signal }, next), { kind: 'enter', messages: [] })
   assert.equal(nextCalls, 1)
@@ -492,6 +507,39 @@ test('the gate: a stopped tree enters no step, its claimed messages go back to t
   assert.equal(h.rt.stops.isStopped('lead'), false)
   assert.deepEqual(await preStep({ agent: lead, messages: [report], signal: new AbortController().signal }, next), { kind: 'enter', messages: [] })
   assert.deepEqual(h.warnings, [])
+})
+
+test('only the stopped helper claim is cancelled, at idle or on resume of an older session', async () => {
+  const task = { id: 'task', source: { kind: 'user' } }
+  const queued = { id: 'queued', source: { kind: 'user' } }
+  const fresh = { id: 'fresh', source: { kind: 'user' } }
+  const splice = (start: number, inserted: Msg[], removedCount = 0) => ({
+    type: 'agent/inbox/spliced', data: { target: 'next-turn', start, inserted, removedCount },
+  })
+  for (const source of ['startup', 'resume']) {
+    for (const cause of ['user', 'parent', 'disposed']) {
+      const h = host()
+      const agent = h.rt.agent('worker', 'lead')
+      const events = [
+        splice(0, [task, queued]), { type: 'turn/start' }, splice(0, [], 1),
+        splice(1, [fresh]), splice(0, [task]),
+        { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: cause } } } },
+      ]
+      agent.session.readEvents = async () => events
+      agent.inbox.nextTurn.push(task, queued, fresh)
+      h.rt.stops.stop('lead', [agent.id], [queued.id])
+      await h.listeners.get('agent/created')!({ agent, source })
+      if (source === 'startup') {
+        for (const event of events.slice(0, -1)) h.listeners.get('session/event')!(agent.session, event)
+        h.listeners.get('agent/inbox/inserted')!({ agent, message: task })
+        assert.equal(h.rt.stops.gate([agent.id]), 'reject', 'the returned claim is not new user input')
+        h.listeners.get('session/event')!(agent.session, events.at(-1))
+        assert.equal(agent.inbox.nextTurn.length, 3)
+        h.listeners.get('agent/status')!({ agent, status: 'idle' })
+      }
+      assert.deepEqual(agent.inbox.nextTurn, cause === 'disposed' ? [task, queued, fresh] : [queued, fresh])
+    }
+  }
 })
 
 test('contract: requests and answers are validated', () => {
