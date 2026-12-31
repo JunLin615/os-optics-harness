@@ -525,7 +525,7 @@ test('only the stopped helper claim is cancelled, at idle or on resume of an old
         splice(1, [fresh]), splice(0, [task]),
         { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: cause } } } },
       ]
-      agent.session.readEvents = async () => events
+      agent.session.readEvents = async () => [...events, { type: 'session/end-seed', data: {} }]
       agent.inbox.nextTurn.push(task, queued, fresh)
       h.rt.stops.stop('lead', [agent.id], [queued.id])
       await h.listeners.get('agent/created')!({ agent, source })
@@ -539,6 +539,28 @@ test('only the stopped helper claim is cancelled, at idle or on resume of an old
       }
       assert.deepEqual(agent.inbox.nextTurn, cause === 'disposed' ? [task, queued, fresh] : [queued, fresh])
     }
+  }
+})
+
+test('a restored helper cancels the old returned task before admitting a new status request', async () => {
+  const task = { id: 'original', source: { kind: 'user' } }
+  const status = { id: 'status', source: { kind: 'user' } }
+  for (const inherited of [false, true]) {
+    const h = host()
+    const agent = h.rt.agent('worker', 'lead', 'idle')
+    // Legacy helper events 6–11. DSH has already appended the marker when agent/created runs.
+    agent.session.readEvents = async () => [
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [task] } },
+      { type: 'turn/start' },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [task] } },
+      { type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+      { type: 'session/end-seed', data: inherited ? { inherited: true } : {} },
+    ]
+    agent.inbox.nextTurn.push(task)
+    await h.listeners.get('agent/created')!({ agent, source: 'resume' })
+    agent.inbox.nextTurn.push(status)
+    assert.deepEqual(agent.inbox.nextTurn, inherited ? [task, status] : [status])
   }
 })
 
