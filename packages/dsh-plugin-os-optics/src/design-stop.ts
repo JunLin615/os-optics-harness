@@ -19,8 +19,8 @@
  * 2. **The gate** (`agent/pre-step`): while a conversation is stopped, no member of its tree (the lead, every helper)
  *    enters a model step. A late wake (a helper's settlement or `subagent/end` notice, a queued message, a plugin
  *    notice) proposes a step that is rejected, so the turn ends `blocked` without a model request, exactly as for an
- *    archived Session. Unlike the archive gate, the claimed messages are put back at the head of the inbox, so nothing
- *    is lost: the lead reads the late results with the user's next message. A new user message to the lead lifts the
+ *    archived Session. The lead's claimed messages go back to its inbox to keep late results for the user's next
+ *    message. A stopped helper's claim ends with its turn (see HelperClaims). A new user message to the lead lifts the
  *    record (`agent/inbox/inserted`); a user message sent straight to one helper lets that helper work again, and its
  *    report waits at the still stopped lead.
  * 3. **The stop** (`stopDesign`): verifies that the id names a top-level conversation (not a helper, which is part of
@@ -258,6 +258,7 @@ export interface StopAgent {
   readonly inbox: {
     readonly nextTurn: readonly UserMessageLike[]
     readonly nextStep: readonly UserMessageLike[]
+    remove(id: string): boolean
     splice(target: 'next-turn' | 'next-step', start: number, deleteCount: number, inserted: UserMessageLike[]): unknown
   }
   cancel(cause: { kind: 'user' }, options?: { keepInbox?: boolean }): void
@@ -278,6 +279,7 @@ export interface StopDeps {
   readonly agents: { get(id: string): StopAgent | undefined; list(): readonly StopAgent[] }
   readonly subagents: {
     interrupt(id: string, authority: { kind: 'user' }): void
+    waitForTreeWork?(root: StopAgent): Promise<boolean>
     listDescendants(rootSessionId: string, signal?: AbortSignal): Promise<readonly DescendantEntry[]>
     rootOf?(agent: StopAgent): StopAgent
   }
@@ -582,6 +584,11 @@ export async function stopDesign(deps: StopDeps, rootSessionId: string):
     .map(id => deps.agents.get(id)).filter((agent): agent is StopAgent => running(agent))
   let late = false
   const deadline = sleep(settleMs).then(() => { late = true })
+  // Idle precedes the manager's final flush and slot release. Join that work inside the same deadline,
+  // then recheck the lead in case a settlement notice woke it.
+  if (root.agent && deps.subagents.waitForTreeWork) {
+    await Promise.race([deps.subagents.waitForTreeWork(root.agent), deadline])
+  }
   let waiting = new Set([...issued.values(), ...(rootIssued ? [root.agent!] : []), ...treeRunning()])
   let after: Awaited<ReturnType<typeof membersOf>>
   for (;;) {
@@ -640,6 +647,50 @@ export async function recordConversationStop(deps: StopDeps, sessionId: string):
 
 // ---- Host wiring ----
 
+/**
+ * DSH interrupts with keepInbox. Before an aborted turn ends it puts the input claimed for an unopened step
+ * back at the head of next-turn. That both parks the activation (including its slot) and runs the old request
+ * ahead of the next wake. Follow just the message ids, using the same events live and on cold resume of a
+ * previously stopped helper. An ordinary queued follow-up was never claimed and must survive.
+ */
+class HelperClaims {
+  private readonly queues = { 'next-turn': [] as string[], 'next-step': [] as string[] }
+  private readonly claimed = new Set<string>()
+  private readonly stopped = new Set<string>()
+
+  observe({ type, data }: LogEvent): void {
+    if (type === 'agent/inbox/spliced') {
+      const { target, start, removedCount, inserted, outcome } = data as {
+        target: 'next-turn' | 'next-step'; start: number; removedCount?: number; inserted: UserMessageLike[]; outcome?: 'canceled'
+      }
+      const removed = this.queues[target].splice(start, removedCount ?? 0, ...inserted.map(m => m.id))
+      // A removal without an outcome is a claim. A public inbox removal records a cancellation.
+      for (const id of removed) {
+        if (outcome === 'canceled') this.stopped.delete(id)
+        else this.claimed.add(id)
+      }
+    } else if (type === 'step/start' || type === 'session/end-seed') {
+      this.claimed.clear()
+      if (type === 'session/end-seed') this.stopped.clear()
+    } else if (type === 'turn/end') {
+      const { reason } = data as { reason: { kind: string; reason?: { kind: string } } }
+      const cause = reason.reason?.kind
+      if (reason.kind === 'aborted' && (cause === 'user' || cause === 'parent')) {
+        for (const id of this.claimed) this.stopped.add(id)
+      }
+      this.claimed.clear()
+    }
+  }
+
+  returning(id: string): boolean { return this.claimed.has(id) }
+
+  discardStopped(agent: StopAgent): void {
+    // Use the Agent's durable cancellation, so the normal idle/flush/disposal path owns slot release.
+    for (const id of this.stopped) agent.inbox.remove(id)
+    this.stopped.clear()
+  }
+}
+
 interface FetchRoute {
   readonly path: string
   readonly methods: readonly ('GET' | 'POST')[]
@@ -661,6 +712,9 @@ export interface DesignStopHostContext {
     agents: StopDeps['agents']
     subagents: StopDeps['subagents']
     effect(execute: () => () => void): unknown
+    on(event: 'agent/created', listener: (payload: { agent: StopAgent; source: string }) => Promise<void>): unknown
+    on(event: 'session/event', listener: (session: StopAgent['session'], event: LogEvent) => void): unknown
+    on(event: 'agent/status', listener: (payload: { agent: StopAgent; status: string }) => void): unknown
     on(event: 'agent/pre-step', listener: (payload: PreStepPayload, next: () => Promise<unknown>) => Promise<unknown>): unknown
     on(event: 'agent/inbox/inserted', listener: (payload: { agent: StopAgent; message: UserMessageLike }) => void): unknown
     /** The runtime's "Stop and archive" (`dsh-workspace`), observed only. */
@@ -714,14 +768,32 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
       return () => { void dispose() }
     })
 
-    // The gate: no member of a stopped design enters a model step; what the step claimed goes back to the inbox.
+    const claims = new WeakMap<StopAgent['session'], HelperClaims>()
+    child.on('agent/created', async ({ agent, source }) => {
+      if (agent.session.header.origin !== 'subagent') return
+      const state = new HelperClaims()
+      // The serial creation hook runs before admission of the new message. Only a nonempty restored inbox
+      // needs history. Leave the transcript intact, including the original insertion and the aborted turn.
+      if (source === 'resume' && inboxIds(agent).length > 0) {
+        for (const event of await agent.session.readEvents!(0)) state.observe(event)
+      }
+      claims.set(agent.session, state)
+      state.discardStopped(agent)
+    })
+    child.on('session/event', (session, event) => claims.get(session)?.observe(event))
+    child.on('agent/status', ({ agent, status }) => {
+      // Synchronous at idle: after the committed turn/end, before even a wake racing the abort can claim again.
+      if (status === 'idle') claims.get(agent.session)?.discardStopped(agent)
+    })
+
+    // The gate: no member of a stopped design enters a model step. Only the lead holds claims for later.
     child.on('agent/pre-step', async (payload, next) => {
       if (stops.empty) return next()
       const ancestry = ancestryOf(payload.agent, deps())
       if (stops.gate(ancestry) === 'pass') return next()
       const root = stops.stoppedRootOf(ancestry)!
       // An aborted turn returns its claim itself; otherwise the rejected step would drop it.
-      if (payload.signal?.aborted !== true && payload.messages.length > 0) {
+      if (payload.agent.id === root && payload.signal?.aborted !== true && payload.messages.length > 0) {
         const queued = new Set(inboxIds(payload.agent))
         const back = payload.messages.filter(m => !queued.has(m.id))
         stops.remember(root, back.map(m => m.id))
@@ -748,7 +820,7 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
     // The lift: the user's new message to the lead ends the stop; one to a helper lets that helper work again.
     child.on('agent/inbox/inserted', ({ agent, message }) => {
       try {
-        if (stops.empty || agent === undefined || message === undefined) return
+        if (stops.empty || agent === undefined || message === undefined || claims.get(agent.session)?.returning(message.id)) return
         stops.observeInserted(ancestryOf(agent, deps()), message)
       } catch (error) {
         ctx.logger?.warn('os-optics design stop: inbox observation failed: %s', errorText(error))
