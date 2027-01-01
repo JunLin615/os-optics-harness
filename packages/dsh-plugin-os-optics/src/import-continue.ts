@@ -482,7 +482,8 @@ export async function tidyAfterUndo(rt: ContinueRuntime, dataDir: string, import
       }
       if (left) continue
       // The folder is read first: the record's environment goes with it.
-      const name = typeof listed.title === 'string' && listed.title !== '' ? listed.title : workspaceDirectory(registry.environments, live) ?? live.id
+      const name = typeof listed.title === 'string' && listed.title !== '' ? listed.title
+        : workspaceDirectory(registry.environments, live) ?? (typeof listed.path === 'string' && listed.path !== '' ? listed.path : live.id)
       if (await registry.delete(id)) removed.push(name)
     }
   }

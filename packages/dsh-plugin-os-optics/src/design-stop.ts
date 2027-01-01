@@ -816,7 +816,10 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
     // (an idle conversation) and its undo (`workspace/session-archived`, `-unarchiving`) need no listener: they change
     // nothing here, and the record holds until the user's next message, also across the undo.
     // One request names several Sessions since DSH 0.4.0 (an archive names one; a permanent deletion its whole set,
-    // root first). Only a conversation (a root) gets a record; its helpers are its members.
+    // root first). Only a conversation (a root) gets a record; its helpers are its members. A deletion stops the
+    // conversation before the runtime takes its logs, and the runtime's own providers stop its turn and helpers then;
+    // when the deletion is refused (another process writes the conversation) the record stays, like the runtime's
+    // stop, until the user's next message to it.
     child.on('workspace/session-stop', async ({ sessionIds }) => {
       const [sessionId] = Array.isArray(sessionIds) ? sessionIds : []
       try {

@@ -275,6 +275,8 @@ export function apply(ctx: Context): void {
   // The file under the Session's workspace registration root: branch Sessions share their workspace's Viewer.
   const readEndpoint = async (target: FocusTarget, signal: AbortSignal): Promise<EndpointRead> => {
     const files = ctx.remote.workspaceFiles
+    // The Remote takes absolute paths only (0.4.0): without a known root there is nothing to read yet.
+    if (target.workspacePath === undefined || target.workspacePath === '') return { kind: 'missing', code: 'workspace-file/no-root' }
     const path = viewerEndpointPath(target.workspacePath)
     const result = await files.read(target.sessionId as SessionId, { path }, { offset: 1, limit: 400 }, signal)
     if (result.ok) {
@@ -468,8 +470,8 @@ export function apply(ctx: Context): void {
     // `node layout` there); an unbound one from the workspace journal.
     const design = boundDesignOf(designBindingView.getSnapshot())
     // Under the Session's sandbox root, where the Remote resolved the relative path before it took absolute paths
-    // only (0.4.0): a worktree Session's worktree, else its workspace (a bound design's working folder lies inside it).
-    const root = target?.branch === undefined ? target?.workspacePath : target.workingDirectory ?? target.workspacePath
+    // only (0.4.0): its working directory (a worktree Session's worktree), else its workspace.
+    const root = target?.workingDirectory ?? target?.workspacePath
     const path = workspaceFilePath(root, design === undefined ? EVENTS_PATH : `.os-optics/designs/${design}/events.jsonl`)
     // Without a known root the Remote refuses every read: no tail until the Session names one.
     const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}\u0000${path}`
