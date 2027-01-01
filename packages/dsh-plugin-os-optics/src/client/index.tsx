@@ -275,8 +275,10 @@ export function apply(ctx: Context): void {
   // The file under the Session's workspace registration root: branch Sessions share their workspace's Viewer.
   const readEndpoint = async (target: FocusTarget, signal: AbortSignal): Promise<EndpointRead> => {
     const files = ctx.remote.workspaceFiles
-    // The Remote takes absolute paths only (0.4.0): without a known root there is nothing to read yet.
-    if (target.workspacePath === undefined || target.workspacePath === '') return { kind: 'missing', code: 'workspace-file/no-root' }
+    // The Remote takes absolute paths only (0.4.0): without a known root there is nothing to read yet. Transient (a
+    // Session's folder is briefly unknown while its row loads, as when the user switches conversations): the pool keeps
+    // what it shows, so a Viewer already on screen is not hidden and recreated.
+    if (target.workspacePath === undefined || target.workspacePath === '') return { kind: 'error', message: 'no-root' }
     const path = viewerEndpointPath(target.workspacePath)
     const result = await files.read(target.sessionId as SessionId, { path }, { offset: 1, limit: 400 }, signal)
     if (result.ok) {
