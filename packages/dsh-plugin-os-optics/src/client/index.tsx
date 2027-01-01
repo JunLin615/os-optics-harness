@@ -471,12 +471,13 @@ export function apply(ctx: Context): void {
     // only (0.4.0): a worktree Session's worktree, else its workspace (a bound design's working folder lies inside it).
     const root = target?.branch === undefined ? target?.workspacePath : target.workingDirectory ?? target.workspacePath
     const path = workspaceFilePath(root, design === undefined ? EVENTS_PATH : `.os-optics/designs/${design}/events.jsonl`)
+    // Without a known root the Remote refuses every read: no tail until the Session names one.
     const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}\u0000${path}`
     if (tail?.key === key) return
     tail?.tail.dispose()
     tail = undefined
     follower.detach()
-    if (target === undefined) return
+    if (target === undefined || root === undefined || root === '') return
     // Duplicate `seq`s are recognised per events file: Sessions of one workspace share it, other workspaces do not.
     const scope = `${target.workspacePath ?? `session:${target.sessionId}`}\u0000${path}`
     const next = new LayoutTail(tailFiles(target.sessionId as SessionId, path), (lines, done) => { follower.receive(lines, done, scope) })

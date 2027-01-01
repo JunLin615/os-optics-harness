@@ -868,8 +868,9 @@ test('"Stop and archive" (workspace/session-stop) records a stop of the conversa
   // A helper's own id, or an unknown one, records nothing and never throws.
   await sessionStop({ sessionIds: ['c1'] })
   await sessionStop({ sessionIds: ['nobody'] })
-  // A deletion names its whole set in one request; the helper in it changes nothing.
+  // A deletion names its whole set in one request, root first; only the root is recorded.
   await sessionStop({ sessionIds: ['c1', 'nobody'] })
+  assert.equal(h.rt.stops.isStopped('c1'), false)
   assert.equal(h.rt.stops.isStopped('c1'), false)
   assert.equal(h.rt.stops.isStopped('nobody'), false)
   // Undo archive: no listener changes it; the status still says stopped (Harness #38: never "completed").
@@ -887,6 +888,13 @@ test('"Stop and archive" (workspace/session-stop) records a stop of the conversa
   const at = h.rt.stops.stoppedAt('lead')
   await sessionStop({ sessionIds: ['lead'] })
   assert.equal(h.rt.stops.stoppedAt('lead'), at)
+  // A deletion for good drops the record.
+  const deleted = host()
+  deleted.rt.agent('gone', undefined, 'idle')
+  await deleted.listeners.get('workspace/session-stop')!({ sessionIds: ['gone'] })
+  assert.equal(deleted.rt.stops.isStopped('gone'), true)
+  deleted.listeners.get('workspace/session-deleted')!({ sessionIds: ['gone'] })
+  assert.equal(deleted.rt.stops.isStopped('gone'), false)
   // A failing runtime lookup is only logged.
   const broken = host()
   broken.rt.deps.subagents.listDescendants = async () => { throw new Error('gone') }

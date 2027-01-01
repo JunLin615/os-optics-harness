@@ -38,12 +38,20 @@ function dataFolder(root: string, sessions: number, extra: { skills?: number; tr
   return root
 }
 
-/** A workspace list (the runtime's dsh/storages/workspace.json, version 2) naming these folders. */
-function workspaceList(data: string, paths: readonly string[]): void {
-  const workspaces = Object.fromEntries(paths.map((path, i) => [`w${i}`, { path, title: 'workspace', sessionIds: [] }]))
+/**
+ * A workspace list (the runtime's dsh/storages/workspace.json) naming these folders: version 2 keeps each folder on
+ * its workspace; version 3 keeps it on the workspace's default environment (a dir resource).
+ */
+function workspaceList(data: string, paths: readonly string[], version: 2 | 3 = 2): void {
+  const tables = version === 2
+    ? { workspaces: Object.fromEntries(paths.map((path, i) => [`w${i}`, { path, title: 'workspace', sessionIds: [] }])) }
+    : {
+        workspaces: Object.fromEntries(paths.map((_, i) => [`w${i}`, { id: `w${i}`, title: 'workspace', defaultEnvironmentId: `e${i}`, sessionIds: [] }])),
+        environments: Object.fromEntries(paths.map((path, i) => [`e${i}`, { id: `e${i}`, resources: [{ kind: 'dir', path }] }])),
+      }
   mkdirSync(join(data, 'dsh', 'storages'), { recursive: true })
   writeFileSync(join(data, 'dsh', 'storages', 'workspace.json'), JSON.stringify({
-    unit: { name: 'workspace', version: 2 }, global: { initialized: true, workspaceIds: Object.keys(workspaces) }, tables: { workspaces },
+    unit: { name: 'workspace', version }, global: { initialized: true, workspaceIds: Object.keys(tables.workspaces) }, tables,
   }))
 }
 
@@ -300,6 +308,9 @@ test('preflight counts only the conversations the import continues here (started
   // Choosing the data folder itself: the folder around it still holds the older workspace and projects when it is the
   // OS Optics folder (its versions.lock.json), so the counts are the same.
   assert.deepEqual(preflight(env, data).counts, ok.counts)
+  // The same list in the runtime's version 3 form (folders kept on environments) reads the same.
+  workspaceList(data, [join(data, 'workspace'), join(older, 'OpticsProjects', 'telescope')], 3)
+  assert.deepEqual(preflight(env, older).counts, ok.counts)
 })
 
 test('preflight continues what the launcher continues for a moved older folder: its earlier, vanished places count', (t) => {
@@ -323,6 +334,8 @@ test('preflight continues what the launcher continues for a moved older folder: 
   workspaceList(data, [gone, goneProject, elsewhere])
   const counts = preflight(env, older).counts!
   assert.deepEqual([counts.conversations, counts.otherConversations], [2, 2])
+  workspaceList(data, [gone, goneProject, elsewhere], 3)
+  assert.deepEqual([preflight(env, older).counts!.conversations, preflight(env, older).counts!.otherConversations], [2, 2], 'version 3 too')
   // A place recorded in WORKSPACE_LOCATIONS that no longer exists counts as well, under any last names.
   const recorded = join(root, 'renamed-by-user', 'ws')
   conversation(data, 'session-recorded', recorded)

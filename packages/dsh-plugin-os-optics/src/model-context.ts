@@ -64,7 +64,11 @@ export function shortPolicy(window: number, answer: number,
   const minSummaryTokens = Math.min(rule.minSummaryTokens, rule.maxTokens, Math.max(SHORT_SUMMARY_TOKENS, Math.floor(window / 8)))
   // Below the length of a conversation's first request it would shorten the conversation at every step.
   const unstated = answer > 0 ? 0 : Math.max(0, Math.min(UNSTATED_ANSWER_TOKENS, window - SHORT_HEADROOM_TOKENS - MIN_CONTEXT_TOKENS))
-  const headroomTokens = Math.max(SHORT_HEADROOM_TOKENS + answer + unstated, roomFor(minSummaryTokens))
+  const summaryRoom = roomFor(minSummaryTokens)
+  // Room for the card's answer where that still leaves a conversation its first request; else only the summary's
+  // room: the runtime sends a request that leaves less with a lower output cap (0.4.0), which beats never compacting.
+  const withAnswer = Math.max(SHORT_HEADROOM_TOKENS + answer + unstated, summaryRoom)
+  const headroomTokens = start(withAnswer) >= MIN_CONTEXT_TOKENS ? withAnswer : Math.max(SHORT_HEADROOM_TOKENS + unstated, summaryRoom)
   const threshold = start(headroomTokens)
   return threshold >= MIN_CONTEXT_TOKENS && summaryCap(rule, window, threshold) >= minSummaryTokens ? { headroomTokens, minSummaryTokens } : undefined
 }

@@ -243,7 +243,8 @@ function conversationFolder(data: string, sessionDir: string, sessionId: string)
 /** The launcher's record of the places a data folder's own workspace has had (WORKSPACE_LOCATIONS). */
 const WORKSPACE_LOCATIONS_REL = 'oso/workspace-locations.json'
 /** Workspace list versions the launcher reads (WORKSPACE_STORAGE_VERSIONS); any other is imported as a plain file. */
-const WORKSPACE_LIST_VERSIONS: readonly unknown[] = [2]
+/** Version 3 (DSH 0.4.0): a record names its default environment, whose first resource is its folder. */
+const WORKSPACE_LIST_VERSIONS: readonly unknown[] = [2, 3]
 
 /** A path's comparison key, as the launcher's `_path_key` (normalized; case-insensitive on Windows). */
 function pathKey(p: string): string {
@@ -273,19 +274,32 @@ function workspaceLocations(data: string): string[] {
  * the rest. Undefined for a file that is not the known format (the launcher then imports it as a plain file).
  */
 function workspaceListPaths(doc: unknown): string[] | undefined {
-  const d = doc as { unit?: { name?: unknown; version?: unknown }; tables?: { workspaces?: unknown }; global?: { workspaceIds?: unknown } } | undefined
+  const d = doc as { unit?: { name?: unknown; version?: unknown }; tables?: { workspaces?: unknown; environments?: unknown }; global?: { workspaceIds?: unknown } } | undefined
   const records = d?.tables?.workspaces
   if (typeof d !== 'object' || d === null || typeof d.unit !== 'object' || d.unit === null || d.unit.name !== 'workspace'
     || !WORKSPACE_LIST_VERSIONS.includes(d.unit.version) || typeof records !== 'object' || records === null || Array.isArray(records)
     || typeof d.global !== 'object' || d.global === null) return undefined
   const table = records as Record<string, unknown>
-  for (const r of Object.values(table)) {
-    const rec = r as { path?: unknown; sessionIds?: unknown } | null
-    if (typeof rec !== 'object' || rec === null || typeof rec.path !== 'string' || (rec.sessionIds !== undefined && !Array.isArray(rec.sessionIds))) return undefined
+  const environments = (d.unit.version === 3 ? d.tables?.environments : undefined) as Record<string, unknown> | undefined
+  /** A record's folder: its own `path` (version 2, or a record the runtime rewrites at its next start), else its environment's first resource. */
+  const folderOf = (rec: { path?: unknown; defaultEnvironmentId?: unknown }): string | undefined => {
+    if (typeof rec.path === 'string') return rec.path
+    const environment = typeof rec.defaultEnvironmentId === 'string' && typeof environments === 'object' && environments !== null
+      ? environments[rec.defaultEnvironmentId] as { resources?: unknown } | undefined : undefined
+    const first = Array.isArray(environment?.resources) ? environment.resources[0] as { kind?: unknown; path?: unknown } | undefined : undefined
+    return first?.kind === 'dir' && typeof first.path === 'string' ? first.path : undefined
+  }
+  const folders: Record<string, string> = {}
+  for (const [id, r] of Object.entries(table)) {
+    const rec = r as { path?: unknown; defaultEnvironmentId?: unknown; sessionIds?: unknown } | null
+    if (typeof rec !== 'object' || rec === null || (rec.sessionIds !== undefined && !Array.isArray(rec.sessionIds))) return undefined
+    const folder = folderOf(rec)
+    if (folder === undefined) return undefined
+    folders[id] = folder
   }
   const ids = Array.isArray(d.global.workspaceIds) ? d.global.workspaceIds.filter((i): i is string => typeof i === 'string' && i in table) : []
   const order = [...ids, ...Object.keys(table).filter(i => !ids.includes(i))]
-  return order.map(i => (table[i] as { path: string }).path)
+  return order.map(i => folders[i]!)
 }
 
 /**

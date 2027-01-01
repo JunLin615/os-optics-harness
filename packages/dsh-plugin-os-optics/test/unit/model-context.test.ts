@@ -46,14 +46,17 @@ test('a short context gets a rule of its own that the runtime accepts, a long on
     [131_072, 8192, undefined],
     [200_000, 32_000, undefined],
     [1_000_000, 128_000, undefined],
-    // The answer alone takes so much that a conversation would be shortened at every step.
-    [32_768, 16_384, undefined],
+    // A card answer so large that keeping its room would shorten the conversation at every step: only the summary's room
+    // is kept, and the runtime lowers the output cap of a request that leaves less.
+    [32_768, 16_384, { headroomTokens: 5462, minSummaryTokens: 4096 }],
+    // Too small for the first request of a conversation whatever is kept.
+    [16_384, 4096, undefined],
   ]
   for (const [window, answer, expected] of cases) {
     const policy = shortPolicy(window, answer, rule)
     assert.deepEqual(policy, expected, `${window} ${answer}`)
     if (policy !== undefined) assert.ok(accepted(window, policy), `the runtime accepts the rule for ${window} ${answer}`)
-    else if (answer < window / 4) assert.ok(accepted(window), `the runtime's own rule for ${window}`)
+    else if (window >= 65_536) assert.ok(accepted(window), `the runtime's own rule for ${window}`)
   }
   assert.equal(shortPolicy(32_768, 8192, { ...rule, headroomTokens: 8192, minSummaryTokens: 2048 }), undefined, 'a composition that already fits')
 })
