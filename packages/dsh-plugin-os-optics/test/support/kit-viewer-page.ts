@@ -18,6 +18,8 @@ export interface PageView {
   readonly selection: string | null | undefined
   readonly selectionDetail: PoolSnapshot['selectionDetail']
   readonly accepted: number
+  readonly lateProofs: number
+  readonly refusal: PoolSnapshot['refusal']
   readonly rejected: PoolSnapshot['rejected']
   readonly entries: readonly {
     readonly url: string
@@ -66,6 +68,8 @@ const api: PageApi = {
       selection: s.selection,
       selectionDetail: s.selectionDetail,
       accepted: s.accepted,
+      lateProofs: s.lateProofs,
+      refusal: s.refusal,
       rejected: s.rejected,
       entries: s.entries.map(e => ({
         url: e.url, origin: e.origin, instanceId: e.endpoint.instanceId, state: e.state, authed: e.authed,

@@ -137,7 +137,7 @@ const NO_PRODUCT: Observable<ProductState | undefined> = { getSnapshot: () => un
 /** What the header and About read while Chat Only has no Viewer pool. */
 const NO_VIEWER_SNAPSHOT: PoolSnapshot = {
   focus: undefined, generation: 0, contextId: undefined, state: 'no-session', refusal: undefined, visibleUrl: undefined, entries: [],
-  capacity: VIEWER_POOL_CAPACITY, selection: undefined, selectionDetail: undefined, accepted: 0, rejected: {}, savesNotMade: 0,
+  capacity: VIEWER_POOL_CAPACITY, selection: undefined, selectionDetail: undefined, accepted: 0, lateProofs: 0, rejected: {}, savesNotMade: 0,
   lastRead: undefined, staleReads: 0, evictions: [], boundaryBlocks: [], history: [],
 }
 const NO_VIEWER: Observable<PoolSnapshot> = { getSnapshot: () => NO_VIEWER_SNAPSHOT, subscribe: () => () => undefined }

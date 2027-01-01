@@ -56,6 +56,18 @@
  * messages also need the last proof to be at most `proofTtlMs` old; the
  * visible Viewer is challenged again before that (PROOF_TTL_MS).
  *
+ * Slow is not refused. A document that already proved the entry's descriptor
+ * and is asked again only because its proof aged (`refresh`) or the focus
+ * moved (`epoch`) is still the proven one (a navigation would have been seen
+ * as a load): while that renewal is unanswered nothing is sent to it, and for
+ * `epoch` nothing is taken from it, but it stays shown and is not refused at
+ * `authTimeoutMs`. Its proof, when it comes, counts if it verifies for the
+ * same nonce, frame, load and epoch (the Kit bridge answers only the latest
+ * challenge, so the pool does not re-ask meanwhile). Only a renewal left
+ * unanswered for the ready timeout (`readyTimeoutMs`, backing off as a missing
+ * ready does) takes the document for hung: it is reloaded, never refused. A Viewer in a process of its own (the
+ * Kit's Origin-Agent-Cluster) on a CPU-starved machine answers this way.
+ *
  * A dead or stale descriptor never creates an entry, evicts a cached Viewer
  * or reloads a live one, and an iframe is shown only for a descriptor whose
  * instance and secret it proved.
@@ -230,6 +242,8 @@ export interface PoolSnapshot {
   /** The rest of that selection (page, case, attempt, ...). */
   readonly selectionDetail: SelectionDetail | undefined
   readonly accepted: number
+  /** Renewal proofs (refresh, focus change) of a proven document that verified after `authTimeoutMs` and were kept. */
+  readonly lateProofs: number
   readonly rejected: Readonly<Partial<Record<ViewerRejection, number>>>
   /**
    * Saves the user asked for from the visible Viewer that were not made (a third one while one waited for its turn,
@@ -472,6 +486,7 @@ export class ViewerPool {
       selection: undefined,
       selectionDetail: undefined,
       accepted: 0,
+      lateProofs: 0,
       rejected: {},
       savesNotMade: 0,
       lastRead: undefined,
@@ -1011,7 +1026,8 @@ export class ViewerPool {
     if (list.length === 0) this.challenges.delete(entry.url)
     if (challenge.frameKey !== entry.frameKey || challenge.loadSeq !== entry.loadSeq
       || challenge.epoch !== this.epochs.get(entry.url)) return this.reject('unknown-challenge')
-    if (this.now() - challenge.issuedAt > this.authTimeoutMs) {
+    const late = this.now() - challenge.issuedAt > this.authTimeoutMs
+    if (late && !this.renewalPending(entry, challenge)) {
       this.authFailed(entry.url, challenge, 'auth-timeout')
       return this.reject('unknown-challenge')
     }
@@ -1023,7 +1039,7 @@ export class ViewerPool {
     const work = challenge.endpoint.credential
       .verify(message.nonce, message.instanceId, entry.origin, message.proof)
       .catch(() => false)
-      .then((ok) => { this.verified(entry.url, challenge, ok) })
+      .then((ok) => { this.verified(entry.url, challenge, ok, late) })
       .finally(() => {
         this.pending.delete(work)
         if (this.pendingFor(entry.url) > 0) return
@@ -1075,8 +1091,11 @@ export class ViewerPool {
     }
   }
 
-  /** Apply a proof's verdict, if the document it was asked of is still there. */
-  private verified(url: string, challenge: Challenge, ok: boolean): void {
+  /**
+   * Apply a proof's verdict, if the document it was asked of is still there.
+   * @param late - the proof came after `authTimeoutMs` (a renewal of the proven document: still taken).
+   */
+  private verified(url: string, challenge: Challenge, ok: boolean, late = false): void {
     if (this.abort.signal.aborted) return
     const entry = this.cell.getSnapshot().entries.find(e => e.url === url)
     if (entry === undefined || entry.frameKey !== challenge.frameKey || entry.loadSeq !== challenge.loadSeq) return
@@ -1094,6 +1113,7 @@ export class ViewerPool {
     }
     this.settleEpoch(url, challenge.epoch)
     this.readyTimeouts.delete(url)
+    if (late) this.cell.update(s => ({ ...s, lateProofs: s.lateProofs + 1 }))
     const instance = challenge.endpoint.instanceId
     const proven = { frameKey: entry.frameKey, loadSeq: entry.loadSeq }
     if (challenge.purpose === 'refresh') {
@@ -1461,7 +1481,18 @@ export class ViewerPool {
     // machine does not make the next probe fast. It falls back once the entry is connected again.
     if (entry.state !== 'disconnected') this.probeTimeouts.delete(entry.url)
     this.lastAnswered.set(entry.url, this.now())
-    if (this.challengeExpired(entry)) {
+    const unanswered = entry.state === 'disconnected' ? undefined : this.unansweredChallenge(entry)
+    if (unanswered !== undefined && this.renewal(entry, unanswered)) {
+      if (!this.renewalPending(entry, unanswered)) {
+        // The proven document has left its renewal unanswered for the ready timeout: hung, not refused. Reload it
+        // (backing off like a missing ready); the new document is challenged as usual.
+        this.readyTimeouts.set(entry.url, (this.readyTimeouts.get(entry.url) ?? 0) + 1)
+        this.reload(entry.url)
+        return
+      }
+      // Slow, not gone (a busy Viewer process may still be signing): it stays shown, nothing is sent to it meanwhile,
+      // and it is not asked again, since the Kit bridge answers only its latest challenge.
+    } else if (unanswered !== undefined) {
       // The frame answered no challenge in time: not shown for this descriptor.
       this.invalidate(entry.url)
       this.updateEntry(entry.url, {
@@ -1531,11 +1562,6 @@ export class ViewerPool {
     else this.reload(url)
   }
 
-  /** A challenge of the current epoch to the entry's current document is past the timeout, whatever the entry's state. */
-  private unanswered(entry: PoolEntry): boolean {
-    return this.unansweredChallenge(entry) !== undefined
-  }
-
   /** The challenge (not a witness) of the current epoch to the entry's current document that is past the timeout, if any. */
   private unansweredChallenge(entry: PoolEntry): Challenge | undefined {
     if (this.verifying.has(entry.url)) return undefined
@@ -1567,12 +1593,23 @@ export class ViewerPool {
   }
 
   /**
-   * The entry's document left a challenge of the current epoch naming its
-   * descriptor unanswered past the timeout (a refresh included: a document
-   * that stops answering is no longer taken for the proven one).
+   * Whether a challenge is a renewal of the entry's proven document: a `refresh` (its proof aged) or an `epoch` (a
+   * focus change) asked of the connected entry's current document, which is the one that proved the entry's
+   * descriptor (same frame and load: a navigation would have been seen as a load), for that descriptor's instance and
+   * secret, with no block or failed proof since. Such a document may answer after `authTimeoutMs`.
    */
-  private challengeExpired(entry: PoolEntry): boolean {
-    return entry.state !== 'disconnected' && this.unanswered(entry)
+  private renewal(entry: PoolEntry, challenge: Challenge): boolean {
+    if (challenge.purpose !== 'refresh' && challenge.purpose !== 'epoch') return false
+    if (entry.state !== 'connected' || entry.blocked !== undefined || entry.authFailure !== undefined) return false
+    const proven = entry.proven
+    return proven !== undefined && proven.frameKey === entry.frameKey && proven.loadSeq === entry.loadSeq
+      && challenge.frameKey === entry.frameKey && challenge.loadSeq === entry.loadSeq
+      && entry.confirmed !== undefined && sameViewer(entry.confirmed, entry.endpoint) && sameCredentialed(entry.endpoint, challenge.endpoint)
+  }
+
+  /** A renewal of the proven document that is still within the ready timeout (`readyTimeoutFor`) of being asked. */
+  private renewalPending(entry: PoolEntry, challenge: Challenge): boolean {
+    return this.renewal(entry, challenge) && this.now() - challenge.issuedAt <= this.readyTimeoutFor(entry.url)
   }
 
   private refuse(refusal: { readonly reason: PoolRefusal; readonly detail?: string }): void {

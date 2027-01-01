@@ -1344,14 +1344,153 @@ test('outbound messages need a proof at most PROOF_TTL_MS old; the visible Viewe
   await h.settle()
   assert.equal(h.entryOf(url)!.readySeq, ready + 1, 'withheld messages are due again')
   assert.equal(h.post('os-optics.theme'), true)
-  // A refresh the document never answers: refused once the challenge times out.
+  // A refresh the document never answers: not refused at authTimeoutMs (slow is not refused, see the tests below), and
+  // reloaded (never refused) once it has stayed unanswered for the ready timeout.
   h.advance(PROOF_TTL_MS / 2 + 1)
   await h.poll()
   h.advance(3001)
   await h.poll()
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(frameDisplayable(h.entryOf(url)!), true)
+  assert.equal(h.post('os-optics.theme'), false, 'nothing is sent while the renewal is unanswered')
+  const frameKey = h.frameKeyOf(url)
+  h.advance(2000)
+  await h.poll()
+  assert.equal(h.snap().state, 'connecting', 'a document that leaves its renewal unanswered for readyTimeoutMs is reloaded')
+  assert.equal(h.frameKeyOf(url), frameKey + 1)
+  assert.equal(h.snap().refusal, undefined)
+  assert.equal(frameDisplayable(h.entryOf(url)!), false)
+})
+
+test('a proven Viewer that answers its proof refresh after authTimeoutMs stays shown and connected, and nothing is sent to it meanwhile', async () => {
+  // A Viewer in a process of its own (the Kit's Origin-Agent-Cluster) on a CPU-starved machine: the workbench keeps
+  // running while the Viewer's document signs its refresh proof late (os-optics-agent#146).
+  const h = harness()
+  const url = 'http://127.0.0.1:60810/'
+  h.files.set('A', { kind: 'ok', text: endpointText(60810, 'a') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/a' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', []), true)
+  h.manual()
+  const issued = h.challenges(url).length
+  const ready = h.entryOf(url)!.readySeq
+  h.advance(PROOF_TTL_MS / 2 + 1)
+  await h.poll()
+  assert.equal(h.challenges(url).length, issued + 1, 'one refresh challenge')
+  const refresh = h.challenges(url).at(-1)!
+  const seq = h.documents.get(url)!.seq
+  // Past authTimeoutMs (3 s here), unanswered: still shown and connected, nothing sent, not asked again.
+  for (let i = 0; i < 3; i++) {
+    h.advance(1500)
+    await h.poll()
+    assert.equal(h.snap().state, 'connected')
+    assert.equal(h.snap().refusal, undefined)
+    assert.equal(h.snap().visibleUrl, url)
+    assert.equal(frameDisplayable(h.entryOf(url)!), true)
+    assert.equal(h.entryOf(url)!.authed, true)
+  }
+  assert.equal(h.challenges(url).length, issued + 1, 'the Kit bridge answers only its latest challenge: not re-asked')
+  const sent = h.posted.length
+  assert.equal(h.post('os-optics.theme'), false)
+  assert.equal(h.posted.length, sent, 'nothing reaches the document while its renewal is unanswered')
+  // The late proof (4.5 s after the challenge) verifies for that nonce, frame, load and epoch: kept.
+  h.answer(url, refresh, seq)
+  await h.settle()
+  assert.equal(h.snap().lateProofs, 1)
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(h.entryOf(url)!.frameKey, 1, 'not reloaded')
+  assert.equal(h.entryOf(url)!.readySeq, ready + 1, 'withheld messages are due again')
+  assert.equal(h.snap().rejected['unknown-challenge'] ?? 0, 0)
+})
+
+test('a late renewal proof still has to verify: a wrong or replayed one, or one from a reloaded document, is refused', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60820/'
+  const origin = 'http://127.0.0.1:60820'
+  h.files.set('A', { kind: 'ok', text: endpointText(60820, 'a') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/a' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', []), true)
+  h.manual()
+  h.advance(PROOF_TTL_MS / 2 + 1)
+  await h.poll()
+  const refresh = h.challenges(url).at(-1)!
+  h.advance(3500)
+  await h.poll()
+  assert.equal(h.snap().state, 'connected')
+  // A proof made with another secret, late: it fails as any bad proof does.
+  const forged = { type: 'os-optics.auth.proof', v: 1, nonce: refresh.nonce, instance_id: 'a', proof: proofFor(secretFor('other'), refresh.nonce, 'a', origin) }
+  assert.equal(h.receive({ source: h.frame(url), origin, data: forged }), true)
+  await h.settle()
+  assert.equal(h.snap().state, 'refused')
+  assert.equal(h.snap().refusal?.reason, 'auth-failed')
+  assert.equal(h.snap().lateProofs, 0)
+  // The same nonce again: each nonce is accepted once.
+  const replay = { ...forged, proof: proofFor(secretFor('a'), refresh.nonce, 'a', origin) }
+  assert.equal(h.receive({ source: h.frame(url), origin, data: replay }), false)
+  assert.equal(h.snap().lateProofs, 0)
+})
+
+test('a late renewal proof for a document that was replaced (a load) authenticates nothing', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60830/'
+  h.files.set('A', { kind: 'ok', text: endpointText(60830, 'a') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/a' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', []), true)
+  h.manual()
+  h.advance(PROOF_TTL_MS / 2 + 1)
+  await h.poll()
+  const refresh = h.challenges(url).at(-1)!
+  h.advance(3500)
+  await h.poll()
+  // A navigation in the frame: the new document has proved nothing, and the old challenge is void.
+  h.pool.frameLoaded(url, h.frameKeyOf(url))
+  assert.equal(frameDisplayable(h.entryOf(url)!), false)
+  // The old document's proof, delivered after the load (a valid MAC for that nonce).
+  const origin = 'http://127.0.0.1:60830'
+  const late = { type: 'os-optics.auth.proof', v: 1, nonce: refresh.nonce, instance_id: 'a', proof: proofFor(secretFor('a'), refresh.nonce, 'a', origin) }
+  assert.equal(h.receive({ source: h.frame(url), origin, data: late }), false)
+  await h.settle()
+  assert.equal(h.snap().lateProofs, 0)
+  assert.equal(h.entryOf(url)!.authed, false)
+  assert.ok((h.snap().rejected['unknown-challenge'] ?? 0) >= 1)
+})
+
+test('a proven Viewer that answers a focus-change challenge late is kept (shown, nothing sent or taken meanwhile); a new document still has authTimeoutMs', async () => {
+  const h = harness()
+  const url = 'http://127.0.0.1:60840/'
+  h.files.set('A', { kind: 'ok', text: endpointText(60840, 'a') })
+  h.files.set('B', { kind: 'ok', text: endpointText(60840, 'a') })
+  h.pool.focus({ sessionId: 'A', workspacePath: '/w/a' })
+  await h.poll()
+  assert.equal(await h.mountAndReady(url, 'a', ['context']), true)
+  assert.equal(h.contexts(url).length, 1)
+  h.manual()
+  h.pool.focus({ sessionId: 'B', workspacePath: '/w/a' })
+  await h.poll()
+  const epoch = h.challenges(url).at(-1)!
+  const seq = h.documents.get(url)!.seq
+  h.advance(4000)
+  await h.poll()
+  assert.equal(h.snap().state, 'connected')
+  assert.equal(h.snap().refusal, undefined)
+  assert.equal(frameDisplayable(h.entryOf(url)!), true, 'the proven document stays shown')
+  assert.equal(h.entryOf(url)!.authed, false, 'but takes nothing for the new focus until it answers')
+  assert.equal(h.select(url, 'n'), false)
+  assert.equal(h.contexts(url).length, 1, 'B\'s context waits for the proof')
+  h.answer(url, epoch, seq)
+  await h.settle()
+  assert.equal(h.snap().lateProofs, 1)
+  assert.equal(h.entryOf(url)!.authed, true)
+  assert.equal(h.contexts(url).at(-1)?.session_id, 'B')
+  // A new document (a reload) is not a renewal: unanswered past authTimeoutMs, it is not shown (as before).
+  h.pool.frameLoaded(url, h.frameKeyOf(url))
+  await h.settle()
+  h.advance(3001)
+  await h.poll()
   assert.equal(h.snap().state, 'refused')
   assert.equal(h.snap().refusal?.reason, 'auth-timeout')
-  assert.equal(frameDisplayable(h.entryOf(url)!), false)
 })
 
 test('more messages than the verification queue holds are refused as verify-queue-full', async () => {
