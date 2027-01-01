@@ -14,9 +14,10 @@
 //   (d) Desktop origin: the runtime still treats dsh-app://app/ as the Desktop app origin; prints the stub's frame-ancestors
 //   (e) the build's external module table == the shell's platform module table; the versions the shell provides,
 //       with each @types/* devDependency on the same major; lib/client.js (if built) requires only those modules
-//   (f) progress updates (src/progress-updates.ts): the pinned runtime still lacks upstream progress-updates (else FAIL:
-//       drop the backport), its order 100 sits right after the persona prefix, a reply without a tool call still
-//       ends the turn, and the preset registry and prompt assembly still expose what the section text reads
+//   (f) progress updates (src/progress-updates.ts): the pinned runtime still ships its progress-updates guidance
+//       verbatim at order 100 in the `standard` preset, right after the persona prefix, this plugin's sentence
+//       follows it, a reply without a tool call still ends the turn, and the preset registry and prompt assembly
+//       still expose what the section text reads
 //   (g) team observer delivery check (src/team-observer.ts, promise 5): the agent loop still awaits the serial
 //       `agent/turn-stopping` hook before a turn closes, and an Agent can still be steered (`steer`)
 import { execFileSync } from 'node:child_process'
@@ -379,26 +380,22 @@ function completesWithoutToolCalls(file) {
 }
 
 await guarded('f', 'progress updates', async () => {
-  const { ORDER, SECTION } = await import(pathToFileURL(join(PKG_DIR, 'src/progress-updates.ts')).href)
+  const { ORDER, SECTION, UPSTREAM_ORDER, UPSTREAM_SECTION, UPSTREAM_TEXT } = await import(pathToFileURL(join(PKG_DIR, 'src/progress-updates.ts')).href)
   const ordersFile = join(pkgDir('@deepseek-ai/dsh-system-prompt'), 'src/index.ts')
   const orders = objectLiteralNumbers(ordersFile, 'SECTION_ORDERS')
-  // Upstream adds BEHAVIOR_PROGRESS_UPDATES, the package and a `standard` preset row together (merge e5327f90c57f).
-  let packaged = false
-  try { requireFromPkg.resolve('@deepseek-ai/dsh-progress-updates/package.json'); packaged = true } catch { /* absent */ }
-  const presetsDir = join(pkgDir('@deepseek-ai/dsh-web-app'), 'presets')
-  const mounted = readdirSync(presetsDir).filter(f => f.endsWith('.yml') && readFileSync(join(presetsDir, f), 'utf8').includes('dsh-progress-updates'))
-  const upstream = [
-    ...orders.has('BEHAVIOR_PROGRESS_UPDATES') ? [`SECTION_ORDERS.BEHAVIOR_PROGRESS_UPDATES = ${orders.get('BEHAVIOR_PROGRESS_UPDATES')}`] : [],
-    ...packaged ? ['@deepseek-ai/dsh-progress-updates is installed'] : [],
-    ...mounted.length > 0 ? [`dsh-web-app presets mount it: ${mounted.join(', ')}`] : [],
-  ]
-  record('f', 'the pinned runtime has no upstream progress-updates (the backport is still needed)', upstream.length === 0,
-    upstream.length === 0
-      ? `no BEHAVIOR_PROGRESS_UPDATES order, no @deepseek-ai/dsh-progress-updates, no preset row; ${SECTION} comes from src/progress-updates.ts`
-      : `upstream progress-updates available: drop the backport (src/progress-updates.ts, NOTICE.md) and decide where the continuation sentence goes. ${upstream.join('; ')}`)
+  // The runtime's guidance, which this plugin's sentence follows: its order, package text and `standard` preset row.
+  const source = readFileSync(join(pkgDir('@deepseek-ai/dsh-progress-updates'), 'src/index.ts'), 'utf8')
+  const standard = readFileSync(join(pkgDir('@deepseek-ai/dsh-web-app'), 'presets', 'standard.patch.yml'), 'utf8')
+  const shipped = orders.get('BEHAVIOR_PROGRESS_UPDATES') === UPSTREAM_ORDER && source.includes(`'${UPSTREAM_SECTION}'`)
+    && source.includes(JSON.stringify(UPSTREAM_TEXT)) && standard.includes("name: '@deepseek-ai/dsh-progress-updates'")
+  record('f', 'the pinned runtime ships its progress-updates guidance in standard (this plugin adds only the continuation)', shipped,
+    `SECTION_ORDERS.BEHAVIOR_PROGRESS_UPDATES = ${orders.get('BEHAVIOR_PROGRESS_UPDATES')}; ${UPSTREAM_SECTION} text ${source.includes(JSON.stringify(UPSTREAM_TEXT)) ? 'as pinned' : 'CHANGED: re-read the continuation sentence'}; standard row ${standard.includes('dsh-progress-updates') ? 'present' : 'MISSING'}`)
+  const after = Math.min(...[...orders.values()].filter(v => v > UPSTREAM_ORDER))
+  record('f', `${SECTION} (${ORDER}) follows the runtime's section and precedes the next central order`, UPSTREAM_ORDER < ORDER && ORDER < after,
+    `${UPSTREAM_SECTION} ${UPSTREAM_ORDER}, next central order ${after}`)
   const prefix = orders.get('DEPLOYMENT_PERSONA_PREFIX')
   const next = Math.min(...[...orders.values()].filter(v => v > prefix))
-  record('f', `order ${ORDER} sits right after the persona prefix`, prefix < ORDER && ORDER < next,
+  record('f', `the runtime's order ${UPSTREAM_ORDER} sits right after the persona prefix`, prefix < UPSTREAM_ORDER && UPSTREAM_ORDER === next,
     `DEPLOYMENT_PERSONA_PREFIX ${prefix}, next central order ${next}`)
 
   const loop = join(pkgDir('@deepseek-ai/dsh-agent-loop'), 'src/agent.ts')

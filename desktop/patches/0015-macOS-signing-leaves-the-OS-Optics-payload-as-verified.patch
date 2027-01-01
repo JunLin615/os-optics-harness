@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: JunLin615 <ljjjun123@gmail.com>
 Date: Wed, 16 Dec 2026 20:00:00 +0300
-Subject: [PATCH 15/15] macOS signing leaves the OS Optics payload as verified
+Subject: [PATCH 15/32] macOS signing leaves the OS Optics payload as verified
 
 electron-builder signs the macOS app (ad-hoc in unsigned builds) through @electron/osx-sign, which signs every
 Mach-O file, .app and .framework under <app>/Contents that mac.signIgnore does not exclude. The OS Optics bundle in
@@ -17,7 +17,7 @@ seals the bundle as resources.
  1 file changed, 20 insertions(+), 1 deletion(-)
 
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 06db6a38f8f70ee7c2e3a9afa9f5f6cd252660ae..c3a6ea6cb9965d091c61481225fe54ae31800df4 100644
+index ac5a94178007bd5d7a666aa69169eedf8e06ee17..fdff780671c96d916fe85f40c05d9611773a1764 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
 @@ -82,6 +82,23 @@ export function osoPayload(env) {
@@ -44,7 +44,7 @@ index 06db6a38f8f70ee7c2e3a9afa9f5f6cd252660ae..c3a6ea6cb9965d091c61481225fe54ae
  /**
   * Create electron-builder configuration from one release environment.
   * @param {NodeJS.ProcessEnv} env - Packaging environment.
-@@ -254,7 +271,9 @@ export function createElectronBuilderConfig(
+@@ -252,7 +269,9 @@ export function createElectronBuilderConfig(
        entitlements: fileURLToPath(new URL('./macos-entitlements.plist', import.meta.url)),
        entitlementsInherit: fileURLToPath(new URL('./macos-entitlements.plist', import.meta.url)),
        // Prepared runtime files retain their signatures; PAK resources are sealed by their enclosing bundle.

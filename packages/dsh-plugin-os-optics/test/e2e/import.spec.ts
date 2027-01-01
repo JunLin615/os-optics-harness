@@ -210,8 +210,9 @@ test.describe('import from an older OS Optics folder', () => {
     const dshHome = (rt as unknown as { dshHome: string }).dshHome
     const originalFile = sessionFiles(dshHome).find(s => s.header.id === original)!.file
     const originalHash = fileHash(originalFile)
-    // A side conversation of it, and a conversation started in a third folder that the import copied (#24).
-    const { sessionId: side } = await rt.api('session', 'fork', { sessionId: original, origin: 'side' })
+    // A conversation started in a third folder that the import copied (#24). A side conversation of the original is
+    // left out by its header (`origin: 'side'`, test/unit/import-continue.test.ts): since DSH 0.4.0 only the experimental
+    // side-chat plugin makes one (`session/fork` takes no origin), and the product composition does not load it.
     const { path: thirdPath, workspaceId: thirdId } = await (rt as unknown as { addWorkspace(o: { name: string }): Promise<{ path: string; workspaceId: string }> }).addWorkspace({ name: 'third-folder' })
     const { sessionId: third } = await rt.api('session', 'create', { workspaceId: thirdId })
     await rt.api('session', 'prompt', { requestId: randomUUID(), sessionId: third, mode: 'queue', content: [{ type: 'text', text: 'Design a scan lens.' }] })
@@ -230,7 +231,7 @@ test.describe('import from an older OS Optics folder', () => {
     report.source = join(older, 'data')
     report.workspace_list.workspace = rt.workspace
     const row0 = { ...report.sessions[0], id: original, title: 'Relay lens', cwd: olderWs.path, messages: 2 }
-    report.sessions = [row0, { ...row0, id: side, title: 'Side question' }]
+    report.sessions = [row0]
     report.sessions_elsewhere = [{ ...row0, id: third, title: 'Scan lens', cwd: thirdPath, listed: false }]
     report.sessions_left_out = launcherFile('import-other-folders.report.json').sessions_left_out
     report.providers.routes = report.providers.routes.map((r: any) => ({ ...r, id: routeId(r.id) }))
@@ -250,7 +251,6 @@ test.describe('import from an older OS Optics folder', () => {
     const child = await row.locator('[data-os-optics-conversation-open]').getAttribute('data-os-optics-conversation-open')
     expect(child).toMatch(/^session-/)
     expect(child).not.toBe(original)
-    await expect(result.locator(`[data-os-optics-conversation="${side}"]`), 'a side conversation has no row of its own').toHaveCount(0)
     await expect(result.locator('[data-os-optics-conv-note="failed"]')).toHaveCount(0)
     // Left out: each with its reason in words and where its copy is.
     const leftOut = result.locator('[data-os-optics-left-out]')

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 17 Dec 2026 20:00:00 +0300
-Subject: [PATCH 23/24] Transcript compact by default on the desktop: work
+Subject: [PATCH 23/32] Transcript compact by default on the desktop: work
  details fold, replies stay visible, a saved choice still wins
 
 ---
@@ -10,10 +10,10 @@ Subject: [PATCH 23/24] Transcript compact by default on the desktop: work
  2 files changed, 3 insertions(+), 2 deletions(-)
 
 diff --git a/packages/client/ui-chat/src/client/apply.ts b/packages/client/ui-chat/src/client/apply.ts
-index be6b076bff910224a30eb887cb1504462c3830d9..560c8f23818373cdd8052aec66202a5520d2ea98 100644
+index 9f6bfb3a08b8b38b777d0a903fc5d701f27188f2..f473847f1b3a251dccfe9a8d434ba54db2941242 100644
 --- a/packages/client/ui-chat/src/client/apply.ts
 +++ b/packages/client/ui-chat/src/client/apply.ts
-@@ -188,7 +188,8 @@ export function apply(ctx: Context): void {
+@@ -187,7 +187,8 @@ export function apply(ctx: Context): void {
        }),
      }, LinkOpeningRow))
    })

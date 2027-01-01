@@ -722,7 +722,9 @@ export interface DesignStopHostContext {
     on(event: 'agent/pre-step', listener: (payload: PreStepPayload, next: () => Promise<unknown>) => Promise<unknown>): unknown
     on(event: 'agent/inbox/inserted', listener: (payload: { agent: StopAgent; message: UserMessageLike }) => void): unknown
     /** The runtime's "Stop and archive" (`dsh-workspace`), observed only. */
-    on(event: 'workspace/session-stop', listener: (request: { sessionId: string }) => Promise<void> | void): unknown
+    on(event: 'workspace/session-stop', listener: (request: { sessionIds: readonly string[] }) => Promise<void> | void): unknown
+    /** The members of a permanent deletion that are gone (`dsh-workspace`, DSH 0.4.0), observed only. */
+    on(event: 'workspace/session-deleted', listener: (request: { sessionIds: readonly string[] }) => Promise<void> | void): unknown
   }) => void): unknown
 }
 
@@ -813,12 +815,22 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
     // Observed only, never thrown from: "Stop and archive" records a user stop of the conversation. Archiving alone
     // (an idle conversation) and its undo (`workspace/session-archived`, `-unarchiving`) need no listener: they change
     // nothing here, and the record holds until the user's next message, also across the undo.
-    child.on('workspace/session-stop', async ({ sessionId }) => {
+    // One request names several Sessions since DSH 0.4.0 (an archive names one; a permanent deletion its whole set,
+    // root first). Only a conversation (a root) gets a record; its helpers are its members. A deletion stops the
+    // conversation before the runtime takes its logs, and the runtime's own providers stop its turn and helpers then;
+    // when the deletion is refused (another process writes the conversation) the record stays, like the runtime's
+    // stop, until the user's next message to it.
+    child.on('workspace/session-stop', async ({ sessionIds }) => {
+      const [sessionId] = Array.isArray(sessionIds) ? sessionIds : []
       try {
         if (typeof sessionId === 'string') await recordConversationStop(deps(), sessionId)
       } catch (error) {
         ctx.logger?.warn('os-optics design stop: recording the stop of %s failed: %s', sessionId, errorText(error))
       }
+    })
+    // A conversation deleted for good needs no record: nobody can write to it again.
+    child.on('workspace/session-deleted', ({ sessionIds }) => {
+      for (const sessionId of Array.isArray(sessionIds) ? sessionIds : []) if (typeof sessionId === 'string') stops.lift(sessionId)
     })
 
     // The lift: the user's new message to the lead ends the stop; one to a helper lets that helper work again.

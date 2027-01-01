@@ -1,21 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 15:22:11 +0300
-Subject: [PATCH 10/13] OS Optics mark and name in the client instead of the
+Subject: [PATCH 10/32] OS Optics mark and name in the client instead of the
  DeepSeek fish and tagline
 
 ---
- .../src/client/skeleton/EmptyHero.tsx         | 48 +++----------------
+ .../src/client/skeleton/EmptyHero.tsx         | 49 +++----------------
  .../ui-primitives/src/client/FishLogo.tsx     | 15 ++----
  .../ui-sidebar/src/client/SidebarRoot.tsx     |  4 +-
- 3 files changed, 11 insertions(+), 56 deletions(-)
+ 3 files changed, 12 insertions(+), 56 deletions(-)
 
 diff --git a/packages/client/ui-conversation/src/client/skeleton/EmptyHero.tsx b/packages/client/ui-conversation/src/client/skeleton/EmptyHero.tsx
-index 87ea1273322a4ddb293b8ae1bd8de89219f429b3..cbe11e44fe48f49a8797ded65a6fc54a88eaf66c 100644
+index ce4da7d9cdb2826479a2e301f54c60278830aa90..2cf2695014d79c32113c1556bc9c4ae8411b6d09 100644
 --- a/packages/client/ui-conversation/src/client/skeleton/EmptyHero.tsx
 +++ b/packages/client/ui-conversation/src/client/skeleton/EmptyHero.tsx
 @@ -4,7 +4,7 @@
- import { useState } from 'react'
+ import { useId, useState } from 'react'
  import type { ReactNode, Ref } from 'react'
  import {
 -  FISH_LOGO_PATH, FISH_LOGO_VIEWBOX, IconChevronDownOutlineRegular, IconFolderCloseRegular, IconFolderOpenRegular,
@@ -23,7 +23,7 @@ index 87ea1273322a4ddb293b8ae1bd8de89219f429b3..cbe11e44fe48f49a8797ded65a6fc54a
  } from '@deepseek-ai/dsh-client-ui-primitives/client'
  import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
  import type { ConversationContentProps } from '../contract/slots.ts'
-@@ -73,21 +73,6 @@ export interface HeroShellProps {
+@@ -89,21 +89,6 @@ export interface HeroShellProps {
    children?: ReactNode
  }
  
@@ -45,7 +45,7 @@ index 87ea1273322a4ddb293b8ae1bd8de89219f429b3..cbe11e44fe48f49a8797ded65a6fc54a
  /**
   * The hero fish (34px wide), static at rest. Hovering swims the whale in
   * place: a gentle head-up sway (CSS, on the hitbox hover) while the body
-@@ -100,30 +85,9 @@ const HERO_SWIM_DOWN_PATH =
+@@ -116,30 +101,9 @@ const HERO_SWIM_DOWN_PATH =
   * @returns the fish svg element.
   */
  function HeroFish({ hovering }: { hovering: boolean }) {
@@ -79,13 +79,21 @@ index 87ea1273322a4ddb293b8ae1bd8de89219f429b3..cbe11e44fe48f49a8797ded65a6fc54a
  }
  
  /**
-@@ -154,8 +118,8 @@ export function HeroShell({ t, renderSlot, headline, children }: HeroShellProps)
+@@ -154,7 +118,8 @@ export function HeroShell({ t, renderSlot, headline, standalone = false, childre
+     title = <span>{headline}</span>
+   } else {
+     // Own element: keeps the headline text addressable apart from the badge.
+-    const defaultHeadline = <span>{t('hero.headline')}</span>
++    // OS Optics: a build that names its product (DSH_CLIENT_TITLE) shows that name instead of the upstream headline.
++    const defaultHeadline = <span>{process.env.DSH_CLIENT_TITLE ?? t('hero.headline')}</span>
+     title = standalone ? renderSlot('conversation.hero.headline', {}, { children: defaultHeadline }) : defaultHeadline
+   }
+   return (
+@@ -178,7 +143,7 @@ export function HeroShell({ t, renderSlot, headline, standalone = false, childre
            </span>
            <span className={css.titleGroup}>
-             {/* Own element: keeps the headline text addressable apart from the badge. */}
--            <span>{headline ?? t('hero.headline')}</span>
+             {title}
 -            {headline === undefined && <span className={css.previewBadge}>{t('hero.preview')}</span>}
-+            <span>{headline ?? process.env.DSH_CLIENT_TITLE ?? t('hero.headline')}</span>
 +            {headline === undefined && process.env.DSH_CLIENT_TITLE === undefined && <span className={css.previewBadge}>{t('hero.preview')}</span>}
            </span>
          </div>
@@ -120,10 +128,10 @@ index 8621f17273c0d192feb14a988816c8052360b908..7700479cbf4cc0167abd1e461e380624
 +  return <OsoMark size={size} className={className} />
  }
 diff --git a/packages/client/ui-sidebar/src/client/SidebarRoot.tsx b/packages/client/ui-sidebar/src/client/SidebarRoot.tsx
-index d1a99e1aaec05ea28385e5ffb7b0fc320a268cd3..05b91fedb50a2f51eba571f1a9935b3d2a359c91 100644
+index f9641590a2f9373c7a1e2ac32d61463b05219d0a..46609a013a5a6bb03f430faf58dde54bd1fe7a9f 100644
 --- a/packages/client/ui-sidebar/src/client/SidebarRoot.tsx
 +++ b/packages/client/ui-sidebar/src/client/SidebarRoot.tsx
-@@ -325,10 +325,10 @@ export function SidebarRoot({
+@@ -307,10 +307,10 @@ export function SidebarRoot({
                <span className={css.brandName}>
                  {renderSlot('sidebar.brand.name', {}, {
                    fallback: buildVersion === undefined

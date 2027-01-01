@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: JunLin615 <ljjjun123@gmail.com>
 Date: Wed, 16 Dec 2026 23:00:00 +0300
-Subject: [PATCH 18/18] Windows package set reads manifests beside the tarball
+Subject: [PATCH 18/32] Windows package set reads manifests beside the tarball
 
 apps/desktop/scripts/prepare-package-set.ts read each packed manifest with its own packedManifest, which ran
 `tar -xOzf <absolute tarball> package/package.json`. On the Windows runner Git Bash's GNU tar is first on PATH and

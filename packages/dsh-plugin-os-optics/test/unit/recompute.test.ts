@@ -15,6 +15,7 @@ import { acceptViewerMessage, recomputeStatus } from '../../src/client/viewer-pr
 import { recomputeHandler, type RecomputeConfirmation } from '../../src/client/recompute-client.ts'
 import type { KitLaunch } from '../../src/team-observer.ts'
 import type { RecomputeContext } from '../../src/client/viewer-pool.ts'
+import { environments, workspace as record } from '../support/workspaces.ts'
 
 const KIT_ARGV = (w: string, extra: string[] = []) => ['live', 'run', `${w}/lens.json`, '--out-dir', `${w}/runs/old-recomputed`, '--case', 'stale',
   '--version', 'v2', '--channel', `${w}/.os-optics/live`, '--keep-current', ...extra]
@@ -185,7 +186,7 @@ function host(w: string, over: Partial<RecomputeDeps> = {}) {
   const started: { file: string; args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }[] = []
   const ends: ((end: ProcessEnd) => void)[] = []
   const runs = new Recomputations({
-    registry: () => ({ resolveByPath: async (path: string) => (path === w || path === `${w}/` ? { id: 'w1', path: w } : undefined) }),
+    registry: () => ({ environments, resolveByPath: async (path: string) => (path === w || path === `${w}/` ? record('w1', w) : undefined) }),
     env: { PATH: '/usr/bin', DSH_SESSION_ID: 'agent', DSH_OSO_ROOT_SESSION_ID: 'root', DSH_OSO_DESIGN_ID: 'd', OS_OPTICS_KIT_LIVE_AGENT: 'x', KEEP: 'y' },
     platform: 'linux',
     kit: async () => KIT,
@@ -348,7 +349,7 @@ test('a --session other than the workbench\'s conversation is refused; the works
     assert.equal(await check({ argv: [...KIT_ARGV(f.w), '--session', 'conv-2'] }), 'INVALID_REQUEST', 'another conversation')
     assert.equal(await check({ argv: [...KIT_ARGV(f.w), '--session', 'conv-1'], session_id: undefined }), 'INVALID_REQUEST', 'no workbench conversation')
     symlinkSync(f.w, join(f.root, 'listed'))
-    const listed = host(f.w, { registry: () => ({ resolveByPath: async () => ({ id: 'w1', path: join(f.root, 'listed') }) }) })
+    const listed = host(f.w, { registry: () => ({ environments, resolveByPath: async () => record('w1', join(f.root, 'listed')) }) })
     assert.equal((await listed.runs.answer(listed.body('check'))).state, 'ok', 'paths named as the workspace resolves')
   } finally { f.done() }
 })

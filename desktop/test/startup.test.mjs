@@ -426,8 +426,12 @@ test('the app shows the startup window right after the lock and before the slow 
   const source = join(appliedTree, ...SOURCE)
   const main = readFileSync(join(source, 'main.ts'), 'utf8')
   // Only the instance that owns the app (single-instance lock) runs main(); main() shows the window first.
-  const claim = main.indexOf('const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })')
+  // Since 0.4.0 the handler receives the second launch's data (a moved AppImage); every path ends in focusPrimaryWindow.
+  const claim = main.indexOf('const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {')
   assert.notEqual(claim, -1, 'the single-instance lock routes a second launch to focusPrimaryWindow')
+  const handler = main.slice(claim, main.indexOf('}, launchIdentity)', claim))
+  assert.deepEqual(handler.match(/focusPrimaryWindow\(true\)/gu)?.length, 2, handler)
+  assert.doesNotMatch(handler, /adoptMovedAppImage|installLinuxAppImageEntry/u, 'no launch link of DeepSeek Harness Desktop is written')
   assert.ok(main.indexOf('if (ownsDesktopInstance) void app.whenReady().then(main)', claim) > claim)
   const start = between(main, 'async function main(): Promise<void> {', 'const firstSupervisor = await supervisorStart')
   const shown = start.indexOf('startupFeedback.show()')

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 24 Dec 2026 17:27:05 +0300
-Subject: [PATCH 26/26] Window place: the main window reopens at its last size, place
- and maximized state
+Subject: [PATCH 26/32] Window place: the main window reopens at its last size,
+ place and maximized state
 
 ---
  apps/desktop/src/main.ts             |   8 ++
@@ -11,7 +11,7 @@ Subject: [PATCH 26/26] Window place: the main window reopens at its last size, p
  create mode 100644 apps/desktop/src/oso-window-state.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index a2926721aed30faa2c094d4b7ece0932d2d8db18..2c3e26d6ffe57afb6b70c41bf35f949ba79ef105 100644
+index 252bc649b8ac7904253b3b741510726a7a4e3c79..fe511590eeff2b39bb29afc8efdf4e491b7f7cf6 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -26,6 +26,7 @@ import {
@@ -22,7 +22,7 @@ index a2926721aed30faa2c094d4b7ece0932d2d8db18..2c3e26d6ffe57afb6b70c41bf35f949b
    session,
    shell,
    type IpcMainEvent,
-@@ -74,6 +75,7 @@ import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
+@@ -75,6 +76,7 @@ import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
  import { readDesktopSettings } from './settings.ts'
  import { readDesktopLocaleCache, writeDesktopLocaleCache } from './locale-cache.ts'
  import { markOsoWelcomeSeen, osoWelcomeSeen } from './oso-welcome.ts'
@@ -30,7 +30,7 @@ index a2926721aed30faa2c094d4b7ece0932d2d8db18..2c3e26d6ffe57afb6b70c41bf35f949b
  import {
    isOsoThemeSource, OSO_STARTUP_COLORS, OsoStartupFeedback, OsoStartupTiming, readOsoThemeCache, writeOsoThemeCache,
    type OsoThemeSource,
-@@ -300,9 +302,14 @@ function osoUpdatesConfigured(): boolean {
+@@ -322,9 +324,14 @@ function osoUpdatesConfigured(): boolean {
  }
  
  function createWindow(preload: string, show = false, primary = false): BrowserWindow {
@@ -45,7 +45,7 @@ index a2926721aed30faa2c094d4b7ece0932d2d8db18..2c3e26d6ffe57afb6b70c41bf35f949b
      minWidth: 520,
      minHeight: 600,
      show,
-@@ -338,6 +345,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+@@ -361,6 +368,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
        additionalArguments: osoUpdatesConfigured() ? [OSO_UPDATES_ARGUMENT] : [],
      },
    })
@@ -190,6 +190,3 @@ index 0000000000000000000000000000000000000000..0d360a9bf5853627c38fe307e95172a1
 +  })
 +  window.once('closed', () => { clearTimeout(timer) })
 +}
--- 
-2.53.0
-

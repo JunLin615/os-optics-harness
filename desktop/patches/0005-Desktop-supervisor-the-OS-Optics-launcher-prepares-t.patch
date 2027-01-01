@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 14:44:11 +0300
-Subject: [PATCH 05/13] Desktop supervisor: the OS Optics launcher prepares the
+Subject: [PATCH 05/32] Desktop supervisor: the OS Optics launcher prepares the
  Host environment, overlays, plugin and workspace
 
 ---
@@ -13,10 +13,10 @@ Subject: [PATCH 05/13] Desktop supervisor: the OS Optics launcher prepares the
  create mode 100644 apps/desktop/src/oso-supervisor.ts
 
 diff --git a/apps/desktop-host/src/index.ts b/apps/desktop-host/src/index.ts
-index 5e6fea219f86a02b2e44031bb485ff73187f24ca..cd90c01d40f22b8642692527be0a8193438466a2 100644
+index e38d10c84a0e01672371b20ed9d50c6990a06208..402aabe5de7a465ec25e7c3ee94af6d43e3ca2d3 100644
 --- a/apps/desktop-host/src/index.ts
 +++ b/apps/desktop-host/src/index.ts
-@@ -20,6 +20,20 @@ import { installOperationDiagnostics } from './operation-diagnostics.ts'
+@@ -21,6 +21,20 @@ import { installOperationDiagnostics } from './operation-diagnostics.ts'
  import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
  import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
  
@@ -37,7 +37,7 @@ index 5e6fea219f86a02b2e44031bb485ff73187f24ca..cd90c01d40f22b8642692527be0a8193
  async function main(): Promise<void> {
    const runId = randomUUID() as PluginOperationRunId
    const authentication = receiveDesktopSecret(process)
-@@ -58,7 +72,9 @@ async function main(): Promise<void> {
+@@ -59,7 +73,9 @@ async function main(): Promise<void> {
      environment: loadLayeredEnv('dsh'),
      profile: 'desktop',
      resolvedProfile: { profile, installAnchor },
@@ -49,7 +49,7 @@ index 5e6fea219f86a02b2e44031bb485ff73187f24ca..cd90c01d40f22b8642692527be0a8193
      ...(pnpm === undefined ? {} : {
        packageManager: {
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 57941cbc503fccd984aa6574ce0824bba9e44b19..06db6a38f8f70ee7c2e3a9afa9f5f6cd252660ae 100644
+index b4150d72fc6c53af262b53e034711625af6f41c4..ac5a94178007bd5d7a666aa69169eedf8e06ee17 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
 @@ -71,6 +71,17 @@ export function osoDesktopVersion(env) {
@@ -70,7 +70,7 @@ index 57941cbc503fccd984aa6574ce0824bba9e44b19..06db6a38f8f70ee7c2e3a9afa9f5f6cd
  /**
   * Create electron-builder configuration from one release environment.
   * @param {NodeJS.ProcessEnv} env - Packaging environment.
-@@ -218,6 +229,9 @@ export function createElectronBuilderConfig(
+@@ -216,6 +227,9 @@ export function createElectronBuilderConfig(
      asarUnpack: unpack,
      extraResources: [
        { from: buildPaths.runtime, to: 'runtime' },
@@ -81,12 +81,12 @@ index 57941cbc503fccd984aa6574ce0824bba9e44b19..06db6a38f8f70ee7c2e3a9afa9f5f6cd
        // OS Optics: DeepSeek Harness's MIT license and third-party notices travel with the app it is built on.
        { from: fileURLToPath(new URL('../../../LICENSE', import.meta.url)), to: 'licenses/DeepSeek-Harness-LICENSE.txt' },
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b24fd2054 100644
+index 1c915f993b6ae4b665439f78dc63754e24e6bbf6..78dd5ed3344ed7531552410d00d42e5c5f0d096e 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -62,6 +62,10 @@ import { DesktopUpdateSchedule, resolveDesktopUpdateScheduleConfig } from './upd
- import { desktopUpdateErrorSummary, presentDesktopUpdate } from './update-presentation.ts'
+@@ -63,6 +63,10 @@ import { desktopUpdateErrorSummary, presentDesktopUpdate } from './update-presen
  import { desktopErrorState } from './startup-error.ts'
+ import { resetCredentialsDocument } from '@deepseek-ai/dsh-credentials-local/document-recovery'
  import { readDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig } from './login-shell-environment.ts'
 +import {
 +  createOsoRelaunchHandler, createOsoWillQuitHandler, installOsoPlugin, osoHostEnvironment, osoImportNotice,
@@ -95,7 +95,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
  import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
  import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
  import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
-@@ -402,13 +406,6 @@ async function main(): Promise<void> {
+@@ -434,13 +438,6 @@ async function main(): Promise<void> {
    const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
    const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
    const resources = runtimeResources()
@@ -109,7 +109,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
    // Dock and Finder launches inherit only launchd's environment; every Host shares one login-shell read.
    const loginShellRead = new AbortController()
    // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
-@@ -419,8 +416,79 @@ async function main(): Promise<void> {
+@@ -451,8 +448,79 @@ async function main(): Promise<void> {
      for (const failure of result.failures) console.warn(`desktop login shell: ${failure.shell} failed (${failure.reason})`)
      return result.environment
    })
@@ -190,7 +190,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
    let quitting = false
    let startup: Promise<void> | undefined
    let workspaceRecovery: Promise<void> | undefined
-@@ -587,6 +655,9 @@ async function main(): Promise<void> {
+@@ -621,6 +689,9 @@ async function main(): Promise<void> {
          if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
          injections = ready.injections
          welcomeBackend = connectDesktopWelcome(ready.url, cookie)
@@ -200,7 +200,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
          analyticsEnabled = await welcomeBackend.analyticsEnabled().catch(() => false)
          if (!reportedLaunch) { reportedLaunch = true; void track('desktop_app_launch', {}) }
          stopAccount?.()
-@@ -725,6 +796,7 @@ async function main(): Promise<void> {
+@@ -759,6 +830,7 @@ async function main(): Promise<void> {
        await navigateMain(applicationUrl)
        await backend.start(async () => {
          await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
@@ -208,7 +208,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
        })
        if (backend.host !== undefined) await openInitialWindow()
        if (backend.host !== undefined) updateJournal?.action('workspace-ready')
-@@ -1629,6 +1701,8 @@ async function main(): Promise<void> {
+@@ -1758,6 +1830,8 @@ async function main(): Promise<void> {
        }),
        platformView.dispose(),
        disposeFileDrag(),
@@ -217,7 +217,7 @@ index 6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7..113b3df03455823fb6625b9d954ce98b
      ].map(cleanup => cleanup.catch((error: unknown) => { console.error(error) })))
        .then(() => { app.quit() })
    }
-@@ -1655,6 +1729,17 @@ async function main(): Promise<void> {
+@@ -1785,6 +1859,17 @@ async function main(): Promise<void> {
        if (!enteredWorkspace && !recovery.active) void showWelcome().catch((error: unknown) => { reportFatal(error, 'main') })
      }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) finishQuit() })
    })

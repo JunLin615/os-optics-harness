@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 17 Dec 2026 14:00:01 +0300
-Subject: [PATCH 22/22] Boot page: OS Optics name, mark, language and theme
+Subject: [PATCH 22/32] Boot page: OS Optics name, mark, language and theme
  from the first frame, and a localized failure with its details
 
 ---
@@ -42,7 +42,7 @@ index 5f4786acb78e8aff68919ec0dc529e93b81357ab..d7ad3da92c0cf58258f21135eb12596a
      const gate = (globalThis as { __DSH_BOOT_READY__?: PromiseWithResolvers<void> }).__DSH_BOOT_READY__
      if (gate === undefined) throw new Error('desktop web: boot readiness is missing')
 diff --git a/apps/web/tests/preview-boot.e2e.ts b/apps/web/tests/preview-boot.e2e.ts
-index 0ff7a52820fcce848b0cc3dfa679e20832383a5a..4e7c839292417cebe2d4339827edaadc1e36e45c 100644
+index d14b087106a436187e012bf5c867d836093fa9e4..2098129fe939ae5269e97fafba5d08460120f7e6 100644
 --- a/apps/web/tests/preview-boot.e2e.ts
 +++ b/apps/web/tests/preview-boot.e2e.ts
 @@ -346,7 +346,7 @@ async function bootPreview(site: Site, manifest: ImageManifest, browser: Browser
@@ -68,10 +68,10 @@ index 07aff2dfb1cd3146cbe0bec0b0e4d278652415d3..86302d8fab086e1787ed9345ec0985e0
        const state = await loading.evaluate((element) => {
          const boot = element.parentElement?.parentElement
 diff --git a/apps/web/tests/smoke-real.e2e.ts b/apps/web/tests/smoke-real.e2e.ts
-index 987ef090768c8e067324e0265463bf7e1e4fd16b..85c61d81fc022f9ca1eb11b351d86155d726fe4d 100644
+index abc22d67d794de89cc3d2a219cf05b5387821757..dcde388c0344f997e45143836474b7200f44d4e9 100644
 --- a/apps/web/tests/smoke-real.e2e.ts
 +++ b/apps/web/tests/smoke-real.e2e.ts
-@@ -764,7 +764,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY || notReady.length > 0)('web smoke
+@@ -677,7 +677,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY || notReady.length > 0)('web smoke
    it('cold start: loading page settles into the three-column frame', async () => {
      onTestFailed(() => saveFailureShot(page, 'w5-cold-start'))
      await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
@@ -163,7 +163,7 @@ index 0000000000000000000000000000000000000000..e611a3a4d4b0ac5bf89500b57704b5f3
 +  return COPY[language]
 +}
 diff --git a/packages/client/web/src/boot-page.module.css b/packages/client/web/src/boot-page.module.css
-index c28097cf8cd6d47fc1b74749c63352aa19d9d415..18579d4350e68042f7b4fe25773cab37d45e9ff9 100644
+index c28097cf8cd6d47fc1b74749c63352aa19d9d415..023bc58efdbd973af6ed7cf0cceb581665a92157 100644
 --- a/packages/client/web/src/boot-page.module.css
 +++ b/packages/client/web/src/boot-page.module.css
 @@ -1,24 +1,62 @@

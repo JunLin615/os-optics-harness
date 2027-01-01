@@ -39,6 +39,7 @@ import {
   type RecomputeAnswer, type RunArguments,
 } from './recompute-contract.ts'
 import { kitProcessEnv, resolveKitCommand, type KitCommand, type KitLaunch } from './team-observer.ts'
+import { workspaceDirectory, type EnvironmentsFace, type RegistryWorkspace } from './workspace-directory.ts'
 
 /** How long one recomputation may run before it is stopped. */
 export const RECOMPUTE_TIMEOUT_MS = 60 * 60_000
@@ -54,11 +55,12 @@ export interface ProcessEnd { readonly exit: number | string | null; readonly st
 export type RunProcess = (file: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number }) =>
   { readonly done: Promise<ProcessEnd>; stop(): void }
 
-interface WorkspaceFace { readonly id: string; readonly path: string }
+type WorkspaceFace = RegistryWorkspace
 /** The runtime's workspace list. */
 export interface RegistryFace {
   /** Rejects when the folder is not there. */
   resolveByPath(path: string): Promise<WorkspaceFace | undefined>
+  readonly environments: EnvironmentsFace
 }
 
 /** What the Host needs from its surroundings (injected, so it runs under `node --test`). */
@@ -217,10 +219,11 @@ export class Recomputations {
     if (registry === undefined) return refused('UNAVAILABLE', 'The app cannot look up its workspaces now. Try again in a moment.')
     let workspace: WorkspaceFace | undefined
     try { workspace = await registry.resolveByPath(workspacePath) } catch { workspace = undefined }
-    if (workspace === undefined || typeof workspace.path !== 'string' || !isAbsolute(workspace.path)) {
+    const folder = workspaceDirectory(registry.environments, workspace)
+    if (workspace === undefined || folder === undefined || !isAbsolute(folder)) {
       return refused('UNKNOWN_WORKSPACE', 'The workspace this Viewer serves is not one of the app\'s workspaces.')
     }
-    const root = resolve(workspace.path)
+    const root = resolve(folder)
     if (browsing === true) {
       return refused('WORKSPACE_READ_ONLY', 'The workbench shows every design of this workspace read-only. Switch back to this conversation\'s design to recompute.')
     }

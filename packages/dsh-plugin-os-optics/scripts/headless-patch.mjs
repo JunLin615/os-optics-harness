@@ -9,10 +9,10 @@ import { TUNING } from '../src/policy.ts'
 
 const require = createRequire(import.meta.url)
 const web = dirname(require.resolve('@deepseek-ai/dsh-web-app/package.json'))
-const scoped = new Set(['persona', 'agent-instructions', 'tool-fs', 'tool-jobs',
-  'command-goal', 'tool-goal', 'planning', 'delegation'])
+const scoped = new Set(['persona', 'progress-updates', 'agent-instructions', 'tool-fs', 'tool-jobs',
+  'command-goal', 'tool-goal', 'planning', 'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork'])
 const globals = ['agent-instructions', 'tool-fs', 'tool-jobs', 'command-goal', 'tool-goal', 'plan-mode',
-  'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'workflow-ptc', 'tool-workflow']
+  'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork']
 
 function inserted(path) {
   // The platform expressions belong to shell, skill and plugin rows. All of those
@@ -34,9 +34,10 @@ export function headlessPatch(composition) {
   }
   for (const { config } of presets) {
     config.plugins = config.plugins.filter(entry => scoped.has(entry.id))
-    const staff = config.id === 'os-optics-staff'
-    if (JSON.stringify(config.plugins).includes('"expression":')
-        || config.plugins.length !== (staff ? 3 : scoped.size)) {
+    // Staff keep persona, instructions and read-only files; commanders and secretaries have no progress updates.
+    const expected = config.id === 'os-optics-staff' ? 3
+      : config.id === 'os-optics-commander' || config.id === 'os-optics-secretary' ? scoped.size - 1 : scoped.size
+    if (JSON.stringify(config.plugins).includes('"expression":') || config.plugins.length !== expected) {
       throw new Error('review the headless tool set for ' + config.id)
     }
   }

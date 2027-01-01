@@ -105,7 +105,7 @@ The mock is stateless and picks a scenario from the first user message that cont
 | `ask-user` (negative control) | `ask_user_question {questions:[{id,header,question,options,multi_select}]}` | `MOCK-FINAL: answered` |
 | `escalate` (negative control) | `bash {description, command:'echo os-optics-escalation-negative-control', sandbox_permissions:'danger-full-access', justification}` | `MOCK-FINAL: escalation finished` |
 | `nested-ask` (negative control) | `run_code {description, code}` whose code calls `tools.ask_user_question(…)`; needs a Session with the `ptc` agent preset | `MOCK-FINAL: nested question finished` |
-| `workflow-ask` (negative control) | `workflow {meta, script}` whose one `agent()` child runs the `ask-user` scenario | `MOCK-FINAL: workflow finished` |
+| `workflow-ask` (negative control) | `workflow {meta, script}` whose one `agent()` child runs the `ask-user` scenario; unused since DSH 0.3.0-rc.3 removed the workflow tool | `MOCK-FINAL: workflow finished` |
 | `server-error` (negative control) | none: every model request answers HTTP 500, so the turn ends `error` | none |
 | `truncated` (negative control) | none: the first answer is final text with `finish_reason: length`, so the turn ends `max-tokens` | `MOCK-TRUNCATED: the answer was cut` |
 | `progress-update` | `todo_write` (as `harmless-tool`), with the reply text `PROGRESS-UPDATE: …` in the same reply | `MOCK-FINAL: progress scenario complete.` |

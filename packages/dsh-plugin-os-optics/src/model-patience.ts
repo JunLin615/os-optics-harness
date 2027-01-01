@@ -90,12 +90,15 @@ interface Session {
 }
 interface Agent { readonly id: string; readonly ctx: unknown; readonly session: Session }
 type Action = { readonly kind: string } | undefined
-interface RequestError {
+/** The finish reason of one attempt; `error` and `aborted` carry the failure (the runtime's `FinishReason`). */
+type FinishReason = { readonly kind: 'error' | 'aborted'; readonly failure: Failure } | { readonly kind: string; readonly failure?: undefined }
+/** `agent/request-finish`, dispatched after every model-request attempt (DSH 0.3.0-rc.4 and later). */
+export interface RequestFinish {
   readonly agent: Agent
   readonly turn: number
   readonly step: number
-  readonly provider: string
-  readonly failure: Failure
+  readonly config: { readonly provider: string }
+  readonly reason: FinishReason
   readonly retryPolicy: RetryPolicy | undefined
   readonly signal: AbortSignal
 }
@@ -110,7 +113,7 @@ export interface PatienceContext {
 interface PatienceScope {
   readonly agentPresets: { composedPreset(ctx: unknown): string | undefined }
   readonly subagents: { rootOf(agent: Agent): Agent }
-  on(event: 'agent/request-error', listener: (error: RequestError, next: () => Promise<Action>) => Promise<Action>, options: { prepend: true }): unknown
+  on(event: 'agent/request-finish', listener: (finish: RequestFinish, next: () => Promise<Action>) => Promise<Action>, options: { prepend: true }): unknown
   on(event: 'agent/inbox/inserted', listener: (inserted: { agent: Agent; message: Sourced }) => void): unknown
   on(event: 'agent/inbox/discarded', listener: (discarded: { message: Sourced }) => void): unknown
   on(event: 'session/event', listener: (session: Session, event: SessionEvent) => void): unknown
@@ -181,12 +184,15 @@ export function installModelPatience(ctx: PatienceContext, waits: Waits = readWa
     })
     scope.on('agent/inbox/discarded', ({ message }) => { written.delete(message.id) })
     // First in the chain, to act only when the provider's policy and every other recovery have given up.
-    scope.on('agent/request-error', async (error, next) => {
+    scope.on('agent/request-finish', async (finish, next) => {
+      // Only a failed attempt; a completed one goes on through the chain untouched.
+      if (finish.reason.failure === undefined) return next()
       const action = await next()
-      const { agent, turn, step, provider, retryPolicy: policy, signal } = error
+      const { agent, turn, step, config: { provider }, retryPolicy: policy, signal } = finish
       const open = turns.get(agent.session)
       // Asked again, the request is too long again, and the runtime compacts again.
-      const failure = error.failure.code === 'CONTEXT_WINDOW_EXCEEDED' ? open?.compaction ?? error.failure : error.failure
+      const failed = finish.reason.failure
+      const failure = failed.code === 'CONTEXT_WINDOW_EXCEEDED' ? open?.compaction ?? failed : failed
       if (action?.kind === 'retry' || signal.aborted || open === undefined || !canPass(failure) || !answered.has(provider)
         || (step === 1 && open.person) || policy === undefined || policyKey(policy) !== policyKey(RUNTIME_POLICY) || !ours(agent)) return action
 

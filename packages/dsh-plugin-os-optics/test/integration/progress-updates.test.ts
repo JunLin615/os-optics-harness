@@ -27,7 +27,7 @@ import { SCENARIOS, WORKSPACE_MARKER } from '../fixtures/mock-model/server.mjs'
 type Rec = { seq: number; type: string; data?: any }
 interface MockRequest {
   classification: string; scenario: string | null; lastRole?: string | null; toolResult?: string | null
-  progressCount?: number; progressAt?: number; personaAt?: number; planAt?: number; systemMessages?: number
+  progressCount?: number; progressAt?: number; continueCount?: number; continueAt?: number; personaAt?: number; planAt?: number; systemMessages?: number
   workspaceInstructions?: number; brief?: string
 }
 interface Runtime {
@@ -75,8 +75,10 @@ describe('progress updates with the product composition', { timeout: TIMEOUT }, 
   function assertGuidedOnce(requests: MockRequest[], label: string) {
     assert.ok(requests.length >= 2, `${label}: at least the tool step and the final step (got ${requests.length})`)
     for (const r of requests) {
-      assert.equal(r.progressCount, 1, `${label}: the guidance once per request`)
+      assert.equal(r.progressCount, 1, `${label}: the runtime's guidance once per request`)
+      assert.equal(r.continueCount, 1, `${label}: the OS Optics sentence once per request`)
       assert.ok((r.personaAt ?? -1) >= 0 && (r.personaAt ?? -1) < (r.progressAt ?? -1), `${label}: after the persona`)
+      assert.ok((r.progressAt ?? -1) < (r.continueAt ?? -1), `${label}: the OS Optics sentence follows the runtime's`)
       if ((r.planAt ?? -1) >= 0) assert.ok((r.progressAt ?? -1) < (r.planAt ?? -1), `${label}: before the plan-mode section`)
       assert.equal(r.workspaceInstructions, 1, `${label}: the workspace instructions once`)
     }
@@ -101,13 +103,15 @@ describe('progress updates with the product composition', { timeout: TIMEOUT }, 
     })
   }
 
-  for (const preset of ['chat', 'cordis', 'ptc']) {
-    test(`${preset}: no guidance`, async () => {
+  // Chat has no guidance; Creator and PTC keep the runtime's own row as upstream ships them (since DSH 0.4.0), without
+  // the OS Optics sentence.
+  for (const [preset, runtimeGuidance] of [['chat', 0], ['cordis', 1], ['ptc', 1]] as const) {
+    test(`${preset}: ${runtimeGuidance === 0 ? 'no guidance' : 'the runtime\'s guidance only'}`, async () => {
       const tag = `p-${preset}`
       await run(`[os-optics-mock:harmless-tool] [os-optics-mock-tag:${tag}] Say hello.`, preset)
       const requests = requestsFor(`mock-tag:${tag}`)
       assert.ok(requests.length >= 1)
-      for (const r of requests) assert.equal(r.progressCount, 0, preset)
+      for (const r of requests) assert.deepEqual([r.progressCount, r.continueCount], [runtimeGuidance, 0], preset)
     })
   }
 
@@ -132,7 +136,7 @@ describe('progress updates with the product composition', { timeout: TIMEOUT }, 
       assert.equal(endKind(turnEnds(child.trace)[0]), 'completed')
       const childRequests = requestsFor(word)
       assert.ok(childRequests.length >= 2, `${word}: tool step and final step (got ${childRequests.length})`)
-      for (const r of childRequests) assert.equal(r.progressCount, guided ? 1 : 0, `${word} request`)
+      for (const r of childRequests) assert.deepEqual([r.progressCount, r.continueCount], guided ? [1, 1] : [0, 0], `${word} request`)
       assert.ok(!replies(child.trace).some(m => hasText(m, /PROGRESS-UPDATE/)))
       const lead = requestsFor(`mock-tag:${tag}`)
       assert.ok(lead.length >= 3, `lead: delegation, final, and the turn after the report (got ${lead.length})`)

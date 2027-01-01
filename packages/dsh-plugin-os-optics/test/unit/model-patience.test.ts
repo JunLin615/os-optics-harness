@@ -40,11 +40,25 @@ function world(waits: Waits = { firstMs: 20, longestMs: 40, totalMs: 100 }) {
   const answer = (agent: Member, provider = 'p') => { agent.session.append('assistant/message', { message: { source: { provider } } }) }
   const fail = (agent: Member, at: [number, number], more: Record<string, unknown> = {}, next: Listener = async () => undefined) => {
     const signal = new AbortController().signal
-    return on['agent/request-error']!({ agent, turn: at[0], step: at[1], provider: 'p', failure: AWAY, retryPolicy: RUNTIME_POLICY, signal, ...more }, next)
+    const { provider = 'p', failure = AWAY, reason, ...rest } = more as { provider?: string; failure?: unknown; reason?: unknown }
+    return on['agent/request-finish']!({
+      agent, turn: at[0], step: at[1], config: { provider }, reason: reason ?? { kind: 'error', failure }, retryPolicy: RUNTIME_POLICY, signal, ...rest,
+    }, next)
   }
   return { on, lead, helper, other: member('other', 'minimal'), open, queue, answer, fail, dispose: () => { dispose() } }
 }
 const retries = (agent: { log: { type: string; data: any }[] }) => agent.log.filter(e => e.type === 'llm/retry').map(e => e.data)
+
+test('a request that did not fail passes through the chain untouched (agent/request-finish runs after every attempt)', async () => {
+  const w = world()
+  w.open(w.lead, 1, 'queued')
+  w.answer(w.lead)
+  let forwarded = 0
+  const action = await w.fail(w.lead, [1, 2], { reason: { kind: 'completed' } }, async () => { forwarded++; return undefined })
+  assert.equal(action, undefined)
+  assert.equal(forwarded, 1)
+  assert.deepEqual(retries(w.lead), [])
+})
 
 test('the policy compared with is the one the pinned runtime gives a provider without one', () => {
   const runtime = resolveRetryPolicy(undefined, 'test') as RetryPolicy

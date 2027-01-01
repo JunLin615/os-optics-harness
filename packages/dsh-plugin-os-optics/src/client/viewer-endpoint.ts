@@ -26,26 +26,35 @@ import { ViewerCredential } from './viewer-auth.ts'
 export const VIEWER_ENDPOINT_PATH = '.os-optics/run/viewer.json'
 
 /**
+ * A workspace-relative path under an absolute root, in the root's own spelling (POSIX or Windows).
+ * The workspace-files Remote takes absolute paths only since DSH 0.4.0 (`WorkspaceLocation`); observed on
+ * @deepseek-ai/dsh 0.4.0-rc.2. Without a known root the relative path is returned unchanged, and the Remote refuses it.
+ * @param root - an absolute directory, POSIX or Windows spelling.
+ * @param relative - a `/`-separated path under it.
+ */
+export function workspaceFilePath(root: string | undefined, relative: string): string {
+  if (root === undefined || root === '') return relative
+  const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(root) || (root.includes('\\') && !root.includes('/'))
+  const sep = windows ? '\\' : '/'
+  // Trailing separators go; a filesystem root (`/`, `C:\`) gets its separator back below.
+  const base = root.replace(/[\\/]+$/, '')
+  return `${base}${sep}${relative.split('/').join(sep)}`
+}
+
+/**
  * Path the workbench reads a Session's endpoint file from: the file under the
  * Session's workspace registration root (the Session list's `cwd`), as an
  * absolute path, so every branch Session of one workspace shares that
  * workspace's Viewer (and gets its branch context through the bridge).
  *
- * The workspace-files Remote resolves a relative path against the Session's
- * workspace root, which since DSH 0.3 is the root the sandbox policy resolves
- * for a live Session: a worktree Session's worktree, where no Viewer publishes.
- * Observed on @deepseek-ai/dsh 0.3.0-rc.2 (`multi-session.spec.ts`). Without a
- * known workspace root, the relative path keeps the runtime's own resolution.
+ * A relative path used to resolve against the Session's sandbox workspace root (a worktree Session's worktree, where
+ * no Viewer publishes; observed on @deepseek-ai/dsh 0.3.0-rc.2, `multi-session.spec.ts`), and the Remote takes
+ * absolute paths only since 0.4.0. Without a known workspace root the relative path is returned and the read fails.
  * @param workspaceRoot - the Session's workspace registration root, POSIX or Windows spelling.
  * @returns an absolute path in the root's own spelling, or the workspace-relative path.
  */
 export function viewerEndpointPath(workspaceRoot: string | undefined): string {
-  if (workspaceRoot === undefined || workspaceRoot === '') return VIEWER_ENDPOINT_PATH
-  const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(workspaceRoot) || (workspaceRoot.includes('\\') && !workspaceRoot.includes('/'))
-  const sep = windows ? '\\' : '/'
-  // Trailing separators go; a filesystem root (`/`, `C:\`) gets its separator back below.
-  const root = workspaceRoot.replace(/[\\/]+$/, '')
-  return `${root}${sep}${VIEWER_ENDPOINT_PATH.split('/').join(sep)}`
+  return workspaceFilePath(workspaceRoot, VIEWER_ENDPOINT_PATH)
 }
 
 /** Largest endpoint file the workbench reads (the real file is about a kilobyte). */

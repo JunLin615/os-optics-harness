@@ -108,18 +108,37 @@ test.describe('audit controls', () => {
     expect(after).toMatch(/turn ended aborted \(interrupted/)
   })
 
-  test('a question asked inside a workflow child Session is flagged by the recursive scan only', async ({ page }, testInfo) => {
-    const sessionId = await start(page, 'Survey the candidates. [os-optics-mock:workflow-ask]')
+  // A helper (subagent) child Session: the runtime's workflow tool, which started the earlier control's child, is gone
+  // since DSH 0.3.0-rc.3. The runtime refuses a helper's question, but the call is in the child's trace.
+  test('a question asked inside a helper child Session is flagged by the recursive scan only', async ({ page }, testInfo) => {
+    const sessionId = await start(page, 'Lead the relay design. [os-optics-mock:subagent-ask]')
     await ended(sessionId)
-    const evidence = await collectEvidence(page, rt, sessionId)
+    const asked = (e: Awaited<ReturnType<typeof collectEvidence>>) =>
+      e.children.some(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'ask_user_question'))
+    type Trace = Awaited<ReturnType<typeof collectEvidence>>['trace']
+    const settled = (trace: Trace) => {
+      const starts = trace.filter(r => r.type === 'turn/start').length
+      return starts > 0 && trace.filter(r => r.type === 'turn/end').length >= starts
+    }
+    const done = (e: Awaited<ReturnType<typeof collectEvidence>>) => asked(e) && settled(e.trace) && e.children.every(c => settled(c.trace))
+    let evidence = await collectEvidence(page, rt, sessionId)
+    // The helper runs in the background after the lead's first turn ends; its report then wakes the lead for another
+    // turn. Read the evidence once the helper asked and every turn of the lead and its helper has ended, twice in a
+    // row (the lead's next turn starts a moment after the helper's ends).
+    let stable = 0
+    await expect.poll(async () => {
+      evidence = await collectEvidence(page, rt, sessionId)
+      stable = done(evidence) ? stable + 1 : 0
+      return stable >= 2
+    }, { timeout: 90_000, intervals: [1_000] }).toBe(true)
     const violations = unattendedViolations(evidence)
     const rootOnly = unattendedViolations({ ...evidence, children: [] })
-    await saveEvidence(testInfo, 'control-workflow-ask.json', {
+    await saveEvidence(testInfo, 'control-helper-ask.json', {
       violations, rootOnly, children: evidence.children.map(c => ({ sessionId: c.sessionId, types: c.trace.map(r => r.type) })),
     })
     expect(evidence.children.length).toBeGreaterThan(0)
     expect(rootOnly, 'the root trace alone looks clean').toEqual([])
-    expect(violations).toEqual([expect.stringMatching(/^child \S+ seq \d+: interactive tool\/call ask_user_question$/)])
+    expect(violations.filter(v => v.startsWith('child '))).toEqual([expect.stringMatching(/^child \S+ seq \d+: interactive tool\/call ask_user_question$/)])
   })
 
   test('a permission change during the run is flagged even though the run completes', async ({ page }, testInfo) => {

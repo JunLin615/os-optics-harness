@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 24 Dec 2026 12:01:00 +0300
-Subject: [PATCH 28/28] Recommended automations name OS Optics
+Subject: [PATCH 28/32] Recommended automations name OS Optics
 
 ---
  .../client/ui-schedule/src/client/index.ts    |  6 +++--
@@ -10,10 +10,10 @@ Subject: [PATCH 28/28] Recommended automations name OS Optics
  create mode 100644 packages/client/ui-schedule/src/client/oso-copy.ts
 
 diff --git a/packages/client/ui-schedule/src/client/index.ts b/packages/client/ui-schedule/src/client/index.ts
-index 59aa484ed3e11490aacc5fb01e025373ba3a2b2f..fa567231d241d2c948cd557bac7df3a3a77800bf 100644
+index d11153f6242aaea1ed8d80d3db1533753d219ff4..a11a017435a4a736877073263b4503e48ffc4c74 100644
 --- a/packages/client/ui-schedule/src/client/index.ts
 +++ b/packages/client/ui-schedule/src/client/index.ts
-@@ -62,6 +62,7 @@ import { TaskManagerIcon } from './TaskManagerIcon.tsx'
+@@ -39,6 +39,7 @@ import { TaskManagerIcon } from './TaskManagerIcon.tsx'
  import { sessionLinkState } from './session-link.ts'
  import { en, ja, es, fr, de, ru, pt, NS, zh, type ScheduleCatalogKey } from './locales.ts'
  import { en as managerEn, ja as managerJa, es as managerEs, fr as managerFr, de as managerDe, ru as managerRu, pt as managerPt, zh as managerZh, type TaskManagerKey } from './task-manager-locales.ts'
@@ -21,7 +21,7 @@ index 59aa484ed3e11490aacc5fb01e025373ba3a2b2f..fa567231d241d2c948cd557bac7df3a3
  
  const MANAGER_NS = 'schedule.manager'
  const PANEL_ID = 'schedules' as MainPanelId
-@@ -105,7 +106,8 @@ function inputCorrection(error: RemoteFailure): 'host.notFuture' | 'host.invalid
+@@ -82,7 +83,8 @@ function inputCorrection(error: RemoteFailure): 'host.notFuture' | 'host.invalid
   */
  export function apply(ctx: ClientContext): void {
    ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-schedule: dictionaries')
@@ -31,7 +31,7 @@ index 59aa484ed3e11490aacc5fb01e025373ba3a2b2f..fa567231d241d2c948cd557bac7df3a3
      zh: managerZh,
      en: managerEn,
      ja: managerJa,
-@@ -114,7 +116,7 @@ export function apply(ctx: ClientContext): void {
+@@ -91,7 +93,7 @@ export function apply(ctx: ClientContext): void {
      de: managerDe,
      ru: managerRu,
      pt: managerPt,

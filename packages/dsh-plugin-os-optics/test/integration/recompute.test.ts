@@ -20,6 +20,7 @@ import { createInterface } from 'node:readline'
 import { Recomputations } from '../../src/recompute.ts'
 import { resolveKitCommand } from '../../src/team-observer.ts'
 import { installedRunOptions, tableDifferences } from '../support/engine-run-options.ts'
+import { environments, workspace as record } from '../support/workspaces.ts'
 
 const PYTHON = process.env.OS_OPTICS_KIT_PYTHON ?? 'python3'
 const env = { ...process.env, ...(process.env.OS_OPTICS_KIT_PYTHONPATH === undefined ? {} : { PYTHONPATH: process.env.OS_OPTICS_KIT_PYTHONPATH }) }
@@ -121,7 +122,7 @@ test('the real Kit: the Viewer\'s recompute arguments run through the Host as a 
     assert.equal(typeof route.run_dir, 'string')
 
     const runs = new Recomputations({
-      registry: () => ({ resolveByPath: async (path: string) => (path === workspace ? { id: 'w1', path: workspace } : undefined) }),
+      registry: () => ({ environments, resolveByPath: async (path: string) => (path === workspace ? record('w1', workspace) : undefined) }),
       env: process.env,
     })
     const body = { request_id: 'r0123456789abcdef01234567', workspace_path: workspace, session_id: 'conv-recompute', focused_id: 'conv-recompute',

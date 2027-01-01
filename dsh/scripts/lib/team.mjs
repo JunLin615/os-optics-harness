@@ -48,6 +48,12 @@ export const TEAM_PRESETS = ['os-optics-lead', ...TEAM_ROLES]
 export const PLAN_FALLBACK = 'If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.'
 export const HELPER_PLAN_FALLBACK = 'You were started by another agent, so no one reviews your plan here: if exit_plan_mode is unavailable or refused, do not ask anyone to switch modes or wait for approval; return the complete plan as your final answer, without implementing it, and the agent that started you decides.'
 export const ASK_USER_CHILD = 'tool-ask-user'
+/**
+ * The runtime's progress-update guidance (`@deepseek-ai/dsh-progress-updates`, in `standard` since 0.4.0). It asks
+ * for updates to the user; a helper's reply without a tool call ends its turn and returns as its final answer to the
+ * agent that started it, so commanders and secretaries drop it (staff never keep it: STAFF_CHILDREN).
+ */
+export const PROGRESS_CHILD = 'progress-updates'
 
 const ROLES = {
   'os-optics-lead': {
@@ -102,10 +108,13 @@ function spawnTool(plugins) {
   return found
 }
 
-/** A helper role: no question tool, and plan mode returns the plan instead of waiting for the user. */
+/** A helper role: no question tool, no progress updates to the user, and plan mode returns the plan instead of waiting for the user. */
 function helperCannotAsk(plugins) {
   if (removeChildren(plugins, (entry) => entry.id === ASK_USER_CHILD) !== 1) {
     throw new Error(`the pinned standard preset has no single ${ASK_USER_CHILD}; regenerate the design`)
+  }
+  if (removeChildren(plugins, (entry) => entry.id === PROGRESS_CHILD) !== 1) {
+    throw new Error(`the pinned standard preset has no single ${PROGRESS_CHILD}; regenerate the design`)
   }
   const plan = child(plugins, 'plan-mode')
   const section = plan.config?.section

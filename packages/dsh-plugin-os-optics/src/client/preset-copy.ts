@@ -80,6 +80,8 @@ const CHAT_KEY = 'presetChatDescription'
 export const DSH_DOC_PARAGRAPH: Readonly<Record<string, string>> = {
   en: `For plugin or preset work you request, the dsh-doc skill guides the agent to the installed documentation and source of the agent runtime ${PRODUCT_NAME} is built on. Its instructions load only when requested or relevant; loading it does not change files, tools, or the profile.`,
   zh: `对于你要求的插件或预设工作，dsh-doc skill 引导 Agent 查阅 ${PRODUCT_NAME} 所基于的 Agent 运行时的已安装文档和源码。其指令仅在被要求加载或与当前任务相关时加载；加载该 skill 不会改变文件、工具或 profile。`,
+  // The runtime's Russian guide names the runtime in this paragraph since DSH 0.4.0.
+  ru: `Когда вы просите поработать над плагином или пресетом, навык dsh-doc направляет агента к установленной документации и исходному коду среды выполнения агентов, на которой построен ${PRODUCT_NAME}. Его инструкции загружаются только по запросу или когда они относятся к текущей задаче; загрузка навыка не изменяет ни файлы, ни инструменты, ни профиль.`,
 }
 /** The dictionary key whose dsh-doc paragraph {@link DSH_DOC_PARAGRAPH} replaces. */
 const DSH_DOC_KEY = 'guideStandardExplanation'

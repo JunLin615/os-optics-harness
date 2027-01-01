@@ -1,20 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Fri, 25 Dec 2026 13:20:55 +0300
-Subject: [PATCH 30/30] The launcher starts again when it ends while the app
+Subject: [PATCH 30/32] The launcher starts again when it ends while the app
  runs
 
 ---
- apps/desktop/src/main.ts                  |  21 +++--
+ apps/desktop/src/main.ts                  |  21 ++--
  apps/desktop/src/oso-supervisor-keeper.ts | 114 ++++++++++++++++++++++
  2 files changed, 127 insertions(+), 8 deletions(-)
  create mode 100644 apps/desktop/src/oso-supervisor-keeper.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 278f61be363006f101a94362828bb08f8121c392..2705d28e47bd72c9df57de90a06fa5a70ebf0f6e 100644
+index fe511590eeff2b39bb29afc8efdf4e491b7f7cf6..41d7e5bfb2f620217d1d62ec7088988e61e4bc25 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -68,6 +68,7 @@ import {
+@@ -69,6 +69,7 @@ import {
    createOsoRelaunchHandler, createOsoWillQuitHandler, installOsoPlugin, osoHostEnvironment, osoImportNotice,
    osoImportNoticeUrl, osoPayloadDirectory, osoRelaunchOptions, OsoSupervisor, registerOsoWorkspace, type OsoImportProgress,
  } from './oso-supervisor.ts'
@@ -22,7 +22,7 @@ index 278f61be363006f101a94362828bb08f8121c392..2705d28e47bd72c9df57de90a06fa5a7
  import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
  import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
  import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
-@@ -542,13 +543,15 @@ async function main(): Promise<void> {
+@@ -574,13 +575,15 @@ async function main(): Promise<void> {
    const loginEnvironment = await loginShell
    startupTiming.mark('login-shell-read')
    if (startupQuitRequested) return
@@ -45,7 +45,7 @@ index 278f61be363006f101a94362828bb08f8121c392..2705d28e47bd72c9df57de90a06fa5a7
    // OS Optics: a quit while the launcher prepares ends the start: the exit waits (bounded) for the launcher to be
    // ready and stops it the documented way, so no Viewer is left behind. An import is never interrupted: the startup
    // window only hides while one runs.
-@@ -558,10 +561,12 @@ async function main(): Promise<void> {
+@@ -590,10 +593,12 @@ async function main(): Promise<void> {
      log: (message) => { console.warn(message) },
    })
    app.on('will-quit', quitWhileStarting)

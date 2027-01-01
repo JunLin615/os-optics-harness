@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 24 Dec 2026 18:16:48 +0300
-Subject: [PATCH 29/29] Read-only PowerShell on Windows keeps its full language
+Subject: [PATCH 29/32] Read-only PowerShell on Windows keeps its full language
  and UTF-8 output
 
 PowerShell asks the script policy with two files it writes to temp at startup. A read-only command cannot write there,
@@ -14,16 +14,16 @@ writable. When the folder cannot be prepared, the command runs as before.
 ---
  .../sandbox/sandbox-windows-acl/src/acl.ts    | 23 ++++++
  .../sandbox-windows-acl/src/oso-probe-dir.ts  | 73 +++++++++++++++++++
- .../sandbox/sandbox-windows-acl/src/runner.ts | 13 +++-
+ .../sandbox/sandbox-windows-acl/src/runner.ts | 11 +++
  .../sandbox-windows-acl/src/win32-abi.ts      |  2 +
- 4 files changed, 110 insertions(+), 1 deletion(-)
+ 4 files changed, 109 insertions(+)
  create mode 100644 packages/sandbox/sandbox-windows-acl/src/oso-probe-dir.ts
 
 diff --git a/packages/sandbox/sandbox-windows-acl/src/acl.ts b/packages/sandbox/sandbox-windows-acl/src/acl.ts
-index 82f7030b6779df4c5d20f921df510def3e5f1f46..af67f4ec9c02127a7a821d70baa49687776b3775 100644
+index 351e58050faab50c55c4fad92bd53a130991b0be..ada3bb260369f49e4677e4d429b735ddb8deb442 100644
 --- a/packages/sandbox/sandbox-windows-acl/src/acl.ts
 +++ b/packages/sandbox/sandbox-windows-acl/src/acl.ts
-@@ -413,6 +413,29 @@ export function grantWrite(
+@@ -390,6 +390,29 @@ export function grantWrite(
    })
  }
  
@@ -133,21 +133,19 @@ index 0000000000000000000000000000000000000000..584f001fd994a83f619d1ddb19d4dcdd
 +  }
 +}
 diff --git a/packages/sandbox/sandbox-windows-acl/src/runner.ts b/packages/sandbox/sandbox-windows-acl/src/runner.ts
-index 8c673780a22b12ea46b364728ff5f51b289f90ff..f296b0e4d5d912ed20dec367ab98b0c5f350a606 100644
+index 4fbc7dfd917902f69e6288ec55ac4cb8c38b144e..e485bbb1ec5cdd0e4b700baca95c0558e9b505a7 100644
 --- a/packages/sandbox/sandbox-windows-acl/src/runner.ts
 +++ b/packages/sandbox/sandbox-windows-acl/src/runner.ts
-@@ -35,7 +35,9 @@
-  * directory before spawning; the child inherits that block (`lpEnvironment`
-  * NULL; an explicit block through koffi trips ERROR_INVALID_PARAMETER in
-  * CreateProcessAsUserW, verified empirically). Read-only leaves the ambient
-- * temp entries untouched (writes there are denied anyway).
-+ * temp entries untouched (writes there are denied anyway), except for a
-+ * PowerShell command: it starts with a private folder for its policy probe
-+ * and then takes the ambient temp back (oso-probe-dir.ts).
-  *
-  * Failure contract: every runner-side failure (bad args, missing
-  * directories, token/grant/spawn errors) prints `windows-acl-run: <detail>`
-@@ -50,6 +52,7 @@ import { join } from 'node:path'
+@@ -3,6 +3,8 @@
+  * management to the caller. Otherwise workspace-write owns a private child of the temp root. Set TMP and
+  * TEMP before spawning because an explicit environment block fails through koffi. Mirror the child exit
+  * code or report runner failures with the windows-acl-run prefix and exit 127.
++ * OS Optics: read-only leaves the ambient temp entries untouched, except for a PowerShell command: it starts with a
++ * private folder for its policy probe and then takes the ambient temp back (oso-probe-dir.ts).
+  * @see [The confinement runner](../README.md#the-confinement-runner)
+  * @module @deepseek-ai/dsh-sandbox-windows-acl/runner
+  */
+@@ -13,6 +15,7 @@ import { join } from 'node:path'
  
  import { win32 } from './ffi.ts'
  import { AclSandbox, assertTempRootOutsideWorkspace } from './index.ts'
@@ -155,7 +153,7 @@ index 8c673780a22b12ea46b364728ff5f51b289f90ff..f296b0e4d5d912ed20dec367ab98b0c5
  import { tempWriteSid, workspaceWriteSid } from './workspace-sid.ts'
  
  const RUNNER_SIGNATURE = 'windows-acl-run'
-@@ -170,6 +173,14 @@ async function main(): Promise<number> {
+@@ -133,6 +136,14 @@ async function main(): Promise<number> {
      await sandbox.init()
      initialized = true
  
