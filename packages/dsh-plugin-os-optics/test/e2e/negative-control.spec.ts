@@ -115,9 +115,22 @@ test.describe('audit controls', () => {
     await ended(sessionId)
     const asked = (e: Awaited<ReturnType<typeof collectEvidence>>) =>
       e.children.some(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'ask_user_question'))
+    type Trace = Awaited<ReturnType<typeof collectEvidence>>['trace']
+    const settled = (trace: Trace) => {
+      const starts = trace.filter(r => r.type === 'turn/start').length
+      return starts > 0 && trace.filter(r => r.type === 'turn/end').length >= starts
+    }
+    const done = (e: Awaited<ReturnType<typeof collectEvidence>>) => asked(e) && settled(e.trace) && e.children.every(c => settled(c.trace))
     let evidence = await collectEvidence(page, rt, sessionId)
-    // The helper runs in the background after the lead's first turn ends.
-    await expect.poll(async () => { evidence = await collectEvidence(page, rt, sessionId); return asked(evidence) }, { timeout: 90_000 }).toBe(true)
+    // The helper runs in the background after the lead's first turn ends; its report then wakes the lead for another
+    // turn. Read the evidence once the helper asked and every turn of the lead and its helper has ended, twice in a
+    // row (the lead's next turn starts a moment after the helper's ends).
+    let stable = 0
+    await expect.poll(async () => {
+      evidence = await collectEvidence(page, rt, sessionId)
+      stable = done(evidence) ? stable + 1 : 0
+      return stable >= 2
+    }, { timeout: 90_000, intervals: [1_000] }).toBe(true)
     const violations = unattendedViolations(evidence)
     const rootOnly = unattendedViolations({ ...evidence, children: [] })
     await saveEvidence(testInfo, 'control-helper-ask.json', {
