@@ -24,6 +24,12 @@ export const KIT_COMMANDS = {
   summary: 'read', compare: 'read', candidates: 'read', materials: 'read', fans: 'read', field: 'read', view: 'read', mode: 'read', skills: 'read', contrib: 'read',
   edit: 'write', sweep: 'write', plot: 'write', report: 'write', sensitivity: 'write', tolerance: 'write', measurements: 'write', sfr: 'write',
   image: 'write', mtf: 'write', 'field-points': 'write', optimize: 'write', architecture: 'write', zos: 'write', zoom: 'write', render: 'write',
+  render3d: 'write', 'optical-paths': 'write',
+  mechanical: { example: 'write', check: 'write', pick: 'read' },
+  observe: {
+    catalog: 'read', estimate: 'read', source: 'read', example: 'read', plan: 'read', repeats: 'read',
+    build: 'write', run: 'write', search: 'write', scene: 'write', png: 'write',
+  },
   'import-prescription': 'write', export: 'write', figure: 'write',
   barrel: { check: 'read', generate: 'write', compare: 'write' },
   study: { status: 'read', budget: 'read', run: 'write', aggregate: 'write', candidates: 'write', bench: 'write', imaging: 'write' },

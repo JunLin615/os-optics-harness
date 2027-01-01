@@ -44,6 +44,11 @@ export async function fixture(t: TestContext, { rows = '', patch = text => text,
     DSH_TELEMETRY_DISABLED: '1', DSH_TELEMETRY_MODE: 'DISABLED', TMPDIR: join(root, 'tmp'),
     TEMP: join(root, 'tmp'), TMP: join(root, 'tmp'), TERM: 'dumb', NO_COLOR: '1', LANG: 'C.UTF-8',
     PATH: pathWith(kit ?? shim),
+    // Keep the private home, but let real Kit runs use the configured offline catalog.
+    ...(kit === undefined ? {} : {
+      OPENSCI_CATALOG_DIR: process.env.OPENSCI_CATALOG_DIR,
+      OPENSCI_CATALOG_CHECK_INTERVAL: process.env.OPENSCI_CATALOG_CHECK_INTERVAL,
+    }),
     OS_OPTICS_ROOT: kit === undefined ? packagedRoot(join(root, 'packaged')) : dirname(kit),
     ...(WINDOWS ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
       LOCALAPPDATA: join(root, 'local'), APPDATA: join(root, 'appdata') } : {}),
