@@ -324,3 +324,105 @@ test('the real Kit Viewer follows two worktree branch Sessions of one workspace,
     for (const step of cleanup.reverse()) await step()
   }
 })
+
+test('the real Kit Viewer in a process of its own keeps its connection when it answers a proof renewal late (os-optics-agent#146)', { skip, timeout: 300_000 }, async () => {
+  // The Kit asks for an origin-keyed process (Origin-Agent-Cluster), so a busy Viewer no longer freezes the workbench
+  // page: the pool keeps running while the Viewer's document cannot answer. On a CPU-starved machine (software GL in
+  // CI) that made the pool refuse a connected Viewer (auth-timeout) on a single refresh proof answered after 5 s. Here
+  // the Viewer's own thread is held busy right after it proved itself, so that its next refresh is answered late.
+  const root = mkdtempSync(join(tmpdir(), 'os-optics-kit-late-'))
+  const workspace = join(root, 'optics-repo')
+  const cleanup: (() => Promise<void> | void)[] = [() => { rmSync(root, { recursive: true, force: true }) }]
+  try {
+    mkdirSync(workspace)
+    copyFileSync(projectFile()!, join(workspace, 'p.json'))
+    const bundle = await build({
+      absWorkingDir: PKG, entryPoints: ['test/support/kit-viewer-page.ts'], bundle: true, write: false,
+      format: 'iife', platform: 'browser', target: 'chrome120', legalComments: 'none',
+    })
+    const script = bundle.outputFiles?.[0]?.text
+    assert.ok(script !== undefined, 'esbuild produced the page bundle')
+    const descriptorFile = join(workspace, '.os-optics', 'run', 'viewer.json')
+    const server: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (url.pathname === '/') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+        res.end('<!doctype html><html><head><meta charset="utf-8"><title>OS Optics workbench (late proof)</title>'
+          + '<style>iframe{width:960px;height:640px;border:0}</style></head><body><script src="/bundle.js"></script></body></html>')
+      } else if (url.pathname === '/bundle.js') {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(script)
+      } else if (url.pathname === '/descriptor' && url.searchParams.get('workspace') === workspace && existsSync(descriptorFile)) {
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        res.end(readFileSync(descriptorFile))
+      } else {
+        res.writeHead(404).end()
+      }
+    })
+    await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+    cleanup.push(() => new Promise<void>((resolve) => { server.close(() => { resolve() }); server.closeAllConnections() }))
+    const parentOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+    const proc = spawn(PYTHON, ['-m', 'os_optics_kit', 'view', 'p.json', '--live', '--no-open', '--embed', '--parent-origin', parentOrigin],
+      { env: { ...env, OS_OPTICS_KIT_LIVE_CHANNEL: join(root, 'channel') }, cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'] })
+    cleanup.push(() => stop(proc))
+    let stderr = ''
+    proc.stderr!.on('data', (d) => { stderr += String(d) })
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { reject(new Error(`viewer did not start: ${stderr.slice(-2000)}`)) }, 90_000)
+      createInterface({ input: proc.stdout! }).once('line', () => { clearTimeout(timer); resolve() })
+      proc.once('exit', (code) => { clearTimeout(timer); reject(new Error(`viewer exited ${code}: ${stderr.slice(-2000)}`)) })
+    })
+    const descriptor = JSON.parse(readFileSync(descriptorFile, 'utf8')) as { url: string; origin: string; instance_id: string }
+
+    const browser = await chromium.launch()
+    cleanup.push(() => browser.close())
+    const page: Page = await (await browser.newContext()).newPage()
+    await page.goto(`${parentOrigin}/`)
+    const view = (): Promise<PageView> => page.evaluate(() => (window as unknown as { __wb: PageApi }).__wb.view())
+    await page.evaluate((t) => { (window as unknown as { __wb: PageApi }).__wb.focus(t) },
+      { sessionId: 'session-late', workspacePath: workspace, workspaceName: 'optics-repo', workingDirectory: workspace } satisfies FocusTarget)
+    const first = await until('the Viewer connected', view, v => v.state === 'connected' && v.entries[0]?.authed === true)
+    assert.equal(first.entries[0]!.verifiedInstanceId, descriptor.instance_id)
+    const frame = page.frames().find(f => f.url().startsWith(`${descriptor.origin}/`) && f.parentFrame()?.url() === 'about:srcdoc')
+    assert.ok(frame !== undefined, 'the Viewer frame')
+    assert.equal(await frame.evaluate(() => window.originAgentCluster), true, 'the Viewer document is origin-keyed (the Kit\'s Origin-Agent-Cluster)')
+
+    // Right after its next authentication (a refresh proof, at most PROOF_TTL_MS / 2 from now), the Viewer's own thread
+    // is busy for BUSY_MS: the refresh after that one (asked ~5-7 s later) is answered ~6-8 s after it was asked, past
+    // the 5 s challenge bound and within the 10 s ready timeout.
+    const BUSY_MS = 13_000
+    await frame.evaluate((ms) => {
+      window.addEventListener('os-optics:authenticated', () => {
+        setTimeout(() => {
+          const end = Date.now() + ms
+          while (Date.now() < end) { /* a starved Viewer process */ }
+        }, 0)
+      }, { once: true })
+    }, BUSY_MS)
+    // Watched from the workbench page only (the busy frame cannot answer an evaluate): the busy spell starts within
+    // PROOF_TTL_MS / 2 and its late proof comes within about 3 s of its end.
+    const states: string[] = []
+    let slowest = 0
+    const watchUntil = Date.now() + 5000 + BUSY_MS + 4000
+    while (Date.now() < watchUntil) {
+      const t0 = Date.now()
+      const v = await view()
+      slowest = Math.max(slowest, Date.now() - t0)
+      states.push(v.refusal === undefined ? v.state : `${v.state}:${v.refusal.reason}`)
+      await new Promise(r => { setTimeout(r, 250) })
+    }
+    assert.ok(slowest < 2000, `the workbench page answered within 2 s while the Viewer was busy (its own process): slowest ${slowest} ms`)
+    assert.deepEqual([...new Set(states)], ['connected'], `the Viewer stayed connected, never refused: ${states.join(' ')}`)
+    const after = await until('the late refresh proof kept', view, v => v.lateProofs >= 1 && v.state === 'connected', 15_000)
+    assert.equal(after.entries[0]!.frameKey, first.entries[0]!.frameKey, 'not reloaded')
+    assert.equal(after.entries[0]!.loadSeq, first.entries[0]!.loadSeq, 'the same document')
+    assert.equal(after.entries[0]!.authed, true)
+    assert.equal(after.rejected['bad-proof'] ?? 0, 0)
+    // Messages flow again.
+    await until('a node selection sent', () => page.evaluate(() => (window as unknown as { __wb: PageApi }).__wb.selectNode('late-node')), ok => ok, 15_000)
+    assert.equal(proc.exitCode, null, `the Viewer is still serving: ${stderr.slice(-2000)}`)
+  } finally {
+    for (const step of cleanup.reverse()) await step()
+  }
+})
