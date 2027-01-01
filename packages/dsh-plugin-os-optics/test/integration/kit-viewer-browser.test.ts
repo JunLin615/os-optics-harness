@@ -413,8 +413,8 @@ test('the real Kit Viewer in a process of its own keeps its connection when it a
       await new Promise(r => { setTimeout(r, 250) })
     }
     assert.ok(slowest < 2000, `the workbench page answered within 2 s while the Viewer was busy (its own process): slowest ${slowest} ms`)
-    const after = await until('the late refresh proof kept', view, v => v.lateProofs >= 1 && v.state === 'connected', 15_000)
     assert.deepEqual([...new Set(states)], ['connected'], `the Viewer stayed connected, never refused: ${states.join(' ')}`)
+    const after = await until('the late refresh proof kept', view, v => v.lateProofs >= 1 && v.state === 'connected', 15_000)
     assert.equal(after.entries[0]!.frameKey, first.entries[0]!.frameKey, 'not reloaded')
     assert.equal(after.entries[0]!.loadSeq, first.entries[0]!.loadSeq, 'the same document')
     assert.equal(after.entries[0]!.authed, true)
