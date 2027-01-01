@@ -278,9 +278,13 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
     t.diagnostic(`${fetches} fetches of ${delay} ms: ${inFlight} in flight at once, ${span} ms in all; shell: ${JSON.stringify(times)}`)
   })
 
-  test('the helper cap stays the runtime\'s: a ninth helper started while eight run is refused', async () => {
-    // Eight is the runtime's own default, not restated by OS Optics: the ninth start in one step (16 may run in
-    // parallel) is refused, not queued.
+  test('the helper cap is the Settings value: with eight, a ninth helper started while eight run is refused', async (t) => {
+    // The product default is 16 (TUNING, the bundle patch); since DSH 0.4.0 the runtime applies it, so this test sets
+    // eight in Settings: the ninth start in one step (16 may run in parallel) is refused, not queued.
+    const path = ['maxActiveSubagents']
+    await rt.api('settings', 'mutate', undefined, { args: { ns: 'subagent', ops: [{ op: 'set', path, value: 8 }] } })
+    t.after(async () => { await rt.api('settings', 'mutate', undefined, { args: { ns: 'subagent', ops: [{ op: 'unset', path }] } }) })
+    assert.equal((await settingsRow(rt, 'subagent'))?.maxActiveSubagents, 8)
     const helpers = 9
     const script = scriptMarker({ steps: [Array.from({ length: helpers }, (_, i) => ({
       tool: 'subagent', args: { description: `Probe ${i}`, agent_preset: 'os-optics-staff',

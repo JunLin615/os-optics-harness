@@ -722,7 +722,7 @@ export interface DesignStopHostContext {
     on(event: 'agent/pre-step', listener: (payload: PreStepPayload, next: () => Promise<unknown>) => Promise<unknown>): unknown
     on(event: 'agent/inbox/inserted', listener: (payload: { agent: StopAgent; message: UserMessageLike }) => void): unknown
     /** The runtime's "Stop and archive" (`dsh-workspace`), observed only. */
-    on(event: 'workspace/session-stop', listener: (request: { sessionId: string }) => Promise<void> | void): unknown
+    on(event: 'workspace/session-stop', listener: (request: { sessionIds: readonly string[] }) => Promise<void> | void): unknown
   }) => void): unknown
 }
 
@@ -813,11 +813,14 @@ export function installDesignStop(ctx: DesignStopHostContext, stops: DesignStops
     // Observed only, never thrown from: "Stop and archive" records a user stop of the conversation. Archiving alone
     // (an idle conversation) and its undo (`workspace/session-archived`, `-unarchiving`) need no listener: they change
     // nothing here, and the record holds until the user's next message, also across the undo.
-    child.on('workspace/session-stop', async ({ sessionId }) => {
-      try {
-        if (typeof sessionId === 'string') await recordConversationStop(deps(), sessionId)
-      } catch (error) {
-        ctx.logger?.warn('os-optics design stop: recording the stop of %s failed: %s', sessionId, errorText(error))
+    // One request names several Sessions since DSH 0.4.0 (an archive names one; a permanent deletion its whole set).
+    child.on('workspace/session-stop', async ({ sessionIds }) => {
+      for (const sessionId of Array.isArray(sessionIds) ? sessionIds : []) {
+        try {
+          if (typeof sessionId === 'string') await recordConversationStop(deps(), sessionId)
+        } catch (error) {
+          ctx.logger?.warn('os-optics design stop: recording the stop of %s failed: %s', sessionId, errorText(error))
+        }
       }
     })
 

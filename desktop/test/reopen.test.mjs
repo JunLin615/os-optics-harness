@@ -47,8 +47,10 @@ test('nothing starts again when the session ends', { skip }, async (t) => {
 test('a second launch reaches a quitting app, during the start and after it', { skip: treeSkip }, () => {
   const main = readFileSync(join(appliedTree, 'apps', 'desktop', 'src', 'main.ts'), 'utf8')
   assert.match(main, /if \(startupQuitRequested\) osoReopen\.reopen\(\)\n {4}else startupFeedback\?\.focus\(\)/u)
-  assert.match(main, /focusPrimaryWindow = \(\) => \{\n[^\n]*\n {4}if \(quitting\) \{ osoReopen\.reopen\(\); return \}/u)
-  // The development-only restart command aside, every restart goes through the one that schedules a single instance.
-  assert.equal(main.match(/app\.relaunch\(osoRelaunchOptions\(/gu)?.length, 1)
-  assert.match(main, /restart: \(\) => \{ osoReopen\.relaunch\(\); quitWithoutConfirmation\(\) \}/u)
+  assert.match(main, /focusPrimaryWindow = \(secondLaunch = false\) => \{\n[^\n]*\n {4}if \(quitting\) \{ osoReopen\.reopen\(\); return \}/u)
+  // The development-only restart command aside, every restart goes through the one that schedules a single instance,
+  // with upstream's arguments (relaunchArguments: a credentials-reset notice only for the restart that reset them).
+  assert.equal(main.match(/app\.relaunch\(\{ \.\.\.osoRelaunchOptions\(/gu)?.length, 1)
+  assert.match(main, /const args = relaunchArguments\(process\.argv, osoRelaunchNotice\)/u)
+  assert.match(main, /restart: \(notice\) => \{ osoRelaunchNotice = notice; osoReopen\.relaunch\(\); quitWithoutConfirmation\(\) \}/u)
 })

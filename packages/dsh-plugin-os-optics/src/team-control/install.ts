@@ -358,7 +358,10 @@ export async function installRunControl(ctx: Context, run: ManagedRun): Promise<
   // The provider's retry policy decides how long to wait for a model that is away. An unusable answer may be repeated once, if
   // that policy repeats it at all, and a full context compacted once. Nothing else is repeated, whatever the policy says.
   const repeated = new Map<string, Set<string>>()
-  ctx.on('agent/request-error', async ({ agent, turn, step, failure }, next) => {
+  ctx.on('agent/request-finish', async ({ agent, turn, step, reason: finished }, next) => {
+    // Only a failed attempt; a completed one goes on through the chain untouched.
+    if (finished.kind !== 'error' && finished.kind !== 'aborted') return next()
+    const { failure } = finished
     if (OUTAGE.has(failure.code)) return next()
     const reason = failure.code === CONTEXT_WINDOW_EXCEEDED_CODE ? 'context' : UNUSABLE.has(failure.code) ? 'unusable' : undefined
     if (reason === undefined) return undefined

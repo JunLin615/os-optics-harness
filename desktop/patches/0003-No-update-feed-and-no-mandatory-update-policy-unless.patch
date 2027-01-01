@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 14:40:04 +0300
-Subject: [PATCH 03/13] No update feed and no mandatory-update policy unless an
+Subject: [PATCH 03/32] No update feed and no mandatory-update policy unless an
  OS Optics feed is configured
 
 ---
@@ -44,7 +44,7 @@ index 48a66b457ab4e0d8c327f9bef8434d3fdbbe6fbe..b81fee2493794c14477506e7a5426c3e
      if (!options.prepareOnly) createWindowsTokenSigner({
        certificateFile: environment.DSH_DESKTOP_WINDOWS_CER_FILE,
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 01b345fcb8d4b087a74c49620264d754823de6af..57941cbc503fccd984aa6574ce0824bba9e44b19 100644
+index b59cdf16657d5114e1f261ad4432c3013e0698c0..b4150d72fc6c53af262b53e034711625af6f41c4 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
 @@ -27,7 +27,7 @@ import {
@@ -53,12 +53,12 @@ index 01b345fcb8d4b087a74c49620264d754823de6af..57941cbc503fccd984aa6574ce0824bb
  import { resolveDesktopBuildVersion } from './desktop-build-version.mjs'
 -import { resolveDesktopPolicyEnvironment } from './desktop-policy-environment.mjs'
 +import { resolveOsoPolicy, resolveOsoUpdateConfig } from './oso-updates.mjs'
- import { desktopArtifactOutput, desktopTargetBuildPaths, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
+ import { desktopArtifactOutput, desktopTargetBuildPaths, desktopTargetPlatform, resolveDesktopBuildTarget } from './desktop-build-paths.mjs'
  import { installWindowsDirectoryInstaller } from './windows-directory-installer.mjs'
  import { preserveWindowsRuntimeSignature, signWindowsCode } from './windows-runtime-signature.mjs'
-@@ -101,7 +101,9 @@ export function createElectronBuilderConfig(
+@@ -100,7 +100,9 @@ export function createElectronBuilderConfig(
    if (skipNotarization && (unsigned || resolvedPlatform !== 'darwin')) throw new Error('Skipping notarization requires a signed macOS build')
-   const packagesMacOS = targetPlatform === 'darwin' || (targetPlatform === undefined && hostPlatform === 'darwin')
+   const packagesMacOS = resolvedPlatform === 'darwin'
    const packagesWindows = resolvedPlatform === 'win32'
 -  const policy = !packagesWindows && unsigned ? undefined : resolveDesktopPolicyEnvironment(env)
 +  // OS Optics: no update feed and no mandatory-update policy unless an OS Optics feed is configured (oso-updates.mjs).
@@ -67,7 +67,7 @@ index 01b345fcb8d4b087a74c49620264d754823de6af..57941cbc503fccd984aa6574ce0824bb
    if (resolvedPlatform === 'win32') installWindowsDirectoryInstaller()
    const macOSSigning = packagesMacOS && !unsigned ? resolveMacOSSigningEnvironment(env) : undefined
    if (packagesMacOS && !unsigned && !skipNotarization) resolveMacOSNotarizationEnvironment(env)
-@@ -141,7 +143,7 @@ export function createElectronBuilderConfig(
+@@ -139,7 +141,7 @@ export function createElectronBuilderConfig(
    if (windowsSigner !== undefined) {
      installWindowsNsisBootstrapSigner({ sign: windowsSigner })
    }
@@ -137,10 +137,10 @@ index 0000000000000000000000000000000000000000..38dbd0f6bc8d2bdad49ecc3221527417
 +  return resolveDesktopPolicyEnvironment(env)
 +}
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 927e29494f328df6a6d8aafeeaf753680c8e339b..43fde1eeedb7df1782a13a0a836a77f7b7a317ef 100644
+index cf1ecc539eaa67e46b0716cafc72ec2a38263518..645887669634602c3b08c48a92601de786ade410 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
-@@ -352,7 +352,8 @@ async function main(): Promise<void> {
+@@ -359,7 +359,8 @@ async function main(): Promise<void> {
    if (invocation.skipNotarization) {
      process.stdout.write('desktop package: skipping notarization and stapling; internal debugging only, not qualified for distribution or update publishing\n')
    }
@@ -151,10 +151,10 @@ index 927e29494f328df6a6d8aafeeaf753680c8e339b..43fde1eeedb7df1782a13a0a836a77f7
      : loadDesktopPackageEnvironment(target.platform, process.env, APP_ROOT, {
        unsigned: invocation.unsigned, prepareOnly: invocation.prepareOnly,
 diff --git a/apps/desktop/src/ipc.ts b/apps/desktop/src/ipc.ts
-index d763e90fb3a2203cfb54aeee19cf51977b0dd1b2..a998397c5edd032afdf36812e52fc67c262883eb 100644
+index 0b62311a88f419ee8e553a837a4dc11fe2999c1f..24b421a5f88a5f4b806aa3f4517a948e969b178e 100644
 --- a/apps/desktop/src/ipc.ts
 +++ b/apps/desktop/src/ipc.ts
-@@ -113,7 +113,8 @@ export interface DshDesktopProductApi {
+@@ -115,7 +115,8 @@ export interface DshDesktopProductApi {
     */
    readonly textures: SharedTextureClientExport
    readonly updates: {
@@ -165,7 +165,7 @@ index d763e90fb3a2203cfb54aeee19cf51977b0dd1b2..a998397c5edd032afdf36812e52fc67c
      open(): Promise<void>
      subscribe(listener: (state: DesktopUpdatePresentation) => void): () => void
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..6eab8f54affaa22352c7ae2e4b8aa1ee868a47b7 100644
+index b37057dcca902d29ba3f91e5aa536cbe32549b05..1c915f993b6ae4b665439f78dc63754e24e6bbf6 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -10,6 +10,8 @@ import { isDesktopUpdateChannel } from './settings-file.ts'
@@ -177,7 +177,7 @@ index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..6eab8f54affaa22352c7ae2e4b8aa1ee
  import { join } from 'node:path'
  import { fileURLToPath } from 'node:url'
  import {
-@@ -267,6 +269,11 @@ function platformLoginUrl(authorizeUrl: string): string {
+@@ -287,6 +289,11 @@ function platformLoginUrl(authorizeUrl: string): string {
    return url.href
  }
  
@@ -189,7 +189,7 @@ index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..6eab8f54affaa22352c7ae2e4b8aa1ee
  function createWindow(preload: string, show = false, primary = false): BrowserWindow {
    const window = new BrowserWindow({
      width: 1280,
-@@ -302,6 +309,8 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+@@ -323,6 +330,8 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
        webSecurity: true,
        webviewTag: primary,
        devTools: true,
@@ -198,7 +198,7 @@ index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..6eab8f54affaa22352c7ae2e4b8aa1ee
      },
    })
    window.webContents.setWindowOpenHandler(({ url }) => {
-@@ -1243,6 +1252,7 @@ async function main(): Promise<void> {
+@@ -1278,6 +1287,7 @@ async function main(): Promise<void> {
      updates.dispose()
    })
  
@@ -206,7 +206,7 @@ index 0b6c2ba57d0e0265862689c976ac9dda4b50e615..6eab8f54affaa22352c7ae2e4b8aa1ee
    const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
      : join(process.resourcesPath, 'icon.png')
    app.setAboutPanelOptions({
-@@ -1299,7 +1309,10 @@ async function main(): Promise<void> {
+@@ -1341,7 +1351,10 @@ async function main(): Promise<void> {
      shortcuts.settingsMenuItem(currentDesktopLocale().messages.settingsMenu,
        enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
      { type: 'separator' },
@@ -253,7 +253,7 @@ index 0000000000000000000000000000000000000000..8bcd73ad4240635f1a8623959bc18c80
 +  return osoUpdatesAvailableIn(argv) ? create() : undefined
 +}
 diff --git a/apps/desktop/src/preload-app.ts b/apps/desktop/src/preload-app.ts
-index 89f2b18c162bda793694bdebf230d1e0089fb2cc..96553f8f26e98b7c22e38238189d46a9983bc33b 100644
+index 35415601f67d6bf1111818aec458e7df9357110b..f9d9431c2313883d58779da46ad9f6713f4a4232 100644
 --- a/apps/desktop/src/preload-app.ts
 +++ b/apps/desktop/src/preload-app.ts
 @@ -1,7 +1,7 @@
@@ -306,12 +306,12 @@ index 89f2b18c162bda793694bdebf230d1e0089fb2cc..96553f8f26e98b7c22e38238189d46a9
        open: () => ipcRenderer.invoke(DESKTOP_IPC.updatesOpen) as Promise<void>,
        subscribe(listener) {
 diff --git a/apps/desktop/tests/preload-app.spec.ts b/apps/desktop/tests/preload-app.spec.ts
-index e216554b568e3d96224f84894dfdd4076bd8b141..4500822f0047d13c8a59cfcf5196518014ec0670 100644
+index b1c520fc88f674110678c122331c75b0d47293ad..2e1047aca202e727c2b490911c7f59c6894dbb55 100644
 --- a/apps/desktop/tests/preload-app.spec.ts
 +++ b/apps/desktop/tests/preload-app.spec.ts
 @@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
  import { installMandatoryUpdateOverlay } from '../src/preload-mandatory-overlay.ts'
- import { syncWindowsAppearance } from '../src/preload-windows.ts'
+ import { installWorkspaceCaption } from '../src/preload-caption.ts'
  import { DESKTOP_IPC, type DshDesktopProductApi } from '../src/ipc.ts'
 +import { OSO_UPDATES_ARGUMENT } from '../src/oso-update-flag.ts'
  

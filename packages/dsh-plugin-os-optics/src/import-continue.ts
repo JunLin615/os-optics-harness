@@ -33,6 +33,7 @@ import { carryBinding, type BindingStore } from './import-bindings.ts'
 import {
   NOT_ORDINARY, SESSION_ID, TIDY_FILE, UNDO_MODELS_FILE, WORKSPACE_LIST_REL, summarizeReport, type UndoModelRepair,
 } from './import-contract.ts'
+import { workspaceDirectory, type EnvironmentsFace, type RegistryWorkspace } from './workspace-directory.ts'
 
 /** The event fields the boundary rule reads. */
 export interface EventFace {
@@ -70,9 +71,7 @@ export interface AgentFace {
   readonly model?: { current(): ModelSelectionFace | undefined; select(selection: { provider: string; model: string; reasoningEffort?: unknown }): void }
 }
 
-export interface WorkspaceFace {
-  readonly id: string
-  readonly path: string
+export interface WorkspaceFace extends RegistryWorkspace {
   readonly sessionIds: readonly string[]
   attachSession(sessionId: string): Promise<void>
 }
@@ -102,6 +101,8 @@ export interface ContinueRuntime {
     get?(id: string): WorkspaceFace | undefined
     /** Remove one record; its folder and every session log stay. */
     delete?(id: string): Promise<boolean>
+    /** The workspaces' environments, whose main directory is a workspace's folder (DSH 0.4.0). */
+    readonly environments?: EnvironmentsFace
   }
   readonly workingDirectory: { set(agent: AgentFace, path: string): Promise<string> }
   /**
@@ -480,7 +481,7 @@ export async function tidyAfterUndo(rt: ContinueRuntime, dataDir: string, import
         if (await exists(rt, sessionId)) { left = true; break }
       }
       if (left) continue
-      if (await registry.delete(id)) removed.push(typeof listed.title === 'string' && listed.title !== '' ? listed.title : live.path)
+      if (await registry.delete(id)) removed.push(typeof listed.title === 'string' && listed.title !== '' ? listed.title : workspaceDirectory(registry.environments, live) ?? live.id)
     }
   }
   writeJsonAtomic(join(record.dir, TIDY_FILE), { removed, at: new Date().toISOString() })

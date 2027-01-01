@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 17 Dec 2026 02:16:09 +0300
-Subject: [PATCH 19/20] Welcome shows once: Get started opens the workspace
+Subject: [PATCH 19/32] Welcome shows once: Get started opens the workspace
  directly at later starts
 
 ---
@@ -11,10 +11,10 @@ Subject: [PATCH 19/20] Welcome shows once: Get started opens the workspace
  create mode 100644 apps/desktop/src/oso-welcome.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 2df4524655ff8289b440cff0db186366d22a48fa..56a21c45d0c267f594c8bf5303739f1a3db6a1bf 100644
+index 8cd059d49ccbd30594c132a70ecb1437315edcb5..25659fcaa565610fb4ab11f1a9939635f90e5cbb 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -73,6 +73,7 @@ import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
+@@ -74,6 +74,7 @@ import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
  import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
  import { readDesktopSettings } from './settings.ts'
  import { readDesktopLocaleCache, writeDesktopLocaleCache } from './locale-cache.ts'
@@ -22,7 +22,7 @@ index 2df4524655ff8289b440cff0db186366d22a48fa..56a21c45d0c267f594c8bf5303739f1a
  import { DesktopUpdateDialog, type UpdateDialogOptions } from './update-dialog.ts'
  import { readDesktopRuntime } from './runtime-tree.ts'
  import { DesktopBrowserGuests } from './browser-guests.ts'
-@@ -1621,7 +1622,11 @@ async function main(): Promise<void> {
+@@ -1735,7 +1736,11 @@ async function main(): Promise<void> {
            await enterWorkspace()
            return { ok: true }
          },
@@ -34,8 +34,8 @@ index 2df4524655ff8289b440cff0db186366d22a48fa..56a21c45d0c267f594c8bf5303739f1a
 +        },
        })
        const window = welcomeWindow
-       window.once('closed', () => {
-@@ -1652,7 +1657,9 @@ async function main(): Promise<void> {
+       if (process.platform === 'linux') bindLinuxClose(window, () => enteredWorkspace)
+@@ -1767,7 +1772,9 @@ async function main(): Promise<void> {
      writeDesktopLocaleCache(app.getPath('userData'), locale.id)
      windowsLanguage = locale.id
      refreshApplicationMenu()

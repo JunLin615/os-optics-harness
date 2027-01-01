@@ -1,33 +1,36 @@
 /**
- * Progress updates: ask the agent the user talks to for short updates, written by the model, while it works.
+ * Progress updates: the agent the user talks to writes short updates, in the model's own words, while it works.
  *
- * Backport of the `progress-updates` plugin of DeepSeek Harness (`@deepseek-ai/dsh-progress-updates`,
- * deepseek-ai/deepseek-harness `packages/context/progress-updates`, commit 4ed4fe5b48, merged in e5327f90c57f;
- * not in the pinned 0.3.0-rc.2, nor in rc.3). MIT License, Copyright (c) 2026 DeepSeek; the license text ships in
- * NOTICE.md beside package.json (the build strips comments from lib/index.js).
+ * The guidance itself is the runtime's: DeepSeek Harness 0.4.0 mounts `@deepseek-ai/dsh-progress-updates` in its
+ * `standard` preset (section `behavior:progress-updates`, order `BEHAVIOR_PROGRESS_UPDATES`, 100, right after the
+ * persona prefix), and the OS Optics lead inherits the row from `standard`. This plugin backported that section while
+ * the pinned runtime lacked it (through 0.3.0-rc.2); the backport is gone. Commanders and secretaries drop the row
+ * (dsh/scripts/lib/team.mjs), staff never had it.
  *
- * Upstream mounts it as a child of the `standard` agent preset, at system-prompt order BEHAVIOR_PROGRESS_UPDATES
- * (100, right after the persona prefix). The pinned runtime has no such order name, and OS Optics does not restate
- * `standard`, so here one global section with the same name and order speaks only to agents composed from PRESETS:
- * the lead (Autonomous) and `standard` (User-Directed), plus helpers that inherit one of them. Team roles (staff,
- * commanders, secretaries) and the other presets get empty text, which the runtime neither renders nor admits.
- * A runtime that ships the upstream row registers the same section name in the preset's scope, which wins by name,
- * so the guidance is never sent twice. `npm run test:smoke` (group f) fails once the pinned runtime ships it: then
- * delete this backport and decide where the continuation sentence goes (see README "Progress updates").
+ * What stays here is the OS Optics sentence after it: in this runtime a model reply without a tool call ends the turn
+ * (dsh-agent-loop), so an update sent on its own would stop an Autonomous design halfway. It is a section of its own,
+ * right after the runtime's, for agents composed from PRESETS: the lead (Autonomous) and `standard` (User-Directed),
+ * plus helpers that inherit one of them. Every other agent gets empty text, which the runtime neither renders nor
+ * admits. `npm run test:smoke` (group f) checks that the pinned runtime still ships the guidance this sentence follows.
  */
 
-/** The upstream section name. */
-export const SECTION = 'behavior:progress-updates'
-/** Upstream `SECTION_ORDERS.BEHAVIOR_PROGRESS_UPDATES`; a literal because the pinned runtime has no such name. */
-export const ORDER = 100
-/** The upstream guidance, verbatim. */
+/** The runtime's section that this one follows. */
+export const UPSTREAM_SECTION = 'behavior:progress-updates'
+/** `SECTION_ORDERS.BEHAVIOR_PROGRESS_UPDATES` of the pinned runtime. */
+export const UPSTREAM_ORDER = 100
+/** The runtime's guidance as pinned (`@deepseek-ai/dsh-progress-updates`), for tests and the smoke check. */
 export const UPSTREAM_TEXT = "Send the user a 1–2 sentence update before starting and at natural checkpoints so they can follow along. Say what you just found or finished, and what you're doing next."
+/** This plugin's section. */
+export const SECTION = 'os-optics:progress-continuation'
+/** Right after the runtime's guidance and before the plan policy (500). */
+export const ORDER = UPSTREAM_ORDER + 1
 /**
  * OS Optics addition: in this runtime a model reply without a tool call ends the turn (dsh-agent-loop), so an
  * update sent on its own would stop an Autonomous design halfway.
  */
 export const CONTINUE_TEXT = 'Put each update in the same reply as the tool call that starts your next step: a reply without a tool call ends your turn.'
-export const TEXT = `${UPSTREAM_TEXT} ${CONTINUE_TEXT}`
+/** The text of this plugin's section. */
+export const TEXT = CONTINUE_TEXT
 /** Presets whose agents talk to the user: the lead (Autonomous) and `standard` (User-Directed). */
 export const PRESETS: ReadonlySet<string> = new Set(['os-optics-lead', 'standard'])
 
@@ -37,7 +40,7 @@ export interface AssembleContextLike { readonly agent?: AgentLike }
 export interface PresetsLike { composedPreset(ctx: unknown): string | undefined }
 
 /**
- * The section text for one prompt assembly: the guidance for an agent composed from PRESETS, else `''`.
+ * The section text for one prompt assembly: the continuation sentence for an agent composed from PRESETS, else `''`.
  * Never throws: a failure here would break prompt assembly for every agent.
  */
 export function progressText(context: AssembleContextLike | undefined, presets: PresetsLike | undefined): string {

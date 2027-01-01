@@ -247,14 +247,14 @@ These are the outbound paths found in the pinned runtime, and how OS Optics trea
 | Remote configuration, `https://harness.deepseek.com/api/v0/config` (`remote-config`, `@deepseek-ai/dsh-remote-config`; observed on 0.3.0-rc.2 in the Desktop Host bundle only) | Periodic request carrying the anonymous Harness-home id; can recommend an update channel or experimental plugins | The npm runtime's headless and web profiles do not compose it; CI fails if any OS Optics composition enables it. The `desktop` group (`os-optics-desktop.patch.yml`) disables the row, and the desktop patch series ships it disabled |
 | Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) | When set in the launch environment or `$DSH_HOME/.env` | The launcher does not unset them. A proxy can carry model requests, including LAN routes, through another host; set `NO_PROXY` for the LAN endpoints or leave the proxy unset in LAN-only deployments |
 | Web search and fetch tools | Model calls `web_search` / `web_fetch` | Removed in LAN-only |
-| `bash` and `workflow` tools | Any command the model runs | **Not confined.** The local bwrap sandbox profile has no `--unshare-net`. |
+| `bash` tool (the runtime's `workflow` tool is gone since 0.3.0-rc.3) | Any command the model runs | **Not confined.** The local bwrap sandbox profile has no `--unshare-net`. |
 | Plugin manager and market (Web **Plugins** page, `plugin_manager` tool in the `standard` and `cordis` presets) | Installing or inspecting bundles through pnpm (`registry.npmjs.org`, fallback `registry.npmmirror.com`); docs of uninstalled official bundles from npm file CDNs | On demand only. The tool's actions need approval or `danger-full-access`; with policy `never` they are rejected below `danger-full-access`. |
 | **Fetch available models** in Settings | `GET <baseURL>/models` of the route being edited | On demand only |
 | Configured model routes | Every model request, plus the session-title side request | The customer's own endpoints |
 
 There is no update check. A headless boot makes no network connection.
 
-A "no internet" promise cannot rest on the composition alone, because `bash` and `workflow` can open connections. Enforce it at the OS level with egress firewall rules or a network namespace, or remove those tools in a further overlay.
+A "no internet" promise cannot rest on the composition alone, because `bash` can open connections. Enforce it at the OS level with egress firewall rules or a network namespace, or remove those tools in a further overlay.
 
 ### Verifying outbound network
 

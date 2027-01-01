@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 17 Dec 2026 02:17:51 +0300
-Subject: [PATCH 20/20] Team preset names in the app language: the design-team
+Subject: [PATCH 20/32] Team preset names in the app language: the design-team
  presets read their copy from the agent-preset dictionaries
 
 ---
@@ -12,10 +12,10 @@ Subject: [PATCH 20/20] Team preset names in the app language: the design-team
  create mode 100644 packages/client/ui-agent-preset/src/client/oso-team-copy.ts
 
 diff --git a/packages/client/ui-agent-preset/src/client/index.ts b/packages/client/ui-agent-preset/src/client/index.ts
-index 1caea0e22c419105182cb711d82807787b61867d..687480743629276760404465da15301bc42a360b 100644
+index dbca44562e6abe3171938d47f9a29f241bb70bec..5fd862d495ff0727aa0e8e4e356c2747e846ade1 100644
 --- a/packages/client/ui-agent-preset/src/client/index.ts
 +++ b/packages/client/ui-agent-preset/src/client/index.ts
-@@ -52,6 +52,7 @@ import { AgentPresetSeatController, type AgentPresetStage } from './seat-store.t
+@@ -35,6 +35,7 @@ import { AgentPresetSeatController, type AgentPresetStage } from './seat-store.t
  import { AgentPresetSectionController } from './section-store.ts'
  import { en, ja, es, fr, de, ru, pt, zh, type AgentPresetSettingsKey } from './locales.ts'
  import { osoPresetDictionaries } from './oso-copy.ts'
@@ -23,7 +23,7 @@ index 1caea0e22c419105182cb711d82807787b61867d..687480743629276760404465da15301b
  import { AGENT_PRESET_SETTINGS_NS, AgentPresetSettingsController } from './settings-store.ts'
  import { analyticsMode } from './analytics.ts'
  
-@@ -140,8 +141,9 @@ export function apply(ctx: ClientContext): void {
+@@ -123,8 +124,9 @@ export function apply(ctx: ClientContext): void {
      return binding === undefined ? undefined : seatFor(binding)
    }
  
@@ -36,7 +36,7 @@ index 1caea0e22c419105182cb711d82807787b61867d..687480743629276760404465da15301b
    ctx.effect(() => {
      let requested = 0
 diff --git a/packages/client/ui-agent-preset/src/client/locales.ts b/packages/client/ui-agent-preset/src/client/locales.ts
-index 389edffd3030f21153718dc2ed102c44036a9e93..6b69b90c216427b3d7a5cc26a4385c46dfeacea9 100644
+index 5533fd8897dc1f923af671f5ef7b3df4b1aded83..d0d7e6e84057018047055dbfbd68c679428c63ab 100644
 --- a/packages/client/ui-agent-preset/src/client/locales.ts
 +++ b/packages/client/ui-agent-preset/src/client/locales.ts
 @@ -144,7 +144,9 @@ export const zh: Record<AgentPresetSettingsKey, string> = {

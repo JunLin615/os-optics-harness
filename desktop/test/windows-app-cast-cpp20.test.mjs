@@ -20,9 +20,8 @@ const SDK_SPECIFIER = '@deepseek-ai/libreoffice-kit/frame-forwarding/sdk'
 // The upstream helper command line apart from the language standard (dsh-v0.3.0-rc.2 build.mjs buildWindows).
 const COMPILE_FLAGS = ['/nologo', '/std:c++20', '/EHsc', '/MD', '/O2', '/utf-8', '/D_WIN32_WINNT=0x0A00']
 const LINK = ['/link', 'windowsapp.lib', 'd3d11.lib', 'd3dcompiler.lib', 'dxgi.lib', 'user32.lib', 'advapi32.lib', 'bcrypt.lib']
-
-/** @returns the text as a literal regular-expression pattern. */
-const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/** The SDK's sources, which the pinned build compiles into the ARM64 helper instead of linking the prebuild. */
+const SDK_SOURCES = ['src/frame_forwarding.cpp', 'src/frame_forwarding_win.cpp']
 
 /** Write the stand-ins: a frame-forwarding SDK, the preload that presents win32 and supplies it, and `cl`. */
 function standIns(directory) {
@@ -37,7 +36,7 @@ function standIns(directory) {
   // The shape of @deepseek-ai/libreoffice-kit 0.2.5 frame-forwarding/sdk.json, the file its `./frame-forwarding/sdk`
   // export names.
   writeFileSync(join(sdk, 'sdk.json'), JSON.stringify({
-    version: '0.0.0-stand-in', header: 'include/dsh_frame_forwarding.h',
+    version: '0.0.0-stand-in', header: 'include/dsh_frame_forwarding.h', sources: SDK_SOURCES,
     staticLibraries: Object.fromEntries(['x64', 'arm64'].map(arch =>
       [`win32-${arch}`, `prebuilds/win32-${arch}/dsh_frame_forwarding_sdk.lib`])),
   }))
@@ -95,13 +94,19 @@ test('the tree builds the Windows app-cast helper as C++20, with upstream\'s oth
     assert.ok(!args.includes('/std:c++17'), `${arch}: ${args.join(' ')}`)
     assert.deepEqual(args.filter(arg => /^[/-]await/i.test(arg) || /_SILENCE_|_HAS_/.test(arg)), [], arch)
     assert.deepEqual(args.slice(0, COMPILE_FLAGS.length), COMPILE_FLAGS, arch)
-    const [include, source, objectFile, executable, library, ...link] = args.slice(COMPILE_FLAGS.length)
+    // Since 0.4.0 cl runs in a scratch folder under the temporary directory (its object files land there, never in the
+    // output folder that packaging copies whole), and the ARM64 helper compiles the SDK's sources (observed on
+    // @deepseek-ai/dsh 0.4.0-rc.2).
+    const inputs = arch === 'arm64' ? SDK_SOURCES.map(file => join(sdk, file)) : [join(sdk, 'prebuilds', `win32-${arch}`, 'dsh_frame_forwarding_sdk.lib')]
+    const rest = args.slice(COMPILE_FLAGS.length)
+    const [include, source, executable] = rest
     assert.equal(include, '/I' + join(sdk, 'include'), arch)
     assert.equal(source, join(native, 'windows', 'Main.cpp'), arch)
-    assert.match(objectFile, new RegExp(`^/Fo${escape(temp)}/dsh-app-cast-[^/]+/Main\\.obj$`), arch)
     assert.equal(executable, '/Fe' + join(output, 'dsh-app-cast-helper.exe'), arch)
-    assert.equal(library, join(sdk, 'prebuilds', `win32-${arch}`, 'dsh_frame_forwarding_sdk.lib'), arch)
-    assert.deepEqual(link, LINK, arch)
+    assert.deepEqual(rest.slice(3, 3 + inputs.length), inputs, arch)
+    assert.deepEqual(rest.slice(3 + inputs.length), LINK, arch)
+    assert.deepEqual(args.filter(arg => arg.startsWith('/Fo')), [], `${arch}: no object path in the output folder`)
+    assert.deepEqual(readdirSync(temp).filter(name => name.startsWith('dsh-app-cast-')), [], `${arch}: the scratch folder is removed`)
     assert.equal(JSON.parse(readFileSync(join(output, 'dsh-app-cast-helper.json'), 'utf8')).platform, `win32-${arch}`, arch)
   }
   assert.deepEqual(readdirSync(native, { recursive: true }).sort(), before, 'nothing written into the tree')

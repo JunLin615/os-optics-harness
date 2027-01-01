@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 14:48:06 +0300
-Subject: [PATCH 06/13] Welcome and copy: OS Optics welcome instead of DeepSeek
+Subject: [PATCH 06/32] Welcome and copy: OS Optics welcome instead of DeepSeek
  sign-in, product name in every language, no desktop analytics
 
 ---
@@ -16,13 +16,13 @@ Subject: [PATCH 06/13] Welcome and copy: OS Optics welcome instead of DeepSeek
  create mode 100644 apps/desktop/src/oso-locale.ts
 
 diff --git a/apps/desktop/renderer/welcome.css b/apps/desktop/renderer/welcome.css
-index 3b4da2defb30ff1db2cfaa8e4a1b00313bc40027..b1b91d318d8c4642eac8a6a6ab69ae72941792eb 100644
+index c3f67b73cd4bdd64c20d057e8710623487ac090e..0e64efef53c5d056ae8eb5bfd3fa8a07267096c9 100644
 --- a/apps/desktop/renderer/welcome.css
 +++ b/apps/desktop/renderer/welcome.css
-@@ -341,3 +341,21 @@ body {
- .actions .welcome-loading { color: inherit; }
- 
- .auth-waiting .copy-link:disabled { cursor: default; }
+@@ -348,3 +348,21 @@ body {
+ body:has([data-window-controls]) {
+   background-color: light-dark(#fff, #18191c);
+ }
 +
 +/* OS Optics: welcome entry error under the primary action. */
 +.oso-entry-error {
@@ -42,7 +42,7 @@ index 3b4da2defb30ff1db2cfaa8e4a1b00313bc40027..b1b91d318d8c4642eac8a6a6ab69ae72
 +  white-space: normal;
 +}
 diff --git a/apps/desktop/src/client/WelcomePage.tsx b/apps/desktop/src/client/WelcomePage.tsx
-index 8698caaa45fdfa941a41d488f7d594327135f914..12bd69febc512d054d6e885807b28a0ad734a003 100644
+index ba2cd03e5aca1f431fb8cf97a54e4fd13a810789..b03a4065bfa1733a4c3f77cccc55aafffb15d2e7 100644
 --- a/apps/desktop/src/client/WelcomePage.tsx
 +++ b/apps/desktop/src/client/WelcomePage.tsx
 @@ -211,8 +211,9 @@ export function Welcome({ api }: { api: WelcomeApi }) {
@@ -58,7 +58,7 @@ index 8698caaa45fdfa941a41d488f7d594327135f914..12bd69febc512d054d6e885807b28a0a
        <div id="key-actions" className="actions" hidden={page !== 'key'}>
          <button id="save-key" className="primary" type="submit" form="key-form" disabled={busy || draft.trim() === ''}>{m.welcomeKeySave}</button>
 diff --git a/apps/desktop/src/locale.ts b/apps/desktop/src/locale.ts
-index ea261784b1cb11fb0ba97bacf20273b73a88e7ce..20e7a04c8981255d90e3354a94077e48f122bd3b 100644
+index 30842bf9ee96006fcd751ba5a450682c226ba0d1..c11bc5aacabd74479a735b5469b2c383a5fe0655 100644
 --- a/apps/desktop/src/locale.ts
 +++ b/apps/desktop/src/locale.ts
 @@ -1,4 +1,5 @@
@@ -67,7 +67,7 @@ index ea261784b1cb11fb0ba97bacf20273b73a88e7ce..20e7a04c8981255d90e3354a94077e48
  
  export const en = {
    cliCommandMenu: 'Manage dsh Command…',
-@@ -1553,12 +1554,13 @@ export const pt = {
+@@ -1793,12 +1794,13 @@ export const pt = {
    mandatoryNotification: 'Retorne ao aplicativo para confirmar a instalação e reinicie.',
  } satisfies DesktopMessages
  
@@ -83,7 +83,7 @@ index ea261784b1cb11fb0ba97bacf20273b73a88e7ce..20e7a04c8981255d90e3354a94077e48
  }
  
  /** Resolve Electron's locale to one shipped Desktop dictionary. */
-@@ -1568,7 +1570,7 @@ export function resolveDesktopLocale(locale: string): DesktopLocale {
+@@ -1808,7 +1810,7 @@ export function resolveDesktopLocale(locale: string): DesktopLocale {
      const id = primary as keyof typeof dictionaries
      return { id: id === 'zh' ? 'zh-CN' : id, messages: dictionaries[id] }
    }
@@ -93,10 +93,10 @@ index ea261784b1cb11fb0ba97bacf20273b73a88e7ce..20e7a04c8981255d90e3354a94077e48
  
  /**
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 113b3df03455823fb6625b9d954ce98b24fd2054..21f98a3c8b15577b9a37571cfb82af49208f8103 100644
+index 78dd5ed3344ed7531552410d00d42e5c5f0d096e..aac18701a86e420c371e09019507b905d9a69212 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -658,11 +658,14 @@ async function main(): Promise<void> {
+@@ -692,11 +692,14 @@ async function main(): Promise<void> {
          // OS Optics: the first window opens in the launcher's workspace, where the Viewer runs.
          await registerOsoWorkspace(ready.url, cookie, oso.ready.workspace)
            .catch((error: unknown) => { console.warn('OS Optics desktop: workspace registration failed', error) })
@@ -113,7 +113,7 @@ index 113b3df03455823fb6625b9d954ce98b24fd2054..21f98a3c8b15577b9a37571cfb82af49
            if (quitting) return
            if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
            const attempt = state.attempt
-@@ -703,7 +706,7 @@ async function main(): Promise<void> {
+@@ -737,7 +740,7 @@ async function main(): Promise<void> {
              const state = await accountBackend.state()
              if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.webContents.send(WELCOME_IPC.state, state)
            }).catch(() => undefined)

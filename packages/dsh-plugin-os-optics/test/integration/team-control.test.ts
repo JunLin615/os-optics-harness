@@ -75,7 +75,9 @@ async function managed(t: TestContext, change: Partial<RunManifest> = {},
   }
 }
 
-for (const long of [false, true]) test('a settled history enters the first native request ' + (long ? 'after pruning' : 'unchanged'), async t => {
+// Since DSH 0.4.0 pressure compaction no longer prunes tool results (the runtime prunes only to recover from an
+// overflow), so a long tool result enters the first request unchanged too.
+for (const long of [false, true]) test('a settled history enters the first native request unchanged' + (long ? ', a long tool result too' : ''), async t => {
   const { root, start, mock } = await managed(t, { arm: 'B0' })
   mock.limitContext(128_000, 'context')
   mock.script({ lead: { steps: [], final: 'The next decision.' } })
@@ -95,18 +97,17 @@ for (const long of [false, true]) test('a settled history enters the first nativ
   assert.equal(run.events.at(-1)?.text, 'The next decision.')
   assert.equal(run.trace.filter(row => row.type === 'user/message' && row.data.source.kind === 'user').length, 1)
   assert.equal(run.trace.filter(row => row.type === 'tool/call').length, 0)
-  assert.equal(run.trace.filter(row => row.type === 'compaction/prune').length, Number(long), run.diagnostic)
+  assert.equal(run.trace.filter(row => row.type === 'compaction/prune').length, 0, run.diagnostic)
   assert.deepEqual(run.of('job'), [])
   const initial = run.of('history-loaded')[0].args
   const first = run.of('call-input')[0].args
   assert.equal(first.purpose, 'conversation')
   assert.equal(initial.messages, 5)
   assert.ok(initial.estimated_tokens > 0)
-  if (long) assert.deepEqual(run.trace.find(row => row.type === 'compaction/prune')?.data.shadowedSeqs, [initial.seqs[2]])
   for (const [index, id] of initial.ids.entries()) {
     const at = first.ids.indexOf(id)
     assert.ok(at >= 0)
-    assert.equal(initial.digests[index] === first.digests[at], !(long && index === 2))
+    assert.equal(initial.digests[index], first.digests[at])
   }
   assert.ok(!JSON.stringify(run.log).includes('prior.json'))
   consistent(run.log)
@@ -118,7 +119,9 @@ test('a settled history can trigger a native summary before the first live decis
   mock.script({ lead: { steps: [], final: 'The next decision.' } })
   const history = join(root, 'history.json')
   const task = 'Inspect the evidence.'
-  const messages = [{ role: 'user', text: task }, ...Array.from({ length: 36 }, (_, index) => {
+  // Past the runtime's compaction line (90 % of the 128,000-token context, or 32,768 tokens before its end: 95,232
+  // since DSH 0.4.0), inside the server's context.
+  const messages = [{ role: 'user', text: task }, ...Array.from({ length: 50 }, (_, index) => {
     const id = 'prior-' + index
     return [
       { role: 'assistant', calls: [{ id, name: 'read', arguments: { file_path: 'prior.json' } }] },
@@ -714,7 +717,8 @@ test('without a manifest an ordinary run has no trace of any of this', async t =
   result.ok()
   assert.ok(!result.stderr.includes('managed run'))
   const names: string[] = result.requests.flatMap(row => row.toolNames)
-  assert.ok(names.includes('subagent') && names.includes('workflow'))
+  assert.ok(names.includes('subagent'))
+  assert.ok(!names.includes('workflow'), 'the runtime removed its workflow tool (0.3.0-rc.3)')
   assert.deepEqual(names.filter(name => /^(?:team_(?!task)|review_submit|numerical_job)/.test(name)), [])
   assert.ok(!JSON.stringify(result.trace).includes('You are the sole designer'))
 })

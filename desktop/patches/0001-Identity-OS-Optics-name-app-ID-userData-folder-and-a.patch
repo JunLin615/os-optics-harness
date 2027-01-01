@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Tue, 15 Dec 2026 14:39:08 +0300
-Subject: [PATCH 01/13] Identity: OS Optics name, app ID, userData folder and
+Subject: [PATCH 01/32] Identity: OS Optics name, app ID, userData folder and
  artifact names
 
 ---
@@ -108,7 +108,7 @@ index 32c685593d41bb8766461daab15a7d801990470d..117c48ce25c1897a7dc73e35d293664f
          picker.lStructSize = sizeof(picker);
          picker.hwndOwner = parent;
 diff --git a/apps/desktop/scripts/desktop-build-paths.mjs b/apps/desktop/scripts/desktop-build-paths.mjs
-index ee631a782b1e34b0834f23d7bae501dd02642356..7864f871822358aac7c741a0d95c984b9d2bd467 100644
+index e5651e18f12736fc59f3582de6b8c68752fa099b..c7c38fc6ac56a6e977aacdf7368124119184883b 100644
 --- a/apps/desktop/scripts/desktop-build-paths.mjs
 +++ b/apps/desktop/scripts/desktop-build-paths.mjs
 @@ -1,8 +1,11 @@
@@ -121,24 +121,24 @@ index ee631a782b1e34b0834f23d7bae501dd02642356..7864f871822358aac7c741a0d95c984b
 +// OS Optics: packaged file names come from the product identity.
 +const OSO_PRODUCT = JSON.parse(readFileSync(join(APP_ROOT, 'oso-product.json'), 'utf8'))
  const BUILD_ROOT = join(APP_ROOT, '.desktop-build')
- const SUPPORTED_TARGETS = new Set(['mac-arm64', 'mac-x64', 'win-x64', 'linux-x64'])
- 
+ const TARGETS = /** @type {const} */ ({
+   'linux-x64': { platform: 'linux', arch: 'x64' },
 @@ -109,10 +112,10 @@ export function unpackedDesktopPaths(artifacts, target) {
-   if (target === 'win-x64' || target === 'linux-x64') {
-     const windows = target === 'win-x64'
-     const root = join(artifacts, windows ? 'win-unpacked' : 'linux-unpacked')
--    return { executable: join(root, windows ? 'DeepSeek Harness.exe' : 'deepseek-harness'), resources: join(root, 'resources') }
-+    return { executable: join(root, windows ? `${OSO_PRODUCT.productName}.exe` : OSO_PRODUCT.executableName), resources: join(root, 'resources') }
+   const directory = join(artifacts, directories[target])
+   if (!target.startsWith('mac-')) {
+     const windows = target.startsWith('win-')
+-    return { executable: join(directory, windows ? 'DeepSeek Harness.exe' : 'deepseek-harness'), resources: join(directory, 'resources') }
++    return { executable: join(directory, windows ? `${OSO_PRODUCT.productName}.exe` : OSO_PRODUCT.executableName), resources: join(directory, 'resources') }
    }
--  const root = join(artifacts, target === 'mac-arm64' ? 'mac-arm64' : 'mac', 'DeepSeek Harness.app', 'Contents')
+-  const root = join(directory, 'DeepSeek Harness.app', 'Contents')
 -  return { executable: join(root, 'MacOS', 'DeepSeek Harness'), resources: join(root, 'Resources') }
-+  const root = join(artifacts, target === 'mac-arm64' ? 'mac-arm64' : 'mac', `${OSO_PRODUCT.productName}.app`, 'Contents')
++  const root = join(directory, `${OSO_PRODUCT.productName}.app`, 'Contents')
 +  return { executable: join(root, 'MacOS', OSO_PRODUCT.productName), resources: join(root, 'Resources') }
  }
  
  /**
 diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
-index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f27a84db5 100644
+index 660248fc7c8217dd86bb1001aaf3f471c5761eb5..45238b18c0501f357cf9abe4802fd04faff46bce 100644
 --- a/apps/desktop/scripts/electron-builder-config.mjs
 +++ b/apps/desktop/scripts/electron-builder-config.mjs
 @@ -39,6 +39,38 @@ import {
@@ -187,10 +187,10 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f
 -  const appId = resolveDesktopAppId(env)
 +  // OS Optics: the product's own application ID, never DSH_DESKTOP_APP_ID or the upstream default.
 +  const appId = OSO_PRODUCT.appId
-   const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM
-   const resolvedPlatform = targetPlatform ?? hostPlatform
-   const resolvedArch = env.DSH_DESKTOP_TARGET_ARCH ?? hostArch
-@@ -113,23 +146,34 @@ export function createElectronBuilderConfig(
+   const target = resolveDesktopBuildTarget(env, hostPlatform, hostArch)
+   const { platform: resolvedPlatform, arch: resolvedArch } = desktopTargetPlatform(target)
+   if (env.DSH_DESKTOP_UNSIGNED !== undefined && !['0', '1'].includes(env.DSH_DESKTOP_UNSIGNED)) {
+@@ -111,23 +144,34 @@ export function createElectronBuilderConfig(
    // electron-builder merges extraMetadata into the packaged manifest, so a build version here reaches
    // the artifact names, the update feed, and the installed app.getVersion() the updater compares against.
    const productVersion = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version
@@ -230,7 +230,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f
      directories: { output: output.directory },
      asar: true,
      electronDist: buildPaths.electron,
-@@ -141,7 +185,7 @@ export function createElectronBuilderConfig(
+@@ -139,7 +183,7 @@ export function createElectronBuilderConfig(
          '-OutputDirectory', join(buildPaths.root, 'installer-ui')], {
          env: scrubWindowsSigningEnvironment(env), windowsHide: true,
        })
@@ -239,7 +239,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f
        if (windowsSigner !== undefined) {
          await windowsSigner({ path: join(buildPaths.root, 'installer-ui', 'window-frame.dll'), hash: 'sha256', isNest: false })
        }
-@@ -162,6 +206,7 @@ export function createElectronBuilderConfig(
+@@ -160,6 +204,7 @@ export function createElectronBuilderConfig(
        'native/shared-texture/win-delay-load.LICENSE',
        'renderer/**/*',
        'package.json',
@@ -247,7 +247,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f
        '!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map',
        '!node_modules/**/*.tsbuildinfo',
        { from: buildPaths.dsh, to: 'dsh', filter: ['**/*'] },
-@@ -172,6 +217,9 @@ export function createElectronBuilderConfig(
+@@ -170,6 +215,9 @@ export function createElectronBuilderConfig(
      extraResources: [
        { from: buildPaths.runtime, to: 'runtime' },
        { from: fileURLToPath(new URL('../resources/icon-windows.png', import.meta.url)), to: 'icon.png' },
@@ -257,7 +257,7 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f
        // Windows tray bitmaps; macOS keeps the Dock and ships no menu bar icon.
        ...(packagesWindows ? [{ from: fileURLToPath(new URL('../resources/tray-windows.ico', import.meta.url)), to: 'tray.ico' }] : []),
      ],
-@@ -181,7 +229,7 @@ export function createElectronBuilderConfig(
+@@ -179,7 +227,7 @@ export function createElectronBuilderConfig(
        // macOS matches the application locale against this bundle, not Electron Framework resources.
        extendInfo: {
          CFBundleLocalizations: ['en', 'zh_CN', 'ja', 'es', 'fr', 'de', 'ru', 'pt'],
@@ -266,10 +266,10 @@ index 8061e5493ee21ddf7514fc09abd46184bb05dea0..f84b1f6281f7a18f5a4428edf9e9584f
        },
        // Ad-hoc signing keeps the modified Electron executable runnable without a Developer ID.
        identity: unsigned ? '-' : macOSSigning?.signingIdentity,
-@@ -267,7 +315,7 @@ export function createElectronBuilderConfig(
-     // The static AppImage runtime avoids libfuse2. Recheck first launch as a regular user after upgrades.
+@@ -266,7 +314,7 @@ export function createElectronBuilderConfig(
      ...(resolvedPlatform === 'linux' ? { toolsets: { appimage: '1.0.3' } } : {}),
      linux: {
+       syncDesktopName: true,
 -      executableName: 'deepseek-harness',
 +      executableName: OSO_PRODUCT.executableName,
        executableArgs: [],
@@ -297,7 +297,7 @@ index 23087c72e6f324e3625db6410773d30619bb0a24..833eed99c70775cec7d01593519ab80e
    const zipApp = join(root, 'zip', basename(appPath))
    const dmgApp = join(root, 'dmg', basename(appPath))
 diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
-index 0142f9d7458ce122debbc3feb37e514b49d188eb..927e29494f328df6a6d8aafeeaf753680c8e339b 100644
+index ca8893abd8d892af268628e474135a53b966ba12..cf1ecc539eaa67e46b0716cafc72ec2a38263518 100644
 --- a/apps/desktop/scripts/package-target.ts
 +++ b/apps/desktop/scripts/package-target.ts
 @@ -28,6 +28,8 @@ import { nativeBuildEnvironment } from './native-package-builds.mjs'
@@ -309,7 +309,7 @@ index 0142f9d7458ce122debbc3feb37e514b49d188eb..927e29494f328df6a6d8aafeeaf75368
  const REPOSITORY_ROOT = resolve(APP_ROOT, '..', '..')
  const WINDOWS_SIGNING_ENV_PREFIX = 'DSH_DESKTOP_WINDOWS_'
  const WINDOWS_SIGNING_ENV_NAMES = [
-@@ -408,7 +410,7 @@ async function main(): Promise<void> {
+@@ -416,7 +418,7 @@ async function main(): Promise<void> {
    if (success && target.platform === 'darwin' && !invocation.directory && !invocation.prepareOnly) {
      const paths = desktopTargetBuildPaths(target.name, environment)
      const output = desktopArtifactOutput(paths, invocation)
@@ -318,7 +318,7 @@ index 0142f9d7458ce122debbc3feb37e514b49d188eb..927e29494f328df6a6d8aafeeaf75368
      console.log(`DMG: ${join(output.directory, filename)}`)
    }
  }
-@@ -574,13 +576,13 @@ export async function packageTarget(
+@@ -585,13 +587,13 @@ export async function packageTarget(
    } else if (target.platform === 'darwin' && !invocation.unsigned && !invocation.skipNotarization) {
      await execute([...desktopElectronBuilderArguments(target, true), '--config.mac.notarize=false'], electronBuilderEnv)
      await execute(['exec', 'tsx', 'scripts/smoke-packaged-runtime.ts'], targetEnv)
@@ -335,7 +335,7 @@ index 0142f9d7458ce122debbc3feb37e514b49d188eb..927e29494f328df6a6d8aafeeaf75368
          await buildMacArtifact({ format, appPath, output: artifactsRoot })
        }
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index ede9ee2cb1cda235cd9e0a8894ff04cd44bb5c68..8e06d747fb0c84295e7696d216e1ad6ac3d35477 100644
+index 5d5d267fdd8912ca3c462c32945da082ba741050..8c8bcf581de78882eea373f7a2efcf21ece97c92 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
 @@ -1,5 +1,7 @@
@@ -346,7 +346,7 @@ index ede9ee2cb1cda235cd9e0a8894ff04cd44bb5c68..8e06d747fb0c84295e7696d216e1ad6a
  import { installFileActions } from './file-actions.ts'
  import { configurationFailure, channelSaveFailure, configurationMessage } from './update-configuration.ts'
  import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
-@@ -1244,11 +1246,11 @@ async function main(): Promise<void> {
+@@ -1285,11 +1287,11 @@ async function main(): Promise<void> {
    const applicationIconPath = development ? join(app.getAppPath(), 'resources', 'icon-windows.png')
      : join(process.resourcesPath, 'icon.png')
    app.setAboutPanelOptions({

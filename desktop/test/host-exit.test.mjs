@@ -46,12 +46,26 @@ async function hostExitModule(t) {
 /** The tree's modules the dialog and the report use, transformed to JavaScript in one temporary folder. */
 const TREE_MODULES = ['fatal-recovery.ts', 'crash-report.ts', 'startup-error.ts', 'locale.ts', 'oso-locale.ts', 'oso-product.ts', 'oso-host-exit.ts',
   'oso-startup.ts', 'oso-mark.ts', 'host-process.ts', 'parent-authentication.ts', 'node-environment.ts']
-/** What host-process.ts loads beside its own modules, as stand-ins: spawn, and the two packages an uninstalled tree
- * lacks (they only read Host messages, and these tests send none). */
-const HOST_STAND_INS = {
-  'node:child_process': ['child-process.mjs', 'export const stub = { child: undefined }\nexport const spawn = () => stub.child\n'],
-  'zod': ['zod.mjs', 'export const z = { uuid: () => ({}) }\n'],
-  '@deepseek-ai/dsh-plugin-manager/diagnostic': ['diagnostic.mjs', 'export const parsePluginOperationRecord = () => undefined\n'],
+/** The credentials-document recovery (DSH 0.4.0) as a stand-in: no failure here is a rejected credentials document. */
+const CREDENTIALS_STAND_IN = ['document-recovery.mjs', [
+  'export const credentialsDocumentFailureOf = () => undefined',
+  'export const parseCredentialsDocumentFailure = () => undefined',
+  "export const invalidCredentialsDocument = (path, issue, description) => Object.assign(new Error(description), { path, issue })",
+  '',
+].join('\n')]
+/** What the tree's modules load beside their own, as stand-ins: spawn, and the packages an uninstalled tree lacks (they
+ * only read Host messages or credentials failures, and these tests send neither). */
+const STAND_INS = {
+  'host-process.ts': {
+    'node:child_process': ['child-process.mjs', 'export const stub = { child: undefined }\nexport const spawn = () => stub.child\n'],
+    'zod': ['zod.mjs', 'export const z = { uuid: () => ({}) }\n'],
+    '@deepseek-ai/dsh-plugin-manager/diagnostic': ['diagnostic.mjs', 'export const parsePluginOperationRecord = () => undefined\n'],
+    '@deepseek-ai/dsh-credentials-local/document-recovery': CREDENTIALS_STAND_IN,
+  },
+  'fatal-recovery.ts': {
+    '@deepseek-ai/dsh-credentials-local/document-recovery': CREDENTIALS_STAND_IN,
+    '@deepseek-ai/dsh-util-values': ['util-values.mjs', 'export const assertNever = (value) => { throw new Error(`unexpected ${String(value)}`) }\n'],
+  },
 }
 let treeFolder
 function treeModule(name) {
@@ -61,8 +75,8 @@ function treeModule(name) {
     treeFolder = folder
     for (const file of TREE_MODULES) {
       let source = readFileSync(join(appliedTree, ...SOURCE, file), 'utf8')
-      if (file === 'host-process.ts') {
-        for (const [name, [standIn, text]] of Object.entries(HOST_STAND_INS)) {
+      {
+        for (const [name, [standIn, text]] of Object.entries(STAND_INS[file] ?? {})) {
           assert.ok(source.includes(`from '${name}'`), name)
           source = source.replace(`from '${name}'`, `from './${standIn}'`)
           writeFileSync(join(treeFolder, standIn), text)

@@ -1,18 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Mon, 21 Dec 2026 12:00:00 +0300
-Subject: [PATCH 25/25] Out of memory: a Host that ran out of memory says so in the
- recovery dialog and the crash report
+Subject: [PATCH 25/32] Out of memory: a Host that ran out of memory says so in
+ the recovery dialog and the crash report
 
 ---
  apps/desktop/src/crash-report.ts   |   3 +
- apps/desktop/src/fatal-recovery.ts |  25 +++--
- apps/desktop/src/host-process.ts   |  13 ++-
+ apps/desktop/src/fatal-recovery.ts |  25 +++-
+ apps/desktop/src/host-process.ts   |  13 +-
  apps/desktop/src/locale.ts         |   6 +-
- apps/desktop/src/main.ts           |  12 ++-
- apps/desktop/src/oso-host-exit.ts  | 203 +++++++++++++++++++++++++++++++++++++
+ apps/desktop/src/main.ts           |  12 +-
+ apps/desktop/src/oso-host-exit.ts  | 203 +++++++++++++++++++++++++++++
  apps/desktop/tsconfig.client.json  |   3 +-
- 7 files changed, 249 insertions(+), 16 deletions(-)
+ 7 files changed, 250 insertions(+), 15 deletions(-)
  create mode 100644 apps/desktop/src/oso-host-exit.ts
 
 diff --git a/apps/desktop/src/crash-report.ts b/apps/desktop/src/crash-report.ts
@@ -37,20 +37,20 @@ index b4c01408483463d404198affe6d90d586fd7098d..5a07841e088952b8e1f0df0ec0215757
      '',
      '--- error ---',
 diff --git a/apps/desktop/src/fatal-recovery.ts b/apps/desktop/src/fatal-recovery.ts
-index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..be24522a186f6ef260105d537aa8e900b9e3d7a4 100644
+index 4fcc0a5502db9526a279fd96d6626dcfdfc79170..861e8b76cd9d8dcaef46a14199212fa7067e6f36 100644
 --- a/apps/desktop/src/fatal-recovery.ts
 +++ b/apps/desktop/src/fatal-recovery.ts
-@@ -2,7 +2,8 @@
- 
- import type { MessageBoxOptions, MessageBoxReturnValue } from 'electron'
+@@ -5,7 +5,8 @@ import type { MessageBoxOptions, MessageBoxReturnValue } from 'electron'
+ import { credentialsDocumentFailureOf, type CredentialsDocumentFailure, type CredentialsDocumentIssue } from '@deepseek-ai/dsh-credentials-local/document-recovery'
+ import { assertNever } from '@deepseek-ai/dsh-util-values'
  import type { CrashReportSource } from './crash-report.ts'
 -import { formatDesktopMessage, type DesktopMessages } from './locale.ts'
 +import { formatDesktopMessage, type DesktopMessages as UpstreamDesktopMessages } from './locale.ts'
 +import { osoOutOfMemoryAdvice, osoOutOfMemoryFailure, type OsoHostExitMessages } from './oso-host-exit.ts'
  import { desktopErrorState } from './startup-error.ts'
  
- interface RecoveryOperations {
-@@ -18,6 +19,9 @@ interface RecoveryOperations {
+ /** Told to the next process so its welcome entry can say why no credential is stored. */
+@@ -50,6 +51,9 @@ interface RecoveryOperations {
    writeReport(error: unknown, source: CrashReportSource): Promise<string | undefined>
  }
  
@@ -59,20 +59,21 @@ index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..be24522a186f6ef260105d537aa8e900
 +
  type ReportState = { kind: 'pending' } | { kind: 'failed' } | { kind: 'ready'; path: string }
  
- /** Upper bound on waiting for the crash report before the dialog opens. */
-@@ -31,14 +35,18 @@ const DETAIL_TAIL_LINES = 8
+ /** One button of the recovery dialog; the dialog's button order is the order of its action list. */
+@@ -66,14 +70,19 @@ const DETAIL_TAIL_LINES = 8
  
  /** At most eight error-tail lines; status, advice and truncation notice share the detail character budget.
   * The message heading has its own field.
 + * OS Optics: an out-of-memory failure leads with what to do, then the evidence (the exit code) and the error under
 + * the technical-details label; the reinstall advice does not apply to it.
   */
--function dialogDetail(error: string, messages: DesktopMessages, reportState: ReportState): string {
--  const advice = `\n\n${messages.startupReinstallAdvice}`
-+function dialogDetail(error: string, messages: DesktopMessages, reportState: ReportState, outOfMemory?: string): string {
+-function dialogDetail(error: string, messages: DesktopMessages, reportState: ReportState, adviceText: string | undefined): string {
+-  const advice = adviceText === undefined ? '' : `\n\n${adviceText}`
++function dialogDetail(error: string, messages: DesktopMessages, reportState: ReportState, adviceText: string | undefined,
++  outOfMemory?: string): string {
 +  const lead = outOfMemory === undefined ? ''
 +    : `${osoOutOfMemoryAdvice(messages)}\n\n${messages.osoTechnicalDetails}\n${outOfMemory}\n`
-+  const advice = outOfMemory === undefined ? `\n\n${messages.startupReinstallAdvice}` : ''
++  const advice = adviceText === undefined || outOfMemory !== undefined ? '' : `\n\n${adviceText}`
    const report = reportLine(messages, reportState)
    const tail = error.split(/\r\n|[\n\r\u2028\u2029]/u).slice(-DETAIL_TAIL_LINES).join('\n')
 -  const budget = DETAIL_BUDGET - advice.length - report.length - messages.diagnosticTruncated.length - 1
@@ -83,36 +84,35 @@ index 8bfe76ab37df1daaeb6f5bb09e4453a8bc58e158..be24522a186f6ef260105d537aa8e900
  }
  
  function reportLine(messages: DesktopMessages, state: ReportState): string {
-@@ -73,7 +81,9 @@ export class DesktopFatalRecovery {
-     const report = this.persist(error, source)
-     await this.waitForReport(report)
-     let detail = desktopErrorState(error).message
--    let message = messages.fatalSummary
+@@ -202,6 +211,9 @@ export class DesktopFatalRecovery {
+     let message = credentials === undefined ? messages.fatalSummary : messages.credentialsInvalidSummary
+     // After a failed recovery operation the dialog shows that failure instead of the original one.
+     let operationFailed = false
 +    // OS Optics: an out-of-memory exit says so instead of quoting the Host's last log line as the cause.
-+    let outOfMemory = osoOutOfMemoryFailure(error)
-+    let message = outOfMemory === undefined ? messages.fatalSummary : messages.osoOutOfMemorySummary
++    let outOfMemory = credentials === undefined ? osoOutOfMemoryFailure(error) : undefined
++    if (outOfMemory !== undefined) message = messages.osoOutOfMemorySummary
      for (;;) {
-       const addressInUse = /\blisten EADDRINUSE\b/u.test(detail)
-       const buttons = addressInUse
-@@ -87,7 +97,7 @@ export class DesktopFatalRecovery {
-         message,
-         detail: addressInUse
-           ? `${messages.startupAddressInUse}${reportLine(messages, this.reportState)}`
--          : dialogDetail(detail, messages, this.reportState),
-+          : dialogDetail(detail, messages, this.reportState, outOfMemory),
-         buttons,
-         defaultId: 1,
-         cancelId: 0,
-@@ -120,6 +130,7 @@ export class DesktopFatalRecovery {
-         console.error(failure)
+       const addressInUse = credentials === undefined && /\blisten EADDRINUSE\b/u.test(detail)
+       let kind: RecoveryKind = 'general'
+@@ -210,7 +222,7 @@ export class DesktopFatalRecovery {
+       const { actions, defaultId, cancelId } = recoveryChoices(kind, this.reportState.kind !== 'failed')
+       let body: string
+       if (addressInUse) body = `${messages.startupAddressInUse}${reportLine(messages, this.reportState)}`
+-      else if (credentials === undefined) body = dialogDetail(detail, messages, this.reportState, messages.startupReinstallAdvice)
++      else if (credentials === undefined) body = dialogDetail(detail, messages, this.reportState, messages.startupReinstallAdvice, outOfMemory)
+       else if (operationFailed) body = dialogDetail(detail, messages, this.reportState, undefined)
+       else body = credentialsDetail(credentials, messages, this.reportState)
+       const { response } = await this.operations.show({
+@@ -267,6 +279,7 @@ export class DesktopFatalRecovery {
          message = messages.recoveryOperationFailed
          detail = desktopErrorState(failure).message
+         operationFailed = true
 +        outOfMemory = undefined
        }
      }
    }
 diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
-index 3eac24036c0b14817a436011a1fa01b4ddf2af57..38362364dc9c1ec9cb3ad66484bddf9c2f0d0629 100644
+index 784c25566057b4c7638697010a5a642e76644fbe..7a73367647378f6e08527ff21e84a07fab641550 100644
 --- a/apps/desktop/src/host-process.ts
 +++ b/apps/desktop/src/host-process.ts
 @@ -6,6 +6,7 @@ import { join } from 'node:path'
@@ -121,9 +121,9 @@ index 3eac24036c0b14817a436011a1fa01b4ddf2af57..38362364dc9c1ec9cb3ad66484bddf9c
  import { desktopNodeEnvironment } from './node-environment.ts'
 +import { osoBrokenHostChannel, osoClassifyHostExit } from './oso-host-exit.ts'
  import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
+ import { invalidCredentialsDocument, parseCredentialsDocumentFailure } from '@deepseek-ai/dsh-credentials-local/document-recovery'
  
- /** The parts of a spawned Host process a {@link DesktopHostChannel} uses; a `ChildProcess` satisfies it. */
-@@ -275,7 +276,12 @@ export class DesktopHostProcess {
+@@ -278,7 +279,12 @@ export class DesktopHostProcess {
      child.stderr?.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
      child.stdout?.pipe(process.stdout)
      const receivers = channels.map(channel => channel.attach(child, {
@@ -137,7 +137,7 @@ index 3eac24036c0b14817a436011a1fa01b4ddf2af57..38362364dc9c1ec9cb3ad66484bddf9c
        stopping: () => this.stopping,
      }))
      child.on('message', (message: unknown) => {
-@@ -330,8 +336,9 @@ export class DesktopHostProcess {
+@@ -341,8 +347,9 @@ export class DesktopHostProcess {
      this.exitPromise = new Promise<void>((resolve) => {
        child.once('close', (code) => {
          const suffix = this.stderr.trim() === '' ? '' : `: ${this.stderr.trim()}`
@@ -150,7 +150,7 @@ index 3eac24036c0b14817a436011a1fa01b4ddf2af57..38362364dc9c1ec9cb3ad66484bddf9c
        })
      })
 diff --git a/apps/desktop/src/locale.ts b/apps/desktop/src/locale.ts
-index 20e7a04c8981255d90e3354a94077e48f122bd3b..8c0090aba8e7755a3fe3de77f6d1d5d65ec618f6 100644
+index c11bc5aacabd74479a735b5469b2c383a5fe0655..e574a80166826bf6ea18f73e6ba76e30076faaac 100644
 --- a/apps/desktop/src/locale.ts
 +++ b/apps/desktop/src/locale.ts
 @@ -1,5 +1,6 @@
@@ -160,7 +160,7 @@ index 20e7a04c8981255d90e3354a94077e48f122bd3b..8c0090aba8e7755a3fe3de77f6d1d5d6
  
  export const en = {
    cliCommandMenu: 'Manage dsh Command…',
-@@ -1555,12 +1556,13 @@ export const pt = {
+@@ -1795,12 +1796,13 @@ export const pt = {
  } satisfies DesktopMessages
  
  // OS Optics: product name and welcome copy over the upstream dictionaries.
@@ -177,10 +177,10 @@ index 20e7a04c8981255d90e3354a94077e48f122bd3b..8c0090aba8e7755a3fe3de77f6d1d5d6
  
  /** Resolve Electron's locale to one shipped Desktop dictionary. */
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 11bfc3d5b2d9d404cca83473950fec54f116ca58..eea6b9ebde907fdb84c4bed4319d69efd8b00710 100644
+index f0d1214e530a95d2e206796e8d5b32008d3dd9f2..252bc649b8ac7904253b3b741510726a7a4e3c79 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -79,6 +79,7 @@ import {
+@@ -80,6 +80,7 @@ import {
    type OsoThemeSource,
  } from './oso-startup.ts'
  import { OSO_STARTUP_IPC } from './oso-startup-ipc.ts'
@@ -188,7 +188,7 @@ index 11bfc3d5b2d9d404cca83473950fec54f116ca58..eea6b9ebde907fdb84c4bed4319d69ef
  import { DesktopUpdateDialog, type UpdateDialogOptions } from './update-dialog.ts'
  import { readDesktopRuntime } from './runtime-tree.ts'
  import { DesktopBrowserGuests } from './browser-guests.ts'
-@@ -168,9 +169,12 @@ async function waitForOperationReports(): Promise<void> {
+@@ -188,9 +189,12 @@ async function waitForOperationReports(): Promise<void> {
  
  function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
    const directory = app.getPath('logs')
@@ -201,7 +201,7 @@ index 11bfc3d5b2d9d404cca83473950fec54f116ca58..eea6b9ebde907fdb84c4bed4319d69ef
      phase: backendReady ? 'running' : 'startup',
      error,
      ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
-@@ -197,8 +201,10 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
+@@ -217,8 +221,10 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
  function reportFatal(error: unknown, source: CrashReportSource): void {
    console.error(error)
    // OS Optics: a failure before the workspace opens replaces the startup page with the error state (the boot page
@@ -214,7 +214,7 @@ index 11bfc3d5b2d9d404cca83473950fec54f116ca58..eea6b9ebde907fdb84c4bed4319d69ef
    if (shuttingDown) {
      // No dialog during shutdown, but the report still records what failed on the way out.
      void persistCrashReport(error, source)
-@@ -1653,7 +1659,7 @@ async function main(): Promise<void> {
+@@ -1767,7 +1773,7 @@ async function main(): Promise<void> {
        void textures.reset().catch((error: unknown) => { console.error('Shared texture cleanup failed', error) })
        navigation = undefined
        if (!quitting && !window.isDestroyed() && details.reason !== 'clean-exit') {

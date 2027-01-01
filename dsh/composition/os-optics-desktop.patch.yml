@@ -1,7 +1,7 @@
 # OS Optics runtime composition, desktop layer (the OS Optics desktop app's profile only).
 #
 # Version: os-optics-composition/1
-# Pinned runtime: @deepseek-ai/dsh 0.3.0-rc.2
+# Pinned runtime: @deepseek-ai/dsh 0.4.0-rc.2
 # Apply after os-optics.patch.yml and os-optics-gui.patch.yml when the profile includes the desktop Host bundle
 # (@deepseek-ai/dsh-desktop-host, built from the pinned tag by ../../desktop). The OS Optics launcher's
 # --desktop-supervisor lists it in OSO_DESKTOP_READY.patch_files (contract group `desktop`); the web and headless

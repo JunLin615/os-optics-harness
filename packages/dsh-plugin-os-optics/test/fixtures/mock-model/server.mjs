@@ -546,6 +546,8 @@ export function classify(body, held) {
 
 /** The first words of the progress-update guidance (src/progress-updates.ts UPSTREAM_TEXT). */
 export const PROGRESS_SENTENCE = 'Send the user a 1–2 sentence update before starting'
+/** The start of the OS Optics sentence that follows it (src/progress-updates.ts CONTINUE_TEXT). */
+export const CONTINUE_SENTENCE = 'Put each update in the same reply as the tool call'
 /** A line a test may put in the workspace's AGENTS.md, to count how often the workspace instructions reach a request. */
 export const WORKSPACE_MARKER = 'OS-OPTICS-MOCK-WORKSPACE-INSTRUCTIONS'
 
@@ -583,6 +585,8 @@ export function systemFacts(body) {
     trial: system.match(/OS Optics FAREMA assignment ([a-f0-9]{64})/)?.[1] ?? null,
     progressCount: system.split(PROGRESS_SENTENCE).length - 1,
     progressAt: system.indexOf(PROGRESS_SENTENCE),
+    continueCount: system.split(CONTINUE_SENTENCE).length - 1,
+    continueAt: system.indexOf(CONTINUE_SENTENCE),
     personaAt: system.search(/powered by the .* model/),
     planAt: system.indexOf('The following instructions apply only while plan mode is active'),
     systemMessages: systemMessages.length,

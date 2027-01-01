@@ -1,6 +1,7 @@
 /**
- * Progress updates (src/progress-updates.ts): which agents get the guidance, and how the section behaves in the
- * pinned runtime's real system-prompt service (registration, order, rendering, a same-named scoped row, disposal).
+ * Progress updates (src/progress-updates.ts): which agents get the continuation sentence, and how the section behaves
+ * in the pinned runtime's real system-prompt service beside the runtime's own guidance (registration, order,
+ * rendering, disposal).
  */
 import { afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,12 +10,13 @@ import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { createScope, scopeOf } from '@deepseek-ai/dsh-scope'
+import * as RuntimeProgressUpdates from '@deepseek-ai/dsh-progress-updates'
 import {
-  CONTINUE_TEXT, ORDER, PRESETS, SECTION, TEXT, UPSTREAM_TEXT, installProgressUpdates, progressText,
+  CONTINUE_TEXT, ORDER, PRESETS, SECTION, TEXT, UPSTREAM_ORDER, UPSTREAM_SECTION, UPSTREAM_TEXT, installProgressUpdates, progressText,
   type ProgressHostContext,
 } from '../../src/progress-updates.ts'
 // @ts-expect-error -- plain ESM fixture without declarations
-import { PROGRESS_SENTENCE, WORKSPACE_MARKER, classify, systemFacts } from '../fixtures/mock-model/server.mjs'
+import { CONTINUE_SENTENCE, PROGRESS_SENTENCE, WORKSPACE_MARKER, classify, systemFacts } from '../fixtures/mock-model/server.mjs'
 
 /** A preset registry stand-in: the composed preset of each agent context. */
 function registry(map: Map<unknown, string>) {
@@ -29,7 +31,7 @@ describe('progressText', () => {
     return { agent: { ctx } }
   }
 
-  test('the lead and standard agents get the guidance', () => {
+  test('the lead and standard agents get the continuation sentence', () => {
     for (const preset of ['os-optics-lead', 'standard']) assert.equal(progressText(agentOf(preset), registry(presets)), TEXT)
   })
 
@@ -48,9 +50,12 @@ describe('progressText', () => {
     assert.equal(progressText(agentOf('standard'), throwing), '')
   })
 
-  test('the text is the upstream guidance followed by the continuation sentence', () => {
-    assert.equal(TEXT, `${UPSTREAM_TEXT} ${CONTINUE_TEXT}`)
-    assert.ok(UPSTREAM_TEXT.startsWith(PROGRESS_SENTENCE), 'the mock model counts the same sentence')
+  test('the text is the continuation sentence alone; the guidance it follows is the runtime\'s', () => {
+    assert.equal(TEXT, CONTINUE_TEXT)
+    assert.ok(!TEXT.includes(PROGRESS_SENTENCE))
+    assert.ok(UPSTREAM_TEXT.startsWith(PROGRESS_SENTENCE), 'the mock model counts the runtime\'s sentence')
+    assert.notEqual(SECTION, UPSTREAM_SECTION, 'a section of its own, so the runtime\'s scoped row never replaces it')
+    assert.equal(ORDER, UPSTREAM_ORDER + 1)
     assert.deepEqual([...PRESETS].sort(), ['os-optics-lead', 'standard'])
   })
 })
@@ -75,43 +80,51 @@ describe('in the pinned system-prompt service', () => {
     return await ctx.plugin({ name: 'progress-updates-backport', apply: (inner: Context) => { installProgressUpdates(inner as unknown as ProgressHostContext) } })
   }
 
-  test('one section, right after the persona prefix, for a lead agent only', async () => {
+  /** The runtime's own row in a preset scope, as `standard` mounts it. */
+  async function presetScope(ctx: Context, name: string) {
+    let scope!: ReturnType<typeof createScope>
+    await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner as any, { name }) }, { inject: ['systemPrompt'] }))
+    await (scope.ctx as any).plugin(RuntimeProgressUpdates)
+    return scope
+  }
+
+  test('after the runtime\'s guidance in its preset scope, one section for a lead agent only', async () => {
     const presets = new Map<unknown, string>()
     const { ctx, prompt } = await mount(presets)
-    const lead = {}
+    const lead = await presetScope(ctx, 'lead-preset')
     const staff = {}
-    presets.set(lead, 'os-optics-lead').set(staff, 'os-optics-staff')
-    const before = await prompt.assemble({ agent: { ctx: lead } })
+    presets.set(lead.ctx, 'os-optics-lead').set(staff, 'os-optics-staff')
+    const assemble = (agentCtx: unknown, scope?: unknown) => prompt.assemble({ agent: { ctx: agentCtx }, ...scope === undefined ? {} : { scope } })
+    const before = await assemble(staff)
     await install(ctx)
 
-    const assembly = await prompt.assemble({ agent: { ctx: lead } })
-    const sections = assembly.sections.filter((s: { name: string }) => s.name === SECTION)
-    assert.deepEqual(sections, [{ name: SECTION, order: ORDER, text: TEXT }])
+    const assembly = await assemble(lead.ctx, scopeOf(lead.ctx as any))
+    assert.deepEqual(assembly.sections.filter((s: { name: string }) => s.name === SECTION), [{ name: SECTION, order: ORDER, text: TEXT }])
+    const upstream = assembly.sections.filter((s: { name: string }) => s.name === UPSTREAM_SECTION)
+    assert.deepEqual(upstream.map((s: { order: number; text: string }) => [s.order, s.text]), [[UPSTREAM_ORDER, UPSTREAM_TEXT]], 'the runtime\'s text as pinned')
     const names = assembly.sections.map((s: { name: string }) => s.name)
-    assert.equal(names.indexOf(SECTION), names.indexOf('deployment:persona-prefix') + 1, names.join(', '))
-    assert.ok(prompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') < ORDER && ORDER < prompt.getSectionOrder('PLAN_POLICY'))
+    const persona = names.indexOf('deployment:persona-prefix')
+    assert.deepEqual([names.indexOf(UPSTREAM_SECTION), names.indexOf(SECTION)], [persona + 1, persona + 2], names.join(', '))
+    assert.ok(ORDER < prompt.getSectionOrder('PLAN_POLICY'))
     const rendered = renderPrompt(assembly)
     assert.equal(rendered.split(UPSTREAM_TEXT).length - 1, 1)
+    assert.equal(rendered.split(CONTINUE_TEXT).length - 1, 1)
+    assert.ok(rendered.indexOf(UPSTREAM_TEXT) < rendered.indexOf(CONTINUE_TEXT))
 
-    // Empty text is dropped: the staff agent's rendered prompt is what it was without the backport.
-    const forStaff = renderPrompt(await prompt.assemble({ agent: { ctx: staff } }))
-    assert.ok(!forStaff.includes(PROGRESS_SENTENCE))
+    // Empty text is dropped: the staff agent's rendered prompt is what it was without the plugin.
+    const forStaff = renderPrompt(await assemble(staff))
+    assert.ok(!forStaff.includes(PROGRESS_SENTENCE) && !forStaff.includes(CONTINUE_TEXT))
     assert.equal(forStaff, renderPrompt(before))
   })
 
-  test('a same-named row in an agent or preset scope wins, so the guidance is never sent twice', async () => {
+  test('an agent outside the presets that mount the runtime\'s row reads neither sentence', async () => {
     const presets = new Map<unknown, string>()
     const { ctx, prompt } = await mount(presets)
     await install(ctx)
-    let scope!: ReturnType<typeof createScope>
-    await ctx.plugin(Object.assign((inner: Context) => { scope = createScope(inner as any, { name: 'standard-preset' }) }, { inject: ['systemPrompt'] }))
-    const upstreamRow = 'Upstream row in the preset scope.'
-    ;(scope.ctx as any).systemPrompt.section({ name: SECTION, order: ORDER, text: upstreamRow })
-    const agent = { ctx: scope.ctx }
-    presets.set(scope.ctx, 'standard')
-    const assembly = await prompt.assemble({ agent, scope: scopeOf(scope.ctx as any) })
-    assert.deepEqual(assembly.sections.filter((s: { name: string }) => s.name === SECTION).map((s: { text: string }) => s.text), [upstreamRow])
-    assert.ok(!renderPrompt(assembly).includes(PROGRESS_SENTENCE))
+    const commander = {}
+    presets.set(commander, 'os-optics-commander')
+    const rendered = renderPrompt(await prompt.assemble({ agent: { ctx: commander } }))
+    assert.ok(!rendered.includes(PROGRESS_SENTENCE) && !rendered.includes(CONTINUE_TEXT))
   })
 
   test('disposing the plugin withdraws the section', async () => {
@@ -149,11 +162,13 @@ describe('mock model progress scenarios', () => {
 
   test('systemFacts counts the guidance and the workspace marker', () => {
     const facts = systemFacts({ messages: [
-      { role: 'system', content: `You are an agent powered by the m model.\n\n${TEXT}` },
+      { role: 'system', content: `You are an agent powered by the m model.\n\n${UPSTREAM_TEXT}\n\n${TEXT}` },
       { role: 'user', content: `${WORKSPACE_MARKER}\n[os-optics-mock:progress-update] hello` },
     ] })
     assert.equal(facts.progressCount, 1)
-    assert.ok(facts.personaAt >= 0 && facts.personaAt < facts.progressAt)
+    assert.equal(facts.continueCount, 1)
+    assert.ok(facts.personaAt >= 0 && facts.personaAt < facts.progressAt && facts.progressAt < facts.continueAt)
+    assert.ok(CONTINUE_TEXT.startsWith(CONTINUE_SENTENCE))
     assert.equal(facts.systemMessages, 1)
     assert.equal(facts.workspaceInstructions, 1)
     assert.match(facts.brief, /progress-update/)

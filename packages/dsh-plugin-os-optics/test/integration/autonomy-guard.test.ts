@@ -2,7 +2,7 @@
  * The Autonomous design mode's runtime guard, in a real `dsh web` runtime with the plugin installed and the
  * deterministic mock model (no browser).
  *
- * A model, a call nested in `run_code`, a workflow child and a delegated helper each deliberately ask the user a
+ * A model, a call nested in `run_code` and a delegated helper each deliberately ask the user a
  * question. In Autonomous mode (the default: no saved setting) every attempt is denied with the guard's reason,
  * the run goes on to a completed turn and nothing waits for input; the user can still send a message afterwards.
  * In User-Directed mode the same question still blocks the run (input-required), so that mode keeps its interactive
@@ -113,19 +113,6 @@ describe('Autonomous mode: a deliberate question never blocks the run', { timeou
     assertDenied(trace, 'run_code')
   })
 
-  test('a workflow child that asks is denied, and the workflow completes', async () => {
-    const sessionId = await start(rt, 'Survey the candidates. [os-optics-mock:workflow-ask]')
-    assertCompleted(await ended(rt, sessionId), 'workflow root')
-    const children = rt.childTraces(sessionId)
-    assert.ok(children.length > 0, 'the workflow started a child')
-    const asking = children.filter(c => c.trace.some(r => r.type === 'tool/call' && r.data?.name === 'ask_user_question'))
-    assert.ok(asking.length > 0, 'the child asked')
-    for (const child of asking) {
-      assertDenied(child.trace, `workflow child ${child.sessionId}`)
-      assertCompleted(child.trace, `workflow child ${child.sessionId}`)
-    }
-  })
-
   test('a delegated helper (subagent) that asks is denied and finishes its work', async () => {
     const sessionId = await start(rt, 'Lead the relay design. [os-optics-mock:subagent-ask]')
     assertCompleted(await ended(rt, sessionId), 'lead')
@@ -163,13 +150,14 @@ describe('User-Directed mode keeps the interactive question', { timeout: TIMEOUT
 })
 
 for (const team_arch of ['off', 'conventional_ma']) {
-  test('FAREMA ' + team_arch + ' controls delegation and workflow children in the running host', { timeout: TIMEOUT }, async () => {
+  // The runtime's workflow tools are gone since DSH 0.3.0-rc.3, so delegation is the one way to start children.
+  test('FAREMA ' + team_arch + ' controls delegation in the running host', { timeout: TIMEOUT }, async () => {
     const rt = await startWorkbenchRuntime({
       label: 'farema-' + team_arch, pluginTarball: tarball(), composition: true,
       env: { OS_OPTICS_FAREMA: JSON.stringify({ team_arch }) },
     }) as Runtime
     try {
-      for (const scenario of ['subagent-ask', 'workflow-ask']) {
+      for (const scenario of ['subagent-ask']) {
         const id = await start(rt, 'Check the aperture. [os-optics-mock:' + scenario + ']')
         const trace = await ended(rt, id)
         assertCompleted(trace, scenario)

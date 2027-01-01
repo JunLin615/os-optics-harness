@@ -23,6 +23,7 @@ import {
   WORKSPACE_VIEWER_PATH, samePlace, type ProjectViewerAnswer, type ProjectViewerState,
 } from './workspace-viewer-contract.ts'
 import { importEnv, writeJsonAtomic } from './import-files.ts'
+import { workspaceDirectory, type EnvironmentsFace, type RegistryWorkspace } from './workspace-directory.ts'
 
 /** How often leases are checked for their end (and workspaces for their removal). */
 export const SWEEP_MS = 15_000
@@ -251,12 +252,13 @@ interface FetchRoute {
   readonly requestBody: 'buffered'
   readonly fetch: (request: Request) => Promise<Response>
 }
-interface WorkspaceFace { readonly id: string; readonly path: string }
+type WorkspaceFace = RegistryWorkspace
 interface RegistryFace {
   get(id: string): WorkspaceFace | undefined
   /** Rejects when the folder is not there. */
   resolveByPath(path: string): Promise<WorkspaceFace | undefined>
   list?(): readonly WorkspaceFace[]
+  readonly environments: EnvironmentsFace
 }
 interface Child {
   connection: { fetch: { register(route: FetchRoute): () => Promise<void> } }
@@ -295,13 +297,17 @@ export async function leaseRequest(leases: ProjectLeases, registry: RegistryFace
   let workspace: WorkspaceFace | undefined
   let missing = false
   try { workspace = await registry.resolveByPath(asked) } catch {
-    workspace = registry.list?.().find(w => typeof w?.path === 'string' && samePlace(w.path, asked, process.platform === 'win32'))
+    workspace = registry.list?.().find((w) => {
+      const folder = workspaceDirectory(registry.environments, w)
+      return folder !== undefined && samePlace(folder, asked, process.platform === 'win32')
+    })
     missing = true
   }
-  if (workspace === undefined || typeof workspace.path !== 'string' || !isAbsolute(workspace.path) || typeof workspace.id !== 'string') {
+  const folder = workspaceDirectory(registry.environments, workspace)
+  if (workspace === undefined || folder === undefined || !isAbsolute(folder) || typeof workspace.id !== 'string') {
     return json(404, { error: 'unknown-workspace' })
   }
-  const path = resolve(workspace.path)
+  const path = resolve(folder)
   // The OS Optics workspace has the launcher's own Viewer: it never takes one of the project slots.
   if (body.want && leases.answer(path).state === 'startup') return json(200, leases.answer(path))
   // A project folder that is gone, or that is there without its designs (made again empty, another one in its place), is

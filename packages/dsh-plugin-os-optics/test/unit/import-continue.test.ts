@@ -11,6 +11,7 @@ import { readImport } from '../../src/import-files.ts'
 import { readJournal, statusView, writeJournal } from '../../src/import-files.ts'
 import { DesignBindings } from '../../src/design-binding.ts'
 import { Continuer } from '../../src/import-routes.ts'
+import { environments, workspace } from '../support/workspaces.ts'
 
 const ev = (seq: number, type: string, surfaceOp?: string, data?: unknown): EventFace => ({ seq, type, ...(surfaceOp === undefined ? {} : { surfaceOp }), ...(data === undefined ? {} : { data }) })
 
@@ -40,10 +41,11 @@ function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean; cont
     return (moved?.data as { cwd?: string } | undefined)?.cwd ?? st.header.cwd
   }
   const workspaceFace = (w: { id: string; path: string; sessionIds: string[] }) => ({
-    id: w.id, path: w.path, get sessionIds() { return w.sessionIds },
+    ...workspace(w.id, w.path), get sessionIds() { return w.sessionIds },
     attachSession: async (sessionId: string) => {
       const s = sessions.get(sessionId)
-      // The runtime's own rule: only a session whose header cwd is the workspace path joins it.
+      // The cwd rule of the runtime before 0.4.0 (which accepts any existing session): the continuation still sets
+      // each child's directory to the workspace before it attaches it, so the stricter rule is kept here.
       if (s === undefined || realpathSync(s.header.cwd) !== realpathSync(w.path)) throw Object.assign(new Error('cwd mismatch'), { code: 'CWD_MISMATCH' })
       log.push(`attach ${sessionId}`)
       if (!w.sessionIds.includes(sessionId)) w.sessionIds.push(sessionId)
@@ -82,6 +84,7 @@ function fakeRuntime(opts: { failFork?: Set<string>; failArchive?: boolean; cont
       },
     },
     workspaceRegistry: {
+      environments,
       get archivedSessionIds() { return archived },
       resolveByPath: async (path) => { const w = workspaces.get(realpathSync(path)); return w === undefined ? undefined : workspaceFace(w) },
       create: async (path) => {

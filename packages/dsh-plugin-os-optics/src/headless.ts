@@ -35,7 +35,7 @@ import { installRunControl, readManagedRun, type RunControl } from './team-contr
 export const name = 'os-optics-headless'
 /** The launcher's own shutdown takes at most 5 seconds. */
 const LEAVE_AFTER_MS = 6000
-export const inject = ['headlessStartup', 'skills', 'agentPresets', 'agents', 'sessions', 'agentDefaultModel',
+export const inject = ['headlessStartup', 'skills', 'agentPresets', 'agents', 'sessions', 'sessionData', 'agentDefaultModel',
   'fs', 'subagents', 'agentTeams', 'sessionQuery', 'permissionPresets', 'approval']
 
 interface Assignment {
@@ -93,10 +93,14 @@ async function openRoot(ctx: Context, expected: Assignment, cwd: string, history
       appendPluginRecord(agent.session, 'plugin:os-optics/headless', expected)
     }
   }
-  if (resume === undefined) {
-    return (await ctx.agents.create({ sessionId: id, meta: { cwd, agentPreset: expected.preset, ...(history && { isSeeded: true }) },
-      ...(history && { seed: history.seed, inheritedEventCount: SessionLogOffset(history.seed.length) }),
-      agentOptions: { ...selection }, setup })).agent
+  if (resume === undefined && history === undefined) {
+    return (await ctx.agents.create({ sessionId: id, meta: { cwd, agentPreset: expected.preset }, agentOptions: { ...selection }, setup })).agent
+  }
+  if (resume === undefined && history !== undefined) {
+    // A run that continues earlier history starts from its data: `agents.create` starts only empty Sessions (DSH 0.3.0-rc.4).
+    const data = await ctx.sessionData.create(id, { cwd, agentPreset: expected.preset, isSeeded: true },
+      { seed: history.seed, inheritedEventCount: SessionLogOffset(history.seed.length) })
+    return (await ctx.agents.createFromData(data, { agentOptions: { ...selection }, setup })).agent
   }
   if (!id.trim() || ctx.agents.get(id)) throw new Error('Expected a saved, idle session ID')
   if (!ctx.get('sessionPersistence') || !ctx.get('sessionQuery')) throw new Error('Session persistence unavailable')

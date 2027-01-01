@@ -34,7 +34,7 @@ import {
 } from './layout.ts'
 import { saveViewerFile } from './save-file.ts'
 import { ViewerPool, type EndpointRead, type FocusTarget, type PoolSnapshot } from './viewer-pool.ts'
-import { publicEndpoint, viewerEndpointPath, type PublicViewerEndpoint } from './viewer-endpoint.ts'
+import { publicEndpoint, viewerEndpointPath, workspaceFilePath, type PublicViewerEndpoint } from './viewer-endpoint.ts'
 import { EVENTS_PATH, LayoutFollower, LayoutTail, type LayoutFollowState, type TailFiles, type TailStats } from './layout-events.ts'
 import { probeViewer } from './viewer-frame.ts'
 import { ViewerFrames } from './viewer-frames.ts'
@@ -276,7 +276,7 @@ export function apply(ctx: Context): void {
   const readEndpoint = async (target: FocusTarget, signal: AbortSignal): Promise<EndpointRead> => {
     const files = ctx.remote.workspaceFiles
     const path = viewerEndpointPath(target.workspacePath)
-    const result = await files.read(target.sessionId as SessionId, path, { offset: 1, limit: 400 }, signal)
+    const result = await files.read(target.sessionId as SessionId, { path }, { offset: 1, limit: 400 }, signal)
     if (result.ok) {
       return result.value.eof ? { kind: 'ok', text: result.value.text } : { kind: 'too-large' }
     }
@@ -445,20 +445,20 @@ export function apply(ctx: Context): void {
     const fail = (error: unknown): never => { throw new Error((error as { code?: string }).code ?? 'workspace-file/error') }
     return {
       stat: async (signal) => {
-        const result = await files.stat(sessionId, path, signal)
+        const result = await files.stat(sessionId, { path }, signal)
         if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
         if (result.value.bytes !== undefined) return { kind: 'ok', size: result.value.bytes }
-        const probe = await files.readBytes(sessionId, path, { range: { offset: 0, length: 1 } }, signal)
+        const probe = await files.readBytes(sessionId, { path }, { range: { offset: 0, length: 1 } }, signal)
         if (!probe.ok) return missing(probe.error) ? { kind: 'absent' } : fail(probe.error)
         if (probe.value.bytes === undefined) throw new Error('workspace-file/size-unknown')
         return { kind: 'ok', size: probe.value.bytes }
       },
       readBytes: async (offset, length, signal) => {
-        const result = await files.readBytes(sessionId, path, { range: { offset, length } }, signal)
+        const result = await files.readBytes(sessionId, { path }, { range: { offset, length } }, signal)
         if (!result.ok) return missing(result.error) ? { kind: 'absent' } : fail(result.error)
         return { kind: 'ok', data: result.value.data, eof: result.value.eof }
       },
-      changes: (signal) => files.changes(sessionId, path, signal),
+      changes: (signal) => files.changes(sessionId, { path }, signal),
     }
   }
   let tail: { key: string; sessionId: string; tail: LayoutTail } | undefined
@@ -467,7 +467,10 @@ export function apply(ctx: Context): void {
     // A conversation bound to a design reads its hints from that design's tree journal (the Kit journals a bound
     // `node layout` there); an unbound one from the workspace journal.
     const design = boundDesignOf(designBindingView.getSnapshot())
-    const path = design === undefined ? EVENTS_PATH : `.os-optics/designs/${design}/events.jsonl`
+    // Under the Session's sandbox root, where the Remote resolved the relative path before it took absolute paths
+    // only (0.4.0): a worktree Session's worktree, else its workspace (a bound design's working folder lies inside it).
+    const root = target?.branch === undefined ? target?.workspacePath : target.workingDirectory ?? target.workspacePath
+    const path = workspaceFilePath(root, design === undefined ? EVENTS_PATH : `.os-optics/designs/${design}/events.jsonl`)
     const key = target === undefined ? '' : `${target.sessionId}\u0000${target.workspacePath ?? ''}\u0000${path}`
     if (tail?.key === key) return
     tail?.tail.dispose()

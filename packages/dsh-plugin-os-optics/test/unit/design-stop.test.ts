@@ -861,13 +861,15 @@ test('"Stop and archive" (workspace/session-stop) records a stop of the conversa
   h.rt.child('lead', 'c1', 'commander')
   h.rt.agents.get('lead')!.inbox.nextTurn.push({ id: 'held', source: { kind: 'user' } })
   const sessionStop = h.listeners.get('workspace/session-stop')!
-  await sessionStop({ sessionId: 'lead' })
+  await sessionStop({ sessionIds: ['lead'] })
   assert.equal(h.rt.stops.isStopped('lead'), true)
   assert.deepEqual(h.rt.calls, [], 'the runtime stops the work itself; the record only holds it')
   assert.equal(h.rt.stops.gate(['c1', 'lead']), 'reject')
   // A helper's own id, or an unknown one, records nothing and never throws.
-  await sessionStop({ sessionId: 'c1' })
-  await sessionStop({ sessionId: 'nobody' })
+  await sessionStop({ sessionIds: ['c1'] })
+  await sessionStop({ sessionIds: ['nobody'] })
+  // A deletion names its whole set in one request; the helper in it changes nothing.
+  await sessionStop({ sessionIds: ['c1', 'nobody'] })
   assert.equal(h.rt.stops.isStopped('c1'), false)
   assert.equal(h.rt.stops.isStopped('nobody'), false)
   // Undo archive: no listener changes it; the status still says stopped (Harness #38: never "completed").
@@ -883,12 +885,12 @@ test('"Stop and archive" (workspace/session-stop) records a stop of the conversa
   // A second session-stop of an already stopped conversation keeps its record (and its time).
   h.rt.stops.stop('lead', [], [])
   const at = h.rt.stops.stoppedAt('lead')
-  await sessionStop({ sessionId: 'lead' })
+  await sessionStop({ sessionIds: ['lead'] })
   assert.equal(h.rt.stops.stoppedAt('lead'), at)
   // A failing runtime lookup is only logged.
   const broken = host()
   broken.rt.deps.subagents.listDescendants = async () => { throw new Error('gone') }
   broken.rt.agent('lead', undefined, 'idle')
-  await broken.listeners.get('workspace/session-stop')!({ sessionId: 'lead' })
+  await broken.listeners.get('workspace/session-stop')!({ sessionIds: ['lead'] })
   assert.equal(broken.rt.stops.isStopped('lead'), true, 'membersOf tolerates an unreadable catalog')
 })

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OS Optics <oso@invalid>
 Date: Thu, 24 Dec 2026 12:00:00 +0300
-Subject: [PATCH 27/28] Models page: the API key field starts with pasting a
+Subject: [PATCH 27/32] Models page: the API key field starts with pasting a
  key, not with environment variables
 
 ---
@@ -12,10 +12,10 @@ Subject: [PATCH 27/28] Models page: the API key field starts with pasting a
  create mode 100644 packages/client/ui-settings-models/src/client/oso-copy.ts
 
 diff --git a/packages/client/ui-settings-models/src/client/ProviderEditor.tsx b/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
-index f1f76f16803a994912b9dbb46bbfbac77f1ac999..86afeccf1543aa2e1d90c6e890e6ddcf115cf80d 100644
+index db895545a25681f222f9304b3e0a3ff6b88b345a..dc934f472038e0024ad404317948ee01f0791ac8 100644
 --- a/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
 +++ b/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
-@@ -560,7 +560,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+@@ -539,7 +539,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
                disabled={disabled || keyRemoval?.removed === true}
                onChange={changeKey}
              />
@@ -25,10 +25,10 @@ index f1f76f16803a994912b9dbb46bbfbac77f1ac999..86afeccf1543aa2e1d90c6e890e6ddcf
              {shownKeyFailure !== undefined
                && <p className={styles[keyRequirementQuiet ? 'advancedHint' : 'error']}>{t(shownKeyFailure)}</p>}
 diff --git a/packages/client/ui-settings-models/src/client/index.ts b/packages/client/ui-settings-models/src/client/index.ts
-index 9030ba621df5572164af1765e7630e9b5b9227e6..35a98309b99d1c217564f1e74cf1539298ec3b85 100644
+index 6844270c460ad6a6502902114a4028cf43dcb4a4..97bd06ec457370c0e1797f0b8005c17ddcd46d33 100644
 --- a/packages/client/ui-settings-models/src/client/index.ts
 +++ b/packages/client/ui-settings-models/src/client/index.ts
-@@ -29,6 +29,7 @@ import { ModelsSettingsStore } from './store.ts'
+@@ -31,6 +31,7 @@ import { ModelsSettingsStore } from './store.ts'
  import { createModelsOperations } from './operations.ts'
  import { createSettingsSchemaOperations } from './schema-operations.ts'
  import { en, ja, es, fr, de, ru, pt, zh, type ModelsKey } from './locales.ts'
@@ -36,7 +36,7 @@ index 9030ba621df5572164af1765e7630e9b5b9227e6..35a98309b99d1c217564f1e74cf15392
  import { WELCOME_NOTICE_SETTINGS_NAMESPACE } from '../onboarding-copy.ts'
  import type { ModelsConfig } from '../types.ts'
  
-@@ -88,7 +89,8 @@ export function apply(ctx: ClientContext, config: SyncedConfig<ModelsConfig>): v
+@@ -90,7 +91,8 @@ export function apply(ctx: ClientContext, config: SyncedConfig<ModelsConfig>): v
      getSnapshot: () => !nativeShell && (config.credentialOnboarding.get() ?? ABSENT_CREDENTIAL_ONBOARDING),
      subscribe: listener => config.credentialOnboarding.subscribe(listener),
    }

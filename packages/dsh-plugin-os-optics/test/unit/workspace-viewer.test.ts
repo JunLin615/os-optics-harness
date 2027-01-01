@@ -7,6 +7,7 @@ import { ProjectLeases, SWEEP_MS, installWorkspaceViewer, leaseRequest, type Wor
 import {
   LEASE_TTL_MS, VIEWER_REQUEST_MAX, VIEWER_REQUESTS_REL, VIEWER_REQUESTS_SCHEMA, VIEWER_STATUS_REL, VIEWER_STATUS_SCHEMA, samePlace,
 } from '../../src/workspace-viewer-contract.ts'
+import { environments, workspace } from '../support/workspaces.ts'
 
 function fixture() {
   const dataDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'oso-wv-'))
@@ -162,7 +163,7 @@ test('the OS Optics workspace never takes a project slot: it keeps the launcher\
   const f = fixture()
   try {
     f.status({ schema: VIEWER_STATUS_SCHEMA, v: 1, pid: 4242, startup: resolve('/data/workspace'), workspaces: [] })
-    const registry = { get: () => undefined, resolveByPath: async (path: string) => ({ id: path === resolve('/data/workspace') ? 'w0' : 'w1', path }) }
+    const registry = { environments, get: () => undefined, resolveByPath: async (path: string) => workspace(path === resolve('/data/workspace') ? 'w0' : 'w1', path) }
     const post = (path: string) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: JSON.stringify({ workspace_path: path, holder: 'holderAAAA', want: true }) })
     const response = await leaseRequest(f.leases, registry, post(resolve('/data/workspace')))
     assert.deepEqual(await response.json(), { service: 'running', state: 'startup' })
@@ -184,10 +185,11 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
   const f = fixture()
   try {
     const registry = {
+      environments,
       get: () => undefined,
       resolveByPath: async (path: string) => {
         if (path === resolve('/p/missing')) throw new Error('ENOENT')
-        return resolve(path) === resolve('/p/one') ? { id: 'w1', path: resolve('/p/one') } : undefined
+        return resolve(path) === resolve('/p/one') ? workspace('w1', resolve('/p/one')) : undefined
       },
     }
     const post = (body: unknown) => new Request('http://h/api/os-optics.workspace-viewer', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) })
@@ -214,10 +216,11 @@ test('the route lists only a folder of the runtime\'s workspace list, by that re
 test('a project folder that is gone, or that lost its designs, is said and not listed; it is listed again once it is back', async () => {
   const f = fixture()
   try {
-    const one = { id: 'w1', path: resolve('/p/one') }
+    const one = { ...workspace('w1', resolve('/p/one')), path: resolve('/p/one') }
     let there = true
     let holds = true
     const registry = {
+      environments,
       get: () => one,
       resolveByPath: async (path: string) => {
         if (!there) throw new Error('ENOENT')
