@@ -65,8 +65,9 @@
  * same nonce, frame, load and epoch (the Kit bridge answers only the latest
  * challenge, so the pool does not re-ask meanwhile). Only a renewal left
  * unanswered for the ready timeout (`readyTimeoutMs`, backing off as a missing
- * ready does) takes the document for hung: it is reloaded, never refused. A Viewer in a process of its own (the
- * Kit's Origin-Agent-Cluster) on a CPU-starved machine answers this way.
+ * ready does) takes the document for hung: it is reloaded, never refused. A
+ * Viewer in a process of its own (the Kit's Origin-Agent-Cluster) on a
+ * CPU-starved machine answers this way.
  *
  * A dead or stale descriptor never creates an entry, evicts a cached Viewer
  * or reloads a live one, and an iframe is shown only for a descriptor whose
