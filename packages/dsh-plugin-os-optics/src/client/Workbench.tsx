@@ -864,10 +864,16 @@ export function WorkbenchSession(props: SessionChildProps): ReactNode {
     outcome,
   })
   const workingDirectory = readProjection('workingDirectory', v => (typeof v === 'string' ? v : undefined))
-  const branch = readProjection('forgeWorktree', v => {
+  // The worktree the Session works in (`sessionWorktree` of the worktree service since DSH 0.3.0-rc.4; the forge bundle's
+  // `forgeWorktree` before it).
+  const branchOf = (v: unknown): string | undefined => {
     const b = (v as { branch?: unknown } | null | undefined)?.branch
     return typeof b === 'string' && b !== '' ? b : undefined
-  })
+  }
+  // Both hooks run on every render (hook order).
+  const worktreeBranch = readProjection('sessionWorktree', branchOf)
+  const forgeBranch = readProjection('forgeWorktree', branchOf)
+  const branch = worktreeBranch ?? forgeBranch
   const target = useMemo<FocusTarget | undefined>(
     () => (sessionId === undefined ? undefined : focusTarget(sessionId, cwd, workingDirectory, branch, lineageKey === '' ? [] : lineageKey.split('\n'), conversationId)),
     [sessionId, cwd, workingDirectory, branch, lineageKey, conversationId],

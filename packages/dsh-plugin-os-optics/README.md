@@ -692,11 +692,11 @@ An approval request fails even when the policy rejected it without asking. That 
 
 - the worktree service;
 - the **New worktree** option in the hero (`conversation.hero.options`);
-- the `forgeWorktree` projection that names the branch.
+- the `sessionWorktree` projection (the worktree service, since DSH 0.3.0-rc.4; `forgeWorktree` before it) that names the branch.
 
 On the first prompt of a Session with the option ticked, it runs `git worktree add -b dsh-<id>` from the chosen base into `<repo>/.agents/worktrees/<branch>`. It then moves the Session's working directory there. It never switches the main checkout, and the new branch is the only ref it creates. It needs a git checkout with at least one commit, and the option is hidden otherwise.
 
-The multi-session test enables the bundle once at setup through the plugin manager's `setBundleEnabled` Remote, which applies at once. After that, every Session is created and focused through the host UI. The workbench reads the branch from `forgeWorktree` and the worktree from the `workingDirectory` projection. Without the bundle, two worktrees registered as separate workspaces still get distinct workspace paths, but no branch name.
+The multi-session test enables the bundle once at setup through the plugin manager's `setBundleEnabled` Remote, which applies at once. After that, every Session is created and focused through the host UI. The workbench reads the branch from `sessionWorktree` (else `forgeWorktree`) and the worktree from the `workingDirectory` projection. Without the bundle, two worktrees registered as separate workspaces still get distinct workspace paths, but no branch name.
 
 **An expanded step is lost on a global page** (**Plugins**, **Automation tasks**), and when the user switches to another Session and back: the runtime keeps step disclosure in the mounted conversation only.
 
