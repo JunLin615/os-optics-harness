@@ -127,11 +127,24 @@ describe('in the pinned system-prompt service', () => {
     assert.ok(!rendered.includes(PROGRESS_SENTENCE) && !rendered.includes(CONTINUE_TEXT))
   })
 
+  test('a lead without the runtime row in its scope gets no standalone continuation', async () => {
+    const presets = new Map<unknown, string>()
+    const { ctx, prompt } = await mount(presets)
+    await presetScope(ctx, 'another-preset')
+    const lead = {}
+    presets.set(lead, 'os-optics-lead')
+    await install(ctx)
+    const assembly = await prompt.assemble({ agent: { ctx: lead } })
+    assert.ok(!renderPrompt(assembly).includes(CONTINUE_TEXT))
+    assert.ok(!assembly.sections.some((s: { name: string }) => s.name === SECTION))
+  })
+
   test('disposing the plugin withdraws the section', async () => {
     const presets = new Map<unknown, string>()
     const { ctx, prompt } = await mount(presets)
     const lead = {}
     presets.set(lead, 'os-optics-lead')
+    await ctx.plugin(RuntimeProgressUpdates)
     const initial = (await prompt.assemble({ agent: { ctx: lead } })).sections
     const fork = await install(ctx)
     assert.ok((await prompt.assemble({ agent: { ctx: lead } })).sections.some((s: { name: string }) => s.name === SECTION))

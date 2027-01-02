@@ -4,24 +4,15 @@ Date: Fri, 25 Dec 2026 13:21:16 +0300
 Subject: [PATCH 32/32] Starting the app again while it quits opens it again
 
 ---
- apps/desktop/src/main.ts       | 42 +++++++++++++++++++++------------
- apps/desktop/src/oso-reopen.ts | 43 ++++++++++++++++++++++++++++++++++
- 2 files changed, 70 insertions(+), 15 deletions(-)
+ apps/desktop/src/main.ts       | 39 ++++++++++++++++----------
+ apps/desktop/src/oso-reopen.ts | 50 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 75 insertions(+), 14 deletions(-)
  create mode 100644 apps/desktop/src/oso-reopen.ts
 
 diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
-index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb800baa5e 100644
+index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..2f7905377da01ce7e368095d515c9356615a7f78 100644
 --- a/apps/desktop/src/main.ts
 +++ b/apps/desktop/src/main.ts
-@@ -51,7 +51,7 @@ import { DesktopUpdateCoordinator } from './update-coordinator.ts'
- import { prepareDesktopUpdateWindow } from './update-window.ts'
- import { DesktopCommandManager } from './command-management.ts'
- import { serveWebDocument, forwardWebRequest, removeLegacyHostCookies } from './web-document.ts'
--import { CREDENTIALS_RESET_ARGUMENT, DesktopFatalRecovery, relaunchArguments } from './fatal-recovery.ts'
-+import { CREDENTIALS_RESET_ARGUMENT, DesktopFatalRecovery, relaunchArguments, type RecoveryRestartNotice } from './fatal-recovery.ts'
- import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashReportSource } from './crash-report.ts'
- import { OperationJournal } from './operation-journal.ts'
- import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 @@ -70,6 +70,7 @@ import {
    osoImportNoticeUrl, osoPayloadDirectory, osoRelaunchOptions, OsoSupervisor, registerOsoWorkspace, type OsoImportProgress,
  } from './oso-supervisor.ts'
@@ -30,7 +21,7 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
  import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
  import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
  import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
-@@ -121,6 +122,23 @@ startupTiming.mark('main-loaded')
+@@ -121,6 +122,22 @@ startupTiming.mark('main-loaded')
  let startupFeedback: OsoStartupFeedback<BrowserWindow> | undefined
  /** OS Optics: a quit asked for before the app's own quit handling exists; it ends the start (see main). */
  let startupQuitRequested = false
@@ -40,12 +31,11 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
 + * another application can still cancel, so the next focus or show of the main window clears it.
 + */
 +let sessionEnding = false
-+/** OS Optics: what the restart tells the next process (a credentials reset), as upstream's relaunchArguments carries it. */
-+let osoRelaunchNotice: RecoveryRestartNotice | undefined
 +/** OS Optics: how the app starts again after its exit; an AppImage restarts from its file, not its mount (gone by then). */
 +const osoReopen = createOsoReopen({
-+  relaunch: () => {
-+    const args = relaunchArguments(process.argv, osoRelaunchNotice)
++  onQuit: (start) => { app.once('quit', start) },
++  relaunch: (notice) => {
++    const args = relaunchArguments(process.argv, notice)
 +    app.relaunch({ ...osoRelaunchOptions(process.platform, process.env, process.execPath, process.argv), args })
 +  },
 +  isSessionEnding: () => sessionEnding,
@@ -54,7 +44,7 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
  
  // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
  // set before ready so the first fatal report already resolves under it.
-@@ -150,10 +168,7 @@ const recovery = new DesktopFatalRecovery({
+@@ -150,10 +167,7 @@ const recovery = new DesktopFatalRecovery({
      console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
    },
    exit: () => { quitWithoutConfirmation() },
@@ -62,11 +52,11 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
 -    app.relaunch({ args: relaunchArguments(process.argv, notice) })
 -    quitWithoutConfirmation()
 -  },
-+  restart: (notice) => { osoRelaunchNotice = notice; osoReopen.relaunch(); quitWithoutConfirmation() },
++  restart: (notice) => { osoReopen.relaunch(notice); quitWithoutConfirmation() },
    writeReport: (error, source) => persistCrashReport(error, source),
    revealReport: async (path) => { await access(path); shell.showItemInFolder(path) },
    revealCredentialsDocument: async (path) => { await access(path); shell.showItemInFolder(path) },
-@@ -511,7 +526,10 @@ async function main(): Promise<void> {
+@@ -511,7 +525,10 @@ async function main(): Promise<void> {
    })
    startupFeedback.show()
    // A second launch during the start brings this window forward (main() replaces this once the app's windows exist).
@@ -78,7 +68,7 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
    // Until the app's own quit handling is in place, a quit (closing the startup window, the menu) ends the start.
    const noteStartupQuit = (): void => { startupQuitRequested = true }
    app.on('before-quit', noteStartupQuit)
-@@ -672,12 +690,6 @@ async function main(): Promise<void> {
+@@ -672,12 +689,6 @@ async function main(): Promise<void> {
    let mandatoryUI: DesktopMandatoryUpdateWindow | undefined
    let policyAuth: DesktopPolicyTestAuth | undefined
    let tray: DesktopTray | undefined
@@ -91,7 +81,7 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
    const isQuitting = (): boolean => quitting
    const currentMainWindow = (): BrowserWindow | undefined => mainWindow
    const ordinaryDialogs = new Set<AbortController>()
-@@ -1913,7 +1925,8 @@ async function main(): Promise<void> {
+@@ -1913,7 +1924,8 @@ async function main(): Promise<void> {
    // the dsh scheme) belong to DeepSeek Harness Desktop.
  
    focusPrimaryWindow = (secondLaunch = false) => {
@@ -101,7 +91,7 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
      if (isMandatory()) {
        if (mainWindow) pendingLinuxCloses.delete(mainWindow)
        mandatoryUI?.focus()
-@@ -2006,8 +2019,7 @@ async function main(): Promise<void> {
+@@ -2006,8 +2018,7 @@ async function main(): Promise<void> {
    oso.onRelaunch(createOsoRelaunchHandler({
      isQuitting: () => quitting || shellInstallerOwnsQuit,
      confirm: () => sessionEnding ? Promise.resolve(false) : quitConfirmation.confirm(),
@@ -113,10 +103,10 @@ index 41d7e5bfb2f620217d1d62ec7088988e61e4bc25..3d3071ca887ba558f980001ae26739bb
    }))
 diff --git a/apps/desktop/src/oso-reopen.ts b/apps/desktop/src/oso-reopen.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..b727320291f6d3102d95b224030a51400b13c04b
+index 0000000000000000000000000000000000000000..c261bb6ef5e976cbf72a4f26d66683d58d04960a
 --- /dev/null
 +++ b/apps/desktop/src/oso-reopen.ts
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,50 @@
 +/**
 + * Start OS Optics again while it is still quitting (OS Optics patch series, see os-optics-harness desktop/README.md).
 + *
@@ -126,10 +116,14 @@ index 0000000000000000000000000000000000000000..b727320291f6d3102d95b224030a5140
 + * starts itself again once it has gone.
 + */
 +
++import type { RecoveryRestartNotice } from './fatal-recovery.ts'
++
 +/** What the app gives {@link createOsoReopen}. */
 +export interface OsoReopenActions {
++  /** Run at the final quit, after any wait for the supervisor (including an explicit app.exit). */
++  readonly onQuit: (start: () => void) => void
 +  /** Schedule the start of a new instance after this one exits (Electron app.relaunch). */
-+  readonly relaunch: () => void
++  readonly relaunch: (notice?: RecoveryRestartNotice) => void
 +  /** Whether the user's session is ending (log-off, shutdown): nothing starts again then. */
 +  readonly isSessionEnding: () => boolean
 +  readonly log?: (message: string) => void
@@ -137,8 +131,8 @@ index 0000000000000000000000000000000000000000..b727320291f6d3102d95b224030a5140
 +
 +/** The app's restarts. */
 +export interface OsoReopen {
-+  /** Schedule the new start. Electron starts one instance per relaunch call, so later calls change nothing. */
-+  readonly relaunch: () => void
++  /** Schedule the new start. A later recovery notice still applies to this start. */
++  readonly relaunch: (notice?: RecoveryRestartNotice) => void
 +  /** A launch asked for the app while it quits: open it again after the exit. */
 +  readonly reopen: () => void
 +}
@@ -146,10 +140,13 @@ index 0000000000000000000000000000000000000000..b727320291f6d3102d95b224030a5140
 +/** @returns The app's restarts, at most one new instance in all. */
 +export function createOsoReopen(actions: OsoReopenActions): OsoReopen {
 +  let scheduled = false
-+  const relaunch = (): void => {
++  let notice: RecoveryRestartNotice | undefined
++  const relaunch = (reason?: RecoveryRestartNotice): void => {
++    notice ??= reason
 +    if (scheduled) return
 +    scheduled = true
-+    actions.relaunch()
++    // Electron copies the arguments immediately and starts one instance per call. Wait for the final notice.
++    actions.onQuit(() => { actions.relaunch(notice) })
 +  }
 +  return {
 +    relaunch,
