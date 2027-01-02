@@ -28,6 +28,7 @@ test('CLI list_agents observes product defaults or an explicit profile and start
     const answer = result.requests.at(-1)?.toolResult
     assert.match(answer, new RegExp('running=0, limit=' + limit))
     assert.match(answer, /remainingAgentSlots/)
+    assert.match(answer, /"callerVisibleActiveBackgroundJobs":0/)
     assert.equal(result.children.length, 0)
   }
 })
