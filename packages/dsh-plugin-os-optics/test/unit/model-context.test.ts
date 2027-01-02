@@ -61,6 +61,19 @@ test('a short context gets a rule of its own that the runtime accepts, a long on
   assert.equal(shortPolicy(32_768, 8192, { ...rule, headroomTokens: 8192, minSummaryTokens: 2048 }), undefined, 'a composition that already fits')
 })
 
+test('a separate summary model exempts a short context from the output check, but not the pressure budget', () => {
+  const rule = resolveConfig({ summarizationProvider: 'other', summarizationModel: 'summary', headroomTokens: 8192 })
+  const target = resolveTargetPolicy(rule, { provider: 'p', model: 'm' })
+  assert.doesNotThrow(() => resolveCompactSpec(target, 32_768, 0))
+  assert.equal(shortPolicy(32_768, 8192, rule), undefined)
+  assert.ok(shortPolicy(32_768, 8192, { ...rule, summarizationProvider: '' }))
+  const noRoom = { ...rule, headroomTokens: 32_768 }
+  assert.throws(() => resolveCompactSpec({ ...target, headroomTokens: 32_768 }, 32_768, 0), /no pressure budget/)
+  const fallback = shortPolicy(32_768, 8192, noRoom)
+  assert.ok(fallback)
+  assert.doesNotThrow(() => resolveCompactSpec({ ...target, ...fallback }, 32_768, 0))
+})
+
 test('the words of vLLM and Ollama for a request that is too long get the runtime\'s code', () => {
   const code = (message: string, was = 'INVALID_REQUEST') =>
     (namedOverflow({ type: 'finish', reason: { kind: 'error', failure: { code: was, message } } }) as { reason: { failure: { code: string } } }).reason.failure.code

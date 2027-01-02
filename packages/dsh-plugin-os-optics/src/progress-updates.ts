@@ -14,6 +14,8 @@
  * admits. `npm run test:smoke` (group f) checks that the pinned runtime still ships the guidance this sentence follows.
  */
 
+import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
+
 /** The runtime's section that this one follows. */
 export const UPSTREAM_SECTION = 'behavior:progress-updates'
 /** `SECTION_ORDERS.BEHAVIOR_PROGRESS_UPDATES` of the pinned runtime. */
@@ -58,12 +60,20 @@ export interface ProgressHostContext {
   inject(names: string[], callback: (ctx: {
     systemPrompt: { section(section: { name: string; order: number; text: (context: AssembleContextLike) => string }): () => void }
     agentPresets: PresetsLike
+    on(event: 'system-prompt/assemble', listener: (assembly: PromptPresentation, context: AssembleContextLike,
+       next: () => Promise<PromptPresentation>) => Promise<PromptPresentation>): unknown
   }) => void): unknown
 }
 
 /** Register the section once the system prompt and the preset registry are available. */
 export function installProgressUpdates(ctx: ProgressHostContext): void {
   ctx.inject(['systemPrompt', 'agentPresets'], (child) => {
+    // Only the assembled prompt tells us which scoped registrations actually reached this agent.
+    child.on('system-prompt/assemble', async (_assembly, _context, next) => {
+      const prompt = await next()
+      if (prompt.sections.some(row => row.name === UPSTREAM_SECTION && !row.retire && row.text.trim())) return prompt
+      return { ...prompt, sections: prompt.sections.filter(row => row.name !== SECTION) }
+    })
     // The registration belongs to this injected fiber and is withdrawn with it.
     child.systemPrompt.section({
       name: SECTION,

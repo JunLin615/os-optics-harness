@@ -29,6 +29,7 @@ const MARGIN_ROOM_SHARE = 4
 interface Route { readonly provider: string; readonly model: string }
 interface Policy extends Route { readonly headroomTokens?: number; readonly minSummaryTokens?: number }
 interface Rule {
+  readonly summarizationProvider?: string
   readonly thresholdRatio: number
   readonly headroomTokens: number
   /** The summary request's output cap. */
@@ -57,9 +58,11 @@ function roomFor(tokens: number): number {
  * @returns the policy, or undefined when the runtime's own rule stands or nothing would help.
  */
 export function shortPolicy(window: number, answer: number,
-                            rule: Pick<Rule, 'thresholdRatio' | 'headroomTokens' | 'maxTokens' | 'minSummaryTokens'>): ShortPolicy | undefined {
+                            rule: Pick<Rule, 'summarizationProvider' | 'thresholdRatio' | 'headroomTokens' | 'maxTokens' | 'minSummaryTokens'>): ShortPolicy | undefined {
   const start = (headroom: number): number => Math.floor(Math.min(window * rule.thresholdRatio, window - headroom))
   const own = start(rule.headroomTokens)
+  // A separate summarizer needs no output room on this model. The runtime still requires a positive pressure budget.
+  if (rule.summarizationProvider && window > rule.headroomTokens) return undefined
   if (own >= window / 2 && summaryCap(rule, window, own) >= rule.minSummaryTokens) return undefined
   const minSummaryTokens = Math.min(rule.minSummaryTokens, rule.maxTokens, Math.max(SHORT_SUMMARY_TOKENS, Math.floor(window / 8)))
   // Below the length of a conversation's first request it would shorten the conversation at every step.
