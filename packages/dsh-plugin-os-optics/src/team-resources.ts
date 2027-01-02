@@ -46,7 +46,9 @@ export function installTeamResources(ctx: Context): void {
       memory: () => process.availableMemory(),
       // Windows loadavg is always a synthetic zero.
       load: () => process.platform === 'win32' ? NaN : loadavg()[0]!,
-      jobs: () => ctx.jobs.list(caller).filter(job => job.status === 'running' || job.status === 'stopping').length,
+      // Web and headless hosts do not require jobs. Read the optional service through Cordis.
+      jobs: () => ctx.get('jobs')?.list(caller)
+        .filter(job => !job.attached && (job.status === 'running' || job.status === 'stopping')).length ?? NaN,
     })
     return { ...decision, content: [...result.content, { type: 'text', text }] }
   })

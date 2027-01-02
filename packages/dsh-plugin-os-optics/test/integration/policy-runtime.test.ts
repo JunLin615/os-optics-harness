@@ -143,6 +143,16 @@ describe('the OS Optics policy in the product composition', { timeout: TIMEOUT }
   }, { timeout: TIMEOUT })
   after(async () => { await rt?.stop() })
 
+  test('list_agents reports an empty job registry in a fresh web session', async () => {
+    const session = await create(rt, LEAD_PRESET)
+    await prompt(rt, session, scriptMarker({
+      steps: [[{ tool: 'job_list', args: {} }], [{ tool: 'list_agents', args: {} }]], final: 'DONE.',
+    }))
+    const trace = await turnEnded(rt, session)
+    assert.match(results(trace, 'job_list')[0]!.text, /no background jobs/)
+    assert.match(results(trace, 'list_agents')[0]!.text, /callerVisibleActiveBackgroundJobs\\":0/)
+  })
+
   test('the product defaults come from the plugin bundle, below the profile', async () => {
     assert.equal((await settingsRow(rt, 'subagent'))?.maxDepth, TUNING.maxDepth)
     assert.equal((await settingsRow(rt, 'subagent'))?.maxActiveSubagents, 16)
