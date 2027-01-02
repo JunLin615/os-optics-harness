@@ -12,6 +12,7 @@ import { installImport, type ImportHostContext } from './import-routes.ts'
 import { installProductInfo, type ProductInfoHostContext } from './product-info.ts'
 import { installDesignStop, isDesignStopped, type DesignStopHostContext } from './design-stop.ts'
 import { installRunOutcome, type RunOutcomeHostContext } from './run-outcome.ts'
+import { FAREMA_ENV, readTrial } from './farema.ts'
 import { RUN_ENV } from './team-control/contract.ts'
 import { installWorkspaceViewer, type WorkspaceViewerHostContext } from './workspace-viewer.ts'
 import { installRecompute, type RecomputeHostContext } from './recompute.ts'
@@ -53,6 +54,13 @@ export function apply(ctx: HostContext, config: HostConfig): void {
     process.stderr.write(`OS Optics: ${RUN_ENV} needs the command-line runner (--headless). The workbench does not start with it.\n`)
     ctx.get('appExit')?.(1)
     throw new Error(`${RUN_ENV} is not supported in the workbench`)
+  }
+  // A plugin load error alone leaves dsh web accepting tasks without the OS Optics guards.
+  // Validate before registering anything and ask the launcher to stop, as for a managed run.
+  try { readTrial(process.env) } catch (error) {
+    process.stderr.write(`OS Optics: invalid ${FAREMA_ENV}. The workbench does not start with this assignment.\n`)
+    ctx.get('appExit')?.(1)
+    throw error
   }
   // "Use for new chats" (Start view) sets the default model only after Test connection passed for it here.
   const passes = new RecentPasses()

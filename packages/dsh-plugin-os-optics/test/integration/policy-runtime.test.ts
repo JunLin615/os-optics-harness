@@ -47,6 +47,16 @@ interface Runtime {
   stop(): Promise<void>
 }
 
+test('dsh web exits before accepting tasks when the FAREMA assignment is invalid', async () => {
+  await assert.rejects(async () => {
+    const rt = await startWorkbenchRuntime({
+      label: 'invalid-trial', pluginTarball: pluginTarball(), composition: true,
+      env: { OS_OPTICS_FAREMA: '{"team_arch":"both"}' },
+    })
+    await rt.stop()
+  }, /dsh web exited early \(1\)[\s\S]*OS Optics: invalid OS_OPTICS_FAREMA/)
+})
+
 const TIMEOUT = 600_000
 const TEAM_TOOLS = ['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update']
 
